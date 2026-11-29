@@ -589,9 +589,137 @@ def attest(config,session,turn,*,model,workspace,start,end,expected_input,expect
         'input_proof':'PROVIDER_ATTESTED_COMPLETE_INPUT_BYTES; NOT_A_CLAIM_ABOUT_HIDDEN_COGNITION'}
 
 
+_AUTO_CONTINUATION = re.compile(r'Automatic continuation\s+([1-9][0-9]?)\s+of\s+([1-9][0-9]?)')
+
+
+def _partition_turn_records(rows):
+    """Partition one bounded provider scan by its persisted turn context."""
+    result={};owner=None
+    for row in rows:
+        payload=row['payload']
+        if row['type']=='turn_context' or row['type']=='event_msg' and payload.get('type')=='task_started':
+            owner=payload.get('turn_id')
+            if not isinstance(owner,str) or not owner:raise ContractError('NATIVE_PROVIDER_SCHEMA_UNSUPPORTED')
+            result.setdefault(owner,[]).append(row)
+        elif owner is not None:
+            result.setdefault(owner,[]).append(row)
+        elif row['type']=='event_msg' and isinstance(payload.get('turn_id'),str):
+            result.setdefault(payload['turn_id'],[]).append(row)
+    return result
+
+
+def _auto_continuation_marker(rows, turn):
+    """Read the provider's structured host continuation envelope, not assistant prose."""
+    starts=[r for r in rows if r['type']=='event_msg' and r['payload'].get('type')=='task_started']
+    contexts=[r for r in rows if r['type']=='turn_context']
+    inputs=[]
+    for row in rows:
+        p=row['payload'];metadata=p.get(_CODE_MODE_METADATA)
+        if row['type']!='response_item' or p.get('type')!='message' or p.get('role')!='user':continue
+        if (not isinstance(metadata,dict) or metadata.get('turn_id')!=turn
+                or type(metadata.get('create_time')) not in {int,float}
+                or not isinstance(metadata.get('content_item_kinds'),list)
+                or not isinstance(metadata.get('content_item_metadata'),list)):
+            continue
+        parts=p.get('content')
+        if not isinstance(parts,list) or not parts or any(
+                not isinstance(part,dict) or part.get('type')!='input_text'
+                or not isinstance(part.get('text'),str) for part in parts):
+            continue
+        kinds=metadata['content_item_kinds'];provenance=metadata['content_item_metadata']
+        if (len(kinds)!=len(parts) or len(provenance)!=len(parts)
+                or any(kind!='user.text' for kind in kinds)
+                or any(not isinstance(item,dict) or not isinstance(item.get('provenance'),dict)
+                    or item['provenance'].get('type')!='user' for item in provenance)):
+            continue
+        text='\n'.join(part['text'] for part in parts)
+        matches=list(_AUTO_CONTINUATION.finditer(text))
+        if len(matches)==1:
+            inputs.append((row,matches[0]))
+    if len(starts)!=1 or len(contexts)!=1 or len(inputs)!=1:return None
+    start=starts[0]['payload'];context=contexts[0]['payload'];row,match=inputs[0]
+    attribution=start.get('turn_attribution')
+    if (start.get('turn_id')!=turn or not isinstance(attribution,dict)
+            or attribution.get('turn_id')!=turn or attribution.get('root_turn_id')!=turn
+            or context.get('turn_id')!=turn or not isinstance(context.get('model'),str)
+            or row['_schema_variant']!='CODEX_0169_ORDINAL'):
+        return None
+    index,count=(int(match.group(1)),int(match.group(2)))
+    if not 1<=index<=count<=20:return None
+    return index,count
+
+
+def _automatic_continuations(config,identity,binding,*,as_of,turn_rows):
+    """Resolve host-injected continuation turns within the captured parent session.
+
+    The provider envelope is necessary but not sufficient: app projection must
+    show the exact parent thread/session and no human-authored message may have
+    intervened since the original owner turn.
+    """
+    from .native_identity import read_db
+    if not binding.get('completed_at'):return []
+    with read_db(config['openbot_db']) as db:
+        candidates=db.execute('''SELECT t.turn_id,t.started_at,t.completed_at,t.status,
+            p.id,p.external_session_id,p.model,p.provider,p.thread_id
+          FROM projection_turns t JOIN projection_provider_sessions p
+            ON p.id=t.provider_session_id
+          WHERE t.thread_id=? AND t.provider_session_id=? AND t.turn_id<>?
+          AND t.started_at>? AND t.started_at<=? ORDER BY t.started_at''',
+          (binding['thread'],binding['session_id'],binding['turn'],binding['completed_at'],as_of)).fetchall()
+        resolved=[];last_index=0;last_count=None
+        for turn,started,completed,status,session,external,model,provider,thread in candidates:
+            marker=_auto_continuation_marker(turn_rows.get(turn,()),turn)
+            if marker is None:
+                last_index,last_count=0,None
+                continue
+            index,count=marker
+            if (thread!=binding['thread'] or session!=binding['session_id']
+                    or external!=binding['external'] or provider!=identity['provider']
+                    or model!=identity['model']):
+                raise ContractError('NATIVE_SESSION_MISMATCH')
+            if (status not in {'running','completed'}
+                    or status=='completed' and not completed
+                    or status=='running' and completed is not None
+                    or completed is not None and utc(completed)>utc(as_of)
+                    or utc(started)<=utc(binding['completed_at'])):
+                last_index,last_count=0,None
+                continue
+            # User-authored host messages, unlike provider-injected continuation
+            # context, are persisted as app messages on the parent thread.
+            if db.execute('''SELECT 1 FROM projection_thread_messages
+                  WHERE thread_id=? AND author='user' AND (turn_id IS NULL OR turn_id<>?)
+                  AND created_at>=? AND created_at<=? LIMIT 1''',
+                  (binding['thread'],binding['turn'],binding['completed_at'],started)).fetchone():
+                last_index,last_count=0,None
+                continue
+            if db.execute('''SELECT 1 FROM projection_thread_messages
+                  WHERE thread_id=? AND turn_id=? AND author='user' LIMIT 1''',
+                  (binding['thread'],turn)).fetchone():
+                last_index,last_count=0,None
+                continue
+            if last_index and (count!=last_count or index!=last_index+1):
+                last_index,last_count=0,None
+            if not last_index and index!=1:continue
+            # A continuation follows a completed turn in this same persisted
+            # session; projection timestamps provide the causal edge.
+            prior=db.execute('''SELECT completed_at FROM projection_turns
+                WHERE thread_id=? AND provider_session_id=? AND completed_at IS NOT NULL
+                AND completed_at<=? ORDER BY completed_at DESC LIMIT 1''',
+                (binding['thread'],binding['session_id'],started)).fetchone()
+            if not prior or utc(prior[0])>utc(started):
+                last_index,last_count=0,None
+                continue
+            resolved.append({'turn':turn,'started_at':started,'completed_at':completed,
+                'kind':'AUTOMATIC_CONTINUATION','continuation_index':index,
+                'continuation_count':count})
+            last_index,last_count=(0,None) if index==count else (index,count)
+    return resolved
+
+
 def _shortlist_continuation(config, identity, binding, request_at, arguments, *, as_of,
-                            reserved_at, request, directory, require_configured_model):
-    """Resolve only a host continuation caused by this job's completed Discovery child."""
+                            reserved_at, request, directory, require_configured_model,
+                            provider_records=None):
+    """Resolve a host continuation caused by this job's completed Discovery child."""
     if (identity.get('provider')!='codex' or request is None or directory is None
             or reserved_at is None or request.get('stage')!='SHORTLIST'
             or not binding.get('completed_at') or utc(request_at)<=utc(binding['completed_at'])):
@@ -633,7 +761,8 @@ def _shortlist_continuation(config, identity, binding, request_at, arguments, *,
     discovery_args,_,_,discovery_ticket=load_dispatch(directory,discovery,as_of=as_of)
     discovery_result=observe_submission(config,identity,discovery['as_of_utc'],discovery_args,
         as_of=as_of,reserved_at=discovery_ticket['reserved_at_utc'],
-        require_configured_model=require_configured_model)
+        require_configured_model=require_configured_model,
+        continuation_request=discovery,directory=directory,provider_records=provider_records)
     verify_submission_window(discovery_result,discovery_ticket)
     if (discovery_result.get('submission_state')!='ACKNOWLEDGED'
             or utc(discovery_result['responded_at_utc'])>=utc(request_at)):
@@ -696,29 +825,17 @@ def _shortlist_continuation(config, identity, binding, request_at, arguments, *,
             if (not isinstance(exchange,dict) or exchange.get('senderTaskId')!=child_thread
                     or exchange.get('senderAgentId')!=child_agent):
                 continue
-            candidates.append({'turn':turn,'started_at':started,'completed_at':completed})
+            candidates.append({'turn':turn,'started_at':started,'completed_at':completed,
+                'kind':'VERIFIED_CHILD_RESULT_CONTINUATION'})
     return candidates[0] if len(candidates)==1 else None
 
 
-def observe_submission(config, identity, request_at, arguments, *, as_of, reserved_at=None,
-                       require_configured_model=True, continuation_request=None, directory=None):
-    """Observe the scoped native call and response without performing either."""
-    from .native_identity import parent_binding
+def _submission_for_turn(rows,identity,turn,session,workspace,request_at,arguments,*,reserved_at,
+                        started_at,completed_at,as_of):
     from .native_handoff import start_task_argument_binding, start_task_belongs_to_request
-    binding=parent_binding(identity,config,require_configured_model=require_configured_model,as_of=as_of)
-    session,turn,start=binding['external'],binding['turn'],binding['started_at']
-    end=min(utc(as_of),utc(binding['completed_at'])) if binding['completed_at'] else utc(as_of)
-    if reserved_at is not None and continuation_request is not None:
-        continuation=_shortlist_continuation(config,identity,binding,request_at,arguments,
-            as_of=as_of,reserved_at=reserved_at,request=continuation_request,directory=directory,
-            require_configured_model=require_configured_model)
-        if continuation is not None:
-            turn,start=continuation['turn'],continuation['started_at']
-            end=min(utc(as_of),utc(continuation['completed_at'])) if continuation['completed_at'] else utc(as_of)
     context=False;started={};completed=[]
-    for x in turn_records(config,session,turn,config['agent_workspace'],start=utc(start)-timedelta(seconds=1),end=end,backend=identity.get('provider_backend')):
-        p=x['payload']
-        context=check_turn_model(x,session,turn,identity['model'],config['agent_workspace'],context)
+    for x in rows:
+        p=x['payload'];context=check_turn_model(x,session,turn,identity['model'],workspace,context)
         if not context:continue
         if (x['type']=='response_item' and p.get('type')=='function_call'
                 and p.get('namespace')=='openbot' and p.get('name')=='tool_call'):
@@ -739,8 +856,13 @@ def observe_submission(config, identity, request_at, arguments, *, as_of, reserv
             try:args=json.loads(args,object_pairs_hook=_pairs)
             except ValueError:continue
         if not isinstance(args,dict):continue
-        if not start_task_belongs_to_request(args,arguments):continue
+        if not start_task_belongs_to_request(args,arguments):
+            if args.get('title')==arguments.get('title'):
+                raise NativeEvidenceError('NATIVE_HANDOFF_UNATTESTED','EVIDENCE','PARENT_ARGUMENT_MISMATCH')
+            continue
         at=utc(x['timestamp'])
+        if (at<utc(started_at) or at>utc(completed_at if completed_at is not None else as_of)):
+            raise NativeEvidenceError('NATIVE_HANDOFF_UNATTESTED','EVIDENCE','TIMESTAMP_ORDER')
         if at<utc(request_at) or reserved_at is not None and at<utc(reserved_at):
             raise NativeEvidenceError('NATIVE_HANDOFF_UNATTESTED','EVIDENCE','TIMESTAMP_ORDER')
         if kind=='request':
@@ -752,21 +874,22 @@ def observe_submission(config, identity, request_at, arguments, *, as_of, reserv
         raise NativeEvidenceError('NATIVE_HANDOFF_UNATTESTED','EVIDENCE','DUPLICATE_SUBMISSION')
     if not completed:
         if not started:return {'submission_state':'NOT_OBSERVED','submission_attempts':0}
-        at,args=next(iter(started.values()))
-        binding=start_task_argument_binding(args,arguments)
-        if binding is None:raise NativeEvidenceError('NATIVE_HANDOFF_UNATTESTED','EVIDENCE','PARENT_ARGUMENT_MISMATCH')
-        return {'submission_state':'ATTEMPTED','submission_attempts':1,'attempted_at_utc':at,
-            'argument_binding':binding}
+        at,args=next(iter(started.values()));matched=start_task_argument_binding(args,arguments)
+        if matched is None:raise NativeEvidenceError('NATIVE_HANDOFF_UNATTESTED','EVIDENCE','PARENT_ARGUMENT_MISMATCH')
+        return {'submission_state':'ATTEMPTED','submission_attempts':1,'attempted_at_utc':at,'argument_binding':matched}
     call_id,at,args,item=completed[0]
-    if call_id in started and start_task_argument_binding(started[call_id][1],args) is None:
+    attempt=started.get(call_id)
+    if attempt and utc(at)<utc(attempt[0]):
+        raise NativeEvidenceError('NATIVE_HANDOFF_UNATTESTED','EVIDENCE','TIMESTAMP_ORDER')
+    if attempt and start_task_argument_binding(attempt[1],args) is None:
         raise NativeEvidenceError('NATIVE_HANDOFF_UNATTESTED','EVIDENCE','PARENT_ARGUMENT_MISMATCH')
-    result={'submission_attempts':1,'attempted_at_utc':started.get(call_id,(at,None))[0], 'responded_at_utc':at}
+    result={'submission_attempts':1,'attempted_at_utc':attempt[0] if attempt else at,'responded_at_utc':at}
     if item.get('success') is False:
         title=args.get('title');brief=args.get('brief')
         oversize=((isinstance(title,str) and len(title.strip())>120) or
-                  (isinstance(brief,str) and len(brief.strip().encode('utf-16-le',errors='surrogatepass'))//2>100000))
+            (isinstance(brief,str) and len(brief.strip().encode('utf-16-le',errors='surrogatepass'))//2>100000))
         return {**result,'submission_state':'REJECTED','submission_error':
-                'NATIVE_TOOL_INPUT_SIZE_REJECTED' if oversize else 'NATIVE_TOOL_REJECTED'}
+            'NATIVE_TOOL_INPUT_SIZE_REJECTED' if oversize else 'NATIVE_TOOL_REJECTED'}
     binding=start_task_argument_binding(args,arguments)
     if item.get('success') is not True or item.get('status')!='completed' or binding is None:
         raise NativeEvidenceError('NATIVE_HANDOFF_UNATTESTED','EVIDENCE','PARENT_ARGUMENT_MISMATCH')
@@ -775,11 +898,73 @@ def observe_submission(config, identity, request_at, arguments, *, as_of, reserv
     if not isinstance(items,list) or len(items)!=1 or not isinstance(items[0],dict) or items[0].get('type')!='inputText':
         raise ContractError('NATIVE_HANDOFF_UNATTESTED')
     response=json.loads(items[0].get('text','null'),object_pairs_hook=_pairs)
-    if (not isinstance(response,dict) or response.get('title')!=arguments['title'] or
-            not isinstance(response.get('taskId'),str) or not response['taskId']):
+    if (not isinstance(response,dict) or response.get('title')!=arguments['title']
+            or not isinstance(response.get('taskId'),str) or not response['taskId']):
         raise ContractError('NATIVE_HANDOFF_UNATTESTED')
     return {**result,'submission_state':'ACKNOWLEDGED','acknowledged_task_ref':ref(response['taskId']),
         'argument_binding':binding}
+
+
+def observe_submission(config, identity, request_at, arguments, *, as_of, reserved_at=None,
+                       require_configured_model=True, continuation_request=None, directory=None,
+                       provider_records=None):
+    """Observe the scoped native call and response without performing either."""
+    from .native_identity import parent_binding
+    from .native_handoff import load_dispatch, read_object, runner_review
+    from .agent_review import _material
+    binding=parent_binding(identity,config,require_configured_model=require_configured_model,as_of=as_of)
+    if continuation_request is not None:
+        if directory is None or not runner_review(directory):raise ContractError('NATIVE_HANDOFF_UNATTESTED')
+        material=continuation_request.get('material_sha256')
+        if (not isinstance(material,str) or digest(encode(_material(continuation_request)).encode())!=material
+                or continuation_request.get('native_identity')!=identity
+                or encode(read_object(directory/(material+'.request.json')))!=encode(continuation_request)):
+            raise ContractError('NATIVE_REVIEW_REQUEST_HASH')
+        saved_args,_,_,ticket=load_dispatch(directory,continuation_request,as_of=as_of)
+        if (saved_args!=arguments or (reserved_at is not None
+                and utc(ticket['reserved_at_utc'])!=utc(reserved_at))):
+            raise ContractError('NATIVE_HANDOFF_UNATTESTED')
+    session,turn,start=binding['external'],binding['turn'],binding['started_at']
+    end=utc(as_of)
+    if provider_records is None:
+        provider_records=records(config,session,config['agent_workspace'],start=utc(start)-timedelta(seconds=1),
+            end=end,backend=identity.get('provider_backend'))
+    turn_rows=_partition_turn_records(provider_records)
+    eligible=[{'turn':turn,'started_at':start,'completed_at':binding['completed_at'],'kind':'ORIGINAL_OWNER_TURN'}]
+    eligible.extend(_automatic_continuations(config,identity,binding,as_of=as_of,turn_rows=turn_rows))
+    if reserved_at is not None and continuation_request is not None:
+        continuation=_shortlist_continuation(config,identity,binding,request_at,arguments,
+            as_of=as_of,reserved_at=reserved_at,request=continuation_request,directory=directory,
+            require_configured_model=require_configured_model,provider_records=provider_records)
+        if continuation is not None:eligible.append(continuation)
+    # A child-result continuation may also carry the host's automatic-turn
+    # envelope. It is one execution turn, so deduplicate by provider turn ID;
+    # retain the more specific child-result provenance when both apply.
+    by_turn={}
+    for candidate in eligible:
+        previous=by_turn.get(candidate['turn'])
+        if previous is None or candidate['kind']=='VERIFIED_CHILD_RESULT_CONTINUATION':
+            by_turn[candidate['turn']]=candidate
+    observed=[]
+    for candidate in by_turn.values():
+        # Keep each candidate's provider rows inside its own projected turn
+        # window. A later session-level settings snapshot may otherwise be
+        # assigned to the preceding turn and make that historical turn appear
+        # to have switched models.
+        turn_start=utc(candidate['started_at'])-timedelta(seconds=1)
+        turn_end=utc(candidate['completed_at'] if candidate.get('completed_at') is not None else as_of)
+        scoped_rows=[row for row in turn_rows.get(candidate['turn'],())
+            if turn_start<=utc(row['timestamp'])<=turn_end]
+        result=_submission_for_turn(scoped_rows,identity,candidate['turn'],
+            session,config['agent_workspace'],request_at,arguments,reserved_at=reserved_at,
+            started_at=candidate['started_at'],completed_at=candidate.get('completed_at'),as_of=as_of)
+        if result.get('submission_attempts'):observed.append((candidate,result))
+    if len(observed)>1:
+        raise NativeEvidenceError('NATIVE_HANDOFF_UNATTESTED','EVIDENCE','DUPLICATE_SUBMISSION')
+    if not observed:return {'submission_state':'NOT_OBSERVED','submission_attempts':0}
+    candidate,result=observed[0]
+    result['execution_turn_kind']=candidate['kind']
+    return result
 
 
 def attest_handoff(config,identity,request,*,as_of,require_configured_model=True):

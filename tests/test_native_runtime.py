@@ -161,6 +161,172 @@ class CodexRuntimeFixtures(unittest.TestCase):
         self.write()
         return folder,discovery,shortlist,dargs,sargs,dticket,sticket
 
+    def _automatic_fixture(self, *, chain=1, calls_per_turn=1, submit_in_each_turn=True,
+                           intervening_user=False, untrusted_marker=False, model_change=False,
+                           session_change=False, provider_change=False, bad_arguments=False,
+                           continuation_offset=0):
+        from researcher.agent_review import _material
+        from researcher.native_handoff import packet,request_dispatch_policy
+        from researcher.contracts import digest
+
+        job_root=ROOT/'work'/'jobs'/('20261129T022452Z-'+digest(str(self.root).encode())[:32])
+        folder=job_root/'review';folder.mkdir(parents=True,exist_ok=True)
+        request=copy.deepcopy(self.request);request['stage']='DISCOVERY';request['as_of_utc']=self.time(-3)
+        request['material_sha256']=digest(encode(_material(request)).encode())
+        material=request['material_sha256']
+        (folder/(material+'.request.json')).write_text(encode(request),encoding='utf-8')
+        args,fingerprint,pages=packet(request,folder)
+        (folder/(material+'.review-task.json')).write_bytes(encode(args).encode())
+        ticket={'material_sha256':material,'arguments_sha256':digest(encode(args).encode()),
+            'packet_sha256':fingerprint,'evidence_pages':len(pages),
+            'submission_policy':request_dispatch_policy(request),
+            'published_at_utc':self.time(-2.9),'reserved_at_utc':self.time(-2.8)}
+        if request.get('dispatch_reservation_policy'):
+            ticket['reserved_monotonic']=1.0
+        (folder/(material+'.dispatch.json')).write_text(encode(ticket),encoding='utf-8')
+
+        with sqlite3.connect(self.config['openbot_db']) as db:
+            db.execute("UPDATE projection_turns SET status='completed',completed_at=? WHERE turn_id='PARENT_TURN'",
+                (self.time(-2.5),))
+            if intervening_user:
+                db.execute('INSERT INTO projection_thread_messages VALUES(?,?,?,?,?,?,?,?)',
+                    ('MAIN',None,'user',None,'completed',self.time(-2.2),0,
+                     encode({'text':'new human authorization'})))
+            if provider_change:
+                db.execute("UPDATE projection_provider_sessions SET provider='opencode' WHERE id='PARENT_SESSION'")
+            if session_change:
+                db.execute('INSERT INTO projection_provider_sessions VALUES(?,?,?,?,?,?)',
+                    ('AUTO_SESSION','MAIN','codex','OTHER_PARENT_SESSION',self.identity['model'],'active'))
+            for i in range(chain):
+                turn=f'AUTO_TURN_{i+1}';started=-2.0+i*1.0;completed=started+.4
+                selected_model='other-model' if model_change and i==0 else self.identity['model']
+                if model_change and i==0:
+                    db.execute("UPDATE projection_provider_sessions SET model=? WHERE id='PARENT_SESSION'",(selected_model,))
+                db.execute('INSERT INTO projection_turns VALUES(?,?,?,?,?,?)',
+                    (turn,'MAIN','AUTO_SESSION' if session_change and i==0 else 'PARENT_SESSION',
+                     'completed',self.time(started),self.time(completed)))
+        db.close()
+
+        def provider_call(turn,call_id,at,*,wrong=False):
+            actual=dict(args)
+            if wrong:actual['brief']=self.brief+' changed'
+            envelope={'name':'openbot.start_task','arguments':actual}
+            return [self.record(at,'response_item',{'type':'function_call','call_id':call_id,
+                    'name':'tool_call','namespace':'openbot','arguments':envelope}),
+                self.record(at+.05,'event_msg',{'type':'item_completed','turn_id':turn,'thread_id':'PARENT',
+                    'item':{'type':'DynamicToolCall','tool':'tool_call','namespace':'openbot','id':call_id,
+                        'status':'completed','success':True,'arguments':envelope,
+                        'content_items':[{'type':'inputText','text':encode({'title':args['title'],
+                            'taskId':f'TASK_{call_id}'})}]}})]
+
+        rows=[self.record(-10,'session_meta',{'id':'PARENT','originator':'openbot','model_provider':'openai',
+            'cli_version':'0.169.0','cwd':str(self.workspace)}),
+            self.record(-10,'turn_context',{'turn_id':'PARENT_TURN','model':self.identity['model'],'cwd':str(self.workspace)})]
+        for i in range(chain):
+            turn=f'AUTO_TURN_{i+1}';started=-2.0+i*1.0;model='other-model' if model_change and i==0 else self.identity['model']
+            user_input={'type':'message','role':'user',
+                    'content':[{'type':'input_text','text':f'Automatic continuation {continuation_offset+i+1} of {continuation_offset+chain}'}],
+                    'internal_chat_message_metadata_passthrough':{'turn_id':turn,
+                        'create_time':utc(self.time(started+.02)).timestamp(),
+                        'content_item_kinds':['user.text'],'content_item_metadata':[{'provenance':{'type':'user'}}]}}
+            if untrusted_marker:user_input.pop('internal_chat_message_metadata_passthrough')
+            rows.extend([self.record(started,'event_msg',{'type':'task_started','turn_id':turn,
+                'root_turn_id':turn,'turn_attribution':{'turn_id':turn,'root_turn_id':turn,
+                    'turn_trigger':None,'parent_turn_id':None,'initiating_agent_path':None}}),
+                self.record(started+.01,'turn_context',{'turn_id':turn,'model':model,'cwd':str(self.workspace)}),
+                self.record(started+.02,'response_item',user_input)])
+            if intervening_user and i==0:continue
+            if calls_per_turn and (submit_in_each_turn or i==chain-1):
+                for j in range(calls_per_turn):
+                    call_at=-1.9+i*1.0+j*.1
+                    rows.extend(provider_call(turn,f'AUTO_CALL_{i+1}_{j+1}',call_at,
+                        wrong=bad_arguments and i==chain-1))
+            rows.append(self.record(started+.4,'event_msg',{'type':'task_complete','turn_id':turn}))
+        # Provider file order is the append order; Codex ordinal schema is required
+        # for this host-generated continuation envelope.
+        rows.sort(key=lambda row:row['timestamp'])
+        for ordinal,row in enumerate(rows):row['ordinal']=ordinal
+        self.parent=rows;self.write()
+        return folder,request,args,ticket
+
+    def test_original_authorized_turn_still_recognizes_exact_discovery_submission(self):
+        observed=observe_submission(self.config,self.identity,self.request['as_of_utc'],
+            {'title':'OPENBOT-RESEARCH-'+self.key,'brief':self.brief},as_of=self.time(5))
+        self.assertEqual(observed['submission_state'],'ACKNOWLEDGED')
+        self.assertEqual(observed['execution_turn_kind'],'ORIGINAL_OWNER_TURN')
+
+    def test_host_automatic_continuation_recognizes_exact_discovery_dispatch(self):
+        folder,request,args,ticket=self._automatic_fixture()
+        observed=observe_submission(self.config,self.identity,request['as_of_utc'],args,
+            as_of=self.time(5),reserved_at=ticket['reserved_at_utc'],
+            continuation_request=request,directory=folder)
+        self.assertEqual(observed['submission_state'],'ACKNOWLEDGED')
+        self.assertEqual(observed['execution_turn_kind'],'AUTOMATIC_CONTINUATION')
+
+    def test_chained_host_automatic_continuations_resolve_by_provider_sequence(self):
+        folder,request,args,ticket=self._automatic_fixture(chain=2,submit_in_each_turn=False)
+        observed=observe_submission(self.config,self.identity,request['as_of_utc'],args,
+            as_of=self.time(5),reserved_at=ticket['reserved_at_utc'],
+            continuation_request=request,directory=folder)
+        self.assertEqual(observed['submission_state'],'ACKNOWLEDGED')
+        self.assertEqual(observed['execution_turn_kind'],'AUTOMATIC_CONTINUATION')
+
+    def test_automatic_continuation_cannot_skip_earlier_host_sequence_turns(self):
+        folder,request,args,ticket=self._automatic_fixture(continuation_offset=2)
+        observed=observe_submission(self.config,self.identity,request['as_of_utc'],args,
+            as_of=self.time(5),reserved_at=ticket['reserved_at_utc'],
+            continuation_request=request,directory=folder)
+        self.assertEqual(observed['submission_state'],'NOT_OBSERVED')
+
+    def test_automatic_marker_text_without_host_provenance_is_rejected(self):
+        folder,request,args,ticket=self._automatic_fixture(untrusted_marker=True)
+        observed=observe_submission(self.config,self.identity,request['as_of_utc'],args,
+            as_of=self.time(5),reserved_at=ticket['reserved_at_utc'],
+            continuation_request=request,directory=folder)
+        self.assertEqual(observed['submission_state'],'NOT_OBSERVED')
+
+    def test_intervening_human_message_blocks_automatic_continuation(self):
+        folder,request,args,ticket=self._automatic_fixture(intervening_user=True)
+        observed=observe_submission(self.config,self.identity,request['as_of_utc'],args,
+            as_of=self.time(5),reserved_at=ticket['reserved_at_utc'],
+            continuation_request=request,directory=folder)
+        self.assertEqual(observed['submission_state'],'NOT_OBSERVED')
+
+    def test_automatic_continuation_provider_model_change_is_rejected(self):
+        folder,request,args,ticket=self._automatic_fixture(model_change=True)
+        with self.assertRaisesRegex(ContractError,'^NATIVE_MODEL_SWITCHED$'):
+            observe_submission(self.config,self.identity,request['as_of_utc'],args,
+                as_of=self.time(5),reserved_at=ticket['reserved_at_utc'],
+                continuation_request=request,directory=folder)
+
+    def test_automatic_continuation_provider_change_is_rejected(self):
+        folder,request,args,ticket=self._automatic_fixture(provider_change=True)
+        with self.assertRaisesRegex(ContractError,'^NATIVE_MODEL_SWITCHED$'):
+            observe_submission(self.config,self.identity,request['as_of_utc'],args,
+                as_of=self.time(5),reserved_at=ticket['reserved_at_utc'],
+                continuation_request=request,directory=folder)
+
+    def test_automatic_continuation_on_a_different_session_is_not_eligible(self):
+        folder,request,args,ticket=self._automatic_fixture(session_change=True)
+        observed=observe_submission(self.config,self.identity,request['as_of_utc'],args,
+            as_of=self.time(5),reserved_at=ticket['reserved_at_utc'],
+            continuation_request=request,directory=folder)
+        self.assertEqual(observed['submission_state'],'NOT_OBSERVED')
+
+    def test_duplicate_authorized_request_across_chained_turns_is_rejected(self):
+        folder,request,args,ticket=self._automatic_fixture(chain=2,calls_per_turn=1)
+        with self.assertRaisesRegex(ContractError,'^NATIVE_HANDOFF_UNATTESTED$'):
+            observe_submission(self.config,self.identity,request['as_of_utc'],args,
+                as_of=self.time(5),reserved_at=ticket['reserved_at_utc'],
+                continuation_request=request,directory=folder)
+
+    def test_mismatched_dispatch_arguments_in_automatic_turn_are_rejected(self):
+        folder,request,args,ticket=self._automatic_fixture(bad_arguments=True)
+        with self.assertRaisesRegex(ContractError,'^NATIVE_HANDOFF_UNATTESTED$'):
+            observe_submission(self.config,self.identity,request['as_of_utc'],args,
+                as_of=self.time(5),reserved_at=ticket['reserved_at_utc'],
+                continuation_request=request,directory=folder)
+
     def test_verified_discovery_child_continuation_recognizes_shortlist_submission(self):
         from researcher.native_identity import ref
         from researcher.agent_review import _material

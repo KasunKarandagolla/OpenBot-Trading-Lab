@@ -2751,3 +2751,49 @@ Starting commit: `a5fc19a0f927fefdc1d9a912a620b706ec1411e2`.
   historical state/report/archive/review files are unchanged, and the original
   terminal state remains `PARTIAL`. Replay made zero model or market requests;
   `trade_authorization=false`.
+
+## 2026-11-29 - Unified Codex parent execution-turn resolution
+
+- Starting commit: `63c4e84c4b7b5c35fbff5e14ad50a32b2d9e76c5`.
+- Reuse/change matrix: `native_identity.parent_binding`,
+  `native_handoff.load_dispatch`, `native_runtime.collect`, reply validation,
+  the OpenCode adapter and its execution behavior are reused unchanged.
+  `native_codex.observe_submission` is refined in place to resolve original
+  owner turns, complete host automatic-continuation sequences, and the existing
+  verified child-result continuation. One bounded parent provider-record scan
+  is partitioned and shared with the recursive Discovery lookup. No analytical
+  method, source adapter, market request or new controller was added.
+- Automatic continuation acceptance requires the versioned provider turn
+  envelope, exact structured user-input metadata, matching parent projection
+  thread/session/provider/model, sequential host continuation numbers, causal
+  turn timestamps and no intervening human user message. Submission resolution
+  rechecks the immutable saved request, exact dispatch arguments and reservation
+  ticket, matching successful acknowledgment/child ID, request freshness and
+  per-turn timestamps. It scans all eligible turns for duplicates. Existing
+  caller-deadline (`CALLER_DEADLINE`) and process-timeout (`PROCESS_TIMEOUT`)
+  diagnostics remain distinct; no freshness limit was extended.
+- Regression coverage includes original-turn and automatic Discovery,
+  multi-turn host chains, skipped or text-only continuation markers, human
+  messages, provider/model/session changes, unrelated turns, cross-turn
+  duplicates, argument mismatches, stale requests and Discovery followed by
+  Shortlisting. The existing OpenCode path remains unchanged.
+- Focused tests: 29 native runtime tests passed; the broader WSL native set
+  passed 227 tests in 147.392 seconds, including OpenCode, dispatch/handoff and
+  timeout diagnostics. `python -m researcher config validate` returned
+  `VALID`. The full unittest suite passed from a Linux-local CI copy: 720 tests
+  in 1576.456 seconds. The Windows-mounted checkout had stalled on filesystem
+  I/O.
+- Historical read-only replay of archived job
+  `20261128T145255Z-6baf902e8c1d4f789a3b2c5d6e7f8091` still verifies Discovery
+  (four pages, two validated rows) and Shortlisting (four pages, one validated
+  row). The latest live job
+  `20261129T022452Z-9bd317a6f2d04fd1a7c80e4097ad5e31` verifies at its last
+  fresh boundary, `2026-11-29T02:38:24.701493Z`: five genuine provider model
+  requests and usage records, four evidence pages and a validated Discovery
+  response with six accepted rows. Its parent submission is recognized in the
+  verified automatic continuation at `02:28:39.214Z`, with matching successful
+  acknowledgment at `02:28:39.273Z`. Its original terminal replay remains stale
+  at `02:38:24.895301Z`; the last valid observation was used, with no freshness
+  extension. Both jobs remain at their original `PARTIAL` outcomes and their
+  saved reports/archives were not rewritten. Replay generated zero model or
+  market requests; `trade_authorization=false`.
