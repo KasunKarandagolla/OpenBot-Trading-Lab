@@ -15,11 +15,6 @@ SCHEMA='CODEX_ROLLOUT_0169'
 _CLI_VERSION=re.compile(r'[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?')
 _CODE_MODE_METADATA='internal_chat_message_metadata_passthrough'
 _CODE_MODE_FIELDS={'type','id','call_id',_CODE_MODE_METADATA}
-_PAGE_SCRIPT_PREFIX=re.compile(r'const r = await tools\.exec_command\(\{[ \t\r\n]*cmd:[ \t\r\n]*')
-_PAGE_SCRIPT_SUFFIX=re.compile(r',[ \t\r\n]*login:[ \t\r\n]*false,[ \t\r\n]*'
-    r'max_output_tokens:[ \t\r\n]*16000(?:,[ \t\r\n]*yield_time_ms:[ \t\r\n]*30000)?'
-    r'[ \t\r\n]*\}\);[ \t\r\n]*text\(r\.output\);?[ \t\r\n]*')
-_CODE_MODE_HEADER=re.compile(r'Script completed\nWall time [0-9]{1,6}(?:\.[0-9]{1,6})? seconds\nOutput:\n')
 
 
 def _fail(code,stage,check,variant='UNRECOGNIZED'):
@@ -107,11 +102,18 @@ def review_brief(request):
         guidance = GUIDANCE.read_bytes()
         if digest(guidance) != request['guidance_sha256']:
             raise ContractError('AGENT_SKILL_HASH')
+        family_policy=request.get('method_family_policy')
+        if family_policy not in (None,'REGISTRY_FAMILY_ALLOWLIST_V1'):
+            raise ContractError('NATIVE_REVIEW_REQUEST_HASH')
         binding_instruction = ('For this request, omit material_sha256 from the reply; the host binds your reply '
             'to the exact immutable task, stage and evidence packet. Do not copy or calculate hashes.\n') \
             if request.get('reply_binding_policy') == 'SERVER_BOUND_MATERIAL_V1' else ''
+        family_instruction=('METHOD/FAMILY COMPATIBILITY: In each registry method object, only its families array '
+            'lists allowed method-family combinations. The top-level families registry supplies each ID name. '
+            'Do not infer extra pairings from roles, competing_explanations or family names.\n') \
+            if family_policy=='REGISTRY_FAMILY_ALLOWLIST_V1' else ''
         brief = (f"OPENBOT-RESEARCH-{request['material_sha256']}\n"
-            + guidance.decode('utf-8') + '\n' + binding_instruction + '<canonical-request>\n'
+            + guidance.decode('utf-8') + '\n' + binding_instruction + family_instruction + '<canonical-request>\n'
             + encode(request, compact=True) + '\n</canonical-request>')
         if not 0 < request['max_input_bytes'] <= MAX_BRIEF_BYTES or len(brief.encode()) > request['max_input_bytes']:
             raise ContractError('AGENT_INPUT_SIZE')
@@ -334,46 +336,147 @@ def _code_mode_item(record,turn,item_ids,fields):
     return call_id
 
 
+def _code_mode_tokens(script):
+    """Lex the tiny JavaScript subset used to report one allowed exec result."""
+    tokens=[];i=0;line_break=False
+    def add(kind,value):
+        nonlocal line_break
+        tokens.append((kind,value,line_break));line_break=False
+    while i<len(script):
+        char=script[i]
+        if char.isspace():
+            if char in '\r\n':
+                line_break=True
+                if char=='\r' and i+1<len(script) and script[i+1]=='\n':i+=1
+            i+=1;continue
+        if script.startswith('//',i) or script.startswith('/*',i):raise ValueError()
+        if char in {'"',"'"}:
+            quote=char;i+=1;value=[]
+            while i<len(script) and script[i]!=quote:
+                char=script[i]
+                if char in '\r\n':raise ValueError()
+                if char!='\\':value.append(char);i+=1;continue
+                i+=1
+                if i>=len(script):raise ValueError()
+                escaped=script[i];i+=1
+                simple={'\\':'\\','/':'/','"':'"',"'":"'",'n':'\n','r':'\r','t':'\t',
+                        'b':'\b','f':'\f','v':'\v','0':'\0'}
+                if escaped in simple:value.append(simple[escaped]);continue
+                if escaped in {'x','u'}:
+                    width=2 if escaped=='x' else 4
+                    digits=script[i:i+width]
+                    if len(digits)!=width or re.fullmatch(r'[0-9a-fA-F]{'+str(width)+'}',digits) is None:
+                        raise ValueError()
+                    value.append(chr(int(digits,16)));i+=width;continue
+                if escaped in '\r\n':
+                    if escaped=='\r' and i<len(script) and script[i]=='\n':i+=1
+                    continue
+                raise ValueError()
+            if i>=len(script):raise ValueError()
+            i+=1;add('string',''.join(value));continue
+        identifier=re.match(r'[A-Za-z_$][A-Za-z0-9_$]*',script[i:])
+        if identifier:
+            add('identifier',identifier.group());i+=len(identifier.group());continue
+        number=re.match(r'[0-9]+',script[i:])
+        if number:
+            add('number',number.group());i+=len(number.group());continue
+        if char in '{}():;,.=':
+            add(char,char);i+=1;continue
+        raise ValueError()
+    return tokens
+
+
 def _code_mode_command(payload, *, with_options=False):
+    """Semantically verify one literal exec_command and one pure text formatter.
+
+    No aliases, computed expressions, callbacks, control flow, or additional
+    statements are accepted, so every possible nested operation is visible.
+    """
     script=payload.get('input')
     if (payload.get('name')!='exec' or payload.get('status')!='completed'
             or not isinstance(script,str) or len(script)>8192):
         raise ContractError('NATIVE_UNAUTHORIZED_TOOL')
-    # Parse only the one permitted Code Mode call. Property order and harmless
-    # whitespace are normalized; expressions, comments and additional code fail.
-    prefix=re.match(r'\s*(?:const|let)\s+r\s*=\s*await\s+tools\.exec_command\s*\(\s*\{\s*',script)
-    suffixes=(
-        ('output',re.compile(r'\s*\)\s*;\s*text\s*\(\s*r\.output\s*\)\s*;?\s*')),
-        ('serialized_result',re.compile(r'\s*\)\s*;\s*text\s*\(\s*JSON\.stringify\s*'
-            r'\(\s*r\s*\)\s*\)\s*;?\s*')))
-    if prefix is None:raise ContractError('NATIVE_UNAUTHORIZED_TOOL')
-    i=prefix.end();values={};decoder=json.JSONDecoder()
     try:
-        while i<len(script):
-            while i<len(script) and script[i].isspace():i+=1
-            if i<len(script) and script[i]=='}':break
-            keymatch=re.match(r'[A-Za-z_$][A-Za-z0-9_$]*',script[i:])
-            if keymatch is None:raise ValueError()
-            key=keymatch.group();i+=len(keymatch.group())
-            while i<len(script) and script[i].isspace():i+=1
-            if i>=len(script) or script[i]!=':':raise ValueError()
-            i+=1
-            while i<len(script) and script[i].isspace():i+=1
-            if key=='cmd':value,i=decoder.raw_decode(script,i)
+        tokens=_code_mode_tokens(script);position=0
+        def peek(kind=None,value=None):
+            if position>=len(tokens):return False
+            token=tokens[position]
+            return (kind is None or token[0]==kind) and (value is None or token[1]==value)
+        def take(kind=None,value=None):
+            nonlocal position
+            if not peek(kind,value):raise ValueError()
+            token=tokens[position];position+=1;return token[1]
+        def member_output(variable):
+            take('identifier',variable);take('.');return take('identifier')
+        def output_value(variable):
+            if peek('('):
+                take('(');value=output_value(variable);take(')');return value
+            if peek('identifier','String'):
+                take('identifier','String');take('(')
+                if member_output(variable)!='output':raise ValueError()
+                take(')');return 'output'
+            if peek('identifier','JSON'):
+                take('identifier','JSON');take('.');take('identifier','stringify');take('(')
+                if peek('identifier',variable):
+                    take('identifier',variable)
+                    if peek(')'):
+                        take(')');return 'serialized_result'
+                    if peek('.'):
+                        take('.');
+                        if take('identifier')!='output':raise ValueError()
+                        take(')');return 'serialized_output'
+                    raise ValueError()
+                if peek('{'):
+                    take('{');fields={}
+                    while not peek('}'):
+                        key=take('identifier');take(':')
+                        if key in fields or key not in {'output','exit_code'} or member_output(variable)!=key:
+                            raise ValueError()
+                        fields[key]=True
+                        if peek(','):
+                            take(',')
+                            if peek('}'):break
+                        else:break
+                    take('}');take(')')
+                    if set(fields)=={'output'}:return 'serialized_output_object'
+                    if set(fields)=={'output','exit_code'}:return 'serialized_output_exit'
+                    raise ValueError()
+                raise ValueError()
+            if member_output(variable)!='output':raise ValueError()
+            return 'output'
+
+        if not (peek('identifier') and tokens[position][1] in {'const','let','var'}):raise ValueError()
+        take('identifier');variable=take('identifier')
+        if variable in {'await','break','case','catch','class','const','continue','debugger','default','delete',
+                'do','else','export','extends','false','finally','for','function','if','import','in','instanceof',
+                'let','new','null','return','super','switch','this','throw','true','try','typeof','var','void',
+                'while','with','yield','enum','implements','interface','package','private','protected','public',
+                'static','tools','text','JSON','String'}:raise ValueError()
+        take('=');take('identifier','await');take('identifier','tools');take('.');take('identifier','exec_command')
+        take('(');take('{');values={}
+        while not peek('}'):
+            key=take('identifier');take(':')
+            if key=='cmd':value=take('string')
+            elif peek('number'):value=int(take('number'))
             else:
-                match=re.match(r'(?:false|true|[0-9]+)',script[i:])
-                if match is None:raise ValueError()
-                value=json.loads(match.group());i+=len(match.group())
+                literal=take('identifier')
+                if literal not in {'true','false'}:raise ValueError()
+                value=literal=='true'
             if key in values:raise ValueError()
             values[key]=value
-            while i<len(script) and script[i].isspace():i+=1
-            if i<len(script) and script[i]==',':i+=1;continue
-            if i<len(script) and script[i]=='}':break
-            raise ValueError()
-        if i>=len(script) or script[i]!='}':raise ValueError()
-        output_mode=next((mode for mode,pattern in suffixes if pattern.fullmatch(script[i+1:])),None)
-        if output_mode is None:raise ValueError()
-    except (ValueError,RecursionError):raise ContractError('NATIVE_UNAUTHORIZED_TOOL') from None
+            if peek(','):
+                take(',')
+                if peek('}'):break
+            else:break
+        take('}');take(')')
+        if peek(';'):take(';')
+        elif position>=len(tokens) or not tokens[position][2]:raise ValueError()
+        take('identifier','text');take('(');output_mode=output_value(variable);take(')')
+        if peek(';'):take(';')
+        elif position<len(tokens) and not tokens[position][2]:raise ValueError()
+        if position!=len(tokens):raise ValueError()
+    except (ValueError,RecursionError,IndexError,OverflowError):
+        raise ContractError('NATIVE_UNAUTHORIZED_TOOL') from None
     if (set(values) not in ({'cmd','login','max_output_tokens'},
             {'cmd','login','max_output_tokens','yield_time_ms'})
             or not isinstance(values['cmd'],str) or values['login'] is not False
@@ -392,10 +495,16 @@ def _code_mode_output_matches(payload,page,*,mode='output'):
                 and isinstance(part['text'],str) for part in output)
         and header_pattern.fullmatch(header) is not None)
     if not valid:return False
-    if mode=='output':return output[1]['text']==page
-    if mode!='serialized_result':return False
-    try:result=json.loads(output[1]['text'],object_pairs_hook=_pairs)
+    body=output[1]['text']
+    if mode=='output':return body==page
+    if mode not in {'serialized_result','serialized_output','serialized_output_object','serialized_output_exit'}:return False
+    try:result=json.loads(body,object_pairs_hook=_pairs)
     except (ValueError,TypeError,RecursionError):return False
+    if mode=='serialized_output':return isinstance(result,str) and result==page
+    if mode=='serialized_output_object':return isinstance(result,dict) and set(result)=={'output'} and result['output']==page
+    if mode=='serialized_output_exit':return (isinstance(result,dict) and set(result)=={'output','exit_code'}
+        and result['output']==page and type(result['exit_code']) is int and result['exit_code']==0)
+    if mode!='serialized_result':return False
     if not isinstance(result,dict) or set(result)!={'chunk_id','wall_time_seconds','exit_code',
             'original_token_count','output'}:
         return False

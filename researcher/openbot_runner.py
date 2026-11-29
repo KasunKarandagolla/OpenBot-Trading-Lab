@@ -961,7 +961,8 @@ def replay_native(key):
         if path.name!=str(material)+'.request.json' or digest(encode(_material(request)).encode())!=material:
             raise ContractError('NATIVE_REVIEW_REQUEST_HASH')
         moments=[e['at_utc'] for e in state.get('lifecycle',())
-            if e.get('material_sha256')==material and e.get('state') in {'REVIEW_FAILED','REVIEW_VERIFIED','REVIEW_REJECTED','REVIEW_TIMED_OUT'}]
+            if e.get('material_sha256')==material and e.get('state') in {'REVIEW_FAILED','REVIEW_VERIFIED',
+                'REVIEW_REJECTED','REVIEW_TIMED_OUT','NATIVE_EXECUTION_VERIFIED'}]
         if not moments:
             entries.append({'material_sha256':material,'status':'NO_TERMINAL_REVIEW_TIME'})
             continue

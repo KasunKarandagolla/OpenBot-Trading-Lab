@@ -906,7 +906,7 @@ def attest_turn_model(config, session, turn, model, workspace, *, start, end, ba
 def collect(request, config, *, as_of, directory=None, timeout_seconds=30,
             require_configured_model=False):
     """Read an exact OpenCode child task and return its verified final reply."""
-    from .agent_review import parse_reply, validate_reply, REJECTION_CODES
+    from .agent_review import native_reply_validation
     from .native_handoff import (runner_review, load_dispatch, packet, verify_submission_window,
         FRESH_SECONDS, CONFIRMED_PAGES, COMPACT_PAGES, STAGE_BOUND_PAGE_COMMANDS)
     from .native_identity import assert_parent, under_work
@@ -1021,14 +1021,7 @@ def collect(request, config, *, as_of, directory=None, timeout_seconds=30,
         raise
     try:
         assert_parent(identity, config, require_configured_model=require_configured_model, as_of=as_of)
-        try:
-            validated = validate_reply(parse_reply(raw), request)
-            validation = {'reply_validation_status': 'VALIDATED', 'validated_rows': validated['accepted']}
-        except ContractError as error:
-            if str(error) not in REJECTION_CODES:
-                raise
-            validation = {'reply_validation_status': 'REJECTED',
-                          'reply_rejection_reason': str(error), 'validated_rows': 0}
+        validation = native_reply_validation(request, raw)
     except (ContractError, OSError, ValueError, TypeError, KeyError, RecursionError) as error:
         error.model_execution_observed=True
         raise

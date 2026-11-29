@@ -287,7 +287,7 @@ class CompleteWorkflow(unittest.TestCase):
         self.assertEqual(r['measurement_coverage']['VALUE3']['code_path'],'specialists.true_profile')
         phases=[s['state'] for s in runner._read(runner._job(job)/'state.json')['lifecycle']]
         for phase in ('OWNER_AUTHORIZED','COMMAND_ATTESTED','SCANNING',
-                'REVIEW_READY','REVIEW_RUNNING','REVIEW_VERIFIED','RECONCILED','EXPORTED'):
+                'REVIEW_READY','REVIEW_RUNNING','NATIVE_EXECUTION_VERIFIED','RECONCILED','EXPORTED'):
             self.assertIn(phase,phases)
         raw=Path(status['artifact']['attachment_path']).read_bytes();self.assertTrue(verify_zip(raw))
         with zipfile.ZipFile(io.BytesIO(raw)) as z:

@@ -626,7 +626,10 @@ def wait_for_reply(directory,material,config_file,*,wait_seconds=0,clock=None,pr
                 emit('REVIEW_FAILED',first_error=first_error)
                 return finish('NATIVE_RECEIPT_PERSISTENCE_FAILED',terminal_error=failure(error,'RECEIPT_PERSISTENCE'))
             if return_verified is not None:return_verified.update(raw=raw, receipt=audit)
-            emit('REVIEW_VERIFIED' if audit['reply_validation_status']=='VALIDATED' else 'REVIEW_REJECTED',
+            progress_state=('NATIVE_EXECUTION_VERIFIED'
+                if audit['reply_validation_status']=='PENDING_AI_ANALYTICAL_VALIDATION' else
+                'REVIEW_VERIFIED' if audit['reply_validation_status']=='VALIDATED' else 'REVIEW_REJECTED')
+            emit(progress_state,
                 observed_model_attempts=audit['model_requests'],
                 model_execution_observed=result['model_execution_observed'],
                 verified_model_requests=result['verified_model_requests'])

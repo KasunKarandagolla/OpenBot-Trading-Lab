@@ -281,6 +281,19 @@ def validate_reply(reply,request):
         'can_override_deterministic_admission':False}
 
 
+def native_reply_validation(request,raw):
+    """Keep native execution receipts independent of AI-core reply analysis."""
+    from .ai_core import REQUEST as AI_CORE_REQUEST
+    if request.get('schema_version')==AI_CORE_REQUEST:
+        return {'reply_validation_status':'PENDING_AI_ANALYTICAL_VALIDATION','validated_rows':None}
+    try:
+        validated=validate_reply(parse_reply(raw),request)
+        return {'reply_validation_status':'VALIDATED','validated_rows':validated['accepted']}
+    except ContractError as error:
+        if str(error) not in REJECTION_CODES:raise
+        return {'reply_validation_status':'REJECTED','reply_rejection_reason':str(error),'validated_rows':0}
+
+
 def consume_reply(raw,request,*,native_receipt):
     """A valid JSON fixture is not a genuine runtime/model invocation receipt."""
     if (native_receipt.get('agent_name')!=AGENT or native_receipt.get('model')!=request['model']

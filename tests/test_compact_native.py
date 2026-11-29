@@ -63,7 +63,7 @@ class CompactNative(unittest.TestCase):
         self.assertGreater(audit['verified_evidence_pages'],1)
         self.assertEqual(audit['parent_delivery'],'EXACT_TASK_ARGUMENTS_IN_PROVIDER_RECORD')
         self.assertEqual(audit['reply_sha256'],digest(raw.encode()))
-        self.assertEqual(audit['reply_validation_status'],'VALIDATED')
+        self.assertEqual(audit['reply_validation_status'],'PENDING_AI_ANALYTICAL_VALIDATION')
         self.assertEqual(audit['unauthorized_tool_operations'],0)
 
     def test_no_publication_countdown_but_request_expiry_remains(self):
@@ -136,7 +136,7 @@ class CompactNative(unittest.TestCase):
                 self.h.app.write('REVIEW_1',rows)
                 with self.assertRaises(ContractError): self.read()
 
-    def test_changed_child_model_and_invalid_citation_fail(self):
+    def test_changed_child_model_fails_and_invalid_discovery_citation_is_row_rejected(self):
         self.completed()
         path=self.h.f.root/'sessions/REVIEW_1.jsonl'
         original=[json.loads(line) for line in path.read_text().splitlines()]
@@ -148,7 +148,9 @@ class CompactNative(unittest.TestCase):
         from researcher.ai_core import validate
         raw,_=self.read()
         reply=json.loads(raw); reply['rows'][0]['support']=['NOT-TRANSMITTED']
-        with self.assertRaises(ContractError): validate(reply,self.h.request)
+        checked=validate(reply,self.h.request)
+        self.assertEqual(checked['accepted'],0)
+        self.assertEqual(checked['rejected_rows'][0]['code'],'AGENT_REPLY_CITATION')
 
     def test_unsupported_provider_gateway_fails_before_publication(self):
         from researcher.ai_core import research_with_native

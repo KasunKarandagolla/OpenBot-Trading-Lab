@@ -13,9 +13,90 @@ from researcher.settings import ROOT
 from researcher.contracts import ContractError,digest,encode,utc
 from researcher.agent_review import make_request,exchange,REPLY,AGENT
 from researcher.native_identity import active_identity,load_private,configured_identity,NativeEvidenceError,provider_db
-from researcher.native_codex import observe_submission, review_brief
+from researcher.native_codex import (_code_mode_command, _code_mode_output_matches,
+                                     observe_submission, review_brief)
 from researcher.native_runtime import collect
 from test_session4 import case
+
+
+class CodeModeVerificationSyntax(unittest.TestCase):
+    command="echo 'frozen page'"
+
+    def call(self,script):
+        return {'name':'exec','status':'completed','input':script}
+
+    def script(self,variable,formatter,*,declaration='const',command=None,spacing=' '):
+        import json
+        literal=json.dumps(self.command if command is None else command)
+        return (f"{declaration}{spacing}{variable}{spacing}={spacing}await{spacing}tools.exec_command({spacing}"
+            f"{{cmd:{literal},login:false,max_output_tokens:16000,yield_time_ms:30000}});"
+            f"text({formatter});")
+
+    def test_variable_whitespace_and_safe_output_representations(self):
+        variants=[
+            (self.script('pageResult','pageResult.output'), 'output'),
+            (self.script('$result9','JSON.stringify($result9)',declaration='let',spacing='\n  '),
+                'serialized_result'),
+            (self.script('_page','JSON.stringify(_page.output)'), 'serialized_output'),
+            (self.script('run','JSON.stringify({output:run.output,exit_code:run.exit_code})'),
+                'serialized_output_exit'),
+            (self.script('result','result.output').replace('});text(result.output);','})\ntext(result.output)'),
+                'output'),
+            ("var response = await tools.exec_command({cmd:\"echo 'frozen page'\", login:false, "
+             "max_output_tokens:16000, yield_time_ms:30000})\ntext(String(response.output))", 'output'),
+        ]
+        for script,mode in variants:
+            with self.subTest(mode=mode,script=script):
+                command,options,actual_mode=_code_mode_command(self.call(script),with_options=True)
+                self.assertEqual(command,self.command)
+                self.assertEqual(options['login'],False)
+                self.assertEqual(options['yield_time_ms'],30000)
+                self.assertEqual(actual_mode,mode)
+
+    def test_extra_or_unbounded_operations_are_rejected(self):
+        safe=self.script('result','result.output')
+        attacks=[safe.replace('text(result.output);','await tools.web__run({}); text(result.output);'),
+            safe.replace('text(result.output);','text(result.output); await tools.exec_command({cmd:"echo second"});'),
+            safe.replace('});text(result.output);','}) text(result.output);'),
+            safe.replace('tools.exec_command','tools["exec_command"]'),
+            safe.replace('max_output_tokens:16000','max_output_tokens:16001'),
+            safe.replace('text(result.output)','text(result.output + "extra")')]
+        for script in attacks:
+            with self.subTest(script=script),self.assertRaisesRegex(ContractError,'NATIVE_UNAUTHORIZED_TOOL'):
+                _code_mode_command(self.call(script),with_options=True)
+
+    def output_payload(self,body):
+        return {'output':[{'type':'input_text','text':'Script completed\nWall time 0.1 seconds\nOutput:\n'},
+                          {'type':'input_text','text':body}]}
+
+    def test_output_tampering_is_rejected_for_raw_and_serialized_presentations(self):
+        import json
+        from researcher.contracts import encode
+        page='frozen page\n'
+        result={'chunk_id':'abc_123','wall_time_seconds':0.1,'exit_code':0,
+            'original_token_count':2,'output':page}
+        valid=[('output',page),('serialized_output',json.dumps(page,ensure_ascii=False)),
+            ('serialized_output_object',encode({'output':page})),
+            ('serialized_output_exit',encode({'output':page,'exit_code':0})),
+            ('serialized_result',encode(result))]
+        tampered=[('output',page+'changed'),('serialized_output',json.dumps(page+'changed')),
+            ('serialized_output_object',encode({'output':page+'changed'})),
+            ('serialized_output_exit',encode({'output':page,'exit_code':1})),
+            ('serialized_result',encode({**result,'output':page+'changed'}))]
+        for (mode,body),(bad_mode,bad_body) in zip(valid,tampered,strict=True):
+            with self.subTest(mode=mode):
+                self.assertTrue(_code_mode_output_matches(self.output_payload(body),page,mode=mode))
+                self.assertFalse(_code_mode_output_matches(self.output_payload(bad_body),page,mode=bad_mode))
+
+
+class NativeReceiptSeparation(unittest.TestCase):
+    def test_ai_core_native_receipt_defers_analytical_reply_validation(self):
+        from researcher.agent_review import native_reply_validation
+        with patch('researcher.agent_review.validate_reply',side_effect=AssertionError('must be deferred')):
+            from researcher.ai_core import REQUEST
+            result=native_reply_validation({'schema_version':REQUEST,'input_transport':'COMPACT_AI_CORE'},
+                'original raw reply')
+        self.assertEqual(result,{'reply_validation_status':'PENDING_AI_ANALYTICAL_VALIDATION','validated_rows':None})
 
 
 class CodexRuntimeFixtures(unittest.TestCase):

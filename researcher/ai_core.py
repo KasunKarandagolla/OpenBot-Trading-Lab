@@ -86,6 +86,41 @@ def _citations(support, contradiction, available):
     _need(bool(support) and not set(support).intersection(contradiction), 'AGENT_REPLY_CITATION')
 
 
+def _discovery_row_rejection(row, supplied, previous):
+    """Return a stable row-level rejection without changing the response row."""
+    fields=set(Opportunity.__dataclass_fields__)
+    if not isinstance(row,dict) or set(row)!=fields:
+        return {'code':'AGENT_REPLY_CONTRACT','field':'row_shape'}
+    if not isinstance(row['row_id'],str) or row['row_id'] not in supplied:
+        return {'code':'AGENT_REPLY_CARD','field':'row_id'}
+    if not isinstance(row['method'],str) or row['method'] not in METHOD_FAMILIES:
+        return {'code':'AGENT_REPLY_ADVICE','field':'method'}
+    if (not isinstance(row['family'],str)
+            or row['family'] not in {'F'+f for f in METHOD_FAMILIES[row['method']]}):
+        return {'code':'AGENT_REPLY_ADVICE','field':'method_family'}
+    if not isinstance(row['direction'],str) or row['direction'] not in DIRECTIONS:
+        return {'code':'AGENT_REPLY_ADVICE','field':'direction'}
+    if not isinstance(row['stage'],str) or row['stage'] not in STAGES - {'READY_FOR_DEEP','FAST_WITH_ROOM'}:
+        return {'code':'AGENT_REPLY_ADVICE','field':'stage'}
+    if (not isinstance(row['rival'],str)
+            or row['rival'] not in ({'F'+str(i) for i in range(1,10)} | {'NULL','UNKNOWN'})):
+        return {'code':'AGENT_REPLY_ADVICE','field':'rival'}
+    allowed_questions={'VERIFY_METHOD_SEQUENCE'} if row['method'] in CLOSED_METHODS else {'CHECK_SOURCE_FIDELITY'}
+    if not isinstance(row['question'],str) or row['question'] not in allowed_questions:
+        return {'code':'AGENT_REPLY_ADVICE','field':'question'}
+    if not isinstance(row['expiry'],str) or row['expiry'] not in EXPIRY:
+        return {'code':'AGENT_REPLY_ADVICE','field':'expiry'}
+    key=(row['row_id'],row['family'],row['method'],row['direction'])
+    if key in previous:
+        return {'code':'AGENT_REPLY_DUPLICATE_HYPOTHESIS','field':'hypothesis_key'}
+    try:
+        _citations(row['support'],row['contradiction'],set(supplied[row['row_id']]['citations']))
+    except ContractError:
+        return {'code':'AGENT_REPLY_CITATION','field':'support_or_contradiction'}
+    previous.add(key)
+    return None
+
+
 def validate(reply, request):
     keys = {'schema_version', 'stage', 'rows', 'trade_authorization'}
     if request.get('reply_binding_policy') != 'SERVER_BOUND_MATERIAL_V1':
@@ -101,21 +136,16 @@ def validate(reply, request):
     previous = set()
     if request['stage'] == DISCOVERY:
         _need(len(reply['rows']) <= request['question_limit'])
-        for row in reply['rows']:
-            _need(isinstance(row, dict) and set(row) == set(Opportunity.__dataclass_fields__))
-            _choice(row['row_id'], supplied, 'AGENT_REPLY_CARD')
-            _choice(row['method'], METHOD_FAMILIES)
-            _choice(row['family'], {'F' + f for f in METHOD_FAMILIES[row['method']]})
-            _choice(row['direction'], DIRECTIONS)
-            _choice(row['stage'], STAGES - {'READY_FOR_DEEP', 'FAST_WITH_ROOM'})
-            _choice(row['rival'], {'F' + str(i) for i in range(1, 10)} | {'NULL', 'UNKNOWN'})
-            _choice(row['question'], {'VERIFY_METHOD_SEQUENCE'} if row['method'] in CLOSED_METHODS
-                    else {'CHECK_SOURCE_FIDELITY'})
-            _choice(row['expiry'], EXPIRY)
-            key = (row['row_id'], row['family'], row['method'], row['direction'])
-            _need(key not in previous, 'AGENT_REPLY_ADVICE')
-            previous.add(key)
-            _citations(row['support'], row['contradiction'], set(supplied[row['row_id']]['citations']))
+        accepted=[];rejected=[]
+        for index,row in enumerate(reply['rows'],1):
+            reason=_discovery_row_rejection(row,supplied,previous)
+            if reason:
+                rejected.append({'row_index':index,
+                    'row_id':row.get('row_id') if isinstance(row,dict) and isinstance(row.get('row_id'),str) else None,
+                    **reason})
+            else:
+                accepted.append(row)
+        return {'reply':reply,'accepted':len(accepted),'accepted_rows':accepted,'rejected_rows':rejected}
     else:
         _need(len(reply['rows']) == len(supplied) and len(reply['rows']) <= request['card_limit'])
         selected = 0
@@ -226,6 +256,7 @@ class AIResearch:
             'model': self.identity['model'] if self.identity else None,
             'dispatch_reservation_policy': COMPACT_SUBMISSION_POLICY,
             'page_command_policy': STAGE_BOUND_PAGE_COMMANDS,
+            'method_family_policy':'REGISTRY_FAMILY_ALLOWLIST_V1',
             'review_batch_index': 1,
             'question_limit': self.limits.max_questions, 'card_limit': self.limits.max_cards,
             'horizon_hours': 15, 'closed_history_methods': sorted(CLOSED_METHODS), 'registry': registry,
@@ -314,9 +345,23 @@ class AIResearch:
                     if self.status['provider_attempts'] > self.limits.max_provider_attempts:
                         raise ContractError('NATIVE_PROVIDER_ATTEMPT_BUDGET')
                     checked = validate(parse_reply(raw), request)
-                    verified = 'AI_DISCOVERY_VERIFIED' if stage == DISCOVERY else 'AI_SHORTLIST_VERIFIED'
-                    detail.update(status=verified, reply=checked['reply'], accepted=checked['accepted'])
-                    self.status['state'] = verified
+                    if stage==DISCOVERY:
+                        accepted_rows=checked['accepted_rows'];rejected_rows=checked['rejected_rows']
+                        verified=('AI_DISCOVERY_PARTIALLY_ACCEPTED' if rejected_rows else 'AI_DISCOVERY_VERIFIED')
+                        detail.update(status=verified,reply=checked['reply'],raw_reply=raw,
+                            raw_reply_sha256=digest(raw.encode()),accepted=len(accepted_rows),
+                            accepted_rows=accepted_rows,rejected_rows=rejected_rows,
+                            partial_acceptance=bool(rejected_rows))
+                        if rejected_rows and not accepted_rows:
+                            detail.update(status='AI_ANALYTICAL_VALIDATION_FAILED',
+                                reason='NO_VALID_DISCOVERY_HYPOTHESES')
+                            self.status['state']='AI_ANALYTICAL_VALIDATION_FAILED'
+                            return None
+                        self.status['state']=verified
+                        return accepted_rows
+                    verified='AI_SHORTLIST_VERIFIED'
+                    detail.update(status=verified,reply=checked['reply'],accepted=checked['accepted'])
+                    self.status['state']=verified
                     return checked['reply']['rows']
             except ContractError as error:
                 detail.update(status=_failed_state(str(error)), reason=str(error))

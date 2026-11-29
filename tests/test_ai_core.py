@@ -96,13 +96,14 @@ class AICore(unittest.TestCase):
         request={'stage':DISCOVERY,'evidence':[],'question_limit':0,
             'reply_binding_policy':'SERVER_BOUND_MATERIAL_V1','material_sha256':'a'*64}
         reply={'schema_version':REPLY,'stage':DISCOVERY,'rows':[],'trade_authorization':False}
-        self.assertEqual(validate(reply,request),{'reply':reply,'accepted':0})
+        self.assertEqual(validate(reply,request),{'reply':reply,'accepted':0,'accepted_rows':[],'rejected_rows':[]})
         with self.assertRaisesRegex(ContractError,'AGENT_REPLY_CONTRACT'):
             validate({**reply,'material_sha256':'a'*64},request)
         legacy={k:v for k,v in request.items() if k!='reply_binding_policy'}
         with self.assertRaisesRegex(ContractError,'AGENT_REPLY_CONTRACT'):
             validate(reply,legacy)
-        self.assertEqual(validate({**reply,'material_sha256':'a'*64},legacy),{'reply':{**reply,'material_sha256':'a'*64},'accepted':0})
+        self.assertEqual(validate({**reply,'material_sha256':'a'*64},legacy),
+            {'reply':{**reply,'material_sha256':'a'*64},'accepted':0,'accepted_rows':[],'rejected_rows':[]})
 
     def run_scan(self, gateway, *, limits=None):
         api, client, sources, at, _ = synthetic_6b()
@@ -152,16 +153,76 @@ class AICore(unittest.TestCase):
                 self.assertEqual(report['shortlist'], [])
                 self.assertEqual(report['handoff_export']['research_handoffs'], [])
 
-    def test_unsupported_query_and_invented_claims_reject_before_io(self):
+    def test_discovery_rows_reject_unsupported_values_without_mutating_response(self):
         request = {'stage': DISCOVERY, 'material_sha256': 'material', 'question_limit': 3,
                    'evidence': [{'id':'row','citations':{'cited':{'close':'100'}}}]}
         base = opportunity(request['evidence'][0])
-        for edits, reason in (({'question':'SHELL'},'AGENT_REPLY_ADVICE'),
-                              ({'support':['invented']},'AGENT_REPLY_CITATION'),
-                              ({'claim':{'close':200}},'AGENT_REPLY_CONTRACT'),
-                              ({'family':'F2'},'AGENT_REPLY_ADVICE')):
-            with self.subTest(edits=edits), self.assertRaisesRegex(ContractError, reason):
-                validate(envelope(request, [{**base, **edits}]), request)
+        rows=[{**base,'question':'SHELL'},{**base,'support':['invented']},
+            {**base,'family':'F2'},{**base,'stage':'READY_FOR_DEEP'},
+            {**base,'unexpected':'untrusted extension'}]
+        request['question_limit']=len(rows)
+        reply=envelope(request,rows)
+        original=encode(reply)
+        checked=validate(reply,request)
+        self.assertEqual(checked['accepted_rows'],[])
+        self.assertEqual([r['field'] for r in checked['rejected_rows']],
+            ['question','support_or_contradiction','method_family','stage','row_shape'])
+        self.assertEqual([r['code'] for r in checked['rejected_rows']],
+            ['AGENT_REPLY_ADVICE','AGENT_REPLY_CITATION','AGENT_REPLY_ADVICE','AGENT_REPLY_ADVICE',
+             'AGENT_REPLY_CONTRACT'])
+        self.assertEqual(encode(reply),original)
+
+    def test_mixed_discovery_rows_continue_to_investigation_and_shortlist(self):
+        def propose(request):
+            row=request['evidence'][0]
+            valid=opportunity(row)
+            return [{**valid,'family':'F2'},valid,deepcopy(valid)]
+        gateway=FixtureGateway(propose,finish='SOURCE_OR_COVERAGE_GAP')
+        report,_=self.run_scan(gateway)
+        ai=report['ai_research'];discovery=ai['stages'][DISCOVERY]
+        self.assertEqual(ai['state'],'AI_RESEARCH_COMPLETE')
+        self.assertEqual(discovery['status'],'AI_DISCOVERY_PARTIALLY_ACCEPTED')
+        self.assertTrue(discovery['partial_acceptance'])
+        self.assertEqual(len(discovery['reply']['rows']),3)
+        self.assertEqual(len(discovery['accepted_rows']),1)
+        self.assertEqual([r['field'] for r in discovery['rejected_rows']],['method_family','hypothesis_key'])
+        self.assertEqual([r['code'] for r in discovery['rejected_rows']],
+            ['AGENT_REPLY_ADVICE','AGENT_REPLY_DUPLICATE_HYPOTHESIS'])
+        self.assertEqual(len(ai['investigations']),1)
+        self.assertIn(FINAL,ai['stages'])
+        self.assertEqual(ai['stages'][FINAL]['status'],'AI_SHORTLIST_VERIFIED')
+        self.assertFalse(report['trade_authorization'])
+
+    def test_all_invalid_discovery_rows_are_analytical_failure_not_zero_opportunities(self):
+        def propose(request):
+            row=request['evidence'][0]
+            return [{**opportunity(row),'family':'F2'}]
+        report,_=self.run_scan(FixtureGateway(propose))
+        ai=report['ai_research'];discovery=ai['stages'][DISCOVERY]
+        self.assertEqual(ai['state'],'AI_ANALYTICAL_VALIDATION_FAILED')
+        self.assertEqual(discovery['status'],'AI_ANALYTICAL_VALIDATION_FAILED')
+        self.assertEqual(discovery['accepted_rows'],[])
+        self.assertEqual(len(discovery['rejected_rows']),1)
+        self.assertEqual(report['empty_shortlist_reason'],'AI_ANALYTICAL_VALIDATION_FAILED')
+        self.assertEqual(report['shortlist'],[])
+
+    def test_invalid_response_envelope_and_question_budget_still_fail_globally(self):
+        request={'stage':DISCOVERY,'material_sha256':'material','question_limit':1,
+            'evidence':[{'id':'row','citations':{'cited':{'close':'100'}}}]}
+        row=opportunity(request['evidence'][0])
+        for bad in ({**envelope(request,[row]),'trade_authorization':True},
+                    envelope(request,[row,row])):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ContractError):validate(bad,request)
+
+    def test_packet_presents_registered_method_family_names_without_expanding_m05(self):
+        request=AIResearch()._request(DISCOVERY,[],at='2026-01-20T12:00:00Z',mode='AUTHENTIC_REPLAY',
+            extra={},config=load_config())
+        m05=next(row for row in request['registry'] if row['id']=='M05')
+        self.assertEqual(m05['families'],['F4','F5','F6','F9'])
+        self.assertEqual(request['method_family_policy'],'REGISTRY_FAMILY_ALLOWLIST_V1')
+        self.assertIn('only its families array lists allowed method-family combinations',review_brief(request))
+        self.assertIn('F4', {family['id'] for family in request['families']})
 
     def test_second_call_budget_stops_completion(self):
         gateway = FixtureGateway(lambda _: [])

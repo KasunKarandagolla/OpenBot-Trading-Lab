@@ -137,7 +137,7 @@ def collect(request,config,*,as_of,directory=None,timeout_seconds=30,require_con
     if delegated(config):return call(config,'collect',{'request':request,'as_of':as_of,
         'directory':str(directory) if directory is not None else None,
         'require_configured_model':require_configured_model},timeout_seconds=timeout_seconds)
-    from .agent_review import parse_reply,validate_reply,REJECTION_CODES
+    from .agent_review import native_reply_validation
     identity=request.get('native_identity')
     if not isinstance(identity,dict):raise ContractError('NATIVE_IDENTITY_UNAVAILABLE')
     assert_parent(identity,config,require_configured_model=require_configured_model,as_of=as_of)
@@ -253,12 +253,7 @@ def collect(request,config,*,as_of,directory=None,timeout_seconds=30,require_con
         raise
     try:
         assert_parent(identity,config,require_configured_model=require_configured_model,as_of=as_of)
-        try:
-            validated=validate_reply(parse_reply(raw),request)
-            validation={'reply_validation_status':'VALIDATED','validated_rows':validated['accepted']}
-        except ContractError as e:
-            if str(e) not in REJECTION_CODES:raise
-            validation={'reply_validation_status':'REJECTED','reply_rejection_reason':str(e),'validated_rows':0}
+        validation=native_reply_validation(request,raw)
     except (ContractError,OSError,ValueError,TypeError,KeyError,RecursionError) as error:
         error.model_execution_observed=True
         raise
