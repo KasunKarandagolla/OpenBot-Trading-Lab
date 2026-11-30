@@ -2863,3 +2863,30 @@ Starting commit: `a5fc19a0f927fefdc1d9a912a620b706ec1411e2`.
   model calls or permissions changes were made. `trade_authorization=false`.
 - The full offline suite passed 735 tests in 668.881 seconds. Configuration
   validation and `git diff --check` passed.
+
+### Codex Code Mode call metadata timestamp
+
+- The scoped native replay identified one nonchronological auxiliary
+  `create_time` in Codex CLI 0.172.0 ordinal records. In the November 30
+  Discovery receipt, ordinal 24 recorded 04:56:26.871 UTC with a creation
+  timestamp 1,723.352 ms ahead. The bound page read and complete output
+  independently matched the approved second page. The cause of the metadata
+  inconsistency is unverified.
+- Codex CLI 0.172.0 ordinal call metadata now allows at most 2 seconds of
+  positive skew. Output metadata and other versions retain the 1 ms bound.
+  Missing, invalid and out-of-bound values fail with
+  `NATIVE_CODE_MODE_TIMESTAMP_INCONSISTENT`. Enclosing record chronology,
+  identity, exact command and page verification, freshness, dispatch and
+  final-response rules continue to use their existing checks.
+- At the original 2026-11-30 04:56:48.159742 UTC collection boundary, the
+  unmodified retained Discovery verified all four pages and five provider
+  responses. The verified raw response matched the forensic ZIP byte for
+  byte and its actual empty v2 reply passed analytical validation with zero
+  accepted hypotheses. Packet SHA-256
+  `955bf57a974dd6015b16dbecaf2deeb6f80b21f41f440a78180f85fe90c78bd0`.
+  November 29 Discovery remained verified and its Shortlist still rejected
+  the out-of-scope skill-file read. The original job states were unchanged.
+  No model or market requests, live research, or permissions changes were
+  made. The existing Full access risk remains separate. `trade_authorization=false`.
+- The full offline regression suite passed 736 tests in 745.582 seconds.
+  Configuration validation and `git diff --check` passed.

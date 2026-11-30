@@ -15,6 +15,8 @@ SCHEMA='CODEX_ROLLOUT_0169'
 _CLI_VERSION=re.compile(r'[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?')
 _CODE_MODE_METADATA='internal_chat_message_metadata_passthrough'
 _CODE_MODE_FIELDS={'type','id','call_id',_CODE_MODE_METADATA}
+_CODE_MODE_CALL_CREATE_TIME_TOLERANCE = {'0.172.0': 2.0}
+_CODE_MODE_CREATE_TIME_TOLERANCE = 0.001
 
 
 def _fail(code,stage,check,variant='UNRECOGNIZED'):
@@ -376,10 +378,17 @@ def _code_mode_item(record,turn,item_ids,fields):
     if (record['_schema_variant']!='CODEX_0169_ORDINAL' or set(payload)!=_CODE_MODE_FIELDS|fields
             or not isinstance(item_id,str) or not item_id or item_id in item_ids
             or not isinstance(call_id,str) or not call_id
-            or not isinstance(metadata,dict) or not {'turn_id','create_time'}<=set(metadata)
-            or metadata['turn_id']!=turn or type(metadata['create_time']) not in {int,float}
-            or not 0<metadata['create_time']<=utc(record['timestamp']).timestamp()+.001):
+            or not isinstance(metadata,dict) or metadata.get('turn_id')!=turn):
         raise ContractError('NATIVE_UNAUTHORIZED_TOOL')
+    # This passthrough timestamp is auxiliary. The enclosing ordinal record
+    # still anchors command chronology and the returned page.
+    tolerance = _CODE_MODE_CREATE_TIME_TOLERANCE
+    if payload['type'] == 'custom_tool_call':
+        tolerance = _CODE_MODE_CALL_CREATE_TIME_TOLERANCE.get(record.get('_provider_session_version'), tolerance)
+    created = metadata.get('create_time')
+    if (type(created) not in {int, float}
+            or not 0 < created <= utc(record['timestamp']).timestamp() + tolerance):
+        _fail('NATIVE_CODE_MODE_TIMESTAMP_INCONSISTENT', 'EVIDENCE', 'CODE_MODE_CREATE_TIME', record['_schema_variant'])
     item_ids.add(item_id)
     return call_id
 

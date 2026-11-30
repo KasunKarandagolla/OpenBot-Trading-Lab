@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from researcher import openbot_runner as runner
 from researcher.agent_review import _material
-from researcher.contracts import ContractError, digest, encode
+from researcher.contracts import ContractError, digest, encode, utc
 from researcher.native_app import observe_handoff, prepare
 from researcher.native_handoff import COMPACT_PAGES, COMPACT_SUBMISSION_POLICY
 from researcher.native_runtime import collect
@@ -135,6 +135,93 @@ class CompactNative(unittest.TestCase):
             with self.subTest(label=label):
                 self.h.app.write('REVIEW_1',rows)
                 with self.assertRaises(ContractError): self.read()
+
+    def test_code_mode_timestamp_tolerance_preserves_native_receipt_checks(self):
+        self.completed()
+        path = self.h.f.root/'sessions/REVIEW_1.jsonl'
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        rows[0]['payload']['cli_version'] = '0.172.0'
+        metadata = 'internal_chat_message_metadata_passthrough'
+        calls, outputs, commands = [], [], []
+        for index, row in enumerate(rows):
+            payload = row['payload']
+            stamp = utc(row['timestamp']).timestamp()
+            if payload.get('type') == 'function_call' and payload.get('name') == 'exec_command':
+                call = payload['call_id']
+                flags = json.loads(payload['arguments'])
+                command = json.dumps(flags['cmd'])
+                skew = 1.723352 if len(calls) == 1 else 0
+                row['payload'] = {'type': 'custom_tool_call', 'id': 'request-'+call, 'call_id': call,
+                    'name': 'exec', 'status': 'completed',
+                    'input': f'const r = await tools.exec_command({{cmd:{command},login:false,'
+                             'max_output_tokens:16000,yield_time_ms:30000}); text(r.output);',
+                    metadata: {'turn_id': 'TURN_1', 'create_time': stamp+skew}}
+                calls.append(index)
+            elif payload.get('type') == 'function_call_output':
+                call = payload['call_id']
+                page = payload['output'].split('\nOutput:\n', 1)[1]
+                row['payload'] = {'type': 'custom_tool_call_output', 'id': 'result-'+call,
+                    'call_id': call, metadata: {'turn_id': 'TURN_1', 'create_time': stamp},
+                    'output': [{'type': 'input_text', 'text': 'Script completed\nWall time 0.01 seconds\nOutput:\n'},
+                               {'type': 'input_text', 'text': page}]}
+                outputs.append(index)
+            elif payload.get('item', {}).get('type') == 'CommandExecution':
+                payload['item']['source'] = 'unified_exec_startup'
+                payload.update(started_at_ms=round(stamp*1000), completed_at_ms=round(stamp*1000))
+                commands.append(index)
+
+        self.h.app.write('REVIEW_1', rows)
+        raw, audit = self.read()
+        self.assertEqual(audit['verified_evidence_pages'], len(calls))
+        self.assertEqual(audit['verified_model_requests'], len(calls)+1)
+        self.assertEqual(audit['reply_sha256'], digest(raw.encode()))
+
+        def set_created(record, index, value):
+            record[index]['payload'][metadata]['create_time'] = value
+
+        index = calls[1]
+        original_time = utc(rows[index]['timestamp']).timestamp()
+        edge = copy.deepcopy(rows)
+        set_created(edge, index, original_time+2)
+        self.h.app.write('REVIEW_1', edge)
+        self.assertEqual(self.read()[1]['verified_evidence_pages'], len(calls))
+
+        diagnostic = 'NATIVE_CODE_MODE_TIMESTAMP_INCONSISTENT'
+        unauthorized = 'NATIVE_UNAUTHORIZED_TOOL'
+        variants = [
+            ('past-version', lambda r: r[0]['payload'].update(cli_version='0.169.0'), diagnostic),
+            ('unknown-version', lambda r: r[0]['payload'].update(cli_version='0.172.1'), diagnostic),
+            ('beyond-tolerance', lambda r: set_created(r, index, original_time+2.001), diagnostic),
+            ('bad-type', lambda r: set_created(r, index, str(original_time)), diagnostic),
+            ('boolean-time', lambda r: set_created(r, index, True), diagnostic),
+            ('zero-time', lambda r: set_created(r, index, 0), diagnostic),
+            ('nonfinite-time', lambda r: set_created(r, index, float('inf')), diagnostic),
+            ('missing-time', lambda r: r[index]['payload'][metadata].pop('create_time'), diagnostic),
+            ('output-time', lambda r: set_created(r, outputs[1], original_time+0.01), diagnostic),
+            ('wrong-turn', lambda r: r[index]['payload'][metadata].update(turn_id='OTHER_TURN'), unauthorized),
+            ('duplicate-call', lambda r: r[index]['payload'].update(call_id=r[calls[0]]['payload']['call_id']),
+             unauthorized),
+            ('wrong-output-call', lambda r: r[outputs[1]]['payload'].update(call_id='OTHER_CALL'), unauthorized),
+            ('command-before-call', lambda r: r[commands[1]]['payload'].update(
+                started_at_ms=round(original_time*1000)-1), unauthorized),
+            ('reversed-records', lambda r: r.insert(index, r.pop(commands[1])), unauthorized),
+        ]
+        for label, mutation, reason in variants:
+            with self.subTest(label=label):
+                changed = copy.deepcopy(rows)
+                mutation(changed)
+                self.h.app.write('REVIEW_1', changed)
+                with self.assertRaisesRegex(ContractError, reason) as caught:
+                    self.read()
+                if reason == diagnostic:
+                    from researcher.native_app import failure
+                    self.assertEqual(failure(caught.exception, 'RECEIPT_COLLECTION')['diagnostic']['check'],
+                                     'CODE_MODE_CREATE_TIME')
+
+        self.h.app.write('REVIEW_1', rows)
+        self.h.sleep(601)
+        with self.assertRaisesRegex(ContractError, 'NATIVE_REQUEST_STALE'):
+            self.read()
 
     def test_changed_child_model_fails_and_invalid_discovery_citation_is_row_rejected(self):
         self.completed()
