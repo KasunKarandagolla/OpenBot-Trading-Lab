@@ -4,9 +4,11 @@ from pathlib import Path
 import unittest
 
 from researcher import ai_view
-from researcher.ai_core import AIResearch, DISCOVERY, FINAL, specialist_points, validate
+from researcher.ai_core import (AIResearch, DISCOVERY, FINAL, Limits, MAX_BRIEF_BYTES,
+    NATIVE_SHORTLIST_BUDGET, NATIVE_SHORTLIST_MAX_BYTES, specialist_points, validate)
 from researcher.contracts import ContractError, digest, encode
 from researcher.discovery import scan_market_research
+from researcher.native_codex import review_brief
 from researcher.native_handoff import packet
 from researcher.query_planner import QueryPlanner
 from researcher.replay import synthetic_6b
@@ -120,6 +122,63 @@ class CompactViewTests(unittest.TestCase):
     def test_offline_trial_cannot_use_native_identity(self):
         with self.assertRaisesRegex(ContractError, 'AGENT_INPUT_SIZE'):
             AIResearch(model_view=ai_view.VIEW, offline_frame_trial=True, identity={'model': 'fixture'})
+
+    def test_stage_specific_native_budget_is_frozen_and_bounded(self):
+        config = load_config()
+        limits = Limits(**config['ai_core'])
+        self.assertEqual(limits.max_input_bytes, MAX_BRIEF_BYTES)
+        self.assertEqual(limits.max_native_shortlist_input_bytes, NATIVE_SHORTLIST_MAX_BYTES)
+
+        for provider, adapter in (('codex', 'CODEX_ROLLOUT_0169'),
+                                  ('opencode', 'OPENCODE_V2_SESSION_PART')):
+            with self.subTest(provider=provider):
+                identity = {'provider': provider, 'adapter': adapter, 'model': 'fixture-model'}
+                research = AIResearch(identity=identity, model_view=ai_view.VIEW, limits=limits)
+                discovery = research._request(DISCOVERY, [], at=AT, mode='LIVE',
+                    extra={'omitted_count': 0}, config=config)
+                self.assertEqual(discovery['max_input_bytes'], MAX_BRIEF_BYTES)
+                self.assertNotIn('input_budget_policy', discovery)
+                shortlist = research._request(FINAL, [], at=AT, mode='LIVE',
+                    extra={'omitted_count': 0, 'context': {'fixture': 'closed-market evidence ' * 1750}},
+                    config=config)
+                self.assertEqual(shortlist['max_input_bytes'], NATIVE_SHORTLIST_MAX_BYTES)
+                self.assertEqual(shortlist['input_budget_policy'], NATIVE_SHORTLIST_BUDGET)
+                brief = review_brief(shortlist)
+                self.assertGreater(len(brief.encode()), MAX_BRIEF_BYTES)
+                _, _, frames = packet(shortlist, DIRECTORY)
+                self.assertEqual(len(frames), 5)
+                self.assertTrue(all(len(frame.encode()) <= 12288 for frame in frames))
+                self.assertEqual(''.join(json.loads(frame)['text'] for frame in frames), brief)
+
+                with self.assertRaisesRegex(ContractError, 'AGENT_INPUT_SIZE'):
+                    review_brief(dict(discovery, input_budget_policy=NATIVE_SHORTLIST_BUDGET,
+                                      max_input_bytes=NATIVE_SHORTLIST_MAX_BYTES))
+
+                for changed in ({'native_identity': dict(identity, adapter='legacy')},
+                                {'model': 'other-model'}, {'max_input_bytes': NATIVE_SHORTLIST_MAX_BYTES + 1},
+                                {'max_input_bytes': True}, {'page_command_policy': None},
+                                {'trade_authorization': True}, {'input_budget_policy': 'unknown'}):
+                    with self.subTest(changed=changed), self.assertRaisesRegex(ContractError, 'AGENT_INPUT_SIZE'):
+                        review_brief({**shortlist, **changed})
+                without_policy = {k: v for k, v in shortlist.items() if k != 'input_budget_policy'}
+                with self.assertRaisesRegex(ContractError, 'AGENT_INPUT_SIZE'):
+                    review_brief(without_policy)
+
+        for limit in (False, 0, -1, 50001, '50000'):
+            with self.subTest(limit=limit), self.assertRaisesRegex(ContractError, 'AGENT_INPUT_SIZE'):
+                Limits(max_native_shortlist_input_bytes=limit)
+
+    def test_native_shortlist_policy_is_not_added_to_historical_material(self):
+        config = load_config()
+        limits = Limits(**config['ai_core'])
+        identity = {'provider': 'codex', 'adapter': 'CODEX_ROLLOUT_0169', 'model': 'fixture-model'}
+        historical = AIResearch(identity=identity, limits=limits)
+        request = historical._request(FINAL, [], at=AT, mode='AUTHENTIC_REPLAY',
+            extra={'omitted_count': 0}, config=config)
+        self.assertEqual(request['max_input_bytes'], MAX_BRIEF_BYTES)
+        self.assertNotIn('input_budget_policy', request)
+        with self.assertRaisesRegex(ContractError, 'AGENT_INPUT_SIZE'):
+            review_brief({**request, 'input_budget_policy': NATIVE_SHORTLIST_BUDGET})
 
     def test_two_stage_pipeline_with_partial_reply_or_valid_empty(self):
         for empty in (False, True):

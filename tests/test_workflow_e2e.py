@@ -11,6 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 from researcher import ai_view, openbot_runner as runner
+from researcher.ai_core import NATIVE_SHORTLIST_BUDGET
 from researcher.contracts import digest,encode,utc
 from researcher.diagnostic_export import verify_zip
 from researcher.native_handoff import COMPACT_PAGES, CONFIRMED_PAGES, PARENT_OUTPUT_BYTES
@@ -282,6 +283,13 @@ class CompleteWorkflow(unittest.TestCase):
         self.assertGreater(r['llm_calls'],2)
         self.assertEqual(ai['stages']['DISCOVERY']['status'],'AI_DISCOVERY_VERIFIED')
         self.assertEqual(ai['stages']['SHORTLIST']['status'],'AI_SHORTLIST_VERIFIED')
+        directory = runner._job(job)/'review'
+        for stage, expected in (('DISCOVERY', 42000), ('SHORTLIST', 50000)):
+            material = ai['stages'][stage]['material_sha256']
+            request = json.loads((directory/(material+'.request.json')).read_bytes())
+            self.assertEqual(request['max_input_bytes'], expected)
+            self.assertEqual(request.get('input_budget_policy'),
+                             NATIVE_SHORTLIST_BUDGET if stage == 'SHORTLIST' else None)
         for stage in ai['stages'].values():
             self.assertIn(stage['receipt']['verified_evidence_pages'],range(1,6))
             self.assertEqual(stage['receipt']['model_requests'],stage['receipt']['verified_evidence_pages']+1)

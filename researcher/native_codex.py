@@ -95,8 +95,9 @@ def review_brief(request):
     from .agent_review import EXACT_CARD_CITATIONS
     from .contracts import digest
     if request.get('input_transport'):
-        from .ai_core import GUIDANCE, INLINE, MAX_BRIEF_BYTES, OFFLINE_TRIAL, OFFLINE_TRIAL_BYTES, REQUEST
-        from .native_handoff import CONFIRMED_PAGES, COMPACT_PAGES
+        from .ai_core import (GUIDANCE, INLINE, MAX_BRIEF_BYTES, NATIVE_SHORTLIST_BUDGET,
+                              NATIVE_SHORTLIST_MAX_BYTES, OFFLINE_TRIAL, OFFLINE_TRIAL_BYTES, REQUEST)
+        from .native_handoff import COMPACT_PAGES, COMPACT_SUBMISSION_POLICY, CONFIRMED_PAGES, STAGE_BOUND_PAGE_COMMANDS
         if request.get('schema_version') != REQUEST or request['input_transport'] not in {INLINE, CONFIRMED_PAGES, COMPACT_PAGES}:
             raise ContractError('NATIVE_REVIEW_REQUEST_HASH')
         if 'model_view' in request:
@@ -106,6 +107,33 @@ def review_brief(request):
                     or request.get('reply_binding_policy') != 'SERVER_BOUND_MATERIAL_V1'
                     or request['stage'] not in {'DISCOVERY', 'SHORTLIST'}):
                 raise ContractError('NATIVE_REVIEW_REQUEST_HASH')
+            maximum = MAX_BRIEF_BYTES
+            if 'input_budget_policy' in request:
+                policy = request['input_budget_policy']
+                if policy == OFFLINE_TRIAL:
+                    if ('native_identity' in request or request['mode'] not in {'AUTHENTIC_REPLAY', 'SYNTHETIC'}
+                            or request['stage'] != 'SHORTLIST'):
+                        raise ContractError('AGENT_INPUT_SIZE')
+                    maximum = OFFLINE_TRIAL_BYTES
+                elif policy == NATIVE_SHORTLIST_BUDGET:
+                    from .ai_view import SHARED_SHORTLIST
+                    from .native_identity import compact_adapter_supported
+                    identity = request.get('native_identity')
+                    if (request['stage'] != 'SHORTLIST'
+                            or request.get('trade_authorization') is not False
+                            or request.get('shortlist_layout') != SHARED_SHORTLIST
+                            or request.get('page_command_policy') != STAGE_BOUND_PAGE_COMMANDS
+                            or request.get('dispatch_reservation_policy') != COMPACT_SUBMISSION_POLICY
+                            or not compact_adapter_supported(identity)
+                            or not isinstance(identity.get('model'), str) or not identity['model']
+                            or request.get('model') != identity['model']):
+                        raise ContractError('AGENT_INPUT_SIZE')
+                    maximum = NATIVE_SHORTLIST_MAX_BYTES
+                else:
+                    raise ContractError('AGENT_INPUT_SIZE')
+            limit = request['max_input_bytes']
+            if type(limit) is not int or not 0 < limit <= maximum:
+                raise ContractError('AGENT_INPUT_SIZE')
             approved_guidance = VIEW_GUIDANCE.read_bytes()
             if digest(approved_guidance) != request['guidance_sha256']:
                 raise ContractError('AGENT_SKILL_HASH')
@@ -114,16 +142,11 @@ def review_brief(request):
                 guidance += '\n' + SHORTLIST_LEGEND
             brief = (guidance + '\n<analytical-view>\n'
                      + encode(analytical_view(request), compact=True) + '\n</analytical-view>')
-            maximum = MAX_BRIEF_BYTES
-            if 'input_budget_policy' in request:
-                if (request['input_budget_policy'] != OFFLINE_TRIAL or 'native_identity' in request
-                        or request['mode'] not in {'AUTHENTIC_REPLAY', 'SYNTHETIC'}
-                        or request['stage'] != 'SHORTLIST'):
-                    raise ContractError('AGENT_INPUT_SIZE')
-                maximum = OFFLINE_TRIAL_BYTES
-            if not 0 < request['max_input_bytes'] <= maximum or len(brief.encode()) > request['max_input_bytes']:
+            if len(brief.encode()) > limit:
                 raise ContractError('AGENT_INPUT_SIZE')
             return brief
+        if request.get('input_budget_policy') == NATIVE_SHORTLIST_BUDGET:
+            raise ContractError('AGENT_INPUT_SIZE')
         guidance = GUIDANCE.read_bytes()
         if digest(guidance) != request['guidance_sha256']:
             raise ContractError('AGENT_SKILL_HASH')

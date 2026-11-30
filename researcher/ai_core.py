@@ -19,6 +19,8 @@ INLINE = 'INLINE_AI_CORE_V1'
 MAX_BRIEF_BYTES = 42000
 OFFLINE_TRIAL_BYTES = 50000
 OFFLINE_TRIAL = 'OFFLINE_50000_BYTE_FRAMING_V1'
+NATIVE_SHORTLIST_MAX_BYTES = 50000
+NATIVE_SHORTLIST_BUDGET = 'NATIVE_SHORTLIST_INPUT_V1'
 DISCOVERY = 'DISCOVERY'
 FINAL = 'SHORTLIST'
 GUIDANCE = ROOT / '.agents/skills/market-research-review/ai-core.md'
@@ -51,11 +53,16 @@ class Limits:
     max_cards: int = 10
     deadline_seconds: int = 1200
     freshness_seconds: int = 600
+    max_native_shortlist_input_bytes: int | None = None
 
     def __post_init__(self):
         maximum = (2, 2 * (MAX_EVIDENCE_PAGES + 1), MAX_BRIEF_BYTES, 100, 12, 12, 1200, 600)
-        if any(type(v) is not int or not 0 < v <= cap
-               for v,cap in zip(asdict(self).values(),maximum,strict=True)):
+        values = asdict(self)
+        shortlist = values.pop('max_native_shortlist_input_bytes')
+        if (any(type(v) is not int or not 0 < v <= cap
+                for v, cap in zip(values.values(), maximum, strict=True))
+                or shortlist is not None and (type(shortlist) is not int
+                    or not 0 < shortlist <= NATIVE_SHORTLIST_MAX_BYTES)):
             raise ContractError('AGENT_INPUT_SIZE')
 
 
@@ -398,6 +405,10 @@ class AIResearch:
                 _need(mode in {'AUTHENTIC_REPLAY', 'SYNTHETIC'}, 'AGENT_INPUT_SIZE')
                 body.update(max_input_bytes=OFFLINE_TRIAL_BYTES, input_budget_policy=OFFLINE_TRIAL)
             if stage == FINAL:
+                from .native_identity import compact_adapter_supported
+                shortlist_limit = self.limits.max_native_shortlist_input_bytes
+                if shortlist_limit is not None and compact_adapter_supported(self.identity):
+                    body.update(max_input_bytes=shortlist_limit, input_budget_policy=NATIVE_SHORTLIST_BUDGET)
                 body['shortlist_layout'] = ai_view.SHARED_SHORTLIST
                 if 'candidate_ids' in body:
                     candidates = body.pop('candidate_ids')

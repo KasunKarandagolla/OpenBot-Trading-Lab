@@ -2836,3 +2836,30 @@ Starting commit: `a5fc19a0f927fefdc1d9a912a620b706ec1411e2`.
   trading was authorized and `trade_authorization=false`.
 - The full offline regression suite passed all 733 tests in 698.313 seconds.
   Configuration validation and `git diff --check` passed.
+
+### Native Shortlist input budget
+
+- Versioned compact native Shortlisting has its own configured 50,000-byte
+  ceiling. Discovery and historical request formats retain the 42,000-byte
+  ceiling. The request freezes the applicable policy and numeric ceiling in
+  its material hash. Expanded packets require the approved view and shortlist
+  layout, a supported frozen provider/model identity, and exact stage-bound
+  page commands and reservations. The historical offline trial cannot use a
+  native identity.
+- Production framing still admits at most five actual JSON pages of at most
+  12,288 bytes each. The six retained dossiers passed the production gateway,
+  exact page reads and independent Codex receipt validation with fixture
+  provider records. The unchanged model text was 46,158 bytes and the saved
+  canonical request was 117,307 bytes. The five pages were 12,288 / 12,287 /
+  12,287 / 12,288 / 4,649 bytes. The packet SHA-256 was
+  `215f0e6f10251667abc7442583673e899fce463af0598f1eba29bed2a36ba8bd`.
+  The fixture verified five reads and the final reply with six response
+  records. It rejected last-page tampering with `NATIVE_READ_INCOMPLETE`.
+- The selected Codex catalog reports a 272,000-token nominal context. The
+  fixture verifies the application transport and receipt contract. Running
+  at the expanded size against a real selected model remains a separate
+  live acceptance check. The previously documented Full access risk
+  remains a separate operational gate. No live research, new market calls,
+  model calls or permissions changes were made. `trade_authorization=false`.
+- The full offline suite passed 735 tests in 668.881 seconds. Configuration
+  validation and `git diff --check` passed.

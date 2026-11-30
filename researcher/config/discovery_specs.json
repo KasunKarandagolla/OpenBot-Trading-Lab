@@ -18,6 +18,7 @@
     "max_native_tasks": 2,
     "max_provider_attempts": 12,
     "max_input_bytes": 42000,
+    "max_native_shortlist_input_bytes": 50000,
     "max_broad_rows": 36,
     "max_questions": 6,
     "max_cards": 10,
