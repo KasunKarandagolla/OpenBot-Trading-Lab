@@ -85,11 +85,11 @@ class OfflineCoverage(unittest.TestCase):
             clock=lambda:api.at,ledger_path=self.directory/(ledger+'.sqlite'))
         return report,screen
 
-    def test_causal_pack_precedes_optional_and_complete_success_has_its_own_denominator(self):
+    def test_both_price_packs_precede_causal_and_optional_packs(self):
         api=ScenarioAPI(names=NAMES);api.max_sample_calls=6
         report,screen=self.scan(api=api)
         self.assertEqual([spec.timeframe for _,spec in screen.calls[:3]],['15m','1h','1h'])
-        self.assertTrue(screen.calls[1][1].id.startswith('METHOD_STRUCTURE'))
+        self.assertTrue(screen.calls[2][1].id.startswith('METHOD_STRUCTURE'))
         self.assertEqual(screen.calls[3][1].columns[0][0],'quote_rvol32')
         causal=report['causal_packs'][0]
         self.assertEqual([causal[k] for k in ('requested','dispatched','returned','evaluated','deferred','not_evaluated')],
@@ -118,36 +118,29 @@ class OfflineCoverage(unittest.TestCase):
         later=(utc(AT)+timedelta(hours=1)).isoformat()
         report,screen=self.scan('cooldown',api=ScenarioAPI(at=later,names=NAMES))
         self.assertEqual(report['packs'][0]['evaluated'],5)
-        self.assertEqual(len(screen.calls),2)
+        self.assertEqual(len(screen.calls),3)
+        self.assertEqual(report['packs'][1]['evaluated'],5)
         self.assertEqual(report['causal_packs'][0]['evaluated'],0)
         self.assertTrue(any('C_SAVED_WATCH' in n['routes'] for n in report['nominations']))
 
-    def test_november_22_causal_cooldown_defers_broad_1h_without_dispatch(self):
-        names=('BTCUSDT','ETHUSDT',*(f'TEST{i:03d}USDT' for i in range(517)))
-        api=ScenarioAPI(names=names);api.max_sample_calls=6
-        report,screen=self.scan('cooldown_after_four',api=api)
-        self.assertEqual([len(names) for names,_ in screen.calls],[50]*10+[19]+[50]*5)
-        self.assertEqual([pack.timeframe for _,pack in screen.calls],['15m']*11+['1h']*5)
-        self.assertTrue(all(pack.id.startswith('METHOD_STRUCTURE') for _,pack in screen.calls[11:]))
-        self.assertEqual(report['basis_schedule']['reserved_1h_price_partitions'],11)
-        price_15m,price_1h=report['packs'][:2]
-        self.assertEqual(price_15m['evaluated'],519)
-        self.assertEqual([price_1h[k] for k in ('dispatched','evaluated','deferred')],[0,0,519])
-        causal=report['causal_packs'][0]
-        self.assertEqual([causal[k] for k in ('requested','dispatched','evaluated','deferred')],[250,250,200,269])
-        self.assertEqual(set(price_1h['deferred_symbols'].values()),{'PROVIDER_BUSY_COOLDOWN'})
-        self.assertEqual(report['causal_budget']['stopped_reason'],'PROVIDER_BUSY_COOLDOWN')
-
-    def test_second_november_22_cooldown_stops_after_six_causal_partitions(self):
-        names=('BTCUSDT','ETHUSDT',*(f'TEST{i:03d}USDT' for i in range(517)))
-        api=ScenarioAPI(names=names);api.max_sample_calls=6
-        report,screen=self.scan('cooldown_after_six',api=api)
-        self.assertEqual([len(names) for names,_ in screen.calls],[50]*10+[19]+[50]*7)
-        self.assertTrue(all(pack.id.startswith('METHOD_STRUCTURE') for _,pack in screen.calls[11:]))
-        self.assertEqual(report['basis_schedule']['reserved_1h_price_partitions'],11)
-        self.assertEqual(report['packs'][0]['evaluated'],519)
-        self.assertEqual([report['packs'][1][k] for k in ('dispatched','evaluated','deferred')],[0,0,519])
-        self.assertEqual([report['causal_packs'][0][k] for k in ('requested','evaluated','deferred')],[350,300,169])
+    def test_broad_price_coverage_is_protected_before_retained_causal_fault_scenarios(self):
+        names = ('BTCUSDT', 'ETHUSDT', *(f'TEST{i:03d}USDT' for i in range(517)))
+        for successful in (4, 6):
+            suffix = {4: 'four', 6: 'six'}[successful]
+            with self.subTest(successful=successful):
+                api = ScenarioAPI(names=names)
+                api.max_sample_calls = 6
+                report, screen = self.scan('cooldown_after_' + suffix, api=api, ledger=suffix)
+                self.assertEqual([len(batch) for batch, _ in screen.calls],
+                                 ([50] * 10 + [19]) * 2 + [50] * (successful + 1))
+                self.assertEqual([pack.timeframe for _, pack in screen.calls[:22]], ['15m'] * 11 + ['1h'] * 11)
+                self.assertTrue(all(pack.id.startswith('METHOD_STRUCTURE') for _, pack in screen.calls[22:]))
+                for pack in report['packs'][:2]:
+                    self.assertEqual([pack[k] for k in ('dispatched', 'evaluated', 'deferred')], [519, 519, 0])
+                causal = report['causal_packs'][0]
+                self.assertEqual(causal['evaluated'], successful * 50)
+                self.assertEqual(causal['deferred'], 519 - (successful + 1) * 50)
+                self.assertEqual(report['causal_budget']['stopped_reason'], 'PROVIDER_BUSY_COOLDOWN')
 
     def test_failed_15m_still_runs_1h_and_source_limit_defers_remaining_packs(self):
         api=ScenarioAPI(names=NAMES);api.max_sample_calls=6

@@ -16,6 +16,9 @@ def load_config():
 
 def validate_config(config):
     from .ai_core import Limits
+    from .ai_view import VIEW
+    if config.get('ai_model_view') not in (None, VIEW):
+        raise ContractError('INVALID_AI_MODEL_VIEW')
     try:
         Limits(**config.get('ai_core',{}))
     except TypeError:

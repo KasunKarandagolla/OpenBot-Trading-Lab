@@ -55,7 +55,7 @@ def _bounded_context(context):
 
 def request_file_text(request):
     text=encode(request)+'\n'
-    if len(text.encode())>REQUEST_FILE_BYTES and request.get('reply_citation_policy')==EXACT_CARD_CITATIONS:
+    if len(text.encode())>REQUEST_FILE_BYTES and (request.get('reply_citation_policy')==EXACT_CARD_CITATIONS or 'model_view' in request):
         text=encode(request,compact=True)+'\n'
     if len(text.encode())>REQUEST_FILE_BYTES:raise ContractError('AGENT_INPUT_SIZE')
     return text

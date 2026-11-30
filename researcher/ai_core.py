@@ -1,9 +1,11 @@
 """Evidence-bound planning and comparison for the two required AI stages."""
 from dataclasses import asdict, dataclass
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
+from decimal import Decimal
 from time import monotonic
 
 from .agent_review import AGENT, _material, parse_reply
+from . import ai_view
 from .contracts import ContractError, digest, encode, utc
 from .handoff import ALLOWED_QUESTIONS
 from .native_handoff import (COMPACT_PAGES, MAX_EVIDENCE_PAGES, COMPACT_SUBMISSION_POLICY,
@@ -15,6 +17,8 @@ REQUEST = 'openbot.ai-research.request.v1'
 REPLY = 'openbot.ai-research.reply.v1'
 INLINE = 'INLINE_AI_CORE_V1'
 MAX_BRIEF_BYTES = 42000
+OFFLINE_TRIAL_BYTES = 50000
+OFFLINE_TRIAL = 'OFFLINE_50000_BYTE_FRAMING_V1'
 DISCOVERY = 'DISCOVERY'
 FINAL = 'SHORTLIST'
 GUIDANCE = ROOT / '.agents/skills/market-research-review/ai-core.md'
@@ -121,7 +125,81 @@ def _discovery_row_rejection(row, supplied, previous):
     return None
 
 
+def _validate_view(reply, request):
+    _need(isinstance(reply, dict) and reply.get('schema_version') == ai_view.REPLY
+          and 'material_sha256' not in reply and reply.get('stage') == request['stage']
+          and isinstance(reply.get('rows'), list))
+    labels, citations, assessment, scopes = ai_view.alias_map(request)
+    ids = {label: canonical for canonical, label in labels.items()}
+    legacy = {**request, 'reply_binding_policy': 'SERVER_BOUND_MATERIAL_V1'}
+    envelope = {**reply, 'schema_version': REPLY}
+    if request['stage'] == DISCOVERY:
+        fields = (set(Opportunity.__dataclass_fields__) - {'question'}) | {
+            'objective', 'rival_direction', 'rationale', 'falsifier'}
+        _need(len(reply['rows']) <= request['question_limit'])
+        _validate_legacy({**envelope, 'rows': []}, legacy)
+        accepted, rejected, previous = [], [], set()
+        supplied = {row['id']: row for row in request['evidence']}
+        for index, raw in enumerate(reply['rows'], 1):
+            error = None
+            label = raw.get('row_id') if isinstance(raw, dict) else None
+            label = label if isinstance(label, str) else None
+            if not isinstance(raw, dict) or set(raw) != fields:
+                error = {'code': 'AGENT_REPLY_CONTRACT', 'field': 'row_shape'}
+            elif label not in ids:
+                error = {'code': 'AGENT_REPLY_CARD', 'field': 'row_id'}
+            else:
+                row = dict(raw, row_id=ids[label])
+                try:
+                    _choice(raw['rival_direction'], DIRECTIONS | {'NULL'})
+                    _need(raw['rival'] != 'NULL' or raw['rival_direction'] == 'NULL', 'AGENT_REPLY_ADVICE')
+                    _choice(raw['objective'], ai_view.OBJECTIVES)
+                    _need(raw['objective'] != 'CHECK_CURRENT_POINT' or raw['method'] in ('M25', 'M26', 'M27'),
+                          'AGENT_REPLY_ADVICE')
+                    _need(all(isinstance(raw[key], str) and 0 < len(raw[key].strip()) <= 200
+                              and not any(char.isnumeric() for char in raw[key])
+                              and raw[key].isprintable() for key in ('rationale', 'falsifier')),
+                          'AGENT_REPLY_ADVICE')
+                    ai_view.normalize_citations(row, scopes[row['row_id']])
+                    row['question'] = ('VERIFY_METHOD_SEQUENCE' if isinstance(row['method'], str)
+                                       and row['method'] in CLOSED_METHODS else 'CHECK_SOURCE_FIDELITY')
+                    error = _discovery_row_rejection(
+                        {key: row[key] for key in Opportunity.__dataclass_fields__}, supplied, previous)
+                except ContractError as exc:
+                    error = {'code': str(exc), 'field': 'support_or_contradiction'
+                             if str(exc) == 'AGENT_REPLY_CITATION' else 'objective_or_rival'}
+            if error:
+                rejected.append({'row_index': index, 'row_id': label, **error})
+            else:
+                accepted.append(row)
+        return {'reply': {**reply, 'rows': accepted}, 'accepted': len(accepted),
+                'accepted_rows': accepted, 'rejected_rows': rejected}
+    rows = []
+    for original in reply['rows']:
+        _need(isinstance(original, dict), 'AGENT_REPLY_CONTRACT')
+        _choice(original.get('id'), ids, 'AGENT_REPLY_CARD')
+        row = dict(original, id=ids[original['id']])
+        ai_view.normalize_citations(row, scopes[row['id']])
+        rows.append(row)
+    finding = reply.get('assessment')
+    _need(isinstance(finding, dict) and set(finding) == {'finding', 'citations'})
+    global_scope = {alias: key for key, alias in citations.items()}
+    global_scope.update({alias: key for key, alias in assessment.items()})
+    _citations(finding['citations'], [], set(global_scope))
+    expanded = [global_scope[key] for key in finding['citations']]
+    checked = _validate_legacy({**envelope, 'rows': rows, 'assessment': {**finding, 'citations': expanded}}, legacy)
+    checked['reply']['schema_version'] = ai_view.REPLY
+    return checked
+
+
 def validate(reply, request):
+    if 'model_view' in request:
+        _need(request['model_view'] == ai_view.VIEW)
+        return _validate_view(reply, request)
+    return _validate_legacy(reply, request)
+
+
+def _validate_legacy(reply, request):
     keys = {'schema_version', 'stage', 'rows', 'trade_authorization'}
     if request.get('reply_binding_policy') != 'SERVER_BOUND_MATERIAL_V1':
         keys.add('material_sha256')
@@ -211,23 +289,71 @@ def _ordered_rows(rows, nominations, at):
                 del buckets[key]
 
 
-def _projection(f):
+def _attention_order(rows, nominations):
+    """Round-robin independent lanes, with symmetric geometry within each lane."""
+    buckets = defaultdict(deque)
+    for key, row in rows.items():
+        routes = tuple(nominations.get(key, {}).get('routes', ())) or ('OBSERVED_WITHOUT_NOMINATION',)
+        for route in routes:
+            buckets[route, key[1]].append(row)
+
+    def order(row):
+        facts = tuple(row['citations'].values())
+        price = next((f['values'] for f in facts if f.get('scope') == 'BASIS_PRICE_PRECURSOR'), {})
+        def read(key, default):
+            value = price.get(key)
+            return Decimal(str(value)) if value is not None else Decimal(default)
+        clocks = [utc(f['known_by']).timestamp() for f in facts if f.get('known_by')]
+        return (-bool(clocks), -max(clocks, default=0),
+                min(abs(read('upper_distance', 'Infinity')), abs(read('lower_distance', 'Infinity'))),
+                read('quiet_percentile', 'Infinity'),
+                -abs(read('tr_fraction', '0')), -len(facts), row['id'])
+
+    lanes = sorted(buckets)
+    for lane in lanes:
+        buckets[lane] = deque(sorted(buckets[lane], key=order))
+    seen = set()
+    while lanes:
+        for lane in lanes:
+            queue = buckets[lane]
+            while queue and queue[0]['id'] in seen:
+                queue.popleft()
+            if queue:
+                row = queue.popleft()
+                seen.add(row['id'])
+                yield row
+        lanes = [lane for lane in lanes if buckets[lane]]
+
+
+def _counts(rows):
+    counts = Counter((route, row['timeframe']) for row in rows
+        for route in row.get('routes', ()) or ('OBSERVED_WITHOUT_NOMINATION',))
+    return {route + '/' + tf: count for (route, tf), count in sorted(counts.items())}
+
+
+def _projection(f, *, full=False):
     row = {k: getattr(f, k) for k in ('measurement', 'value', 'units', 'timeframe', 'window_end',
         'known_at', 'available_at', 'received_at', 'response_hash', 'source_id', 'qualification',
         'fidelity', 'cluster', 'complete', 'verdict', 'reason')}
     limit = 2800 if f.measurement.startswith('AI_METHOD_') else 1500
-    if len(encode(f.value, compact=True)) > limit:
+    if not full and len(encode(f.value, compact=True)) > limit:
         row.update(value=None, value_sha256=digest(encode(f.value).encode()),
                    value_status='MODEL_INPUT_OMISSION')
     return row
 
 
 class AIResearch:
-    def __init__(self, *, gateway=None, identity=None, limits=None, clock=None):
+    def __init__(self, *, gateway=None, identity=None, limits=None, clock=None,
+                 model_view=None, packet_directory=None, offline_frame_trial=False):
         self.gateway = gateway
         self.identity = identity
         self.limits = limits or Limits()
         self.clock = clock
+        self.model_view = model_view
+        self.packet_directory = packet_directory
+        self.offline_frame_trial = offline_frame_trial
+        if offline_frame_trial and (identity is not None or model_view != ai_view.VIEW):
+            raise ContractError('AGENT_INPUT_SIZE')
         # Scanning and evidence preparation happen before AI work and must not
         # consume the two-stage operational allowance.
         self.started = None
@@ -263,6 +389,22 @@ class AIResearch:
             'families': [{k:f[k] for k in ('id','name')} for f in config['families']],
             'trade_authorization': False, **extra,
             'context': context}
+        if self.model_view:
+            _need(self.model_view == ai_view.VIEW, 'AGENT_INPUT_ALIAS_COLLISION')
+            body['model_view'] = self.model_view
+            body['guidance_sha256'] = digest(ai_view.GUIDANCE.read_bytes())
+            body['reply_binding_policy'] = 'SERVER_BOUND_MATERIAL_V1'
+            if stage == FINAL and self.offline_frame_trial:
+                _need(mode in {'AUTHENTIC_REPLAY', 'SYNTHETIC'}, 'AGENT_INPUT_SIZE')
+                body.update(max_input_bytes=OFFLINE_TRIAL_BYTES, input_budget_policy=OFFLINE_TRIAL)
+            if stage == FINAL:
+                body['shortlist_layout'] = ai_view.SHARED_SHORTLIST
+                if 'candidate_ids' in body:
+                    candidates = body.pop('candidate_ids')
+                    body['candidate_manifest'] = {'count': len(candidates),
+                        'sha256': digest(encode(candidates, compact=True).encode())}
+                body['method_availability'] = [{'id': m['id'], 'name': m['name'], 'status': capabilities[m['id']]}
+                    for m in config['methods'] if m['id'] not in active_methods]
         if self.identity:
             body['native_identity'] = self.identity
             body['reply_binding_policy'] = 'SERVER_BOUND_MATERIAL_V1'
@@ -281,8 +423,14 @@ class AIResearch:
     def _run(self, stage, evidence, *, at, mode, extra, config):
         from .native_codex import review_brief
         self._start_clock()
+        if self.model_view and stage in self.status['stages']:
+            return None
         pending = 'AI_DISCOVERY_PENDING' if stage == DISCOVERY else 'AI_SHORTLIST_PENDING'
         detail = {'status': pending}
+        if stage == FINAL and self.model_view and 'candidate_ids' in extra:
+            # The existing stage audit retains the full ordered ledger. The request
+            # binds it by count and hash without copying it into each candidate packet.
+            detail['candidate_ids'] = list(extra['candidate_ids'])
         self.status['state'] = pending
         self.status['stages'][stage] = detail
         if self.gateway is None:
@@ -294,24 +442,53 @@ class AIResearch:
         else:
             try:
                 chosen = list(evidence)
+                binding = None
                 while True:
-                    request = self._request(stage, chosen, at=at, mode=mode, extra={
-                        **extra, 'omitted_count': extra.get('omitted_count', 0) + len(evidence) - len(chosen)},
-                        config=config)
+                    selection = {**extra,
+                        'omitted_count': extra.get('omitted_count', 0) + len(evidence) - len(chosen)}
+                    if self.model_view and stage == DISCOVERY:
+                        counts = _counts(chosen)
+                        selection['view_coverage'] = {**extra.get('view_coverage', {}), 'selected_by_lane': counts}
+                    request = self._request(stage, chosen, at=at, mode=mode, extra=selection, config=config)
                     try:
-                        review_brief(request)
+                        brief = review_brief(request)
+                        if self.model_view and self.packet_directory is not None:
+                            from .native_handoff import packet
+                            from .agent_review import request_file_text
+                            request_file_text(request)
+                            _, _, pages = packet(request, self.packet_directory)
+                            detail['frame_bytes'] = [len(page.encode()) for page in pages]
                         break
                     except ContractError as error:
                         if str(error) != 'AGENT_INPUT_SIZE' or not chosen:
                             raise
-                        chosen.pop()
+                        binding = 'PACKET_OR_NATIVE_FRAME_BYTE_LIMIT'
+                        last = chosen.pop()
+                        if self.model_view and stage == FINAL:
+                            key = _dossier_key(last)
+                            chosen = [row for row in chosen if _dossier_key(row) != key]
+                            kept = {row['id'] for row in chosen}
+                            chosen = [{**row, 'qualified_alternatives': {
+                                family: cid for family, cid in row.get('qualified_alternatives', {}).items()
+                                if cid in kept}} for row in chosen]
                 if evidence and not chosen:
                     raise ContractError('AGENT_INPUT_SIZE')
                 detail.update(material_sha256=request['material_sha256'],
                     supplied_ids=[e['id'] for e in chosen], omitted_count=request['omitted_count'],
                     request_evidence_as_of_utc=at, request_created_at_utc=request['as_of_utc'],
-                    packet_bytes=len(review_brief(request).encode()),
-                    input_sha256=digest(review_brief(request).encode()))
+                    packet_bytes=len(brief.encode()), input_sha256=digest(brief.encode()))
+                if self.model_view:
+                    detail['model_view'] = self.model_view
+                    if binding:
+                        detail['coverage_limitation'] = binding
+                    if stage == DISCOVERY:
+                        detail['coverage'] = request['view_coverage']
+                        if len(chosen) < self.limits.max_broad_rows:
+                            detail.setdefault('coverage_limitation', 'INSUFFICIENT_CITABLE_ROWS')
+                    else:
+                        detail['dossier_count'] = len({_dossier_key(row) for row in chosen})
+                        detail['omitted_ids'] = sorted(set(extra.get('candidate_ids', ())) -
+                                                       set(detail['supplied_ids']))
                 if stage==FINAL:
                     detail['primary_families']={e['id']:e['primary_family'] for e in request['evidence']}
                     detail['qualified_alternatives']={e['id']:e.get('qualified_alternatives',{})
@@ -344,6 +521,7 @@ class AIResearch:
                     detail['receipt'] = receipt
                     if self.status['provider_attempts'] > self.limits.max_provider_attempts:
                         raise ContractError('NATIVE_PROVIDER_ATTEMPT_BUDGET')
+                    detail.update(raw_reply=raw, raw_reply_sha256=digest(raw.encode()))
                     checked = validate(parse_reply(raw), request)
                     if stage==DISCOVERY:
                         accepted_rows=checked['accepted_rows'];rejected_rows=checked['rejected_rows']
@@ -368,7 +546,7 @@ class AIResearch:
         self.status['state'] = detail['status']
         return None
 
-    def discover(self, rows_by_tf, nominations, *, at, cutoffs, mode, facts, references, context, config):
+    def discover(self, rows_by_tf, nominations, *, at, cutoffs, mode, facts, references, context, config, eligible_count=None, price_packs=None):
         if self.gateway is None:
             return self._run(DISCOVERY, [], at=at, mode=mode, extra={}, config=config)
         rows = {}
@@ -376,14 +554,15 @@ class AIResearch:
         for f in facts.values():
             if f.timeframe in cutoffs and f.usable(as_of=at, cutoff=cutoffs[f.timeframe]):
                 if f.cluster != 'PRICE_PATH':
-                    source_records[f.instrument.native_symbol, f.timeframe][f.id] = _projection(f)
+                    source_records[f.instrument.native_symbol, f.timeframe][f.id] = _projection(f, full=bool(self.model_view))
         for tf, broad in rows_by_tf.items():
             for symbol, row in broad.items():
                 if utc(row['received_at']) <= utc(at) and 0 <= (utc(at) - utc(cutoffs[tf])).total_seconds() < 7200:
                     values = {k:v for k,v in row['values'].items() if k != 'quote_rvol32'}
                     source_records[symbol, tf][row['evidence_ids'][0]] = {'values': values,
                         'source_hashes': row['source_hashes'], 'received_at': row['received_at'],
-                        'cutoff': cutoffs[tf], 'scope': 'BASIS_PRICE_PRECURSOR'}
+                        'cutoff': cutoffs[tf], 'scope': 'BASIS_PRICE_PRECURSOR',
+                        **((price_packs or {}).get(tf, {}) if self.model_view else {})}
         for key, nomination in nominations.items():
             for r in nomination.get('remote_causal_evidence', ())[:2]:
                 if utc(r['known_by']) <= utc(at):
@@ -405,24 +584,43 @@ class AIResearch:
             rows[symbol, tf] = {'id': fact_id(symbol, tf, cutoffs[tf]), 'native_symbol': symbol,
                 'timeframe': tf, 'cutoff': cutoffs[tf], 'citations': citations,
                 'routes': nomination.get('routes', ()), 'prior_families': nomination.get('families', ())}
-        ordered = list(_ordered_rows(rows, nominations, cutoffs))
+        ordered = list(_attention_order(rows, nominations) if self.model_view
+                       else _ordered_rows(rows, nominations, cutoffs))
         self.status['broad_coverage']={'observed_symbol_timeframes':len(rows),
             'nominated_symbol_timeframes':len(nominations),
             'nominations_without_citable_row':len(set(nominations)-set(rows))}
         self.discovery_rows = {r['id']: r for r in ordered}
+        if self.model_view:
+            self.status['broad_coverage'].update(
+                candidates_by_lane=_counts(ordered),
+                observed_by_timeframe=dict(Counter(tf for _, tf in rows)),
+                price_by_timeframe={tf: len(rows_by_tf.get(tf, {})) for tf in ('15m', '1h')},
+                eligible_contracts=eligible_count,
+                nominations_without_citable_scope=sorted(set(nominations) - set(rows)))
+
         if not rows:
             self.status['state'] = 'AI_INPUT_INVALID'
             self.status['stages'][DISCOVERY] = {'status': 'AI_INPUT_INVALID', 'reason': 'NO_SOURCE_CITED_BROAD_EVIDENCE'}
             return None
-        return self._run(DISCOVERY, ordered[:self.limits.max_broad_rows], at=at, mode=mode,
+        extra = {}
+        if self.model_view:
+            extra['view_coverage'] = {k: v for k, v in self.status['broad_coverage'].items()
+                                      if k != 'nominations_without_citable_scope'}
+        result = self._run(DISCOVERY, ordered[:self.limits.max_broad_rows], at=at, mode=mode,
             extra={'context': context, 'omitted_count': max(0, len(rows) - self.limits.max_broad_rows),
-                   'cutoffs': cutoffs, 'closed_history_question_budget': self.limits.max_questions}, config=config)
+                   'cutoffs': cutoffs, 'closed_history_question_budget': self.limits.max_questions, **extra}, config=config)
+        if self.model_view:
+            stage = self.status['stages'][DISCOVERY]
+            stage['omitted_ids'] = sorted(set(self.discovery_rows) - set(stage.get('supplied_ids', ())))
+        return result
 
     def shortlist(self, cards, reviews, facts, *, at, mode, context, config, conditional, shadow_selected=()):
         by_review = {r['card_id']: r for r in reviews}
         admissible = {row['card_id'] for row in conditional}
         evidence = []
         per_symbol = defaultdict(deque)
+        selected_by_scope = {(entry['native_symbol'], entry['timeframe']): entry
+                             for entry in shadow_selected}
         for card in cards:
             review = by_review[card.id]
             primary = next(h for h in card.hypotheses if h.family == card.primary_family)
@@ -439,7 +637,23 @@ class AIResearch:
                 'FUNDING_BOUND_BPS','SLIPPAGE_BOUND_BPS','REFERENCE_SIGNIFICANCE','CAUSAL_SEQUENCE','HORIZON_RELEVANT'}
             salient = sorted(catalog, key=lambda i: (catalog[i].measurement not in useful,
                                                       catalog[i].measurement, i))[:8]
-            values = {**{i: _projection(catalog[i]) for i in salient}, **events}
+            method_omissions = []
+            if self.model_view:
+                required_events = {i for h in card.hypotheses for i in
+                                   (*h.supporting_ids, *h.contradicting_ids)}
+                # A final observation of any transition kind can falsify a rival.
+                latest = {e['kind']: e['id'] for e in card.events}
+                keep = required_events | set(latest.values())
+                events = {e['id']: {k: v for k, v in e.items() if k != 'id'}
+                          for e in card.events if e['id'] in keep and utc(e['available_at']) <= utc(at)}
+                salient = sorted(i for i, item in catalog.items()
+                                  if item.measurement in useful or i in required_events)
+                values = {**{i: _projection(catalog[i], full=True) for i in salient}, **events}
+                selected = selected_by_scope.get((card.native_symbol, card.timeframe), {})
+                analytical, method_omissions = _card_measurements(card, selected, at)
+                values.update(analytical)
+            else:
+                values = {**{i: _projection(catalog[i]) for i in salient}, **events}
             # Retained/synthetic comparisons may inspect the same source-bar
             # roots as the shadow methods. Live admission remains unaffected.
             shadow_rows=[]
@@ -462,7 +676,9 @@ class AIResearch:
                 formation_ids = [i for i in salient if catalog[i].qualification == 'QUALIFIED'
                                  and catalog[i].measurement == 'CAUSAL_SEQUENCE']
             room = review.get('research_room', review['room'])
-            ref = {k:v for k,v in asdict(card.reference).items() if k != 'source_ids'}
+            ref = asdict(card.reference)
+            if not self.model_view:
+                ref.pop('source_ids')
             rivals = [{'family': h.family, 'direction': h.direction, 'verdict': h.verdict,
                 'supporting_ids': [i for i in h.supporting_ids if i in values],
                 'contradicting_ids': [i for i in h.contradicting_ids if i in values]} for h in card.hypotheses]
@@ -473,6 +689,11 @@ class AIResearch:
                 'stage': review['stage'], 'eligible': review['stage'] in DEEP or card.id in admissible,
                 'citations': values, 'formation_citations': formation_ids,
                 'event_order': list(events), 'omitted_facts': len(catalog) - len(salient),
+                **({'omitted_fact_measurements': sorted(set(f.measurement for i, f in catalog.items() if i not in salient)),
+                    'omitted_event_kinds': sorted(set(e['kind'] for e in card.events if e['id'] not in events)),
+                    'omitted_method_values': method_omissions, 'cutoff': card.cutoff,
+                    'reference_lifecycle': review.get('reference_lifecycle', 'OBSERVED_FORMATION_STAGE:' + review['stage']),
+                    'horizon_status': review.get('horizon', review.get('horizon_status'))} if self.model_view else {}),
                 'omitted_events': len(card.events) - len(events), 'qualification': card.qualification,
                 'rivals': rivals, 'missing': review['missing_necessary_inputs'],
                 **({'shadow_methods':shadow_rows} if shadow_rows else {}),
@@ -489,7 +710,17 @@ class AIResearch:
                 evidence.append(per_symbol[key].popleft())
                 if not per_symbol[key]:
                     del per_symbol[key]
-        evidence=evidence[:self.limits.max_cards]
+        candidate_ids = [card.id for card in cards]
+        if self.model_view:
+            groups = {}
+            for row in evidence:
+                groups.setdefault(_dossier_key(row), []).append(row)
+            evidence = []
+            for group in groups.values():
+                if len(evidence) + len(group) <= self.limits.max_cards:
+                    evidence.extend(group)
+        else:
+            evidence=evidence[:self.limits.max_cards]
         # A rival can replace a provisional family only if a separate card for
         # the same reference already passed its own qualification and review.
         for current in evidence:
@@ -523,7 +754,48 @@ class AIResearch:
         return self._run(FINAL, evidence, at=at, mode=mode, extra={
             'context': context, 'assessment_evidence': assessment_evidence, 'omitted_count': len(cards) - min(len(evidence), self.limits.max_cards),
             'discovery_material_sha256': self.status['stages'][DISCOVERY]['material_sha256'],
-            'investigations': self.status['investigations']}, config=config)
+            'investigations': self.status['investigations'],
+            **({'candidate_ids': candidate_ids, 'investigation_scope': self.status.get('investigation_scope')}
+               if self.model_view else {})}, config=config)
+
+
+def _card_measurements(card, selected, at):
+    values, omitted = {}, []
+    if not selected or utc(selected['source']['receipt']['received_at_utc']) > utc(at):
+        return values, ['SELECTED_ANALYTICAL_BUNDLE_UNAVAILABLE_AT_CUTOFF']
+    source = selected['source']
+    provenance = {'source_hashes': [source['source_response_sha256']],
+                  'received_at': source['receipt']['received_at_utc'], 'cutoff': source['cutoff'],
+                  'fidelity': 'SELECTED_OFFICIAL_CLOSED_BAR_RECONSTRUCTION',
+                  'qualification': 'METHOD_CALCULATION_ONLY; NO_ADMISSION_PROMOTION'}
+    engine = selected['analytical_engine']
+    for family in engine['families']:
+        if family.get('reference_id') == card.reference.id and family['details']:
+            key = family['id']
+            values[key] = {**provenance, 'formula_version': family['formula_version'],
+                'scope': 'SAME_ORIGINAL_REFERENCE_FAMILY_RESULT', 'family': family['family'],
+                'known_at': family['known_at'], 'available_at': family['available_at'],
+                'status': family['status'], 'verdict': family['verdict'], 'observations': family['details']}
+    for method in engine['methods']:
+        method_id = method['method_id']
+        if method_id not in set(card.method_ids) | {'M19', 'M20', 'M21', 'M29'} or method['status'] != 'COMPUTED':
+            continue
+        value = method['value']
+        if method_id == 'M20' and isinstance(value, dict) and 'value' in value:
+            value = {key: value[key] for key in ('measured_balance', 'value')}
+            omitted.append(method_id + ':REVERSION_FORMATION')
+        if method_id not in {'M19', 'M20', 'M21', 'M29'} or len(encode(value, compact=True)) > 1400:
+            omitted.append(method_id + ':FULL_METHOD_VALUE')
+            continue
+        key = fact_id(card.native_symbol, card.timeframe, source['cutoff'], method_id, source['source_response_sha256'])
+        values[key] = {**provenance, 'formula_version': method['version'],
+            'scope': 'CONTRACT_TIMEFRAME_METHOD_OBSERVATION; NOT_SAME_REFERENCE_CONFIRMATION',
+            'method': method_id, 'observations': value}
+    return values, omitted
+
+
+def _dossier_key(row):
+    return row['native_symbol'], row['timeframe'], row['reference']['id']
 
 
 def _failed_state(reason):
@@ -536,7 +808,7 @@ def _failed_state(reason):
     return 'AI_RECEIPT_UNVERIFIED'
 
 
-def research_with_native(directory, *, audit_config, identity, clock, progress=None, wait_seconds=600):
+def research_with_native(directory, *, audit_config, identity, clock, progress=None, wait_seconds=600, model_view=None):
     """Build a gateway to the existing one-shot native dispatcher and verifier."""
     import os
     import sqlite3
@@ -574,7 +846,7 @@ def research_with_native(directory, *, audit_config, identity, clock, progress=N
 
     from .settings import load_config
     return AIResearch(gateway=gateway, identity=identity, clock=clock,
-                      limits=Limits(**load_config().get('ai_core',{})))
+                      limits=Limits(**load_config().get('ai_core',{})), model_view=model_view, packet_directory=directory)
 
 
 def reconcile(report, research, decisions, reviews, conditional, *, as_of):
@@ -594,7 +866,7 @@ def reconcile(report, research, decisions, reviews, conditional, *, as_of):
         if report.get('clock_anomalies') or advanced or not 0 <= lag <= research.limits.freshness_seconds:
             status['state'] = 'AI_EVIDENCE_STALE'
             decisions = None
-    if decisions is not None and not status.get('investigation_complete', True):
+    if decisions is not None and not status.get('closed_investigation_complete', status.get('investigation_complete', True)):
         status['state'] = 'AI_INVESTIGATION_INCOMPLETE'
         decisions = None
     if decisions is not None:
@@ -676,8 +948,81 @@ def _method_projection(value):
             'scope': 'RECENT_METHOD_EXCERPT', 'value_sha256': digest(encode(value).encode())}
 
 
+def reserve_opportunity_history(research, hypotheses, *, capacity, selected, fetch_selected):
+    """Let verified model questions allocate existing history before reconstruction."""
+    allocated, deferred, names = set(), set(), []
+    for hypothesis in _investigation_order(research, hypotheses):
+        if hypothesis['question'] != 'VERIFY_METHOD_SEQUENCE':
+            continue
+        origin = research.discovery_rows[hypothesis['row_id']]
+        key = origin['native_symbol'], origin['timeframe']
+        if key not in allocated and key not in selected:
+            if len(allocated) >= capacity or research._elapsed() >= research.limits.deadline_seconds:
+                deferred.add(key)
+                continue
+            allocated.add(key)
+            fetch_selected((key[0],), requested_tf=key[1])
+        if key in selected and key[0] not in {'BTCUSDT', 'ETHUSDT'} and key[0] not in names:
+            names.append(key[0])
+    return names, deferred
+
+
+def _investigation_order(research, hypotheses):
+    used = Counter()
+    turns = []
+    for index, hypothesis in enumerate(hypotheses):
+        symbol = research.discovery_rows[hypothesis['row_id']]['native_symbol']
+        turns.append((used[symbol], index, hypothesis))
+        used[symbol] += 1
+    return [hypothesis for _, _, hypothesis in sorted(turns)]
+
+
+def specialist_points(report, members, *, as_of, mode):
+    """Reuse observed official readings under their original scope and freshness."""
+    from .method_engine import specialist_method
+    from .research import Fact
+
+    points = {}
+    def record(symbol, method, value, units, source, checksum, stamp, received, age):
+        if symbol not in members or not 0 <= (utc(as_of) - utc(stamp)).total_seconds() <= age:
+            return
+        if not utc(stamp) <= utc(received) <= utc(as_of):
+            return
+        measurement = 'AI_METHOD_' + method
+        fact = Fact(fact_id(symbol, method, stamp, checksum), members[symbol],
+            measurement, value, units, 'CURRENT', stamp, stamp, received, received,
+            source, checksum, 'EXACT_REPORTED', True, 'QUALIFIED', mode, age,
+            cluster='SPECIALIST_POINT')
+        key = symbol, method
+        if key not in points or utc(points[key].received_at) < utc(received):
+            points[key] = fact
+
+    for depth in report.get('economic_observations', ()):
+        observed = specialist_method('M25', snapshot=depth)
+        if observed['status'] == 'COMPUTED':
+            record(depth['native_symbol'], 'M25', {**observed, 'scope': 'CURRENT_DISPLAYED_BOOK_ONLY'},
+                depth['units'], 'OFFICIAL_BINANCE_DISPLAYED_DEPTH', depth['source_hash'],
+                depth['time'], depth['received'], 30)
+    for oi in report.get('specialist_observations', ()):
+        if oi.get('native_oi') and oi.get('oi_value_usdt'):
+            record(oi['native_symbol'], 'M26', {'native_oi': oi['native_oi'][-1],
+                'reported_oi_value_usdt': oi['oi_value_usdt'][-1],
+                'scope': 'NATIVE_OI_POINT; NO_ALIGNED_MARK_DECOMPOSITION_OR_POSITION_SIDE'},
+                'NATIVE_OI_AND_REPORTED_USDT', 'OFFICIAL_BINANCE_NATIVE_OI', oi['source_hash'],
+                oi['time'], oi['received'], 600)
+    for symbol, rows in report.get('current_economics', {}).items():
+        for row in rows:
+            if 'lastFundingRate' in row.get('values', {}):
+                record(symbol, 'M27', {'lastFundingRate': row['values']['lastFundingRate'],
+                    'scope': 'REPORTED_LAST_FUNDING_RATE_FIELD; NO_SETTLEMENT_OR_ALIGNED_HISTORY_CLAIM'},
+                    'RATE_FRACTION', 'OFFICIAL_BINANCE_PREMIUM_INDEX', row['source_response_sha256'],
+                    row['source_time_utc'], row['received_at_utc'], 90)
+    return points
+
+
 def investigate_opportunities(research, hypotheses, *, capacity, fetch_selected, selected,
-                              members, facts, clock, mode):
+                              members, facts, clock, mode, reconstructions=None,
+                              points=None, specialist=None, deferred=()):
     from datetime import timedelta
     from .method_engine import evaluate_methods
     from .observations import WIDTHS
@@ -695,12 +1040,17 @@ def investigate_opportunities(research, hypotheses, *, capacity, fetch_selected,
     def calculate(query):
         key = query.native_symbol, query.timeframe
         name, tf = key
-        fetch_selected((name,), requested_tf=tf)
+        if reconstructions is None:
+            fetch_selected((name,), requested_tf=tf)
         if key not in selected:
             raise ContractError('OFFLINE_SOURCE_UNAVAILABLE')
         bars, source = selected[key]
         if len(bars) < 34 or bars[0].open_ms > int(utc(query.start).timestamp()*1000):
             raise ContractError('INSUFFICIENT_HISTORY')
+        if reconstructions is not None:
+            if key not in reconstructions:
+                raise ContractError('SELECTED_RECONSTRUCTION_UNAVAILABLE')
+            method_results[key] = reconstructions[key]
         if key not in method_results:
             benchmark = selected.get(('BTCUSDT', tf))
             tick = members[name].tick_size
@@ -712,37 +1062,36 @@ def investigate_opportunities(research, hypotheses, *, capacity, fetch_selected,
         method = method_results[key][query.fact.removeprefix('AI_METHOD_')]
         stamp = source['receipt']['received_at_utc']
         response_hash = source['source_response_sha256']
-        qualified = method['status'] == 'COMPUTED'
-        summary = {**_method_projection(method['value']), 'method_status': method['status'],
-                   'reason': method['reason'], 'formation_qualification': 'SELECTED_OBSERVATIONS_ONLY'}
+        qualified = method['status'] in {'COMPUTED', 'NO_EVENT_IN_COMPLETE_WINDOW'}
+        summary = {'method_status': method['status'], 'method_version': method['version'],
+                   'reason': method['reason'], 'formation_qualification': 'SELECTED_OBSERVATIONS_ONLY',
+                   **_method_projection(method['value'])}
         return Fact(fact_id(query.key, response_hash), members[name], query.fact, summary, query.units,
                     tf, query.end, stamp, stamp, stamp, query.source_id, response_hash,
                     'EXACT_REPORTED', qualified, 'QUALIFIED' if qualified else 'UNQUALIFIED',
                     mode, 2 * WIDTHS[tf])
 
-    # Round one lets each proposed symbol ask once. Additional opposing
-    # hypotheses can reuse the same source window or enter the residual budget.
-    ordered = sorted(enumerate(hypotheses), key=lambda item: (
-        sum(research.discovery_rows[h['row_id']]['native_symbol'] ==
-            research.discovery_rows[item[1]['row_id']]['native_symbol'] for h in hypotheses[:item[0]]),
-        item[0]))
-    for _, hypothesis in ordered:
+    for hypothesis in _investigation_order(research, hypotheses):
         origin = research.discovery_rows[hypothesis['row_id']]
         name, tf, cutoff = (origin[k] for k in ('native_symbol', 'timeframe', 'cutoff'))
         key = name, tf
         within_time = (research.started is not None and research._elapsed() < research.limits.deadline_seconds)
         closed = hypothesis['question'] == 'VERIFY_METHOD_SEQUENCE'
         new_history = closed and key not in selected and key not in history
-        if not within_time or (new_history and len(history) >= capacity):
+        if not within_time or (new_history and (key in deferred or
+                reconstructions is None and len(history) >= capacity)):
             answer = {'status': 'NOT_REVIEWED_BUDGET', 'reason': 'TARGETED_HISTORY_OR_WALL_BUDGET'}
         else:
             if new_history:
                 history.add(key)
             start = (utc(cutoff) - timedelta(seconds=34 * WIDTHS[tf])).isoformat()
             answer = planner.opportunity(hypothesis, origin, start=start, as_of=clock(),
-                                         adapter=calculate, clock=clock)
-        entry = {'hypothesis': asdict(Opportunity(**{**hypothesis, 'support': tuple(hypothesis['support']),
-                 'contradiction': tuple(hypothesis['contradiction'])})),
+                                         adapter=calculate, clock=clock, points=points, specialist=specialist)
+        if reconstructions is not None and closed and answer['status'] == 'UNKNOWN':
+            method = reconstructions.get(key, {}).get(hypothesis['method'])
+            if method and method['status'] not in {'COMPUTED', 'NO_EVENT_IN_COMPLETE_WINDOW'}:
+                answer['reason'] = method['reason'] or method['status']
+        entry = {'hypothesis': dict(hypothesis),
                  'native_symbol': name, 'timeframe': tf, 'cutoff': cutoff,
                  'origin_citations': {i: origin['citations'][i] for i in
                                       [*hypothesis['support'], *hypothesis['contradiction']]},
@@ -750,13 +1099,24 @@ def investigate_opportunities(research, hypotheses, *, capacity, fetch_selected,
         if answer.get('fact'):
             fact = answer['fact']
             facts[fact.id] = fact
-            entry.update(evidence_id=fact.id, observation=_projection(fact), cache_reused=answer['cache_reused'])
+            entry.update(evidence_id=fact.id, observation=_projection(fact, full=bool(research.model_view)),
+                         cache_reused=answer['cache_reused'])
         if key in selected and name not in selected_names and name not in {'BTCUSDT', 'ETHUSDT'}:
             selected_names.append(name)
         research.status['investigations'].append(entry)
     research.status['planner_audit'] = planner.audit
     closed = [item for item in research.status['investigations']
               if item['hypothesis']['question'] == 'VERIFY_METHOD_SEQUENCE']
-    research.status['investigation_complete'] = not closed or any(
-        r['status'] == 'VERIFIED_SOURCE_OBSERVATION' for r in closed)
+    if research.model_view:
+        outcomes = research.status['investigations']
+        verified = {'VERIFIED_SOURCE_OBSERVATION', 'VERIFIED_POINT_OBSERVATION'}
+        answers = sum(item['status'] in verified for item in outcomes)
+        complete = all(item['status'] == 'VERIFIED_SOURCE_OBSERVATION' for item in outcomes)
+        research.status['investigation_complete'] = complete
+        research.status['investigation_scope'] = ('COMPLETE' if complete else 'DEGRADED' if answers else 'FAILED')
+        research.status['closed_investigation_complete'] = all(
+            item['status'] == 'VERIFIED_SOURCE_OBSERVATION' for item in closed)
+    else:
+        research.status['investigation_complete'] = not closed or any(
+            r['status'] == 'VERIFIED_SOURCE_OBSERVATION' for r in closed)
     return selected_names

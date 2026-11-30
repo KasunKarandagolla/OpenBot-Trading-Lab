@@ -138,7 +138,7 @@ class QueryPlanner:
             if question.necessary:return {'status':status,'question':question,'query':None}
         return {'status':'STOP_NO_DECISION_CHANGING_QUERY','query':None}
 
-    def opportunity(self, hypothesis, origin, *, start, as_of, adapter, clock=None):
+    def opportunity(self, hypothesis, origin, *, start, as_of, adapter, clock=None, points=None, specialist=None):
         """Bind a validated discovery question to one closed history and method."""
         from types import SimpleNamespace
         from .ai_core import CLOSED_METHODS, METHOD_FAMILIES
@@ -155,7 +155,26 @@ class QueryPlanner:
         fact = 'AI_METHOD_' + method
         question = Question(fact, 0, 'METHOD_OBSERVATIONS', ('STRENGTHEN_FORMATION', 'KEEP_RIVAL_OR_UNKNOWN'))
         if hypothesis['question'] == 'CHECK_SOURCE_FIDELITY':
-            return {'status': 'UNKNOWN', 'reason': 'QUALIFIED_SPECIALIST_INPUT_OR_DEFINITION_REQUIRED'}
+            if 'objective' not in hypothesis:
+                return {'status': 'UNKNOWN', 'reason': 'QUALIFIED_SPECIALIST_INPUT_OR_DEFINITION_REQUIRED'}
+            from .method_engine import DEPENDENCIES
+            if method in {'M14', 'M15'}:
+                return {'status': 'UNKNOWN', 'reason': 'DEFINITION_PENDING'}
+            required = DEPENDENCIES.get(method, 'QUALIFIED_SPECIALIST_INPUT_REQUIRED')
+            if hypothesis['objective'] != 'CHECK_CURRENT_POINT':
+                observed = (specialist or {}).get((symbol, tf, method, hypothesis['family']))
+                if (isinstance(observed, Fact) and observed.measurement == fact and observed.timeframe == tf
+                        and observed.usable(as_of=as_of, native_symbol=symbol, cutoff=cutoff, qualified=True)):
+                    return {'status': 'VERIFIED_SOURCE_OBSERVATION', 'fact': observed, 'cache_reused': True}
+            elif hypothesis['objective'] == 'CHECK_CURRENT_POINT':
+                observed = (points or {}).get((symbol, method))
+                if (isinstance(observed, Fact) and observed.measurement == fact
+                        and observed.timeframe == 'CURRENT'
+                        and observed.usable(as_of=as_of, native_symbol=symbol, qualified=True)):
+                    return {'status': 'VERIFIED_POINT_OBSERVATION', 'fact': observed,
+                            'cache_reused': True, 'reason': 'POINT_ONLY; FULL_METHOD_REQUIRES_' + required}
+                required = 'CURRENT_QUALIFIED_POINT_UNAVAILABLE; FULL_METHOD_REQUIRES_' + required
+            return {'status': 'UNKNOWN', 'reason': required}
         if hypothesis['question'] != 'VERIFY_METHOD_SEQUENCE' or method not in CLOSED_METHODS:
             raise ContractError('RESEARCH_TOOL_NOT_ALLOWED')
         source = 'OFFICIAL_CLOSED_HISTORY'
@@ -329,6 +348,7 @@ class ResearchSources:
     def independent(self, *, as_of, eligible):
         from .method_engine import analyze_specialist_envelope
         accepted=[];faults=[];self.normalized_facts={};self.normalized_inputs={}
+        self.method_observations = {}
         for n in self.nominations:
             try:
                 e=n['envelope'];mid=n['method_id'];fam=n['family']
@@ -346,6 +366,17 @@ class ResearchSources:
                 result=analyze_specialist_envelope(mid,e,as_of=as_of)
                 if result['status']!='COMPUTED':raise ContractError('SPECIALIST_NOMINATION_UNKNOWN')
                 key=(e.native_symbol,n['timeframe'])
+                if e.coverage == 'COMPLETE' and mid != 'M25':
+                    source = n['source_id']
+                    measurement = 'AI_METHOD_' + mid
+                    fact = Fact(fact_id(e.native_symbol, e.venue, n['timeframe'], mid, e.end, e.source_hash),
+                        eligible[e.native_symbol], measurement,
+                        {'method_version': result['version'], 'observation': result['value'],
+                         'scope': 'QUALIFIED_SPECIALIST_ENVELOPE; NOT_FORMATION_ADMISSION'},
+                        e.units, n['timeframe'], e.end, e.known_at, e.available_at, e.received_at,
+                        source, e.source_hash, 'SYNCHRONIZED_REMOTE_RECONSTRUCTION',
+                        True, 'QUALIFIED', self.mode, 86400, cluster='SPECIALIST_ENVELOPE')
+                    self.method_observations[(*key, mid, fam)] = fact
                 self.normalized_inputs.setdefault(key,{})[mid]=e.payload
                 if mid=='M28' and result['value']['classification']=='OBSERVED_FORCED_EXECUTIONS':
                     self.normalized_inputs[key]['observed_liquidation']=result['value']

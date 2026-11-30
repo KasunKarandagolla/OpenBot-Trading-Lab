@@ -10,7 +10,7 @@ from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
-from researcher import openbot_runner as runner
+from researcher import ai_view, openbot_runner as runner
 from researcher.contracts import digest,encode,utc
 from researcher.diagnostic_export import verify_zip
 from researcher.native_handoff import COMPACT_PAGES, CONFIRMED_PAGES, PARENT_OUTPUT_BYTES
@@ -116,7 +116,14 @@ class SimulatedApp:
             if time.monotonic()<due:continue
             self.pending.remove(item);at=self.clock()
             if request.get('input_transport'):
-                reply={'schema_version':'openbot.ai-research.reply.v1',
+                versioned = request.get('model_view') == ai_view.VIEW
+                if versioned:
+                    labels, citations, assessment, _ = ai_view.alias_map(request)
+                else:
+                    labels = {row['id']: row['id'] for row in request['evidence']}
+                    citations = {key: key for row in request['evidence'] for key in row['citations']}
+                    assessment = {key: key for key in request.get('assessment_evidence', {})}
+                reply={'schema_version':ai_view.REPLY if versioned else 'openbot.ai-research.reply.v1',
                     'stage':request['stage'],'trade_authorization':False,'rows':[]}
                 if request.get('reply_binding_policy')!='SERVER_BOUND_MATERIAL_V1':
                     reply['material_sha256']=request['material_sha256']
@@ -124,22 +131,30 @@ class SimulatedApp:
                     evidence=sorted(request['evidence'],key=lambda c:c['native_symbol']!='BEARUSDT')
                     control=next((c for c in evidence if c['native_symbol'] not in {'BTCUSDT','ETHUSDT'}),None)
                     if control:
-                        reply['rows']=[{'row_id':control['id'],'family':'F4','method':'M05','direction':'BEARISH',
-                            'stage':'EARLY','support':[next(iter(control['citations']))],'contradiction':[],
-                            'rival':'F2','question':'VERIFY_METHOD_SEQUENCE','expiry':'NEXT_CLOSED_RESPONSE'}]
+                        evidence_id = next(iter(control['citations']))
+                        hypothesis = {'row_id': labels[control['id']], 'family': 'F4', 'method': 'M05',
+                            'direction': 'BEARISH', 'stage': 'EARLY', 'support': [citations[evidence_id]],
+                            'contradiction': [], 'rival': 'F2', 'expiry': 'NEXT_CLOSED_RESPONSE'}
+                        if versioned:
+                            hypothesis.update(objective='DISTINGUISH_RIVAL', rival_direction='BULLISH',
+                                rationale='Compare the reclaim with the next closed response',
+                                falsifier='An outside hold against the frozen reference')
+                        else:
+                            hypothesis['question'] = 'VERIFY_METHOD_SEQUENCE'
+                        reply['rows'] = [hypothesis]
                 else:
                     selected=set()
                     for card in sorted(request['evidence'],key=lambda c:c['native_symbol']!='BEARUSDT'):
                         symbol=card['native_symbol']
                         admit=card['eligible'] and card['formation_citations'] and len(selected)<4 and symbol not in selected
                         support=card['formation_citations'][0] if admit else next(iter(card['citations']))
-                        reply['rows'].append({'id':card['id'],'interpretation':card['primary_family'] if admit else 'NULL',
+                        reply['rows'].append({'id':labels[card['id']],'interpretation':card['primary_family'] if admit else 'NULL',
                             'rival':'NULL','stage':'READY_FOR_DEEP' if admit else 'UNKNOWN',
-                            'decision':'HANDOFF' if admit else 'DECLINE','support':[support],'contradiction':[],
+                            'decision':'HANDOFF' if admit else 'DECLINE','support':[citations[support]],'contradiction':[],
                             'next_question':'FIRST_OBSTACLE','deciding_factor':'ORDERED_CONFIRMATION' if admit else 'NO_SUPPORTED_FORMATION'})
                         if admit:selected.add(symbol)
                     reply['assessment']={'finding':'RESEARCH_HANDOFFS' if selected else 'NO_SUPPORTED_OPPORTUNITY',
-                        'citations':[next(iter(request['assessment_evidence']))]}
+                        'citations':[next(iter(assessment.values()))]}
             else:
                 reply={'schema_version':'openbot.research-review.reply.v1','material_sha256':request['material_sha256'],
                     'trade_authorization':False,'interpretations':[]}
@@ -247,7 +262,8 @@ class CompleteWorkflow(unittest.TestCase):
                 if invalidate and self.app.submitted:self.api.point_shift=__import__('decimal').Decimal(25)
                 if status['state'] in runner.FINAL:break
                 time.sleep(.05)
-            else:self.fail('whole ordinary workflow exceeded offline deadline')
+            else:self.fail(f"whole ordinary workflow exceeded offline deadline: "
+                           f"{status['state']} at {status.get('stage')}")
             self.thread.join(10);self.assertFalse(self.thread.is_alive());self.assertEqual(errors,[])
             self.assertEqual(spawned.call_count,1)
             self.assertEqual(runner.start('b'*32)['job_id'],job)
@@ -273,7 +289,7 @@ class CompleteWorkflow(unittest.TestCase):
             self.assertTrue(stage['receipt']['native_invocation_verified'])
         self.assertEqual(ai['investigations'][0]['native_symbol'],'BEARUSDT')
         self.assertEqual(ai['investigations'][0]['status'],'VERIFIED_SOURCE_OBSERVATION')
-        self.assertTrue(any(a['lane']=='VERIFIED_AI_OPPORTUNITY' for a in r['targeted_allocation']))
+        self.assertIn({'native_symbol': 'BEARUSDT', 'lane': 'AI_SELECTED_HISTORY'}, r['targeted_allocation'])
         self.assertLessEqual(r['costs']['by_provider']['binance']['http_requests'],80)
         self.assertFalse(any(f['code']=='REQUEST_BUDGET_EXHAUSTED' for f in r['source_faults']))
         self.assertEqual(len(finalists),len(set(finalists)))

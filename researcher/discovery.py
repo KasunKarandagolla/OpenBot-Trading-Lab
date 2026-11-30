@@ -617,26 +617,21 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                         minimum_anchor_cutoff=previous.get('frozen_cutoffs',{}).get('15m')
                             if previous and previous.get('selected_research') else None)
                     from .remote_structure import scan_registered,BITS,oracle_masks
-                    from .screening import partitions
                     from .pack_contracts import make_remote_pack
                     source_schema=getattr(client,'tools',{}).get('screener_run',{}).get('inputSchema')
                     causal_enabled=(completion.get('enabled') and source_schema is not None
                         and digest(encode(source_schema).encode())==completion['screen_schema_sha256'])
                     route_stops={'HTTP_403','HTTP_451','HTTP_418','HTTP_429','ROUTE_DISABLED','PROVIDER_BUSY_COOLDOWN'}
-                    broad_width=len(partitions(screen_inventory.symbols))
-                    report['basis_schedule']={'phases':['PRICE_15M','CAUSAL_1H','PRICE_1H',
+                    report['basis_schedule']={'phases':['PRICE_15M','PRICE_1H','CAUSAL_1H',
                         'QUALIFIED_REGISTERED','OPTIONAL_PARTICIPATION'],
-                        'physical_http_limit':spec['max_http_requests'],'reserved_1h_price_partitions':0}
+                        'physical_http_limit':spec['max_http_requests']}
                     def scan_causal():
                         if not causal_enabled:
                             report['causal_status']='SOURCE_SCHEMA_NOT_ATTESTED; NO_CAUSAL_PROMOTION'
                             return
                         remaining=max(0,spec['max_http_requests']-len(client.http.receipts))
-                        # Keep one logical call per 1H price partition within the
-                        # shared physical envelope. Optional work uses leftovers.
-                        price_reserve=min(broad_width,remaining//2)
-                        report['basis_schedule']['reserved_1h_price_partitions']=price_reserve
-                        ceiling=min(completion['method_screen_requests'],remaining-price_reserve)
+                        # Both price intervals have consumed their protected pass.
+                        ceiling=min(completion['method_screen_requests'],remaining)
                         method_budget=RequestBudget(max(1,ceiling),
                             retry_calls=min(completion['method_recovery_requests'],ceiling),
                             interval_seconds=budget.interval,max_elapsed_seconds=30 if recovery else None)
@@ -645,7 +640,7 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                         method_engine=PartitionEngine(screen_source,method_budget,deferred_tool_recovery=True,
                             transient_recovery=bool(recovery),
                             unavailable_reason=block or ('REQUEST_BUDGET_EXHAUSTED' if not ceiling else None),
-                            transport_remaining=lambda:basis_transport_remaining()-price_reserve)
+                            transport_remaining=basis_transport_remaining)
                         for timeframe in completion['causal_timeframes']:
                             cp=scan_registered(method_engine,screen_inventory,timeframe,cutoffs[timeframe],
                                 completion['qualified_bits'])
@@ -711,7 +706,11 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                             'unsupported':0,'units':next(c[2] for c in pack.columns if c[0]==f)} for f in price_columns}
                         report['packs'].append(result);rows_by_tf[tf]=rows
                         if rows:verified.append(('PRICE_PRECURSORS:'+tf,cutoffs[tf],tuple(rows)))
-                        if tf=='15m':scan_causal()
+                    report['basis_schedule']['core_price_before_optional'] = {
+                        pack['timeframe']: {key: pack[key] for key in ('dispatched', 'evaluated', 'deferred')}
+                        for pack in report['packs']}
+                    report['basis_schedule']['http_used_before_optional'] = len(client.http.receipts)
+                    scan_causal()
                     registered_results=[]
                     for pid in sorted(qualified_packs):
                         if pid.startswith(('CORE_','PARTICIPATION_')):continue
@@ -933,7 +932,12 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                     if ai_research is not None:
                         guidance_started=time.monotonic()
                         ai_plans=ai_research.discover(rows_by_tf,union,at=evaluation_time(),cutoffs=cutoffs,
-                            mode=mode,facts=facts,references=references,context=report['context'],config=config)
+                            mode=mode,facts=facts,references=references,context=report['context'],config=config,
+                            eligible_count=len(members), price_packs={p['timeframe']: {
+                                'source_id': 'BASIS', 'qualification': p['operating_scope'],
+                                'formula_version': p['formula_version'], 'formula_sha256': p['formula_sha256'],
+                                'fidelity': 'REMOTE_REPORTED_PRICE_PRECURSOR'}
+                                for p in report['packs']})
                         investigation_started+=time.monotonic()-guidance_started
                         mark_stage('ai_opportunity_discovery')
                     # Separate watch, exception and structural allocations. All
@@ -959,18 +963,28 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                         alt,allocations,allocation_study=allocate(list(union.values()),context,cutoffs,
                             limit=spec['max_targeted_alt_symbols'])
                     control_alt=list(alt)
+                    deferred_ai_history = set()
+                    versioned_view = bool(ai_research and ai_research.model_view)
                     if ai_plans is not None:
                         from .ai_core import investigate_opportunities
                         # Keep the independent allocation and use its existing
                         # history ceiling. Reserve two intervals per protected name.
                         capacity=(max(0,min(call_left,transport_left)-2*spec['max_targeted_alt_symbols'])
                             if recovery else spec['max_targeted_alt_symbols'])
-                        ordered=investigate_opportunities(ai_research,ai_plans,capacity=capacity,
-                            fetch_selected=fetch_selected,selected=selected,members=members,
-                            facts=facts,clock=evaluation_time,mode=mode)
-                        ai_guided_keys={(i['native_symbol'],i['timeframe'])
-                            for i in ai_research.status['investigations'] if i['status']=='VERIFIED_SOURCE_OBSERVATION'}
-                        allocations=[*({'native_symbol':n,'lane':'VERIFIED_AI_OPPORTUNITY'} for n in ordered),*allocations]
+                        if versioned_view:
+                            from .ai_core import reserve_opportunity_history
+                            ordered,deferred_ai_history=reserve_opportunity_history(ai_research,ai_plans,
+                                capacity=capacity, selected=selected, fetch_selected=fetch_selected)
+                            ai_guided_keys={(ai_research.discovery_rows[h['row_id']]['native_symbol'],
+                                ai_research.discovery_rows[h['row_id']]['timeframe']) for h in ai_plans
+                                if h['question']=='VERIFY_METHOD_SEQUENCE'} & selected.keys()
+                        else:
+                            ordered=investigate_opportunities(ai_research,ai_plans,capacity=capacity,
+                                fetch_selected=fetch_selected,selected=selected,members=members,
+                                facts=facts,clock=evaluation_time,mode=mode)
+                            ai_guided_keys={(i['native_symbol'],i['timeframe'])
+                                for i in ai_research.status['investigations'] if i['status']=='VERIFIED_SOURCE_OBSERVATION'}
+                        allocations=[*({'native_symbol':n,'lane':('AI_SELECTED_HISTORY' if versioned_view else 'VERIFIED_AI_OPPORTUNITY')} for n in ordered),*allocations]
                         alt=list(dict.fromkeys([*ordered,*alt]))
                     report['allocation_study']=allocation_study
                     report['targeted_allocation']=allocations
@@ -1305,12 +1319,23 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                     reviews=[review_card(c,facts,[r for r in references if r.native_symbol==c.native_symbol],as_of=as_of) for c in cards]
                     mark_stage('structure_methods_questions_and_point_refresh')
                     if ai_plans is not None:
+                        if versioned_view:
+                            from .ai_core import specialist_points
+                            reconstructions={(row['native_symbol'],row['timeframe']): {
+                                item['method_id']:item for item in row['analytical_engine']['methods']}
+                                for row in report['selected_research']}
+                            investigate_opportunities(ai_research,ai_plans,capacity=0,
+                                fetch_selected=fetch_selected,selected=selected,members=members,
+                                facts=facts,clock=evaluation_time,mode=mode,reconstructions=reconstructions,
+                                points=specialist_points(report,members,as_of=as_of,mode=mode),
+                                specialist=getattr(sources, 'method_observations', {}),
+                                deferred=deferred_ai_history)
                         from .candidate_review import conditional_research
                         conditional,_=conditional_research(reviews,cards,facts,references,as_of=as_of,
                             max_count=len(cards),deduplicate=False)
                         ai_decisions=ai_research.shortlist(cards,reviews,facts,at=as_of,mode=mode,
                             context=report['context'],config=config,conditional=conditional,
-                            shadow_selected=report['selected_research'] if mode!='LIVE' else ())
+                            shadow_selected=report['selected_research'] if versioned_view or mode!='LIVE' else ())
                         mark_stage('ai_structural_interpretation')
                         if mode=='LIVE' and cards and recovery:
                             cards,depths,point_faults,as_of=refresh_selected(cards,facts,references,api,inventory,

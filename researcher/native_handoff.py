@@ -211,6 +211,14 @@ def confirmed_packet(args, full, directory, material, *, provider='codex', reque
         if request.get('page_command_policy')==STAGE_BOUND_PAGE_COMMANDS else
         f"Check the complete JSON frame, matching page/end_page and packet SHA-256 {fingerprint}. "
     )
+    if 'model_view' in request:
+        args['brief'] = (
+            f"{args['title']}\n{request['stage']} evidence-only task. " + tool_sentence + use_sentence
+            + "The pages contain all instructions and methodology. Never open skill files or look up tools. "
+            "Join text in order and return only the specified JSON. On incomplete read stop. "
+            "No other commands, retries, writes, data requests or delegation. First command:\n"
+            + f"{command}1")
+        return args, fingerprint, pages
     args['brief'] = (
         f"{args['title']}\n" + tool_sentence + use_sentence +
         integrity_instruction +

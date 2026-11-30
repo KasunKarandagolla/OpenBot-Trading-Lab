@@ -2797,3 +2797,42 @@ Starting commit: `a5fc19a0f927fefdc1d9a912a620b706ec1411e2`.
   extension. Both jobs remain at their original `PARTIAL` outcomes and their
   saved reports/archives were not rewritten. Replay generated zero model or
   market requests; `trade_authorization=false`.
+
+## Phase 0 offline recovery and release stabilization
+
+- In-place work packages A?D add a scoped analytical view, preserve original
+  evidence and strict independent native execution receipts, reuse the selected
+  method results in investigations, and put both broad price passes before
+  optional causal work. The retained November 29 archives were verified
+  read-only. Their broad price coverage is 519/519 at 15m and 0/519 at 1h.
+  The latest archived Discovery receipt verified and its Shortlist receipt
+  remains rejected for a successful additional skill-file read.
+- The retained Discovery view carried 36 real mixed-scope observations in
+  40,704 bytes. The six-dossier Shortlist from the shipped historical source
+  reduced from 54,559 to 46,158 bytes in the authorized offline trial. The
+  five exact JSON pages were 12,288 / 12,287 / 12,287 / 12,288 / 4,649 bytes.
+  Expanding shared records and values reproduced the original analytical
+  view exactly. The compact packet SHA-256 was
+  `215f0e6f10251667abc7442583673e899fce463af0598f1eba29bed2a36ba8bd`.
+  The trial does not change the configured native input ceiling.
+- The ordinary owner-command and aged-price tests were failing at Discovery
+  because their simulator returned v1 to a v2 request. The same version
+  mismatch prevented the task-pointer test and acceptance-after-preflight
+  test from reaching completion. It prevented the rejected-Shortlist test
+  from reaching its deliberate citation failure and the zero-candidate test
+  from reaching its cited NULL disposition. The simulator now emits v2
+  aliases and questions when the request selects v2, and retains v1 reply
+  shape for historical material. The positive allocation assertion checks
+  the v2 selected-history lane for the exact instrument alongside a verified
+  investigation outcome. The archived AI-core smoke previously reached the
+  offline harness deadline and passed both the isolated rerun and lifecycle
+  rerun without changing that deadline. The lifecycle test now also checks
+  its two v1 replies and still verifies both archived receipts.
+- The two ordinary workflow tests and all nine lifecycle tests passed in
+  targeted offline runs. This work made no market or researcher model
+  requests. Live selected-model delivery, source coverage and operational
+  permissions remain separate acceptance gates. Independent verification
+  rejects extra operations after they execute. No live acceptance or
+  trading was authorized and `trade_authorization=false`.
+- The full offline regression suite passed all 733 tests in 698.313 seconds.
+  Configuration validation and `git diff --check` passed.

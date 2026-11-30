@@ -95,10 +95,35 @@ def review_brief(request):
     from .agent_review import EXACT_CARD_CITATIONS
     from .contracts import digest
     if request.get('input_transport'):
-        from .ai_core import GUIDANCE, INLINE, MAX_BRIEF_BYTES, REQUEST
+        from .ai_core import GUIDANCE, INLINE, MAX_BRIEF_BYTES, OFFLINE_TRIAL, OFFLINE_TRIAL_BYTES, REQUEST
         from .native_handoff import CONFIRMED_PAGES, COMPACT_PAGES
         if request.get('schema_version') != REQUEST or request['input_transport'] not in {INLINE, CONFIRMED_PAGES, COMPACT_PAGES}:
             raise ContractError('NATIVE_REVIEW_REQUEST_HASH')
+        if 'model_view' in request:
+            from .ai_view import (GUIDANCE as VIEW_GUIDANCE, SHORTLIST_LEGEND, VIEW,
+                                  analytical_view, stage_guidance)
+            if (request['model_view'] != VIEW or request['input_transport'] != COMPACT_PAGES
+                    or request.get('reply_binding_policy') != 'SERVER_BOUND_MATERIAL_V1'
+                    or request['stage'] not in {'DISCOVERY', 'SHORTLIST'}):
+                raise ContractError('NATIVE_REVIEW_REQUEST_HASH')
+            approved_guidance = VIEW_GUIDANCE.read_bytes()
+            if digest(approved_guidance) != request['guidance_sha256']:
+                raise ContractError('AGENT_SKILL_HASH')
+            guidance = stage_guidance(request['stage'], approved_guidance)
+            if 'shortlist_layout' in request:
+                guidance += '\n' + SHORTLIST_LEGEND
+            brief = (guidance + '\n<analytical-view>\n'
+                     + encode(analytical_view(request), compact=True) + '\n</analytical-view>')
+            maximum = MAX_BRIEF_BYTES
+            if 'input_budget_policy' in request:
+                if (request['input_budget_policy'] != OFFLINE_TRIAL or 'native_identity' in request
+                        or request['mode'] not in {'AUTHENTIC_REPLAY', 'SYNTHETIC'}
+                        or request['stage'] != 'SHORTLIST'):
+                    raise ContractError('AGENT_INPUT_SIZE')
+                maximum = OFFLINE_TRIAL_BYTES
+            if not 0 < request['max_input_bytes'] <= maximum or len(brief.encode()) > request['max_input_bytes']:
+                raise ContractError('AGENT_INPUT_SIZE')
+            return brief
         guidance = GUIDANCE.read_bytes()
         if digest(guidance) != request['guidance_sha256']:
             raise ContractError('AGENT_SKILL_HASH')
@@ -553,16 +578,22 @@ def attest(config,session,turn,*,model,workspace,start,end,expected_input,expect
                 if not inputs or finals or pending_code is not None or (calls and not code_items):
                     raise ContractError('NATIVE_UNAUTHORIZED_TOOL')
                 call_id=_code_mode_item(x,turn,code_items,{'name','status','input'})
-                command,options,output_mode=_code_mode_command(p,with_options=True)
+                try:
+                    command,options,output_mode=_code_mode_command(p,with_options=True)
+                except ContractError as error:
+                    if str(error) != 'NATIVE_UNAUTHORIZED_TOOL':
+                        raise
+                    _fail('NATIVE_UNAUTHORIZED_TOOL','EVIDENCE','WRAPPER_OR_OPTIONS',variant)
                 if bounded_wait and options.get('yield_time_ms')!=30000:
-                    raise ContractError('NATIVE_UNAUTHORIZED_TOOL')
+                    _fail('NATIVE_UNAUTHORIZED_TOOL','EVIDENCE','WRAPPER_OR_OPTIONS',variant)
                 page=command_page({'command':['powershell.exe','-Command',command]},directory,material,command_fingerprint,
                     stage=stage,batch_index=batch_index)
                 if stage is not None and page is not None and not 1<=page<=len(pages):
                     raise ContractError('NATIVE_PAGE_BINDING_INVALID')
-                if call_id in calls or page is None or page in calls.values() or (
-                        stage is None and not 1<=page<=len(pages)):
-                    raise ContractError('NATIVE_UNAUTHORIZED_TOOL')
+                if page is None or (stage is None and not 1<=page<=len(pages)):
+                    _fail('NATIVE_UNAUTHORIZED_TOOL','EVIDENCE','COMMAND_NOT_EXACT_PAGE',variant)
+                if call_id in calls or page in calls.values():
+                    _fail('NATIVE_UNAUTHORIZED_TOOL','EVIDENCE','DUPLICATE_PAGE_CALL',variant)
                 if page!=len(delivered)+1:raise ContractError('NATIVE_READ_INCOMPLETE')
                 calls[call_id]=page
                 code_output_modes[call_id]=output_mode

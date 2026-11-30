@@ -383,8 +383,10 @@ def run_job(key):
         else:
             _transition(folder,'SCANNING',scanner_started_at_utc=now_utc())
             from .ai_core import research_with_native
+            from .settings import load_config
             research=research_with_native(folder/'review',audit_config=PRIVATE,
-                identity=state['native_identity'],clock=now_utc,progress=lambda s,**v:native_progress(s,
+                identity=state['native_identity'],clock=now_utc,model_view=load_config().get('ai_model_view'),
+                progress=lambda s,**v:native_progress(s,
                     review_scope='CURRENT_MARKET_AI_RESEARCH',**v))
             report=scan_market_research(ledger_path=BASE/'research.sqlite',
                 progress=progress,job_id=key,clock=now_utc,ai_research=research)
@@ -598,6 +600,11 @@ def _compact_status(folder, state, result):
         _, _, _, ticket = load_dispatch(directory, request, as_of=stamp)
         result.update(state='REVIEW_DISPATCH_RESERVED', submission_permitted=False, dispatch_receipt=ticket)
         return
+    if 'model_view' in request:
+        for dispatched in directory.glob('*.dispatch.json'):
+            ticket = _read(dispatched)
+            if ticket.get('review_stage') == request['stage']:
+                raise ContractError('NATIVE_STAGE_ALREADY_DISPATCHED')
     assert_parent(state['native_identity'], load_private(PRIVATE), require_configured_model=True)
     args, fingerprint, pages = packet(request, directory)
     if under_work(directory/(material+'.review-task.json')).read_bytes() != encode(args).encode():

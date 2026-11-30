@@ -133,6 +133,8 @@ class WorkflowLifecycleRecovery(unittest.TestCase):
         self.assertEqual(report['costs']['market_http_requests'],0)
         self.assertEqual(report['mode'],'AUTHENTIC_REPLAY')
         self.assertEqual(report['smoke_result']['status'],'VERIFIED_AI_CORE_REPLAY')
+        self.assertTrue(all(stage['reply']['schema_version'] == 'openbot.ai-research.reply.v1'
+                            for stage in report['ai_research']['stages'].values()))
         self.assertFalse(report['ai_research']['current_market_interpretation'])
         self.assertEqual(len(w.app.submitted),2)
         replay=runner.replay_native(job)

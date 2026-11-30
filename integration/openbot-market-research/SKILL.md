@@ -2,7 +2,7 @@
 name: openbot-market-research
 description: Run the on-demand Market Researcher with the existing OpenBot agent and verify the research artifact.
 metadata:
-  version: "5.1.0"
+  version: "5.2.0"
 ---
 
 Installed isolated checkout: `@@RESEARCH_ROOT@@` in WSL.
@@ -59,7 +59,11 @@ only. Keep the existing provider, model, agent, permissions and trading controls
    command or path. If the object is clipped or submission is uncertain, stop
    and report it; never submit or request the task again. Subsequent status
    polls do not authorize another task. The child uses the bounded evidence
-   commands in its brief. Historical jobs retain their original instructions.
+   commands in its brief. The versioned analytical pages supply a complete
+   stage contract. When this skill is encountered in an evidence-only child,
+   follow only its exact page commands. Do not open any skill file, look up
+   tools, fetch sources, retry or launch children. Parent steps 1 through 5
+   apply only to the main owner turn. Historical jobs retain their instructions.
 4. A task appearing in OpenBot is not model proof. The runner checks the
    acknowledged task ID, configured provider/model, exact app and provider
    input, final output, citations, and tool use. Discovery can direct approved
