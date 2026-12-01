@@ -17,7 +17,7 @@ import time
 import uuid
 import zipfile
 from contextlib import contextmanager
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from .contracts import ContractError, digest, encode, now_utc, utc
 from .settings import ROOT
 from .native_identity import active_identity, assert_current, assert_parent, load_private, read_db, ref, under_work
@@ -266,15 +266,73 @@ def file_status(key):
         data = _transition(folder, 'INTERRUPTED', reason='RUNNER_PROCESS_ENDED; NO_AUTOMATIC_REPLAY')
     result = {k:data[k] for k in ('job_id','state','stage','ai_stage','reason','commit','trade_authorization',
         'authorization','provider_model','report_path') if k in data}
-    if data['state'] == 'FILE_REVIEW_READY':
+    if data['state'] in {'FILE_REVIEW_READY','INTERRUPTED'} and 'ai_stage' in data:
         stage = data['ai_stage']
         if stage not in {'DISCOVERY', 'SHORTLIST'}:
             raise ContractError('FILE_STAGE_INVALID')
         stage_dir = under_work(folder/'review'/stage.lower())
+        ready = {}
+        try:
+            if (stage_dir/'ready.json').is_file():
+                ready = _read(stage_dir/'ready.json')
+        except (ContractError, ValueError):
+            ready = {}
+        submission = {}
+        try:
+            if (stage_dir/'submission.json').is_file():
+                submission = _read(stage_dir/'submission.json')
+        except (ContractError, ValueError):
+            submission = {}
+        deadline = ready.get('deadline_unix')
+        accept_until = ready.get('accept_until_unix', deadline)
+        draft_path = under_work(stage_dir/'draft.json')
+        draft_present = draft_path.is_file()
+        draft_mtime = draft_path.stat().st_mtime if draft_present else None
+        now = time.time()
+        file_state = 'WAITING'
+        if (stage_dir/'accepted.json').exists() or submission.get('state') == 'ACCEPTED':
+            file_state = 'ACCEPTED'
+        elif submission.get('state') == 'REJECTED':
+            file_state = 'REJECTED'
+        elif submission.get('state') == 'TIMED_OUT' or (
+                isinstance(accept_until, (int, float)) and now > accept_until):
+            file_state = 'TIMED_OUT'
+        elif submission.get('state') == 'SUBMITTED':
+            file_state = 'SUBMITTED'
+        elif draft_present and isinstance(deadline, (int, float)) and draft_mtime > deadline:
+            file_state = 'DRAFT_LATE'
+        elif draft_present:
+            file_state = 'DRAFT_WRITTEN'
+        actions = {
+            'WAITING': 'Read complete evidence, write draft.json before submit_before_utc, then submit this stage.',
+            'DRAFT_WRITTEN': 'Draft is present. Submit this stage now; only a draft written before submit_before_utc is accepted.',
+            'DRAFT_LATE': 'Draft was written after submit_before_utc and will be rejected. Do not submit; report the stage timeout.',
+            'SUBMITTED': 'Submission received. Keep polling for acceptance or a rejection reason.',
+            'ACCEPTED': 'Stage accepted. Continue polling for the next stage.',
+            'REJECTED': 'Submission rejected: %s. Correct it only if time remains, then submit again.' % submission.get('reason'),
+            'TIMED_OUT': 'Stage timed out. No automatic retry; report the incomplete stage.',
+        }
+        next_action = actions.get(file_state, actions['WAITING'])
+        if data['state'] == 'INTERRUPTED':
+            next_action = 'Worker ended; no automatic replay. Report the incomplete stage and do not start a second run.'
+        submit_command = ("wsl.exe --cd '%s' -- python3 -m researcher.openbot_runner "
+            "file-submit --job-id %s --stage %s" % (ROOT, data['job_id'], stage))
         result.update(evidence_path=str(under_work(stage_dir/'evidence.txt')),
-                      draft_path=str(under_work(stage_dir/'draft.json')),
-                      next_action='Read complete evidence, write draft.json, then submit this stage.')
-        for name in ('evidence_path', 'draft_path'):
+                      draft_path=str(draft_path),
+                      submission_path=str(under_work(stage_dir/'submission.json')),
+                      submit_command=submit_command,
+                      deadline_unix=deadline, accept_until_unix=accept_until,
+                      submit_before_utc=(datetime.fromtimestamp(deadline, timezone.utc).isoformat()
+                          if isinstance(deadline, (int, float)) else None),
+                      accept_until_utc=(datetime.fromtimestamp(accept_until, timezone.utc).isoformat()
+                          if isinstance(accept_until, (int, float)) else None),
+                      remaining_seconds=(max(0, int(deadline-now))
+                          if isinstance(deadline, (int, float)) else None),
+                      submission_state=submission.get('state'),
+                      submission_reason=submission.get('reason'),
+                      draft_state=file_state, draft_present=draft_present,
+                      draft_mtime_unix=draft_mtime, next_action=next_action)
+        for name in ('evidence_path', 'draft_path', 'submission_path'):
             parts = Path(result[name]).parts
             if len(parts) > 3 and parts[1] == 'mnt' and len(parts[2]) == 1:
                 result[name + '_windows'] = parts[2].upper() + ':\\' + '\\'.join(parts[3:])

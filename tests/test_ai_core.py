@@ -88,9 +88,24 @@ class AICore(unittest.TestCase):
     def test_workflow_deadline_is_bounded_at_twenty_minutes_and_freshness_stays_ten(self):
         self.assertEqual(Limits().deadline_seconds, 1200)
         self.assertEqual(Limits().freshness_seconds, 600)
+        self.assertEqual(Limits().file_stage_seconds, 900)
         Limits(deadline_seconds=1200)
+        Limits(file_stage_seconds=1200)
         with self.assertRaisesRegex(ContractError, 'AGENT_INPUT_SIZE'):
             Limits(deadline_seconds=1201)
+        for value in (0, 1201, True, '900'):
+            with self.subTest(file_stage_seconds=value), self.assertRaisesRegex(ContractError, 'AGENT_INPUT_SIZE'):
+                Limits(file_stage_seconds=value)
+
+    def test_file_stage_wait_ignores_market_freshness_cap(self):
+        from researcher import ai_view
+        from researcher.ai_core import FILE_TRANSPORT
+        file_research = AIResearch(gateway=lambda request, budget: None, transport=FILE_TRANSPORT,
+            model_view=ai_view.VIEW, limits=Limits(deadline_seconds=1200, file_stage_seconds=900))
+        self.assertEqual(file_research._request_wait(1200), 900)
+        self.assertEqual(file_research._request_wait(300), 300)
+        native = AIResearch(gateway=lambda request, budget: None)
+        self.assertEqual(native._request_wait(1200), 600)
 
     def test_server_bound_native_reply_drops_hash_echo_but_legacy_reply_keeps_it(self):
         request={'stage':DISCOVERY,'evidence':[],'question_limit':0,

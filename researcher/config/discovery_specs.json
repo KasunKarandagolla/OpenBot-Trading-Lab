@@ -27,7 +27,8 @@
     "file_max_cards": 40,
     "file_max_questions": 8,
     "deadline_seconds": 1200,
-    "freshness_seconds": 600
+    "freshness_seconds": 600,
+    "file_stage_seconds": 900
   },
   "providers": {
     "basis": {

@@ -25,7 +25,10 @@ BULLISH, BEARISH, NEUTRAL. Rival family may be F1 through F9, NULL or UNKNOWN.
 Rival direction is a direction or NULL. Objectives: TEST_FORMATION,
 DISTINGUISH_RIVAL, CHECK_SOURCE_SCOPE, CHECK_CURRENT_POINT. The last objective
 is only for M25/M26/M27. Expiry: NEXT_CLOSED_RESPONSE, WITHIN_RESEARCH_HORIZON,
-UNRESOLVED. Give a brief, cited rationale and falsifier without numeric claims.
+UNRESOLVED. Give a brief rationale and falsifier (each under 200 characters)
+without numeric claims. Exact citation aliases listed on that same row may
+appear in either text; no other numbers may. Use the string NULL for a missing
+rival direction, not JSON null.
 Return JSON only:
 {"schema_version":"openbot.ai-research.reply.v2","stage":"DISCOVERY","rows":[{"row_id":"R01","family":"F4","method":"M05","direction":"BEARISH","stage":"EARLY","support":["D01"],"contradiction":[],"rival":"F2","rival_direction":"BULLISH","objective":"DISTINGUISH_RIVAL","expiry":"NEXT_CLOSED_RESPONSE","rationale":"Compare the excursion with the later close","falsifier":"A later hold outside the same reference"}],"trade_authorization":false}
 @@

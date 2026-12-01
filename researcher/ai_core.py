@@ -60,6 +60,7 @@ class Limits:
     file_max_broad_rows: int = 400
     file_max_cards: int = 40
     file_max_questions: int = 8
+    file_stage_seconds: int = 900
 
     def __post_init__(self):
         maximum = (2, 2 * (MAX_EVIDENCE_PAGES + 1), MAX_BRIEF_BYTES, 100, 12, 12, 1200, 600)
@@ -68,11 +69,13 @@ class Limits:
         file_rows = values.pop('file_max_broad_rows')
         file_cards = values.pop('file_max_cards')
         file_questions = values.pop('file_max_questions')
+        file_stage = values.pop('file_stage_seconds')
         shortlist = values.pop('max_native_shortlist_input_bytes')
         if (any(type(v) is not int or not 0 < v <= cap
                 for v, cap in zip(values.values(), maximum, strict=True))
                 or any(type(v) is not int or not 0 < v <= cap for v, cap in
                        ((file_bytes, 240000), (file_rows, 1000), (file_cards, 60), (file_questions, 12)))
+                or type(file_stage) is not int or not 0 < file_stage <= 1200
                 or shortlist is not None and (type(shortlist) is not int
                     or not 0 < shortlist <= NATIVE_SHORTLIST_MAX_BYTES)):
             raise ContractError('AGENT_INPUT_SIZE')
@@ -107,6 +110,17 @@ def _citations(support, contradiction, available):
               'AGENT_REPLY_CITATION')
         _need(len(set(ids)) == len(ids) and set(ids) <= available, 'AGENT_REPLY_CITATION')
     _need(bool(support) and not set(support).intersection(contradiction), 'AGENT_REPLY_CITATION')
+
+
+def _advice_text(value, aliases):
+    """Keep rationale/falsifier free of numeric claims but allow row citations."""
+    if (not isinstance(value, str) or not 0 < len(value.strip()) <= 200
+            or not value.isprintable()):
+        return False
+    remaining = value
+    for alias in sorted(aliases, key=len, reverse=True):
+        remaining = remaining.replace(alias, '')
+    return not any(char.isnumeric() for char in remaining) and any(char.isalpha() for char in remaining)
 
 
 def _discovery_row_rejection(row, supplied, previous):
@@ -168,25 +182,26 @@ def _validate_view(reply, request):
             elif label not in ids:
                 error = {'code': 'AGENT_REPLY_CARD', 'field': 'row_id'}
             else:
-                row = dict(raw, row_id=ids[label])
-                try:
-                    _choice(raw['rival_direction'], DIRECTIONS | {'NULL'})
-                    _need(raw['rival'] != 'NULL' or raw['rival_direction'] == 'NULL', 'AGENT_REPLY_ADVICE')
-                    _choice(raw['objective'], ai_view.OBJECTIVES)
-                    _need(raw['objective'] != 'CHECK_CURRENT_POINT' or raw['method'] in ('M25', 'M26', 'M27'),
-                          'AGENT_REPLY_ADVICE')
-                    _need(all(isinstance(raw[key], str) and 0 < len(raw[key].strip()) <= 200
-                              and not any(char.isnumeric() for char in raw[key])
-                              and raw[key].isprintable() for key in ('rationale', 'falsifier')),
-                          'AGENT_REPLY_ADVICE')
-                    ai_view.normalize_citations(row, scopes[row['row_id']])
-                    row['question'] = ('VERIFY_METHOD_SEQUENCE' if isinstance(row['method'], str)
-                                       and row['method'] in CLOSED_METHODS else 'CHECK_SOURCE_FIDELITY')
-                    error = _discovery_row_rejection(
-                        {key: row[key] for key in Opportunity.__dataclass_fields__}, supplied, previous)
-                except ContractError as exc:
-                    error = {'code': str(exc), 'field': 'support_or_contradiction'
-                             if str(exc) == 'AGENT_REPLY_CITATION' else 'objective_or_rival'}
+                rival_direction = 'NULL' if raw['rival_direction'] is None else raw['rival_direction']
+                row = dict(raw, row_id=ids[label], rival_direction=rival_direction)
+                row_aliases = scopes[row['row_id']]
+                if not all(_advice_text(raw[key], row_aliases) for key in ('rationale', 'falsifier')):
+                    error = {'code': 'AGENT_REPLY_ADVICE', 'field': 'rationale_or_falsifier'}
+                else:
+                    try:
+                        _choice(rival_direction, DIRECTIONS | {'NULL'})
+                        _need(raw['rival'] != 'NULL' or rival_direction == 'NULL', 'AGENT_REPLY_ADVICE')
+                        _choice(raw['objective'], ai_view.OBJECTIVES)
+                        _need(raw['objective'] != 'CHECK_CURRENT_POINT' or raw['method'] in ('M25', 'M26', 'M27'),
+                              'AGENT_REPLY_ADVICE')
+                        ai_view.normalize_citations(row, row_aliases)
+                        row['question'] = ('VERIFY_METHOD_SEQUENCE' if isinstance(row['method'], str)
+                                           and row['method'] in CLOSED_METHODS else 'CHECK_SOURCE_FIDELITY')
+                        error = _discovery_row_rejection(
+                            {key: row[key] for key in Opportunity.__dataclass_fields__}, supplied, previous)
+                    except ContractError as exc:
+                        error = {'code': str(exc), 'field': 'support_or_contradiction'
+                                 if str(exc) == 'AGENT_REPLY_CITATION' else 'objective_or_rival'}
             if error:
                 rejected.append({'row_index': index, 'row_id': label, **error})
             else:
@@ -480,6 +495,13 @@ class AIResearch:
     def _elapsed(self):
         return max(0, monotonic() - self._start_clock())
 
+    def _request_wait(self, remaining):
+        # File stages use the configured per-stage review window, not the
+        # market-data freshness window.  The total research deadline remains
+        # authoritative, so a long first stage still leaves its bounded share.
+        cap = self.limits.file_stage_seconds if self.transport == FILE_TRANSPORT else self.limits.freshness_seconds
+        return max(1, min(cap, remaining))
+
     def _run(self, stage, evidence, *, at, mode, extra, config):
         self._start_clock()
         if self.model_view and stage in self.status['stages']:
@@ -558,7 +580,7 @@ class AIResearch:
                         for e in request['evidence'] if e.get('qualified_alternatives')}
                 self.status['model_tasks'] += 1
                 remaining = max(0, int(self.limits.deadline_seconds - self._elapsed()))
-                per_request_wait = min(self.limits.freshness_seconds, remaining)
+                per_request_wait = self._request_wait(remaining)
                 collected = self.gateway(request, per_request_wait)
                 collector = collected.get('collector', {})
                 if self.transport == FILE_TRANSPORT:

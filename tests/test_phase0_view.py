@@ -64,6 +64,27 @@ class CompactViewTests(unittest.TestCase):
             ['AGENT_REPLY_DUPLICATE_HYPOTHESIS', 'AGENT_REPLY_ADVICE'])
         self.assertEqual(valid['support'], ['D01'])
 
+    def test_discovery_rationale_may_cite_row_alias_but_not_other_numbers(self):
+        research = AIResearch(model_view=ai_view.VIEW)
+        request = research._request(DISCOVERY, [discovery_row('AAA', 'b' * 64)], at=AT,
+            mode='AUTHENTIC_REPLAY', extra={'omitted_count': 0}, config=load_config())
+        cited = hypothesis('R01', 'D01')
+        cited['rationale'] = 'Compare D01 with the later close'
+        checked = validate(reply(DISCOVERY, [cited]), request)
+        self.assertEqual(checked['accepted'], 1)
+        self.assertEqual(checked['accepted_rows'][0]['rationale'], cited['rationale'])
+        numeric = hypothesis('R01', 'D01')
+        numeric['rationale'] = 'Compare D01 with a 2 percent move'
+        checked = validate(reply(DISCOVERY, [numeric]), request)
+        self.assertEqual(checked['accepted'], 0)
+        self.assertEqual(checked['rejected_rows'], [{'row_index': 1, 'row_id': 'R01',
+            'code': 'AGENT_REPLY_ADVICE', 'field': 'rationale_or_falsifier'}])
+        missing_direction = hypothesis('R01', 'D01')
+        missing_direction['rival_direction'] = None
+        checked = validate(reply(DISCOVERY, [missing_direction]), request)
+        self.assertEqual(checked['accepted'], 1)
+        self.assertEqual(checked['accepted_rows'][0]['rival_direction'], 'NULL')
+
     def test_conflicting_canonical_evidence_identity_fails_closed(self):
         first = discovery_row('AAA', 'fact')
         second = discovery_row('BBB', 'fact')

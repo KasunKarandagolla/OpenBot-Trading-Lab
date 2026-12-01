@@ -1,5 +1,6 @@
 """Offline transport checks; responses are fixtures, not model executions."""
 import json
+import os
 import tempfile
 import threading
 import time
@@ -64,6 +65,143 @@ class FileTransport(unittest.TestCase):
             transport.wait(self.root, 'DISCOVERY', 0, request=self.request, evidence='evidence')
         with self.assertRaises(ContractError):
             transport.publish(ROOT.parent, self.request, 'evidence', 20)
+
+    def test_valid_in_time_submission_binds_deadline_and_draft_time(self):
+        ready = transport.publish(self.root, self.request, 'evidence', 30)
+        self.assertTrue(ready['submit_before_utc'].endswith('Z'))
+        self.assertTrue(ready['accept_until_utc'].endswith('Z'))
+        self.assertGreater(ready['accept_until_unix'], ready['deadline_unix'])
+        self.draft(self.reply)
+        draft_mtime = (self.root/'discovery'/'draft.json').stat().st_mtime
+        result = transport.submit(self.root, 'DISCOVERY')
+        self.assertEqual(result['status'], 'ACCEPTED')
+        accepted = json.loads((self.root/'discovery'/'accepted.json').read_text(encoding='utf-8'))
+        self.assertEqual(accepted['accepted_by'], 'submit')
+        self.assertEqual(accepted['deadline_unix'], ready['deadline_unix'])
+        self.assertEqual(accepted['draft_mtime_unix'], draft_mtime)
+        self.assertLessEqual(accepted['draft_mtime_unix'], accepted['deadline_unix'])
+
+    def test_near_deadline_draft_is_accepted_before_deadline(self):
+        ready = transport.publish(self.root, self.request, 'evidence', 30)
+        self.draft(self.reply)
+        stamp = ready['deadline_unix'] - .25
+        os.utime(self.root/'discovery'/'draft.json', (stamp, stamp))
+        result = transport.submit(self.root, 'DISCOVERY')
+        self.assertEqual(result['status'], 'ACCEPTED')
+        accepted = json.loads((self.root/'discovery'/'accepted.json').read_text(encoding='utf-8'))
+        self.assertLessEqual(accepted['draft_mtime_unix'], ready['deadline_unix'])
+
+    def test_late_draft_is_rejected_and_not_accepted(self):
+        ready = transport.publish(self.root, self.request, 'evidence', 30)
+        self.draft(self.reply)
+        stamp = ready['deadline_unix'] + 1
+        os.utime(self.root/'discovery'/'draft.json', (stamp, stamp))
+        with self.assertRaisesRegex(ContractError, 'FILE_STAGE_TIMEOUT'):
+            transport.submit(self.root, 'DISCOVERY')
+        self.assertFalse((self.root/'discovery'/'accepted.json').exists())
+        submission = json.loads((self.root/'discovery'/'submission.json').read_text(encoding='utf-8'))
+        self.assertEqual(submission['state'], 'REJECTED')
+        self.assertEqual(submission['reason'], 'FILE_STAGE_TIMEOUT')
+
+    def test_worker_waits_while_ai_prepares_then_accepts(self):
+        transport.publish(self.root, self.request, 'evidence', 1)
+        faults = []
+        def prepare():
+            try:
+                time.sleep(.25)
+                self.draft(self.reply)
+            except BaseException as error:
+                faults.append(error)
+        thread = threading.Thread(target=prepare, daemon=True)
+        thread.start()
+        with patch.object(transport, 'DRAFT_SETTLE_SECONDS', 0):
+            raw = transport.wait(self.root, 'DISCOVERY', 1, request=self.request, evidence='evidence')
+        thread.join(2)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(faults, [])
+        self.assertEqual(json.loads(raw), self.reply)
+        accepted = json.loads((self.root/'discovery'/'accepted.json').read_text(encoding='utf-8'))
+        self.assertEqual(accepted['accepted_by'], 'worker_deadline')
+
+    def test_written_but_not_submitted_draft_is_accepted_at_deadline(self):
+        transport.publish(self.root, self.request, 'evidence', 1)
+        self.draft(self.reply)
+        with patch.object(transport, 'DRAFT_SETTLE_SECONDS', 0):
+            raw = transport.wait(self.root, 'DISCOVERY', 1, request=self.request, evidence='evidence')
+        self.assertEqual(json.loads(raw), self.reply)
+        submission = json.loads((self.root/'discovery'/'submission.json').read_text(encoding='utf-8'))
+        self.assertEqual(submission['state'], 'ACCEPTED')
+
+    def test_late_submit_does_not_discard_pre_deadline_draft(self):
+        ready = transport.publish(self.root, self.request, 'evidence', 30)
+        self.draft(self.reply)
+        stamp = ready['deadline_unix'] - .5
+        os.utime(self.root/'discovery'/'draft.json', (stamp, stamp))
+        fake = {'now': ready['accept_until_unix'] + 1}
+        with patch('researcher.file_transport.time.time', side_effect=lambda: fake['now']):
+            with self.assertRaisesRegex(ContractError, 'FILE_STAGE_TIMEOUT'):
+                transport.submit(self.root, 'DISCOVERY')
+            submission = json.loads((self.root/'discovery'/'submission.json').read_text(encoding='utf-8'))
+            self.assertEqual(submission['state'], 'SUBMITTED')
+            fake['now'] = ready['accept_until_unix'] - 1
+            raw = transport.wait(self.root, 'DISCOVERY', 30, request=self.request, evidence='evidence')
+            self.assertEqual(json.loads(raw), self.reply)
+        accepted = json.loads((self.root/'discovery'/'accepted.json').read_text(encoding='utf-8'))
+        self.assertEqual(accepted['accepted_by'], 'worker_deadline')
+        self.assertLessEqual(accepted['accepted_unix'], ready['accept_until_unix'])
+
+    def test_invalid_then_corrected_draft_is_explicitly_rejected_then_accepted(self):
+        transport.publish(self.root, self.request, 'evidence', 30)
+        (self.root/'discovery'/'draft.json').write_text('{', encoding='utf-8')
+        with self.assertRaisesRegex(ContractError, 'AGENT_REPLY_JSON'):
+            transport.submit(self.root, 'DISCOVERY')
+        submission = json.loads((self.root/'discovery'/'submission.json').read_text(encoding='utf-8'))
+        self.assertEqual(submission['state'], 'REJECTED')
+        self.assertEqual(submission['reason'], 'AGENT_REPLY_JSON')
+        self.assertFalse((self.root/'discovery'/'accepted.json').exists())
+        self.draft(self.reply)
+        self.assertEqual(transport.submit(self.root, 'DISCOVERY')['status'], 'ACCEPTED')
+
+    def test_status_recovers_interrupted_worker_without_replay(self):
+        from researcher import openbot_runner as runner
+        job = '20261201T000000Z-' + 'd'*32
+        with patch.object(runner, 'BASE', self.root):
+            folder = runner._job(job)
+            review = folder/'review'
+            ready = transport.publish(review, self.request, 'evidence', 30)
+            (review/'discovery'/'draft.json').write_text(encode(self.reply), encoding='utf-8')
+            runner._write(folder/'state.json', {'job_id':job, 'state':'FILE_REVIEW_READY',
+                'review_transport':runner.FILE_TRANSPORT, 'ai_stage':'DISCOVERY', 'commit':'a'*40,
+                'authorization':'OWNER_REQUEST_REQUIRED; NOT_INDEPENDENTLY_ATTESTED',
+                'provider_model':{'provider':None,'model':None},
+                'created_at_utc':'2026-12-01T00:00:00Z', 'trade_authorization':False})
+            live = runner.file_status(job)
+            self.assertEqual(live['state'], 'FILE_REVIEW_READY')
+            self.assertEqual(live['draft_state'], 'DRAFT_WRITTEN')
+            self.assertEqual(live['deadline_unix'], ready['deadline_unix'])
+            self.assertGreater(live['remaining_seconds'], 0)
+            self.assertTrue(live['submit_before_utc'].endswith('+00:00'))
+            self.assertIn('file-submit --job-id '+job+' --stage DISCOVERY', live['submit_command'])
+            runner._write(folder/'process.json', {'pid':1})
+            with patch.object(runner, '_process_alive', return_value=False):
+                dead = runner.file_status(job)
+            self.assertEqual(dead['state'], 'INTERRUPTED')
+            self.assertEqual(dead['draft_state'], 'DRAFT_WRITTEN')
+            self.assertIn('no automatic replay', dead['next_action'])
+            with self.assertRaisesRegex(ContractError, 'FILE_STAGE_ORDER'):
+                runner.run_file_job(job)
+
+    def test_accepted_discovery_unlocks_next_stage(self):
+        shortlist = {'stage':'SHORTLIST', 'material_sha256':'b'*64, 'question_limit':1,
+            'evidence':[{'id':'R1','citations':{'E1':{'value':'fixture'}}}]}
+        with self.assertRaisesRegex(ContractError, 'FILE_STAGE_ORDER'):
+            transport.publish(self.root, shortlist, 'shortlist evidence', 30)
+        transport.publish(self.root, self.request, 'evidence', 30)
+        self.draft(self.reply)
+        transport.submit(self.root, 'DISCOVERY')
+        ready = transport.publish(self.root, shortlist, 'shortlist evidence', 30)
+        self.assertEqual(ready['stage'], 'SHORTLIST')
+        self.assertTrue((self.root/'shortlist'/'ready.json').is_file())
 
     def test_file_worker_exports_complete_and_failed_reports_without_private_records(self):
         from researcher import openbot_runner as runner
