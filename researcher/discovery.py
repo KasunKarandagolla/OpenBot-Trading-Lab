@@ -1766,7 +1766,10 @@ def research_summary(report):
         lines.append(f"Structurally investigated non-context coins: {report['investigation_funnel']['actual_non_context_alt_count']}; protected audit and operational capacity are separate.")
     lines.append(f"Unobserved gaps: {len(report['time_gaps'])}; HTTP calls: {report['costs']['http_requests']}; bytes: {report['costs']['response_bytes']}; wall: {report['costs']['wall_ms']/1000:.1f}s")
     if report.get('consultant',{}).get('status') not in {None,'LLM_DISABLED_NO_APPROVED_PROVIDER'}:
-        lines.append(f"Native review: {report['consultant']['status']}; validated cards: {report['consultant'].get('accepted',0)}; observed model attempts this scan: {report.get('llm_calls',0)}.")
+        if report.get('ai_research',{}).get('transport') == 'FILE_EXCHANGE_V1':
+            lines.append(f"File exchange: {report['consultant']['status']}; submitted decisions validated; model execution is not independently verified.")
+        else:
+            lines.append(f"Native review: {report['consultant']['status']}; validated cards: {report['consultant'].get('accepted',0)}; observed model attempts this scan: {report.get('llm_calls',0)}.")
     if report.get('ai_research'):
         ai=report['ai_research']
         lines.append(f"AI research {ai['state']}; stages " + ', '.join(

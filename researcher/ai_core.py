@@ -23,6 +23,8 @@ NATIVE_SHORTLIST_MAX_BYTES = 50000
 NATIVE_SHORTLIST_BUDGET = 'NATIVE_SHORTLIST_INPUT_V1'
 DISCOVERY = 'DISCOVERY'
 FINAL = 'SHORTLIST'
+FILE_TRANSPORT = 'FILE_EXCHANGE_V1'
+FILE_SHORTLIST_BUDGET = 'FILE_SHORTLIST_INPUT_V1'
 GUIDANCE = ROOT / '.agents/skills/market-research-review/ai-core.md'
 # These are approved questions about a method's evidence. The registry still
 # determines implementation/fidelity and no method obtains a live certificate.
@@ -349,9 +351,23 @@ def _projection(f, *, full=False):
     return row
 
 
+def file_brief(request):
+    guidance_bytes = ai_view.GUIDANCE.read_bytes()
+    _need(digest(guidance_bytes) == request['guidance_sha256'], 'AGENT_SKILL_HASH')
+    guidance = ai_view.stage_guidance(request['stage'], guidance_bytes)
+    guidance = guidance.replace('Never read a skill file, look up tools, fetch sources, retry or\ndelegate. ', '')
+    if request.get('shortlist_layout'):
+        guidance += '\n' + ai_view.SHORTLIST_LEGEND
+    brief = guidance + '\n<analytical-view>\n' + encode(ai_view.analytical_view(request), compact=True) + '\n</analytical-view>'
+    if len(brief.encode()) > request['max_input_bytes']:
+        raise ContractError('AGENT_INPUT_SIZE')
+    return brief
+
+
 class AIResearch:
     def __init__(self, *, gateway=None, identity=None, limits=None, clock=None,
-                 model_view=None, packet_directory=None, offline_frame_trial=False):
+                 model_view=None, packet_directory=None, offline_frame_trial=False,
+                 transport=None):
         self.gateway = gateway
         self.identity = identity
         self.limits = limits or Limits()
@@ -359,6 +375,10 @@ class AIResearch:
         self.model_view = model_view
         self.packet_directory = packet_directory
         self.offline_frame_trial = offline_frame_trial
+        self.transport = transport
+        if transport not in (None, FILE_TRANSPORT) or (transport == FILE_TRANSPORT and
+                (model_view != ai_view.VIEW or identity is not None or offline_frame_trial)):
+            raise ContractError('AGENT_INPUT_SIZE')
         if offline_frame_trial and (identity is not None or model_view != ai_view.VIEW):
             raise ContractError('AGENT_INPUT_SIZE')
         # Scanning and evidence preparation happen before AI work and must not
@@ -407,7 +427,9 @@ class AIResearch:
             if stage == FINAL:
                 from .native_identity import compact_adapter_supported
                 shortlist_limit = self.limits.max_native_shortlist_input_bytes
-                if shortlist_limit is not None and compact_adapter_supported(self.identity):
+                if shortlist_limit is not None and self.transport == FILE_TRANSPORT:
+                    body.update(max_input_bytes=shortlist_limit, input_budget_policy=FILE_SHORTLIST_BUDGET)
+                elif shortlist_limit is not None and compact_adapter_supported(self.identity):
                     body.update(max_input_bytes=shortlist_limit, input_budget_policy=NATIVE_SHORTLIST_BUDGET)
                 body['shortlist_layout'] = ai_view.SHARED_SHORTLIST
                 if 'candidate_ids' in body:
@@ -418,6 +440,11 @@ class AIResearch:
                     for m in config['methods'] if m['id'] not in active_methods]
         if self.identity:
             body['native_identity'] = self.identity
+            body['reply_binding_policy'] = 'SERVER_BOUND_MATERIAL_V1'
+        if self.transport == FILE_TRANSPORT:
+            body['input_transport'] = FILE_TRANSPORT
+            body.pop('dispatch_reservation_policy', None)
+            body.pop('page_command_policy', None)
             body['reply_binding_policy'] = 'SERVER_BOUND_MATERIAL_V1'
         body['as_of_utc'] = self.clock() if self.clock else at
         body['material_sha256'] = digest(encode(_material(body)).encode())
@@ -432,7 +459,6 @@ class AIResearch:
         return max(0, monotonic() - self._start_clock())
 
     def _run(self, stage, evidence, *, at, mode, extra, config):
-        from .native_codex import review_brief
         self._start_clock()
         if self.model_view and stage in self.status['stages']:
             return None
@@ -462,8 +488,12 @@ class AIResearch:
                         selection['view_coverage'] = {**extra.get('view_coverage', {}), 'selected_by_lane': counts}
                     request = self._request(stage, chosen, at=at, mode=mode, extra=selection, config=config)
                     try:
-                        brief = review_brief(request)
-                        if self.model_view and self.packet_directory is not None:
+                        if self.transport == FILE_TRANSPORT:
+                            brief = file_brief(request)
+                        else:
+                            from .native_codex import review_brief
+                            brief = review_brief(request)
+                        if self.model_view and self.packet_directory is not None and self.transport != FILE_TRANSPORT:
                             from .native_handoff import packet
                             from .agent_review import request_file_text
                             request_file_text(request)
@@ -508,16 +538,22 @@ class AIResearch:
                 remaining = max(0, int(self.limits.deadline_seconds - self._elapsed()))
                 per_request_wait = min(self.limits.freshness_seconds, remaining)
                 collected = self.gateway(request, per_request_wait)
-                collector = collected['collector']
-                detail['native_collector'] = collector
+                collector = collected.get('collector', {})
+                if self.transport == FILE_TRANSPORT:
+                    raw = collected['raw']
+                    detail['file_transport'] = collected['file_transport']
+                    detail['provenance'] = 'FILE_SUBMISSION; MODEL_AUTHORSHIP_NOT_INDEPENDENTLY_VERIFIED'
+                else:
+                    detail['native_collector'] = collector
                 receipt = collected.get('receipt')
                 self.status['provider_attempts'] += collector.get('observed_model_attempts', 0)
-                if receipt is None:
+                if self.transport != FILE_TRANSPORT and receipt is None:
                     reason = (collector.get('terminal_error') or {}).get('code', collector['status'])
                     detail.update(status=_failed_state(reason), reason=reason)
                 else:
-                    raw = collected['raw']
-                    _need(receipt.get('native_invocation_verified') is True and
+                    if self.transport != FILE_TRANSPORT:
+                        raw = collected['raw']
+                        _need(receipt.get('native_invocation_verified') is True and
                         receipt.get('skill_and_request_read_completely') is True and
                         receipt.get('unauthorized_tool_operations') == 0 and
                         receipt.get('native_identity') == self.identity and
@@ -528,15 +564,17 @@ class AIResearch:
                         receipt.get('reply_sha256') == digest(raw.encode()) and
                         type(receipt.get('model_requests')) is int and receipt['model_requests'] > 0 and
                         receipt['model_requests'] == collector.get('observed_model_attempts'),
-                        'NATIVE_AGENT_RECEIPT_REQUIRED')
-                    detail['receipt'] = receipt
+                            'NATIVE_AGENT_RECEIPT_REQUIRED')
+                        detail['receipt'] = receipt
                     if self.status['provider_attempts'] > self.limits.max_provider_attempts:
                         raise ContractError('NATIVE_PROVIDER_ATTEMPT_BUDGET')
                     detail.update(raw_reply=raw, raw_reply_sha256=digest(raw.encode()))
                     checked = validate(parse_reply(raw), request)
                     if stage==DISCOVERY:
                         accepted_rows=checked['accepted_rows'];rejected_rows=checked['rejected_rows']
-                        verified=('AI_DISCOVERY_PARTIALLY_ACCEPTED' if rejected_rows else 'AI_DISCOVERY_VERIFIED')
+                        verified=(('AI_DISCOVERY_FILE_PARTIALLY_ACCEPTED' if rejected_rows else 'AI_DISCOVERY_FILE_VALIDATED')
+                            if self.transport == FILE_TRANSPORT else
+                            ('AI_DISCOVERY_PARTIALLY_ACCEPTED' if rejected_rows else 'AI_DISCOVERY_VERIFIED'))
                         detail.update(status=verified,reply=checked['reply'],raw_reply=raw,
                             raw_reply_sha256=digest(raw.encode()),accepted=len(accepted_rows),
                             accepted_rows=accepted_rows,rejected_rows=rejected_rows,
@@ -548,7 +586,7 @@ class AIResearch:
                             return None
                         self.status['state']=verified
                         return accepted_rows
-                    verified='AI_SHORTLIST_VERIFIED'
+                    verified='AI_SHORTLIST_FILE_VALIDATED' if self.transport == FILE_TRANSPORT else 'AI_SHORTLIST_VERIFIED'
                     detail.update(status=verified,reply=checked['reply'],accepted=checked['accepted'])
                     self.status['state']=verified
                     return checked['reply']['rows']
@@ -810,6 +848,8 @@ def _dossier_key(row):
 
 
 def _failed_state(reason):
+    if reason.startswith('FILE_'):
+        return 'AI_FILE_EXCHANGE_INCOMPLETE'
     if any(key in reason for key in ('STALE', 'FUTURE', 'CLOCK_INVALID', 'AFTER_SNAPSHOT')):
         return 'AI_EVIDENCE_STALE'
     if any(key in reason for key in ('QUOTA', 'RATE_LIMIT', 'PROVIDER_UNSUPPORTED', 'TASK_FAILED', 'ATTEMPT_BUDGET')):
@@ -817,6 +857,30 @@ def _failed_state(reason):
     if reason.startswith('AGENT_') or reason == 'NATIVE_REVIEW_REQUEST_HASH':
         return 'AI_INPUT_INVALID'
     return 'AI_RECEIPT_UNVERIFIED'
+
+
+def research_with_files(directory, *, clock, progress=None):
+    """Use the existing worker and scanner with a bounded local exchange."""
+    from .file_transport import publish, wait
+    from .settings import load_config
+
+    def gateway(request, remaining):
+        evidence = file_brief(request)
+        ready = publish(directory, request, evidence, remaining)
+        if progress:
+            progress('FILE_REVIEW_READY', ai_stage=request['stage'])
+        raw = wait(directory, request['stage'], remaining, request=request, evidence=evidence)
+        if progress:
+            progress('FILE_REVIEW_ACCEPTED', ai_stage=request['stage'])
+        return {'raw': raw, 'file_transport': {'stage': request['stage'],
+            'material_sha256': ready['material_sha256'], 'evidence_sha256': ready['evidence_sha256'],
+            'reply_sha256': digest(raw.encode()), 'provenance': ready['provenance']}}
+
+    research = AIResearch(gateway=gateway, clock=clock, limits=Limits(**load_config().get('ai_core', {})),
+                          model_view=ai_view.VIEW, transport=FILE_TRANSPORT)
+    research.status.update(transport=FILE_TRANSPORT, model_execution_observed=False,
+                           provenance='FILE_SUBMISSION; MODEL_AUTHORSHIP_NOT_INDEPENDENTLY_VERIFIED')
+    return research
 
 
 def research_with_native(directory, *, audit_config, identity, clock, progress=None, wait_seconds=600, model_view=None):
@@ -901,7 +965,8 @@ def reconcile(report, research, decisions, reviews, conditional, *, as_of):
                 else:
                     seen.add(row['instrument'])
                     chosen = {**row, 'rank': len(seen), 'ai_reasoning': decision,
-                              'reasoning_status': 'VERIFIED_AI_SHORTLIST'}
+                              'reasoning_status': ('FILE_VALIDATED_SHORTLIST' if research.transport == FILE_TRANSPORT
+                                                   else 'VERIFIED_AI_SHORTLIST')}
                     if target in strict:
                         chosen['next_deep_analyst_question'] = decision['next_question']
                         selected.append(chosen)
@@ -923,7 +988,11 @@ def reconcile(report, research, decisions, reviews, conditional, *, as_of):
         and review_by_id[row['card_id']]['stage'] not in {'LATE','INVALIDATED'}]
     report['shortlist'] = selected
     report['conditional_research_candidates'] = conditional_selected
-    report['llm_calls'] = status['provider_attempts']
+    if research.transport == FILE_TRANSPORT:
+        status['provider_attempts'] = None
+        if isinstance(report.get('consultant'), dict):
+            report['consultant']['observed_model_attempts'] = None
+    report['llm_calls'] = None if research.transport == FILE_TRANSPORT else status['provider_attempts']
     report['llm_status'] = status['state']
     report['empty_shortlist_reason'] = (None if selected or conditional_selected else
         'AI_NO_QUALIFIED_HANDOFF_IN_REVIEWED_EVIDENCE' if status['state'] == 'AI_RESEARCH_COMPLETE'

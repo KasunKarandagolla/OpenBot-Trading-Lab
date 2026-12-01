@@ -35,6 +35,7 @@ OPENCODE_COMPACT_ACCEPTANCE_PROMPT=ROOT/'docs/implementation/OPENCODE_TEST1_COMP
 OPENCODE_ARCHIVED_ACCEPTANCE_PROMPT=ROOT/'docs/implementation/OPENCODE_TEST2_ARCHIVED_PROMPT.txt'
 OPENCODE_LIVE_ACCEPTANCE_PROMPT=ROOT/'docs/implementation/OPENCODE_TEST3_LIVE_PROMPT.txt'
 FINAL={'COMPLETED','PARTIAL','FAILED','INTERRUPTED','FINAL_DELIVERED'}
+FILE_TRANSPORT='FILE_EXCHANGE_V1'
 
 
 def _job(key):
@@ -214,6 +215,113 @@ def start(request_id):
     root=wsl_root().replace("'", "''")
     result['status_command']=f"wsl.exe --cd '{root}' -- python3 -m researcher.openbot_runner status --job-id {key}"
     return result
+
+
+def start_file(configured_provider=None, configured_model=None):
+    """Start one main-agent file run; authorization is an agent instruction."""
+    if Path.cwd().resolve() != ROOT:
+        raise ContractError('RUNNER_WRONG_WORKING_DIRECTORY')
+    if any(v is not None and (not isinstance(v, str) or not re.fullmatch(r'[A-Za-z0-9_.:/-]{1,160}', v))
+           for v in (configured_provider, configured_model)):
+        raise ContractError('RUNNER_CONFIGURATION_INVALID')
+    sha = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
+    if subprocess.check_output(['git', 'status', '--porcelain'], cwd=ROOT, text=True):
+        raise ContractError('RUNNER_DIRTY_CHECKOUT')
+    BASE.mkdir(parents=True, exist_ok=True)
+    with _file_guard(BASE/'file-start.lock', nonblocking=True):
+        active = BASE/'file-active.json'
+        if active.exists():
+            old = _read(active)['job_id']
+            if file_status(old)['state'] not in FINAL:
+                return file_status(old)
+        key = utc(now_utc()).strftime('%Y%m%dT%H%M%SZ') + '-' + uuid.uuid4().hex
+        folder = _job(key)
+        initial = {'schema_version':'openbot.research-job.v1', 'job_id':key,
+            'state':'STARTING', 'created_at_utc':now_utc(), 'updated_at_utc':now_utc(),
+            'commit':sha, 'review_transport':FILE_TRANSPORT, 'trade_authorization':False,
+            'authorization':'OWNER_REQUEST_REQUIRED; NOT_INDEPENDENTLY_ATTESTED',
+            'provider_model':{'provider':configured_provider, 'model':configured_model,
+                'status':'REPORTED_CONFIGURATION_NOT_INDEPENDENTLY_VERIFIED'},
+            'lifecycle':[{'state':'OWNER_REQUEST_REQUIRED','at_utc':now_utc()}]}
+        _write(folder/'state.json', initial)
+        _write(active, {'job_id':key})
+        try:
+            with (folder/'worker.log').open('x', encoding='utf-8') as log:
+                child = subprocess.Popen([sys.executable, '-m', 'researcher.openbot_runner',
+                    '_file_worker', '--job-id', key], cwd=ROOT, stdin=subprocess.DEVNULL,
+                    stdout=log, stderr=log, start_new_session=True)
+            _write(folder/'process.json', _process_record(child.pid))
+        except OSError:
+            _transition(folder, 'FAILED', reason='RUNNER_PROCESS_START_FAILED')
+            raise ContractError('RUNNER_PROCESS_START_FAILED') from None
+    return file_status(key)
+
+
+def file_status(key):
+    folder = _job(key)
+    data = _read(folder/'state.json')
+    if data.get('review_transport') != FILE_TRANSPORT:
+        raise ContractError('FILE_STAGE_INVALID')
+    if data['state'] not in FINAL and (folder/'process.json').exists() and not _process_alive(_read(folder/'process.json')):
+        data = _transition(folder, 'INTERRUPTED', reason='RUNNER_PROCESS_ENDED; NO_AUTOMATIC_REPLAY')
+    result = {k:data[k] for k in ('job_id','state','stage','ai_stage','reason','commit','trade_authorization',
+        'authorization','provider_model','report_path') if k in data}
+    if data['state'] == 'FILE_REVIEW_READY':
+        stage = data['ai_stage']
+        stage_dir = folder/'review'/stage.lower()
+        result.update(evidence_path=str(stage_dir/'evidence.txt'), draft_path=str(stage_dir/'draft.json'),
+                      next_action='Read complete evidence, write draft.json, then submit this stage.')
+        for name in ('evidence_path', 'draft_path'):
+            parts = Path(result[name]).parts
+            if len(parts) > 3 and parts[1] == 'mnt' and len(parts[2]) == 1:
+                result[name + '_windows'] = parts[2].upper() + ':\\' + '\\'.join(parts[3:])
+    if data.get('report_path'):
+        path = Path(data['report_path'])
+        parts = path.parts
+        if len(parts) > 3 and parts[1] == 'mnt' and len(parts[2]) == 1:
+            result['attachment_path'] = parts[2].upper() + ':\\' + '\\'.join(parts[3:])
+    return result
+
+
+def run_file_job(key):
+    folder = _job(key)
+    with _file_guard(folder/'state.lock'):
+        state = _read(folder/'state.json')
+        if state.get('review_transport') != FILE_TRANSPORT or state['state'] != 'STARTING':
+            raise ContractError('FILE_STAGE_ORDER')
+        _transition_locked(folder, 'SCANNING')
+    try:
+        from .ai_core import research_with_files
+        from .discovery import scan_market_research
+        from .__main__ import write_report
+        from .diagnostic_export import sanitize
+        def progress(stage, seconds):
+            _transition(folder, None, stage=stage, stage_seconds=seconds)
+        def file_progress(state, **fields):
+            _transition(folder, state, **fields)
+        research = research_with_files(folder/'review', clock=now_utc, progress=file_progress)
+        report = scan_market_research(ledger_path=BASE/'research.sqlite', progress=progress,
+                                      job_id=key, clock=now_utc, ai_research=research)
+        report['file_orchestration'] = {'job_id':key, 'commit':state['commit'],
+            'owner_authorization_status':state['authorization'], 'provider_model':state['provider_model'],
+            'provenance':'FILE_SUBMISSION; MODEL_AUTHORSHIP_NOT_INDEPENDENTLY_VERIFIED',
+            'host_permissions':'NOT_ENFORCED_BY_FILE_TRANSPORT', 'trade_authorization':False}
+        target = folder/'report.json'
+        write_report(target, sanitize(report))
+        complete = report.get('ai_research', {}).get('state') == 'AI_RESEARCH_COMPLETE'
+        _transition(folder, 'COMPLETED' if complete else 'PARTIAL', report_path=str(target))
+    except (ContractError, OSError, ValueError, TypeError, KeyError, sqlite3.Error) as error:
+        code = str(error) if isinstance(error, ContractError) else 'RUNNER_DEPENDENCY_OR_STORAGE_UNAVAILABLE'
+        target = folder/'report.json'
+        try:
+            from .__main__ import write_report
+            write_report(target, {'schema_version':'openbot.file-failure-report.v1', 'job_id':key,
+                'state':'FAILED', 'reason':code, 'trade_authorization':False, 'shortlist':[],
+                'coverage':'INCOMPLETE', 'model_execution_observed':False})
+            _transition(folder, 'FAILED', reason=code, report_path=str(target))
+        except (ContractError, OSError, ValueError, TypeError):
+            _transition(folder, 'FAILED', reason=code)
+    return file_status(key)
 
 
 def recorded_launch_matches(item,request_id,root,host_os):
@@ -1019,11 +1127,13 @@ def replay_native(key):
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action',choices=['start','status','_worker','preflight','provider-status','review-page','replay-native','reserve-review'])
+    parser.add_argument('action',choices=['start','status','_worker','preflight','provider-status','review-page','replay-native','reserve-review',
+        'file-start','file-status','file-submit','_file_worker'])
     parser.add_argument('--request-id');parser.add_argument('--job-id');parser.add_argument('--include-review',action='store_true')
     parser.add_argument('--material');parser.add_argument('--packet-sha256');parser.add_argument('--page',type=int)
     parser.add_argument('--stage',choices=['DISCOVERY','SHORTLIST']);parser.add_argument('--batch-index',type=int,default=1)
     parser.add_argument('--confirm');parser.add_argument('--end-frame')
+    parser.add_argument('--configured-provider');parser.add_argument('--configured-model')
     args=parser.parse_args()
     try:
         if args.action=='review-page':
@@ -1041,6 +1151,12 @@ def main():
             result={**integration_preflight(config,as_of=now_utc()),'live_calls':0,
                 'live_acceptance':'PARTIAL; AUTHENTIC_MODEL_EXECUTION_NOT_YET_VERIFIED'}
         elif args.action=='replay-native':result=replay_native(args.job_id)
+        elif args.action=='file-start':result=start_file(args.configured_provider,args.configured_model)
+        elif args.action=='file-status':result=file_status(args.job_id)
+        elif args.action=='file-submit':
+            from .file_transport import submit
+            result=submit(_job(args.job_id)/'review',args.stage)
+        elif args.action=='_file_worker':result=run_file_job(args.job_id)
         elif args.action=='start':result=start(args.request_id)
         elif args.action=='status':result=status(args.job_id,args.include_review)
         elif args.action=='reserve-review':result=reserve_review(args.job_id,args.material,args.confirm,args.end_frame)

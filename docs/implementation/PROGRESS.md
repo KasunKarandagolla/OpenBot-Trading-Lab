@@ -2890,3 +2890,36 @@ Starting commit: `a5fc19a0f927fefdc1d9a912a620b706ec1411e2`.
   made. The existing Full access risk remains separate. `trade_authorization=false`.
 - The full offline regression suite passed 736 tests in 745.582 seconds.
   Configuration validation and `git diff --check` passed.
+
+## 2026-12-01 — Owner-authorized functional file exchange
+
+- Starting commit: `9e38c5e76e4410dd7f1ec4a93f2dab5d8194c4e6`. The owner's
+  additive engineering decision is in `FILE_EXCHANGE_DECISION_2026-12-01.md`.
+  File mode reuses the existing scanner, v2 analytical view and validators,
+  approved query planner, source checks, admission gates, and worker/report
+  machinery. Historical native receipt and replay paths are retained.
+- Two sequential file exchanges use bounded waits, per-stage locking, atomic
+  publication, content checks and once-only validated submissions. The path
+  records configuration as reported, not independently verified identity; it
+  does not manufacture native receipts or inspect private provider records.
+  Application path checks do not enforce host permissions. The installed
+  Researcher was observed configured with Full access; no permission or model
+  settings were changed. An actual owner-host acceptance remains outstanding.
+- The retained five-contract Session 5 fixture
+  `evidence/external-first/session5/core-qualification.json` has SHA-256
+  `ce3bebb8f247978d0611fba1f8d962c2ad11714a3e07cc9faa19843f7aea6638`.
+  Scripted file replies produced three Discovery hypotheses, two source-backed
+  M08 observations, an explicit unavailable M22 footprint, six Shortlist
+  decisions and a complete zero-handoff report. This is an offline software
+  test, not live model authorship or current market coverage. No live market
+  or model requests were made; `trade_authorization=false`.
+- The full offline unittest suite passed **745 tests in 1460.541 seconds**.
+  Focused file-transport tests passed 9 tests; AI-core tests passed 16, and
+  phase-zero view tests passed 8. Configuration validation returned `VALID`;
+  `git diff --check` passed. M32/M33 remain shadow methods, while true
+  footprint, price-bin profile and other specialist claims remain limited by
+  source qualification. Closed-history narrative objectives share the
+  registered method-sequence query; free-text falsifiers are never executed.
+- Commit and CI status must be recorded in the session handoff; a commit cannot
+  contain its own hash. Installation of the revised existing Researcher skill
+  and live acceptance remain separate from these offline tests.
