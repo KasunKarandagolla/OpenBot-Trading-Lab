@@ -277,6 +277,7 @@ def file_status(key):
                 result[name + '_windows'] = parts[2].upper() + ':\\' + '\\'.join(parts[3:])
     if data.get('report_path'):
         path = Path(data['report_path'])
+        result['attachment_path'] = str(path)
         parts = path.parts
         if len(parts) > 3 and parts[1] == 'mnt' and len(parts[2]) == 1:
             result['attachment_path'] = parts[2].upper() + ':\\' + '\\'.join(parts[3:])

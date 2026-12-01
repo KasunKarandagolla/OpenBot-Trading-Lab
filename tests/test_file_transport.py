@@ -88,6 +88,9 @@ class FileTransport(unittest.TestCase):
                 result = runner.run_file_job(other)
             self.assertEqual(result['state'], 'FAILED')
             self.assertEqual(json.loads((folder/'report.json').read_text())['reason'], 'TEST_FAILURE')
+            runner._write(folder/'state.json', {**state, 'job_id':other, 'state':'FAILED',
+                'report_path':'/home/runner/report.json'})
+            self.assertEqual(runner.file_status(other)['attachment_path'], '/home/runner/report.json')
 
     def test_file_reconciliation_admits_only_current_qualified_card(self):
         from researcher import ai_view

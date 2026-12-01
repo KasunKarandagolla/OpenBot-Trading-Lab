@@ -2923,3 +2923,15 @@ Starting commit: `a5fc19a0f927fefdc1d9a912a620b706ec1411e2`.
 - Commit and CI status must be recorded in the session handoff; a commit cannot
   contain its own hash. Installation of the revised existing Researcher skill
   and live acceptance remain separate from these offline tests.
+
+### File report attachment path portability
+
+- CI for `2be3d9134221b42dc963254a11c68ca6404eaafc` failed one of 745 tests:
+  the file worker exposed `attachment_path` for a Windows-mounted checkout but
+  not for a Linux-native checkout. The report itself had been generated. Both
+  the PR and branch workflow failed at the same unit-test step, so their config
+  validation steps were skipped.
+- The file status now returns the native report path on Linux and retains the
+  Windows conversion for `/mnt/<drive>/...`. The regression checks both forms.
+  The previous 745-test local pass was on the parent commit; the affected test
+  suite and a new CI run validate this follow-up separately.
