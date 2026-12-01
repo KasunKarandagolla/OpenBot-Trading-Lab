@@ -107,7 +107,9 @@ def validate_config(config):
 
 
 def provider_status(config):
-    # Only presence is exposed. Environment values never become requests/logs.
+    # Only presence is exposed here; key values never enter status or logs.
+    basis_configured = ('OPENBOT_BASIS_TOKEN' in os.environ or
+                        (Path.home() / '.config/openbot-trading-lab/basis-key-path').exists())
     return {"status_kind": "RECORDED_CAPABILITIES_NOT_LIVE_HEALTH",
             'readiness':{'deterministic_code':'IMPLEMENTED',
                 'new_core_source_qualified':False,'live_ready':False,
@@ -117,9 +119,9 @@ def provider_status(config):
             "session4": config['session4'],
             "session5": config.get('session5'),
             "session55": config.get('session55'),
-            "optional_basis_key_present": bool(os.environ.get("OPENBOT_BASIS_TOKEN")),
-            "optional_basis_key_used": False,
-            "setup_keys": "DEFERRED: public runtime needs no keys; auth contract must be qualified first"}
+            "optional_basis_key_present": basis_configured,
+            "basis_authentication_mode": "CONFIGURED_KEY" if basis_configured else "ANONYMOUS",
+            "basis_authentication_verified": False}
 
 
 def validate_session5(spec):

@@ -3,6 +3,8 @@ from dataclasses import dataclass
 from email.utils import format_datetime, parsedate_to_datetime
 from datetime import timezone
 import json
+import os
+from pathlib import Path
 import time
 import urllib.error
 import urllib.request
@@ -104,6 +106,20 @@ class PublicHTTP:
             raise ProviderError("AUTH_OR_HEADER_REJECTED")
         data = json.dumps(payload, allow_nan=False).encode() if payload is not None else None
         url = ENDPOINTS[endpoint] + ("?" + urlencode(query) if query else "")
+        secret = None
+        if endpoint == 'basis':
+            secret = os.environ.get('OPENBOT_BASIS_TOKEN')
+            pointer = Path.home() / '.config/openbot-trading-lab/basis-key-path'
+            if secret is None and pointer.exists():
+                try:
+                    key_path = pointer.read_text(encoding='utf-8').strip()
+                    secret = Path(key_path).read_text(encoding='utf-8').strip()
+                except (OSError, ValueError, UnicodeError):
+                    raise ProviderError('BASIS_AUTH_CONFIGURATION_UNAVAILABLE') from None
+            if secret is not None:
+                if not secret or not secret.isascii() or len(secret) > 4096 or any(c.isspace() for c in secret):
+                    raise ProviderError('BASIS_AUTH_CONFIGURATION_INVALID')
+                url += '?' + urlencode({'key': secret})
         req = urllib.request.Request(url, data=data, headers=headers or {},
                                      method="POST" if data is not None else "GET")
         started_at_utc = now_utc()
@@ -129,12 +145,19 @@ class PublicHTTP:
                        "retry_after": None, "quota_charged_units": None}
             self.receipts.append(receipt)
             raise ProviderError("NETWORK_OR_TLS_FAILURE", receipt) from None
+        if secret:
+            representations = (secret, urlencode({'key': secret})[4:], json.dumps(secret)[1:-1])
+            if any(value.encode() in body for value in representations if value):
+                raise ProviderError('BASIS_SECRET_IN_RESPONSE')
+        retry_after = safe_retry_after(private_headers.get("retry-after"))
+        if secret and retry_after and secret in retry_after:
+            retry_after = None
         receipt = {"endpoint": ENDPOINTS[endpoint], "http_status": status,
                    "request_body_bytes":len(data) if data else 0,"request_url_bytes":len(url.encode()),
                    "received_at_utc": now_utc(), "local_request_started_at_utc": started_at_utc, "response_bytes": len(body),
                    "response_sha256": digest(body),
                    "elapsed_ms": round((time.monotonic() - started) * 1000),
-                   "retry_after": safe_retry_after(private_headers.get("retry-after")),
+                   "retry_after": retry_after,
                    "quota_charged_units": None}
         if query:
             receipt["requested_query"] = dict(query)

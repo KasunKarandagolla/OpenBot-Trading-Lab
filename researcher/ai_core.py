@@ -56,13 +56,23 @@ class Limits:
     deadline_seconds: int = 1200
     freshness_seconds: int = 600
     max_native_shortlist_input_bytes: int | None = None
+    file_max_input_bytes: int = 180000
+    file_max_broad_rows: int = 400
+    file_max_cards: int = 40
+    file_max_questions: int = 8
 
     def __post_init__(self):
         maximum = (2, 2 * (MAX_EVIDENCE_PAGES + 1), MAX_BRIEF_BYTES, 100, 12, 12, 1200, 600)
         values = asdict(self)
+        file_bytes = values.pop('file_max_input_bytes')
+        file_rows = values.pop('file_max_broad_rows')
+        file_cards = values.pop('file_max_cards')
+        file_questions = values.pop('file_max_questions')
         shortlist = values.pop('max_native_shortlist_input_bytes')
         if (any(type(v) is not int or not 0 < v <= cap
                 for v, cap in zip(values.values(), maximum, strict=True))
+                or any(type(v) is not int or not 0 < v <= cap for v, cap in
+                       ((file_bytes, 240000), (file_rows, 1000), (file_cards, 60), (file_questions, 12)))
                 or shortlist is not None and (type(shortlist) is not int
                     or not 0 < shortlist <= NATIVE_SHORTLIST_MAX_BYTES)):
             raise ContractError('AGENT_INPUT_SIZE')
@@ -356,6 +366,13 @@ def file_brief(request):
     _need(digest(guidance_bytes) == request['guidance_sha256'], 'AGENT_SKILL_HASH')
     guidance = ai_view.stage_guidance(request['stage'], guidance_bytes)
     guidance = guidance.replace('Never read a skill file, look up tools, fetch sources, retry or\ndelegate. ', '')
+    if request.get('input_budget_policy') == 'FILE_ANALYTICAL_INPUT_V2':
+        guidance += ('\nChoose decision-changing questions: acceptance versus rejection, reclaim versus '
+                     'continuation, reference validity, higher-timeframe conflict, remaining room, '
+                     'relative strength or an essential source gap. Closed-history methods use the '
+                     'registered method-sequence query. M25/M26/M27 may use qualified current points; '
+                     'a current point does not establish a historical sequence. An executed '
+                     'observation does not itself resolve the analytical question.')
     if request.get('shortlist_layout'):
         guidance += '\n' + ai_view.SHORTLIST_LEGEND
     brief = guidance + '\n<analytical-view>\n' + encode(ai_view.analytical_view(request), compact=True) + '\n</analytical-view>'
@@ -376,6 +393,9 @@ class AIResearch:
         self.packet_directory = packet_directory
         self.offline_frame_trial = offline_frame_trial
         self.transport = transport
+        self.broad_limit = self.limits.file_max_broad_rows if transport == FILE_TRANSPORT else self.limits.max_broad_rows
+        self.card_limit = self.limits.file_max_cards if transport == FILE_TRANSPORT else self.limits.max_cards
+        self.question_limit = self.limits.file_max_questions if transport == FILE_TRANSPORT else self.limits.max_questions
         if transport not in (None, FILE_TRANSPORT) or (transport == FILE_TRANSPORT and
                 (model_view != ai_view.VIEW or identity is not None or offline_frame_trial)):
             raise ContractError('AGENT_INPUT_SIZE')
@@ -411,7 +431,7 @@ class AIResearch:
             'page_command_policy': STAGE_BOUND_PAGE_COMMANDS,
             'method_family_policy':'REGISTRY_FAMILY_ALLOWLIST_V1',
             'review_batch_index': 1,
-            'question_limit': self.limits.max_questions, 'card_limit': self.limits.max_cards,
+            'question_limit': self.question_limit, 'card_limit': self.card_limit,
             'horizon_hours': 15, 'closed_history_methods': sorted(CLOSED_METHODS), 'registry': registry,
             'families': [{k:f[k] for k in ('id','name')} for f in config['families']],
             'trade_authorization': False, **extra,
@@ -443,6 +463,8 @@ class AIResearch:
             body['reply_binding_policy'] = 'SERVER_BOUND_MATERIAL_V1'
         if self.transport == FILE_TRANSPORT:
             body['input_transport'] = FILE_TRANSPORT
+            body['max_input_bytes'] = self.limits.file_max_input_bytes
+            body['input_budget_policy'] = 'FILE_ANALYTICAL_INPUT_V2'
             body.pop('dispatch_reservation_policy', None)
             body.pop('page_command_policy', None)
             body['reply_binding_policy'] = 'SERVER_BOUND_MATERIAL_V1'
@@ -524,7 +546,7 @@ class AIResearch:
                         detail['coverage_limitation'] = binding
                     if stage == DISCOVERY:
                         detail['coverage'] = request['view_coverage']
-                        if len(chosen) < self.limits.max_broad_rows:
+                        if len(chosen) < self.broad_limit:
                             detail.setdefault('coverage_limitation', 'INSUFFICIENT_CITABLE_ROWS')
                     else:
                         detail['dossier_count'] = len({_dossier_key(row) for row in chosen})
@@ -655,9 +677,9 @@ class AIResearch:
         if self.model_view:
             extra['view_coverage'] = {k: v for k, v in self.status['broad_coverage'].items()
                                       if k != 'nominations_without_citable_scope'}
-        result = self._run(DISCOVERY, ordered[:self.limits.max_broad_rows], at=at, mode=mode,
-            extra={'context': context, 'omitted_count': max(0, len(rows) - self.limits.max_broad_rows),
-                   'cutoffs': cutoffs, 'closed_history_question_budget': self.limits.max_questions, **extra}, config=config)
+        result = self._run(DISCOVERY, ordered[:self.broad_limit], at=at, mode=mode,
+            extra={'context': context, 'omitted_count': max(0, len(rows) - self.broad_limit),
+                   'cutoffs': cutoffs, 'closed_history_question_budget': self.question_limit, **extra}, config=config)
         if self.model_view:
             stage = self.status['stages'][DISCOVERY]
             stage['omitted_ids'] = sorted(set(self.discovery_rows) - set(stage.get('supplied_ids', ())))
@@ -765,11 +787,24 @@ class AIResearch:
             for row in evidence:
                 groups.setdefault(_dossier_key(row), []).append(row)
             evidence = []
-            for group in groups.values():
-                if len(evidence) + len(group) <= self.limits.max_cards:
-                    evidence.extend(group)
+            if self.transport == FILE_TRANSPORT:
+                # Give distinct references a first card before adding rivals.
+                queues = [deque(group) for group in groups.values()]
+                while queues and len(evidence) < self.card_limit:
+                    remaining = []
+                    for group in queues:
+                        if len(evidence) >= self.card_limit:
+                            break
+                        evidence.append(group.popleft())
+                        if group:
+                            remaining.append(group)
+                    queues = remaining
+            else:
+                for group in groups.values():
+                    if len(evidence) + len(group) <= self.card_limit:
+                        evidence.extend(group)
         else:
-            evidence=evidence[:self.limits.max_cards]
+            evidence=evidence[:self.card_limit]
         # A rival can replace a provisional family only if a separate card for
         # the same reference already passed its own qualification and review.
         for current in evidence:
@@ -801,7 +836,7 @@ class AIResearch:
                 assessment_evidence[investigation['evidence_id']] = {
                     'hypothesis': investigation['hypothesis'], 'status': investigation['status']}
         return self._run(FINAL, evidence, at=at, mode=mode, extra={
-            'context': context, 'assessment_evidence': assessment_evidence, 'omitted_count': len(cards) - min(len(evidence), self.limits.max_cards),
+            'context': context, 'assessment_evidence': assessment_evidence, 'omitted_count': len(cards) - len(evidence),
             'discovery_material_sha256': self.status['stages'][DISCOVERY]['material_sha256'],
             'investigations': self.status['investigations'],
             **({'candidate_ids': candidate_ids, 'investigation_scope': self.status.get('investigation_scope')}
@@ -869,12 +904,15 @@ def research_with_files(directory, *, clock, progress=None):
         ready = publish(directory, request, evidence, remaining)
         if progress:
             progress('FILE_REVIEW_READY', ai_stage=request['stage'])
+        wait_started = monotonic()
         raw = wait(directory, request['stage'], remaining, request=request, evidence=evidence)
+        wait_seconds = max(0, monotonic() - wait_started)
         if progress:
             progress('FILE_REVIEW_ACCEPTED', ai_stage=request['stage'])
         return {'raw': raw, 'file_transport': {'stage': request['stage'],
             'material_sha256': ready['material_sha256'], 'evidence_sha256': ready['evidence_sha256'],
-            'reply_sha256': digest(raw.encode()), 'provenance': ready['provenance']}}
+            'reply_sha256': digest(raw.encode()), 'provenance': ready['provenance'],
+            'interactive_wait_seconds': wait_seconds}}
 
     research = AIResearch(gateway=gateway, clock=clock, limits=Limits(**load_config().get('ai_core', {})),
                           model_view=ai_view.VIEW, transport=FILE_TRANSPORT)
@@ -1110,9 +1148,9 @@ def investigate_opportunities(research, hypotheses, *, capacity, fetch_selected,
     from .research import Fact
     from .structures import equal_level_references, swing_references
 
-    planner = QueryPlanner(budgets={'broad': 0, 'targeted': research.limits.max_questions,
+    planner = QueryPlanner(budgets={'broad': 0, 'targeted': research.question_limit,
                                    'exception': 0, 'watch': 0},
-                           byte_budget=65536 * research.limits.max_questions)
+                           byte_budget=65536 * research.question_limit)
     history = set()
     method_results = {}
     selected_names = []
@@ -1176,6 +1214,7 @@ def investigate_opportunities(research, hypotheses, *, capacity, fetch_selected,
                  'origin_citations': {i: origin['citations'][i] for i in
                                       [*hypothesis['support'], *hypothesis['contradiction']]},
                  'status': answer['status'], 'reason': answer.get('reason')}
+        entry['analytical_resolution'] = 'INTERPRETATION_PENDING' if answer.get('fact') else 'UNRESOLVED'
         if answer.get('fact'):
             fact = answer['fact']
             facts[fact.id] = fact
@@ -1191,7 +1230,7 @@ def investigate_opportunities(research, hypotheses, *, capacity, fetch_selected,
         outcomes = research.status['investigations']
         verified = {'VERIFIED_SOURCE_OBSERVATION', 'VERIFIED_POINT_OBSERVATION'}
         answers = sum(item['status'] in verified for item in outcomes)
-        complete = all(item['status'] == 'VERIFIED_SOURCE_OBSERVATION' for item in outcomes)
+        complete = all(item['status'] in verified for item in outcomes)
         research.status['investigation_complete'] = complete
         research.status['investigation_scope'] = ('COMPLETE' if complete else 'DEGRADED' if answers else 'FAILED')
         research.status['closed_investigation_complete'] = all(

@@ -2943,3 +2943,40 @@ Starting commit: `a5fc19a0f927fefdc1d9a912a620b706ec1411e2`.
   persisted paths or stage labels are rejected rather than passed to an
   attachment or file operation. These are application checks, not host-level
   permission enforcement.
+
+## 2026-12-01 — File-mode evidence and Basis access refinement
+
+- Basis may use `OPENBOT_BASIS_TOKEN` or a private UTF-8 key file named by
+  `~/.config/openbot-trading-lab/basis-key-path`; the latter contains only the
+  path, not the key. A configured but unreadable key fails closed. The
+  existing HTTPS-only, no-redirect transport and MCP session are reused.
+  The owner-host key pointer was installed outside the repository. A bounded
+  authenticated-URL handshake returned five allowlisted read tools; it does
+  not independently establish account identity, quota, or added capabilities.
+- The existing sequential 60-second lane slices now limit each real HTTP
+  timeout to the remaining lane and overall budgets. Slow or failed 15m
+  requests leave an opportunity for 1h; a socket timeout is not a strict
+  total-duration guarantee for a slow streaming response. No new fallback or
+  provider was added.
+- File mode separately allows up to 400 broad rows, 40 cards, eight questions
+  and 180,000 input bytes. Native caps and historical transport remain as
+  before. Card selection first distributes attention across dossiers and then
+  adds further cards; qualification and final admission remain unchanged.
+  File review timing excludes measured interactive waiting from deterministic
+  market time. Investigations explicitly distinguish an available observation
+  from a resolved interpretation, and existing depth checks prefer AI-selected
+  symbols that also meet the existing point-check criteria. A previously
+  obtained snapshot for the same instrument is reused only while its original
+  source and receipt timestamps satisfy the existing 30-second freshness rule.
+- The retained report contains 300 price rows, but not the full original
+  pre-trim card/fact graph. A price-only reconstruction on the same 300 rows
+  supplied 36 rows in 32,701 bytes under old limits and 300 in 118,687 bytes
+  under the new limits; it omits other original citations and context, so it
+  is not a production replay. The original packet supplied 22. A separate
+  synthetic scripted file workflow supplied four dossiers and seven cards;
+  it is not a comparable market replay or proof of model effectiveness.
+- M32/M33 remain shadow-only, specialist-source gaps and unknown room or cost
+  remain gaps, and no complete live scan or trading was performed.
+- Focused authentication, file transport, native workflow, depth reuse and
+  slow-lane checks passed (15 tests). A broader focused set passed 36 tests;
+  the full regression and remote CI are separate checks in progress.

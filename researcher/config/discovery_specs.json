@@ -22,14 +22,18 @@
     "max_broad_rows": 36,
     "max_questions": 6,
     "max_cards": 10,
+    "file_max_input_bytes": 180000,
+    "file_max_broad_rows": 400,
+    "file_max_cards": 40,
+    "file_max_questions": 8,
     "deadline_seconds": 1200,
     "freshness_seconds": 600
   },
   "providers": {
     "basis": {
       "endpoint": "https://www.basischarts.com/api/mcp",
-      "authentication": "NONE",
-      "key_setup": "DEFERRED_UNTIL_AUTH_CONTRACT_VERIFIED",
+      "authentication": "OPTIONAL_PRIVATE_QUERY_KEY",
+      "key_setup": "LOCAL_PRIVATE_CONFIGURATION",
       "evidence": "LIVE_TESTED_NARROW",
       "operations": {
         "market_candles": {

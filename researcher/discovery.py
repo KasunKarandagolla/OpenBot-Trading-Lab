@@ -601,6 +601,8 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                             'calls':getattr(api,'max_sample_calls',history_limit),'bars_per_call':300} if recovery else None,
                         selected_depth_max_calls=recovery.get('targeted_depth_symbols',2))
                     basis_unavailable=None
+                    report['basis_authentication']={'mode':provider_status(config)['basis_authentication_mode'],
+                        'server_account_or_quota_verified':False}
                     try:client.connect()
                     except (ContractError,OSError,KeyError,TypeError,ValueError) as e:
                         basis_unavailable=safe_error(e)
@@ -1304,9 +1306,14 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                     report['planner']=meaningful
                     if recovery:
                         from .admission_facts import refresh_selected
+                        preferred_symbols = {ai_research.discovery_rows[h['row_id']]['native_symbol']
+                            for h in (ai_plans or ())} if ai_research else set()
                         cards,depths,point_faults,as_of=refresh_selected(cards,facts,references,api,inventory,
-                            completion['economics'],clock=evaluation_time,max_depth=recovery['targeted_depth_symbols'])
-                        report['economic_observations'].extend(depths);report['source_faults'].extend(point_faults)
+                            completion['economics'],clock=evaluation_time,max_depth=recovery['targeted_depth_symbols'],
+                            preferred_symbols=preferred_symbols,existing_depths=report['economic_observations'])
+                        existing_hashes={(d['native_symbol'],d['source_hash']) for d in report['economic_observations']}
+                        report['economic_observations'].extend(d for d in depths if (d['native_symbol'],d['source_hash']) not in existing_hashes)
+                        report['source_faults'].extend(point_faults)
                         from .method_engine import specialist_method
                         for sample in report['selected_research']:
                             depth=next((d for d in depths if d['native_symbol']==sample['native_symbol']),None)
@@ -1339,8 +1346,10 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                         mark_stage('ai_structural_interpretation')
                         if mode=='LIVE' and cards and recovery:
                             cards,depths,point_faults,as_of=refresh_selected(cards,facts,references,api,inventory,
-                                completion['economics'],clock=evaluation_time,max_depth=recovery['targeted_depth_symbols'])
-                            report['economic_observations'].extend(depths)
+                                completion['economics'],clock=evaluation_time,max_depth=recovery['targeted_depth_symbols'],
+                                preferred_symbols=preferred_symbols,existing_depths=report['economic_observations'])
+                            existing_hashes={(d['native_symbol'],d['source_hash']) for d in report['economic_observations']}
+                            report['economic_observations'].extend(d for d in depths if (d['native_symbol'],d['source_hash']) not in existing_hashes)
                             report['source_faults'].extend(point_faults)
                             report['point_reconciliation']={'as_of':as_of,'depth_snapshots':len(depths),
                                 'source_faults':point_faults,'closed_structure_recomputed':False}
@@ -1683,6 +1692,9 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                 (utc(native_end)-utc(native_start)).total_seconds() if native_start and native_end else None)
             native_wait=sum(stage.get('native_collector',{}).get('elapsed_seconds',0)
                 for stage in report.get('ai_research',{}).get('stages',{}).values())
+            file_mode=report.get('ai_research',{}).get('transport')=='FILE_EXCHANGE_V1'
+            file_wait=sum(stage.get('file_transport',{}).get('interactive_wait_seconds',0)
+                for stage in report.get('ai_research',{}).get('stages',{}).values())
             report['costs']={'http_requests':len(receipts),'response_bytes':sum(r.get('response_bytes') or 0 for r in receipts),
                 'request_body_bytes':sum(r.get('request_body_bytes') or 0 for r in receipts),
                 'request_url_bytes':sum(r.get('request_url_bytes') or 0 for r in receipts),
@@ -1694,7 +1706,10 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                 'llm_call_semantics':'COMPLETED_NATIVE_PROVIDER_ASSISTANT_ATTEMPTS_OBSERVED_DURING_OPT_IN_REVIEW; INCOMPLETE_NATIVE_TURNS_UNKNOWN',
                 'cached_snapshot_reused':cached,'targeted_kline_calls':api.sample_calls}
             report['costs']['wall_breakdown_seconds']=dict(stage_times)
-            report['costs']['deterministic_market_seconds_excluding_interactive_wait']=round(time.monotonic()-wall-native_wait,6)
+            report['costs']['deterministic_market_seconds_excluding_interactive_wait']=round(max(0,time.monotonic()-wall-native_wait-file_wait),6)
+            if file_mode:
+                report['costs']['file_interactive_wait_seconds']=round(file_wait,6)
+                report['costs']['llm_call_semantics']='FILE_SUBMISSIONS; MODEL_EXECUTION_NOT_INDEPENDENTLY_OBSERVED'
             report['costs']['native_execution_seconds']=native_trace
             report['costs']['owner_wait_before_native_seconds']=max(0,(utc(native_start)-utc(
                 report['consultant']['request_created_at_utc'])).total_seconds()) if native_start else None
@@ -1774,8 +1789,14 @@ def research_summary(report):
         ai=report['ai_research']
         lines.append(f"AI research {ai['state']}; stages " + ', '.join(
             f"{name} {stage['status']}" for name,stage in ai['stages'].items()))
+        discovery=ai['stages'].get('DISCOVERY',{}); final=ai['stages'].get('SHORTLIST',{})
+        lines.append(f"AI evidence: {len(discovery.get('supplied_ids',()))} discovery observations; "
+            f"{discovery.get('accepted',0)} hypotheses; {len(ai.get('investigations',()))} investigations; "
+            f"{final.get('dossier_count',0)} dossiers and {len(final.get('supplied_ids',()))} shortlist cards.")
+    if report.get('basis_authentication'):
+        lines.append('Basis authentication: '+report['basis_authentication']['mode']+'; account quota not independently verified.')
     fault=report.get('consultant',{}).get('first_error')
-    if fault:lines.append(f"Native qualification incomplete or recovered fault: {fault['stage']} / {fault['code']}")
+    if fault:lines.append(f"Review incomplete or recovered fault: {fault['stage']} / {fault['code']}")
     for r in report.get('conditional_research_candidates',()):
         ref=r['reference'];room=r['research_room']
         primary=next((h for h in r.get('hypotheses',()) if h['family']==r['primary_family']),{})
@@ -1803,7 +1824,10 @@ def research_summary(report):
         lines.append('Active coins: '+', '.join(w['native_symbol'] for w in report['active_coin_watchlist']))
     timing=report.get('costs',{})
     if timing.get('deterministic_market_seconds_excluding_interactive_wait') is not None:
-        lines.append(f"Market/analysis: {timing['deterministic_market_seconds_excluding_interactive_wait']:.1f}s; owner/native wait+import: {timing['wall_breakdown_seconds'].get('owner_and_native_wait_and_answer_import',0):.1f}s; native execution: {timing.get('native_execution_seconds')}s.")
+        if report.get('ai_research',{}).get('transport') == 'FILE_EXCHANGE_V1':
+            lines.append(f"Market/analysis: {timing['deterministic_market_seconds_excluding_interactive_wait']:.1f}s; file review wait: {timing.get('file_interactive_wait_seconds',0):.1f}s.")
+        else:
+            lines.append(f"Market/analysis: {timing['deterministic_market_seconds_excluding_interactive_wait']:.1f}s; owner/native wait+import: {timing['wall_breakdown_seconds'].get('owner_and_native_wait_and_answer_import',0):.1f}s; native execution: {timing.get('native_execution_seconds')}s.")
     if report.get('reuse'):lines.append('Reused unchanged closed-bar evidence; refreshed official inventory and current economics.')
     if not report['shortlist'] and not report.get('conditional_research_candidates'):lines.append('No research handoff under the observed evidence and gates. This does not establish that no opportunities exist.')
     lines.append('Full CORE/all-method coverage remains unqualified; narrow causal templates and selected public depth/OI are separate. Read-only; no orders or scheduling.')

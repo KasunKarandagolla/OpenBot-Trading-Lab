@@ -135,7 +135,10 @@ class FileTransport(unittest.TestCase):
 
     def test_scanner_investigates_file_selected_rivals_and_reports_zero_handoffs(self):
         from researcher.replay import synthetic_6b
-        self.run_file_scan(synthetic_6b, 'CONTROLUSDT')
+        report = self.run_file_scan(synthetic_6b, 'CONTROLUSDT')
+        stage = report['ai_research']['stages']['SHORTLIST']
+        self.assertGreaterEqual(stage['dossier_count'], 3)
+        self.assertGreaterEqual(len(stage['supplied_ids']), stage['dossier_count'])
 
     def test_retained_source_scanner_runs_both_file_stages(self):
         from researcher.replay import retained_session5
@@ -228,8 +231,8 @@ class FileTransport(unittest.TestCase):
         self.assertEqual(faults, [])
         self.assertEqual(report['ai_research']['state'], 'AI_RESEARCH_COMPLETE')
         shortlist_request = json.loads((directory/'shortlist'/'request.json').read_text(encoding='utf-8'))
-        self.assertEqual(shortlist_request['max_input_bytes'], 50000)
-        self.assertEqual(shortlist_request['input_budget_policy'], 'FILE_SHORTLIST_INPUT_V1')
+        self.assertEqual(shortlist_request['max_input_bytes'], 180000)
+        self.assertEqual(shortlist_request['input_budget_policy'], 'FILE_ANALYTICAL_INPUT_V2')
         self.assertGreaterEqual(len(report['ai_research']['investigations']), 2)
         self.assertTrue(any(item['status'] == 'UNKNOWN' for item in report['ai_research']['investigations']))
         self.assertEqual(report['shortlist'], [])

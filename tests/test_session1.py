@@ -292,11 +292,12 @@ class TransportAndBoundary(unittest.TestCase):
         with self.assertRaises(ContractError):
             client.call("market_candles", {"exchange": "binance", "market": "futures", "bars": 50000})
 
-    def test_key_status_never_echoes_or_uses_value(self):
+    def test_key_status_never_echoes_value_or_claims_verification(self):
         with patch.dict(os.environ, {"OPENBOT_BASIS_TOKEN": "private-key-canary"}):
             result = encode(provider_status(load_config()))
         self.assertNotIn("private-key-canary", result)
-        self.assertIn('"optional_basis_key_used": false', result)
+        self.assertIn('"basis_authentication_mode": "CONFIGURED_KEY"', result)
+        self.assertIn('"basis_authentication_verified": false', result)
 
     def test_all_families_methods_disabled_and_reference_hashes_pinned(self):
         config = load_config(); result = validate_config(config)

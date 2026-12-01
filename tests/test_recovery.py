@@ -5,6 +5,7 @@ import unittest
 import tempfile
 from pathlib import Path
 from dataclasses import replace
+from datetime import timedelta
 from decimal import Decimal as D
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -12,7 +13,7 @@ from unittest.mock import patch
 from researcher.audit import investigate
 from researcher.basis import BasisMCP
 from researcher.candidate_review import review_card,conditional_research,active_coin_watches
-from researcher.contracts import ContractError
+from researcher.contracts import ContractError, utc
 from researcher.discovery import _RunClock
 from researcher.screening import PartitionEngine,RequestBudget
 from researcher.transport import ProviderError,Response
@@ -212,6 +213,16 @@ class RecoveryContracts(unittest.TestCase):
                 load_config()['session55']['economics'],clock=lambda:b[-1].end)
         self.assertEqual(len(updated),2);self.assertEqual(faults,[])
         self.assertEqual(len(depths),2)
+        with patch('researcher.economic_sources.depth_snapshot',side_effect=depth) as fetch, \
+             patch('researcher.admission_facts.book_cost',return_value={
+                 'status':'OBSERVED','depth_usdt_within_room':D(10000),'slippage_excluding_spread_bps':D(0)}):
+            refresh_selected(cards,facts,refs,api,SimpleNamespace(instruments=members),
+                load_config()['session55']['economics'],clock=lambda:b[-1].end,existing_depths=depths)
+            self.assertEqual(fetch.call_count,0)
+            later=(utc(b[-1].end)+timedelta(seconds=31)).isoformat()
+            refresh_selected(cards,facts,refs,api,SimpleNamespace(instruments=members),
+                load_config()['session55']['economics'],clock=lambda:later,existing_depths=depths)
+            self.assertEqual(fetch.call_count,2)
 
     def test_ordinary_recovery_call_graph_investigates_more_than_two_and_is_portable(self):
         from test_session5 import FakeAPI,FakeClient,fake_pack,AT

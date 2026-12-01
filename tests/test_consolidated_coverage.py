@@ -11,7 +11,7 @@ from researcher.contracts import ContractError, encode, digest, utc
 from researcher.discovery import scan_market_research
 from researcher.query_planner import ResearchSources
 from researcher.remote_structure import scan_registered
-from researcher.screening import PartitionEngine, RequestBudget, closed_cutoff
+from researcher.screening import BasisScreenSource, PartitionEngine, RequestBudget, closed_cutoff
 from researcher.settings import ROOT
 from researcher.transport import ProviderError
 from workflow_fixtures import AT, FakeClient, ScenarioAPI, ScenarioScreen
@@ -179,6 +179,28 @@ class OfflineCoverage(unittest.TestCase):
         self.assertEqual(result['deferred'],3)
         self.assertEqual(set(result['deferred_symbols'].values()),{'SCREEN_WALL_BUDGET_EXHAUSTED'})
         self.assertEqual(result['requested_failed_symbols']['BTCUSDT'],'STALE_SOURCE_CUTOFF')
+
+    def test_slow_first_lane_cannot_consume_second_lane_timeout(self):
+        from researcher.core import make_pack
+        api=ScenarioAPI(names=NAMES); client=FakeClient(); client.http.timeout=25
+        seconds=[0]; delegate=ScenarioScreen(api,client); timeouts=[]
+        class SlowFirstLane(BasisScreenSource):
+            def screen(self,names,spec):
+                timeouts.append((spec.timeframe,self.client.http.timeout))
+                if spec.timeframe=='15m':
+                    seconds[0]+=self.client.http.timeout
+                    raise ProviderError('NETWORK_OR_TLS_FAILURE',{'request_dispatched':True})
+                return delegate.screen(names,spec)
+        budget=RequestBudget(10,retry_calls=0,interval_seconds=0,max_elapsed_seconds=120,clock=lambda:seconds[0])
+        engine=PartitionEngine(SlowFirstLane(client),budget,partition_size=2,max_pack_seconds=60)
+        inventory=api.inventory()
+        first=engine.run(inventory,make_pack('15m',inventory.eligible_symbols,('close',)),closed_cutoff(AT,'15m'))
+        second=engine.run(inventory,make_pack('1h',inventory.eligible_symbols,('close',)),closed_cutoff(AT,'1h'))
+        self.assertEqual([t for tf,t in timeouts if tf=='15m'],[25,25,10])
+        self.assertTrue(any(tf=='1h' for tf,_ in timeouts))
+        self.assertEqual(first['evaluated_symbols'],[])
+        self.assertEqual(len(second['evaluated_symbols']),len(NAMES))
+        self.assertEqual(client.http.timeout,25)
 
     def test_sampled_history_dispatch_validation_completion_and_warm_readback(self):
         report,_=self.scan('non_nominated_tail',schema=False)

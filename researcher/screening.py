@@ -379,7 +379,25 @@ class PartitionEngine:
                 self.budget.acquire(recovery)
                 acquired = True
                 requested_logically.extend(names)
-                data, metadata = self.source.screen(names, pack)
+                # A request already in flight must also fit the current lane
+                # and overall wall allowances, not merely start before them.
+                http = getattr(getattr(self.source, 'client', None), 'http', None)
+                previous_timeout = getattr(http, 'timeout', None)
+                deadlines = []
+                if self.max_pack_seconds is not None:
+                    deadlines.append(pack_started + self.max_pack_seconds)
+                if self.budget.started is not None:
+                    deadlines.append(self.budget.started + self.budget.max_elapsed_seconds)
+                try:
+                    if isinstance(previous_timeout, (int, float)) and deadlines:
+                        remaining = min(deadlines) - self.budget.clock()
+                        if remaining <= 0:
+                            raise ProviderError('SCREEN_WALL_BUDGET_EXHAUSTED', {'request_dispatched': False})
+                        http.timeout = min(previous_timeout, remaining)
+                    data, metadata = self.source.screen(names, pack)
+                finally:
+                    if isinstance(previous_timeout, (int, float)):
+                        http.timeout = previous_timeout
                 dispatched.extend(names);sent=True
                 self.budget.record(metadata)
                 candidate=cutoff

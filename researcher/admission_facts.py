@@ -146,7 +146,7 @@ def refresh_cached(export,api,pulse,members,assumptions,*,clock,sources,refresh=
     return cards,facts,list(references.values()),faults,consumed
 
 
-def refresh_selected(cards,facts,references,api,inventory,assumptions,*,clock,max_depth=8):
+def refresh_selected(cards,facts,references,api,inventory,assumptions,*,clock,max_depth=8,preferred_symbols=(),existing_depths=()):
     """Refresh point evidence after computation, for selected coins only.
 
     A displayed book at today's quote cannot certify future liquidity at a
@@ -169,8 +169,16 @@ def refresh_selected(cards,facts,references,api,inventory,assumptions,*,clock,ma
         d=max(c.reference.lo-mid,mid-c.reference.hi,D(0))/c.reference.atr
         ranking[c.native_symbol]=min(ranking.get(c.native_symbol,D('Infinity')),d)
     depth_started=time.monotonic()
-    for n in sorted(ranking,key=lambda n:(ranking[n],n))[:max_depth]:
-        if ranking[n]>D('2.5'):continue
+    preferred=set(preferred_symbols)
+    eligible=(n for n in ranking if ranking[n]<=D('2.5'))
+    for n in sorted(eligible,key=lambda n:(n not in preferred,ranking[n],n))[:max_depth]:
+        at=utc(clock())
+        reusable=[d for d in existing_depths if d.get('native_symbol')==n
+                  and 0 <= (at-utc(d['time'])).total_seconds() <= 30
+                  and utc(d['time']) <= utc(d['received']) <= at]
+        if reusable:
+            depths[n]=max(reusable,key=lambda d:utc(d['received']))
+            continue
         if time.monotonic()-depth_started>=30:
             faults.append({'phase':'current_candidate_depth','symbol':n,'code':'CURRENT_DEPTH_DEFERRED_SOURCE_BUDGET'})
             continue
