@@ -90,7 +90,16 @@ class FileTransport(unittest.TestCase):
             self.assertEqual(json.loads((folder/'report.json').read_text())['reason'], 'TEST_FAILURE')
             runner._write(folder/'state.json', {**state, 'job_id':other, 'state':'FAILED',
                 'report_path':'/home/runner/report.json'})
-            self.assertEqual(runner.file_status(other)['attachment_path'], '/home/runner/report.json')
+            with self.assertRaises(ContractError):
+                runner.file_status(other)
+            runner._write(folder/'state.json', {**state, 'job_id':other, 'state':'FILE_REVIEW_READY',
+                'ai_stage':'DISCOVERY'})
+            ready = runner.file_status(other)
+            self.assertTrue(ready['evidence_path'].endswith('/review/discovery/evidence.txt'))
+            runner._write(folder/'state.json', {**state, 'job_id':other, 'state':'FILE_REVIEW_READY',
+                'ai_stage':'../../outside'})
+            with self.assertRaisesRegex(ContractError, 'FILE_STAGE_INVALID'):
+                runner.file_status(other)
 
     def test_file_reconciliation_admits_only_current_qualified_card(self):
         from researcher import ai_view

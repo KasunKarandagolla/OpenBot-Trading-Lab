@@ -268,15 +268,20 @@ def file_status(key):
         'authorization','provider_model','report_path') if k in data}
     if data['state'] == 'FILE_REVIEW_READY':
         stage = data['ai_stage']
-        stage_dir = folder/'review'/stage.lower()
-        result.update(evidence_path=str(stage_dir/'evidence.txt'), draft_path=str(stage_dir/'draft.json'),
+        if stage not in {'DISCOVERY', 'SHORTLIST'}:
+            raise ContractError('FILE_STAGE_INVALID')
+        stage_dir = under_work(folder/'review'/stage.lower())
+        result.update(evidence_path=str(under_work(stage_dir/'evidence.txt')),
+                      draft_path=str(under_work(stage_dir/'draft.json')),
                       next_action='Read complete evidence, write draft.json, then submit this stage.')
         for name in ('evidence_path', 'draft_path'):
             parts = Path(result[name]).parts
             if len(parts) > 3 and parts[1] == 'mnt' and len(parts[2]) == 1:
                 result[name + '_windows'] = parts[2].upper() + ':\\' + '\\'.join(parts[3:])
     if data.get('report_path'):
-        path = Path(data['report_path'])
+        path = under_work(data['report_path'])
+        if path != under_work(folder/'report.json'):
+            raise ContractError('RUNNER_REPORT_PATH_INVALID')
         result['attachment_path'] = str(path)
         parts = path.parts
         if len(parts) > 3 and parts[1] == 'mnt' and len(parts[2]) == 1:

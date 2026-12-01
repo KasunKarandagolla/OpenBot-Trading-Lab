@@ -2935,3 +2935,11 @@ Starting commit: `a5fc19a0f927fefdc1d9a912a620b706ec1411e2`.
   Windows conversion for `/mnt/<drive>/...`. The regression checks both forms.
   The previous 745-test local pass was on the parent commit; the affected test
   suite and a new CI run validate this follow-up separately.
+
+### File status path confinement
+
+- Status now accepts only the run's own `report.json` as the attachment and
+  only the two defined stage names for evidence and draft paths. Tampered
+  persisted paths or stage labels are rejected rather than passed to an
+  attachment or file operation. These are application checks, not host-level
+  permission enforcement.
