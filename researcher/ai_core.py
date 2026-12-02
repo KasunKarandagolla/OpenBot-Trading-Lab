@@ -985,7 +985,7 @@ def research_with_native(directory, *, audit_config, identity, clock, progress=N
 
 
 def reconcile(report, research, decisions, reviews, conditional, *, as_of):
-    """Intersect the model's ordered decisions with the current admission gates."""
+    """Record snapshot completion and apply the existing admission gates."""
     strict = {r['card_id']: r for r in reviews if r['stage'] in DEEP}
     qualified_conditional = {r['card_id']: r for r in conditional}
     selected = []
@@ -994,14 +994,36 @@ def reconcile(report, research, decisions, reviews, conditional, *, as_of):
     reconciled = []
     status = research.status
     final = status['stages'].get(FINAL, {})
+    investigation_complete = status.get('closed_investigation_complete', status.get('investigation_complete', True))
+    status['current_market_interpretation'] = False
+    status.pop('snapshot_research', None)
+    if decisions is not None:
+        status['snapshot_research'] = {
+            'complete': investigation_complete,
+            'evidence_as_of_utc': final.get('request_evidence_as_of_utc'),
+            'frozen_cutoffs': report.get('frozen_cutoffs', {}),
+        }
     if decisions is not None and report.get('mode') == 'LIVE':
         lag = (utc(as_of) - utc(final['request_evidence_as_of_utc'])).total_seconds()
         from .screening import closed_cutoff
-        advanced = any(closed_cutoff(as_of,tf) != cutoff for tf,cutoff in report['frozen_cutoffs'].items())
+        closed_cutoffs = {tf: closed_cutoff(as_of, tf) for tf in report['frozen_cutoffs']}
+        advanced = closed_cutoffs != report['frozen_cutoffs']
         if report.get('clock_anomalies') or advanced or not 0 <= lag <= research.limits.freshness_seconds:
             status['state'] = 'AI_EVIDENCE_STALE'
+            status['snapshot_research']['current_market_freshness'] = {
+                'reason': ('CLOCK_UNCERTAINTY' if report.get('clock_anomalies') or lag < 0 else
+                           'CLOSED_CUTOFF_CHANGED' if advanced else 'FRESHNESS_WINDOW_EXCEEDED'),
+                'checked_at_utc': as_of,
+                'closed_cutoffs': closed_cutoffs,
+                'subsequent_observations': 'NOT_EVALUATED',
+                'subsequent_applicability': 'UNKNOWN',
+            }
+            # The validated decisions and citations are already stored in the
+            # Shortlist stage. Mark their scope without copying or admitting them.
+            reconciled.extend({'card_id': row['id'], 'disposition': 'HISTORICAL_REVIEW_ONLY'}
+                              for row in decisions)
             decisions = None
-    if decisions is not None and not status.get('closed_investigation_complete', status.get('investigation_complete', True)):
+    if decisions is not None and not investigation_complete:
         status['state'] = 'AI_INVESTIGATION_INCOMPLETE'
         decisions = None
     if decisions is not None:

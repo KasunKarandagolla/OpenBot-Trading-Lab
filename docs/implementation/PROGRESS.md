@@ -1,3 +1,28 @@
+# December 2 snapshot completion at cutoff rollover
+
+Final reconciliation records whether the validated research completed on its
+original timestamped evidence. The existing cutoff, clock and age checks
+still withhold stale current-market results. Validated Shortlist rows withheld
+by freshness are marked historical and remain in the original stage records
+with their citations. Discovery, investigations and file submission rules
+retain their existing validation and deadline behavior.
+
+- Offline Ubuntu 24.04 WSL verification with networking isolated: 37 focused
+  tests passed, all 759 repository tests passed, and configuration returned
+  `VALID`. Each command exited 0.
+- The December 2 retained archive (SHA-256
+  `a1285d25d18a43f2226c56c39cf603d567357c592aa8548e6d1b3eeb02ba313e`)
+  preserved 8 accepted Discovery decisions, 8 investigation records and 28
+  validated Shortlist decisions through the 01:00 to 01:15 UTC cutoff change.
+  The original release remains `PARTIAL`. The reconciliation and report
+  rendering check verified completed snapshot research, unknown subsequent
+  applicability and zero current handoffs. It used retained requests and
+  replies, without a full worker replay or independent model-authorship proof.
+- No live market or model requests, trades or orders were made.
+  `trade_authorization=false` and M32/M33 remain shadow-only.
+
+---
+
 # November 27 Codex release and provider-storage compatibility correction
 
 Status: **IMPLEMENTED / 147 TARGETED TESTS PASS / CONFIG VALID / READY FOR CI**.

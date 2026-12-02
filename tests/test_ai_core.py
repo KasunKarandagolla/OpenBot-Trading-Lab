@@ -1,11 +1,10 @@
 """Independent source fixtures with scripted native responses and fault cases."""
 from copy import deepcopy
-from datetime import timedelta
 import unittest
 from unittest.mock import patch
 
 from researcher.ai_core import AIResearch, DISCOVERY, FINAL, Limits, REPLY, reconcile, validate
-from researcher.contracts import ContractError, digest, encode, utc
+from researcher.contracts import ContractError, digest, encode
 from researcher.discovery import scan_market_research
 from researcher.native_codex import review_brief
 from researcher.replay import synthetic_6b
@@ -137,6 +136,8 @@ class AICore(unittest.TestCase):
         report, _ = self.run_scan(gateway, limits=Limits(max_questions=4))
         ai = report['ai_research']
         self.assertEqual(ai['state'], 'AI_RESEARCH_COMPLETE', {k:v.get('reason') for k,v in ai['stages'].items()})
+        self.assertTrue(ai['snapshot_research']['complete'])
+        self.assertFalse(ai['current_market_interpretation'])
         self.assertFalse(report['nominations'])
         self.assertIn('CONTROLUSDT', report['investigation_funnel']['actual_alt_symbols'])
         gap, rival, auction, footprint = ai['investigations']
@@ -258,16 +259,49 @@ class AICore(unittest.TestCase):
         with self.assertRaisesRegex(ContractError, 'AGENT_SKILL_HASH'):
             review_brief(request)
 
-    def test_reconciliation_blocks_old_result_at_next_closed_cutoff(self):
-        api, _, _, at, _ = synthetic_6b()
-        from researcher.screening import closed_cutoff
-        research = AIResearch()
-        research.status['stages'][FINAL] = {'request_evidence_as_of_utc':at}
-        report = {'mode':'LIVE','operation_status':'PARTIAL',
-                  'frozen_cutoffs':{tf:closed_cutoff(api.at,tf) for tf in ('15m','1h')}}
-        reconcile(report,research,[],[],[],as_of=(utc(at)+timedelta(hours=1)).isoformat())
-        self.assertEqual(report['ai_research']['state'],'AI_EVIDENCE_STALE')
-        self.assertEqual(report['shortlist'], [])
+    def test_reconciliation_preserves_snapshot_at_next_closed_cutoff(self):
+        cutoff = '2026-12-02T01:00:00+00:00'
+        at = '2026-12-02T01:10:00+00:00'
+        decision = {'id': 'A', 'decision': 'HANDOFF', 'interpretation': 'F4',
+                    'next_question': 'FIRST_OBSTACLE', 'support': ['original-citation']}
+        review = {'card_id': 'A', 'instrument': 'TESTUSDT', 'stage': 'READY_FOR_DEEP'}
+        stage = {'request_evidence_as_of_utc': at, 'primary_families': {'A': 'F4'},
+                 'supplied_ids': ['A'], 'reply': {'rows': [decision]}, 'accepted': 1}
+
+        for as_of, timeframe, anomalies, expected_reason in (
+            ('2026-12-02T01:14:00+00:00', '15m', [], None),
+            ('2026-12-02T01:15:00+00:00', '15m', [], 'CLOSED_CUTOFF_CHANGED'),
+            ('2026-12-02T01:21:00+00:00', '1h', [], 'FRESHNESS_WINDOW_EXCEEDED'),
+            ('2026-12-02T01:14:00+00:00', '15m', [{}], 'CLOCK_UNCERTAINTY'),
+        ):
+            with self.subTest(expected_reason=expected_reason):
+                research = AIResearch()
+                research.status['stages'][FINAL] = deepcopy(stage)
+                report = {'mode': 'LIVE', 'operation_status': 'PARTIAL', 'release_status': 'PARTIAL',
+                          'frozen_cutoffs': {timeframe: cutoff}, 'clock_anomalies': anomalies,
+                          'trade_authorization': False}
+                reconcile(report, research, [decision], [review], [], as_of=as_of)
+                ai = report['ai_research']
+                self.assertEqual(ai['stages'][FINAL], stage)
+                self.assertTrue(ai['snapshot_research']['complete'])
+                self.assertEqual(ai['snapshot_research']['evidence_as_of_utc'], at)
+                self.assertEqual(ai['snapshot_research']['frozen_cutoffs'], {timeframe: cutoff})
+                self.assertEqual(report['release_status'], 'PARTIAL')
+                self.assertFalse(report['trade_authorization'])
+                if expected_reason is None:
+                    self.assertEqual(ai['state'], 'AI_RESEARCH_COMPLETE')
+                    self.assertTrue(ai['current_market_interpretation'])
+                    self.assertEqual(report['shortlist'][0]['ai_reasoning'], decision)
+                else:
+                    self.assertEqual(ai['state'], 'AI_EVIDENCE_STALE')
+                    self.assertFalse(ai['current_market_interpretation'])
+                    self.assertEqual(ai['reconciliation'], [{'card_id': 'A', 'disposition': 'HISTORICAL_REVIEW_ONLY'}])
+                    self.assertEqual((report['shortlist'], report['conditional_research_candidates'], ai['watches']),
+                                     ([], [], []))
+                    freshness = ai['snapshot_research']['current_market_freshness']
+                    self.assertEqual(freshness['reason'], expected_reason)
+                    self.assertEqual(freshness['subsequent_observations'], 'NOT_EVALUATED')
+                    self.assertEqual(freshness['subsequent_applicability'], 'UNKNOWN')
 
     def test_wrong_provider_attestation_cannot_be_reused_after_model_switch(self):
         trustworthy_fixture = FixtureGateway(lambda _: [])

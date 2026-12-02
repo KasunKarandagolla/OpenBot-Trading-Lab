@@ -1653,22 +1653,25 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                     p['timeframe'] for p in report['causal_packs'] if p['qualification']=='REVOKED_SELECTED_ORACLE_MISMATCH'}]
                 control=[r['card_id'] for r in [*report['shortlist'],*report.get('conditional_research_candidates',[])]]
                 reconcile(report,ai_research,ai_decisions,reviews,eligible_conditional,as_of=report['completed_at_utc'])
+                reconciled=ai_research.status['state']=='AI_RESEARCH_COMPLETE'
                 final_rows=[*report['shortlist'],*report['conditional_research_candidates']]
                 final_ids=[r['card_id'] for r in sorted(final_rows,key=lambda r:r['rank'])]
                 report['native_control_comparison']={'scope':'AI_COMPARISON_OF_SOURCE_GATED_CANDIDATES',
                     'deterministic_control_card_ids':control,'ai_shortlist_card_ids':final_ids,
-                    'ranking_or_membership_changed':control!=final_ids if ai_decisions is not None else None,
+                    'ranking_or_membership_changed':control!=final_ids if reconciled else None,
                     'hard_gates_changed':False}
                 final_detail=ai_research.status['stages'].get('SHORTLIST',{})
                 report['native_review_coverage']={'supplied_final_card_ids':final_detail.get('supplied_ids',[]),
                     'validated_card_ids':[r['id'] for r in final_detail.get('reply',{}).get('rows',[])],
                     'omitted_count':final_detail.get('omitted_count'),
-                    'complete_for_final_candidates':ai_research.status['state']=='AI_RESEARCH_COMPLETE'}
+                    'complete_for_final_candidates':reconciled}
                 ai_dispositions={r['card_id']:r for r in ai_research.status['reconciliation']}
                 for candidate in report.get('candidate_consideration',[]):
                     row=ai_dispositions[candidate['card_id']]
+                    historical=row['disposition']=='HISTORICAL_REVIEW_ONLY'
                     candidate.update(ai_disposition=row['disposition'],
-                        reviewed='reasoning' in row, native_review_status=(
+                        reviewed=historical or 'reasoning' in row, native_review_status=(
+                            'HISTORICAL_REVIEW_ONLY' if historical else
                             'AI_COMPARED' if 'reasoning' in row else 'NOT_REVIEWED'))
                     candidate['rank']=final_ids.index(row['card_id'])+1 if row['card_id'] in final_ids else None
                     candidate['ranking_status']='AI_SELECTED' if candidate['rank'] else 'UNRANKED_ALTERNATIVE'
@@ -1792,7 +1795,20 @@ def research_summary(report):
         discovery=ai['stages'].get('DISCOVERY',{}); final=ai['stages'].get('SHORTLIST',{})
         lines.append(f"AI evidence: {len(discovery.get('supplied_ids',()))} discovery observations; "
             f"{discovery.get('accepted',0)} hypotheses; {len(ai.get('investigations',()))} investigations; "
-            f"{final.get('dossier_count',0)} dossiers and {len(final.get('supplied_ids',()))} shortlist cards.")
+            f"{final.get('dossier_count',0)} dossiers and {final.get('accepted',0)}/{len(final.get('supplied_ids',()))} validated shortlist cards.")
+        snapshot=ai.get('snapshot_research')
+        if snapshot and not ai['current_market_interpretation']:
+            completion='complete' if snapshot['complete'] else 'incomplete'
+            lines.append(f"Snapshot research {completion} as of {snapshot['evidence_as_of_utc']}.")
+            freshness=snapshot.get('current_market_freshness')
+            if freshness:
+                lines.append(f"Current-market findings withheld ({freshness['reason']}).")
+                if freshness['reason']=='CLOSED_CUTOFF_CHANGED':
+                    for timeframe, original in snapshot['frozen_cutoffs'].items():
+                        subsequent=freshness['closed_cutoffs'][timeframe]
+                        if original!=subsequent:
+                            lines.append(f"  {timeframe} closed cutoff advanced from {original} to {subsequent}.")
+            lines.append("Subsequent applicability unknown. No later observations were evaluated for these findings.")
     if report.get('basis_authentication'):
         lines.append('Basis authentication: '+report['basis_authentication']['mode']+'; account quota not independently verified.')
     fault=report.get('consultant',{}).get('first_error')
