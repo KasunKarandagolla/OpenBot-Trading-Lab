@@ -223,6 +223,22 @@ def _validate_view(reply, request):
     expanded = [global_scope[key] for key in finding['citations']]
     checked = _validate_legacy({**envelope, 'rows': rows, 'assessment': {**finding, 'citations': expanded}}, legacy)
     checked['reply']['schema_version'] = ai_view.REPLY
+    # The reply's contradiction list does not identify its target. Recover
+    # explicit attributions from the supplied card while preserving the reply.
+    supplied = {card['id']: card for card in request['evidence']}
+    attributions = []
+    for row in rows:
+        card = supplied[row['id']]
+        for citation_id in row['contradiction']:
+            targets = sorted({h['family'] for h in card.get('rivals', ())
+                              if citation_id in h['contradicting_ids']})
+            attributions.append({
+                'card_id': row['id'], 'citation_id': citation_id,
+                'interpretation': row['interpretation'], 'rival': row['rival'],
+                'card_reference_id': card['reference']['id'],
+                'contradicted_families': targets,
+            })
+    checked['contradiction_attributions'] = attributions
     return checked
 
 
@@ -632,6 +648,8 @@ class AIResearch:
                         return accepted_rows
                     verified='AI_SHORTLIST_FILE_VALIDATED' if self.transport == FILE_TRANSPORT else 'AI_SHORTLIST_VERIFIED'
                     detail.update(status=verified,reply=checked['reply'],accepted=checked['accepted'])
+                    if checked.get('contradiction_attributions'):
+                        detail['contradiction_attributions'] = checked['contradiction_attributions']
                     self.status['state']=verified
                     return checked['reply']['rows']
             except ContractError as error:

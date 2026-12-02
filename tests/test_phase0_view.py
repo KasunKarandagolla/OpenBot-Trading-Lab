@@ -7,7 +7,7 @@ from researcher import ai_view
 from researcher.ai_core import (AIResearch, DISCOVERY, FINAL, Limits, MAX_BRIEF_BYTES,
     NATIVE_SHORTLIST_BUDGET, NATIVE_SHORTLIST_MAX_BYTES, specialist_points, validate)
 from researcher.contracts import ContractError, digest, encode
-from researcher.discovery import scan_market_research
+from researcher.discovery import coverage_summary, research_summary, scan_market_research
 from researcher.native_codex import review_brief
 from researcher.native_handoff import packet
 from researcher.query_planner import QueryPlanner
@@ -111,6 +111,56 @@ class CompactViewTests(unittest.TestCase):
         gap = planner.opportunity({**choice, 'objective': 'CHECK_SOURCE_SCOPE'}, scope,
             start=CUTOFF, as_of=at, points=points, adapter=lambda _: self.fail('unsupported history read'))
         self.assertEqual(gap, {'status': 'UNKNOWN', 'reason': 'RATE_KIND_ACTUAL_INTERVAL_UNITS_AND_ALIGNED_MARK_INDEX'})
+
+    def test_shortlist_contradictions_retain_their_explicit_family_targets(self):
+        card = {'id': 'card', 'primary_family': 'F4', 'families': ['F4', 'F2'],
+                'reference': {'id': 'frozen-reference'}, 'formation_citations': [],
+                'citations': {'break': {'kind': 'RECLAIM_DISCONFIRMS_STRAIGHT_BREAK'},
+                              'reclaim': {'kind': 'RECLAIM'},
+                              'unknown': {'kind': 'OTHER'}},
+                'rivals': [{'family': 'F2', 'contradicting_ids': ['break']}]}
+        request = {'stage': FINAL, 'model_view': ai_view.VIEW, 'card_limit': 1,
+                   'evidence': [card], 'assessment_evidence': {}}
+        _, aliases, _, _ = ai_view.alias_map(request)
+        row = {'id': 'C01', 'interpretation': 'F4', 'rival': 'F2', 'stage': 'DEVELOPING',
+               'decision': 'WATCH', 'support': [aliases['reclaim']],
+               'contradiction': [aliases['break'], aliases['unknown']],
+               'next_question': 'NEXT_CLOSED_RESPONSE', 'deciding_factor': 'EARLY_SEQUENCE'}
+        original = {**reply(FINAL, [row]), 'assessment': {
+            'finding': 'WATCH_ONLY', 'citations': [aliases['reclaim']]}}
+        raw = encode(original)
+        checked = validate(original, request)
+        self.assertEqual(checked['accepted'], 1)
+        self.assertEqual(encode(original), raw)
+        self.assertEqual(checked['reply']['rows'][0]['contradiction'], ['break', 'unknown'])
+        self.assertEqual(checked['contradiction_attributions'], [
+            {'card_id': 'card', 'citation_id': 'break', 'interpretation': 'F4', 'rival': 'F2',
+             'card_reference_id': 'frozen-reference', 'contradicted_families': ['F2']},
+            {'card_id': 'card', 'citation_id': 'unknown', 'interpretation': 'F4', 'rival': 'F2',
+             'card_reference_id': 'frozen-reference', 'contradicted_families': []},
+        ])
+
+    def test_summary_distinguishes_coverage_and_analytical_resolution(self):
+        report = {'mode': 'AUTHENTIC_REPLAY', 'release_status': 'PARTIAL', 'completed_at_utc': AT,
+                  'coverage': {'eligible_contracts': 4}, 'shortlist': [], 'watches': [],
+                  'near_misses': [], 'invalidations': [], 'not_reviewed_budget': [], 'time_gaps': [],
+                  'costs': {'http_requests': 0, 'response_bytes': 0, 'wall_ms': 0}, 'source_faults': []}
+        report['packs'] = [
+            {'timeframe': tf, 'cutoff_utc': CUTOFF, 'requested': 3, 'returned': 2, 'evaluated': 2,
+             'missing': 1, 'failed': 1, 'column_ids': [], 'per_formula': {}, 'evaluated_symbols': symbols}
+            for tf, symbols in (('15m', ['AUSDT', 'BUSDT']), ('1h', ['AUSDT', 'CUSDT']))]
+        report['ai_research'] = {'state': 'AI_RESEARCH_COMPLETE', 'stages': {
+            DISCOVERY: {'status': 'ACCEPTED', 'accepted': 1, 'omitted_count': 2},
+            FINAL: {'status': 'ACCEPTED', 'accepted': 1, 'omitted_count': 3,
+                    'contradiction_attributions': [{'interpretation': 'F4', 'contradicted_families': ['F2']}]}},
+            'investigations': [{'status': 'VERIFIED_SOURCE_OBSERVATION',
+                                'analytical_resolution': 'INTERPRETATION_PENDING'}]}
+        self.assertIn('3 unique contracts across 4 observed symbol-timeframes.', coverage_summary(report))
+        summary = research_summary(report)
+        self.assertIn('Discovery packet omitted 2 observed symbol-timeframes.', summary)
+        self.assertIn('Shortlist packet omitted 3 cards', summary)
+        self.assertIn('1/1 verified source observations; 1 interpretations pending', summary)
+        self.assertIn('1 target another family', summary)
 
     def test_shortlist_sharing_round_trips_exact_records_and_text(self):
         finding = {'value': '100.123456789123456789', 'occurred_from': CUTOFF,

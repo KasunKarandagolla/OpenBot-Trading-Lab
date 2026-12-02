@@ -5,6 +5,7 @@ only an explicitly selected completed 4H parent and separately supplied 5M
 children. Neither function fetches, stores, schedules or executes anything.
 """
 from decimal import Decimal as D
+from math import ceil
 
 from .contracts import ContractError, number, utc
 from .family_engine import balance_references, closed_prefix
@@ -58,7 +59,7 @@ def _effort(baseline, refs):
             any(x.volume_units!='BASE_ASSET_AND_USDT_QUOTE' or x.quote_volume<=0 for x in (*a,*b))):
         return {'state':'EFFORT_RESULT_UNKNOWN','reason':'VOLUME_SOURCE_OR_BASELINE_MISSING'}
     effort_a=sum(x.quote_volume for x in a)/2; effort_b=sum(x.quote_volume for x in b)/2
-    progress_a=abs(a[-1].close-a[0].open); progress_b=abs(b[-1].close-b[0].open)
+    progress_a=abs(a[-1].close-a[0].close); progress_b=abs(b[-1].close-b[0].close)
     if progress_a<=0:return {'state':'EFFORT_RESULT_UNKNOWN','reason':'ZERO_PROGRESS_BASELINE'}
     return {'state':'TENSION_CANDIDATE' if effort_b>=D('1.5')*effort_a and progress_b<=D('.75')*progress_a else 'NO_TRIAL_TENSION',
         'episode_roots':[a[-1].id,b[-1].id],'effort_ratio':effort_b/effort_a,
@@ -102,9 +103,14 @@ def wyckoff_shadow(bars,tick,*,cutoff,as_of):
             state='INVALIDATED_REVERSAL' if attempt and ((attempt=='SPRING' and holds_down>=2) or (attempt=='UTAD' and holds_up>=2)) else 'OUTSIDE_HOLD'
             break
         if attempt is None:
-            if bar.low<lower-buffer and bar.close>lower+buffer:
+            spring = bar.low < lower-buffer and bar.close > lower+buffer
+            upthrust = bar.high > upper+buffer and bar.close < upper-buffer
+            if spring and upthrust:
+                events.append(_event('TWO_SIDED_EXCURSION', bar, reference_ids))
+                continue
+            if spring:
                 attempt='SPRING';attempt_bar=bar;state='SPRING_CANDIDATE';events.append(_event('SPRING_GEOMETRY',bar,reference_ids));continue
-            if bar.high>upper+buffer and bar.close<upper-buffer:
+            if upthrust:
                 attempt='UTAD';attempt_bar=bar;state='UTAD_CANDIDATE';events.append(_event('UTAD_GEOMETRY',bar,reference_ids));continue
         elif response is None:
             if utc(attempt_bar.available_at or attempt_bar.received_at).timestamp()*1000>bar.open_ms:continue
@@ -140,6 +146,8 @@ def crt_tbs_shadow(parent,children,*,selection_known_at,cutoff,as_of,tick,atr_re
     validate_bars([parent])
     if parent.timeframe!='4h':raise ContractError('SHADOW_PARENT_TIMEFRAME')
     if utc(cutoff)>utc(as_of):raise ContractError('CUTOFF_AFTER_EVALUATION')
+    if utc(parent.received_at) > utc(as_of):
+        return _result('M33','SOURCE_GAP',reason='PARENT_NOT_RECEIVED_AT_EVALUATION',events=[])
     if not utc(parent.end)<=utc(parent.available_at or parent.received_at)<=utc(selection_known_at)<=utc(as_of):
         return _result('M33','UNKNOWN',reason='PARENT_NOT_COMPLETED_OR_PRESELECTED',events=[])
     admitted=[b for b in children if utc(b.end)<=utc(cutoff)]
@@ -157,13 +165,12 @@ def crt_tbs_shadow(parent,children,*,selection_known_at,cutoff,as_of,tick,atr_re
     out=max(2*tick,D('.10')*atr_ref);inside=max(tick,D('.05')*atr_ref)
     if parent.high-parent.low<=2*inside:
         return _result('M33','UNKNOWN',reason='PARENT_TOO_NARROW_FOR_INSIDE_BUFFER',events=[])
-    first_open=((int(utc(selection_known_at).timestamp())+299)//300)*300*1000
+    first_open = ceil(utc(selection_known_at).timestamp() / 300) * 300_000
     eligible=[b for b in admitted if b.open_ms>=first_open]
     if not eligible or eligible[0].open_ms!=first_open:
         return _result('M33','SOURCE_GAP',reason='MISSING_5M_HISTORY_SINCE_PARENT_SELECTION',events=[])
     events=[];state='PARENT_FROZEN';broken=None;reclaimed=None;side=0;holds=0;age=0
-    for bar in admitted:
-        if utc(selection_known_at).timestamp()*1000>bar.open_ms:continue
+    for bar in eligible:
         if bar.open_ms >= parent.end_ms+24*3600*1000:
             if broken and not reclaimed:state='EXPIRED'
             break

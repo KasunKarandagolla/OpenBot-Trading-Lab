@@ -1,3 +1,34 @@
+# December 2 offline analytical research acceptance
+
+- Starting feature commit `19ef8377ac954321df53e59f697c431e5cc250a1`.
+  [Session 4 offline acceptance](SESSION_4_OFFLINE_RESEARCH_ACCEPTANCE_2026-12-02.md)
+  records the reproduced defects, exact historical denominators, investigation
+  trace, F1–F9/M01–M33 matrix and remaining blueprint gaps.
+- The Shortlist report attributes recorded contradictions to the exact
+  supplied hypotheses. The report discloses packet omissions, the observed
+  symbol union and pending interpretations. The input packets, accepted
+  replies and cutoff reconciliation were preserved.
+- M32 retains two-sided price geometry without selecting a direction and
+  measures episode progress from closed endpoints. M33 aligns fractional
+  parent selection and rejects parents received after evaluation. Both
+  reducers have verified offline components, with shadow runtime status.
+  The archive supplies no qualified authentic M33 parent/child history.
+- Six new regressions fail against the starting implementation and pass
+  with these corrections. The focused suite passed 119 tests. The full
+  suite passed **765 tests in 957.688 seconds** in network-isolated Ubuntu
+  WSL. Configuration validation returned `VALID` and both configured
+  production counters remain zero.
+- Archived December 2 replay verified the original request and reply hashes
+  and held 8 Discovery hypotheses, 8 investigation observations and 28
+  historical Shortlist decisions. Archive SHA-256
+  `a1285d25d18a43f2226c56c39cf603d567357c592aa8548e6d1b3eeb02ba313e`.
+  Separately, 130 calculations from raw retained Session 5 candles matched
+  the recorded Basis values and local oracle. No live market or model calls,
+  trading connections, handoffs or orders were initiated. Archived replay
+  produced zero current handoffs and `trade_authorization=false`.
+
+---
+
 # December 2 snapshot completion at cutoff rollover
 
 Final reconciliation records whether the validated research completed on its

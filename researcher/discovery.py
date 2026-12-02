@@ -1796,6 +1796,28 @@ def research_summary(report):
         lines.append(f"AI evidence: {len(discovery.get('supplied_ids',()))} discovery observations; "
             f"{discovery.get('accepted',0)} hypotheses; {len(ai.get('investigations',()))} investigations; "
             f"{final.get('dossier_count',0)} dossiers and {final.get('accepted',0)}/{len(final.get('supplied_ids',()))} validated shortlist cards.")
+        if 'omitted_count' in discovery:
+            lines.append(f"Discovery packet omitted {discovery['omitted_count']} observed symbol-timeframes.")
+        if 'omitted_count' in final:
+            lines.append(f"Shortlist packet omitted {final['omitted_count']} cards from reviewer comparison.")
+        if discovery.get('accepted', 0) or final.get('accepted', 0):
+            lines.append("Reviewer hypotheses and decisions are interpretations. Historical formation and "
+                         "continuity depend on the ordered evidence for the exact frozen reference.")
+        investigations = ai.get('investigations', ())
+        if investigations:
+            verified = sum(row.get('status') in {'VERIFIED_SOURCE_OBSERVATION', 'VERIFIED_POINT_OBSERVATION'}
+                           for row in investigations)
+            pending = sum(row.get('analytical_resolution') == 'INTERPRETATION_PENDING' for row in investigations)
+            unresolved = sum(row.get('analytical_resolution') == 'UNRESOLVED' for row in investigations)
+            lines.append(f"Investigations: {verified}/{len(investigations)} verified source observations; "
+                         f"{pending} interpretations pending, {unresolved} unresolved.")
+        attributions = final.get('contradiction_attributions', ())
+        if attributions:
+            other = sum(bool(row['contradicted_families']) and
+                        row['interpretation'] not in row['contradicted_families'] for row in attributions)
+            unknown = sum(not row['contradicted_families'] for row in attributions)
+            lines.append(f"Shortlist contradiction citations: {other} target another family; "
+                         f"{unknown} have no explicit target in the supplied card.")
         snapshot=ai.get('snapshot_research')
         if snapshot and not ai['current_market_interpretation']:
             completion='complete' if snapshot['complete'] else 'incomplete'
@@ -1866,6 +1888,11 @@ def coverage_summary(report):
     lines=[f"Coverage — {report['completed_at_utc']}; eligible {report['coverage']['eligible_contracts']}"]
     for p in report['packs']:
         lines.append(f"{p['timeframe']} cutoff {p['cutoff_utc']}: considered {p.get('selected_for_current_screen_count')}; requested {p['requested']}; returned {p['returned']}; timestamp-qualified/evaluated {p['evaluated']}; requested absent {p['missing']}; deferred {p.get('not_requested',0)}; rejected {p['failed']}; unsupported {len(p.get('unsupported_symbols',()))}")
+    price_packs = [pack for pack in report['packs'] if 'evaluated_symbols' in pack]
+    if price_packs and len(price_packs) == len(report['packs']):
+        observed = {(symbol, pack['timeframe']) for pack in price_packs for symbol in pack['evaluated_symbols']}
+        lines.append(f"Price coverage: {len({symbol for symbol, _ in observed})} unique contracts "
+                     f"across {len(observed)} observed symbol-timeframes.")
     lines.append('Nominees: '+str(dict(Counter(x['disposition'] for x in report.get('nominee_dispositions',())))))
     lines.append(f"Investigated alts {report.get('investigation_funnel',{}).get('actual_non_context_alt_count',0)}; conditional {len(report.get('conditional_research_candidates',()))}; strict READY {len(report['shortlist'])}.")
     lines.append('All F1–F9/M01–M31 retained. M14/M15 definition-pending; true profile/footprint/executed absorption/liquidations, dated sectors and catalysts require actual sources. Full per-method results: show coverage --json.')

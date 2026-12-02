@@ -1,9 +1,10 @@
 """Point-in-time synthetic oracles; no live source or economic claims."""
 from dataclasses import replace
+from datetime import timedelta
 from decimal import Decimal as D
 import unittest
 
-from researcher.contracts import ContractError
+from researcher.contracts import ContractError, utc
 from researcher.engine_capabilities import analyze_selected, manifest, qualified_route_a
 from researcher.numerics import Bar
 from researcher.observations import iso_seconds
@@ -62,6 +63,25 @@ class ShadowMethods(unittest.TestCase):
         flat=bars([(100,101,99,100)]*40)
         self.assertEqual(self.wy(flat)['state'],'RANGE_CANDIDATE')
 
+    def test_wyckoff_preserves_ambiguous_two_sided_excursion(self):
+        b = self.balance([(100, 110, 95, 103)])
+        for history in (b, mirror(b)):
+            result = self.wy(history)
+            self.assertEqual(result['state'], 'ESTABLISHED_BALANCE')
+            self.assertEqual([e['kind'] for e in result['events']], ['TWO_SIDED_EXCURSION'])
+            self.assertEqual(result['events'][0]['event_root_id'], history[-1].id)
+            self.assertEqual(result['events'][0]['reference_ids'], result['reference_ids'])
+
+    def test_wyckoff_effort_progress_uses_closed_episode_endpoints(self):
+        b = self.balance()
+        original = self.wy(b)['effort_result']
+        last_touch = next(i for i, bar in enumerate(b) if bar.id == original['episode_roots'][-1])
+        first_bar = b[last_touch - 1]
+        b[last_touch - 1] = replace(first_bar, open=first_bar.high)
+        updated = self.wy(b)['effort_result']
+        self.assertEqual(updated['progress_ratio'], original['progress_ratio'])
+        self.assertEqual(updated['progress_ratio'], D(1))
+
     def test_wyckoff_append_future_keeps_the_old_cutoff(self):
         b=self.balance([(100,101,97,100),(100,105,99,104)])
         at=b[-1].end
@@ -88,6 +108,17 @@ class ShadowMethods(unittest.TestCase):
         self.assertEqual(self.tbs(event,selection_known_at=event[0].end)['state'],'PARENT_FROZEN')
         self.assertEqual(self.tbs(event,selection_known_at=iso_seconds(START+1))['state'],'UNKNOWN')
 
+    def test_fractional_parent_selection_starts_at_next_complete_child(self):
+        children = self.five([(109, 111, 108, 110.5), (109, 111, 108, 110.6),
+                              (110.3, 110.4, 109, 109.5)])
+        selection = (utc(self.parent().end) + timedelta(microseconds=1)).isoformat()
+        result = self.tbs(children[1:], selection_known_at=selection)
+        self.assertEqual(result['state'], 'RECLAIMED')
+        self.assertEqual(result, self.tbs(children, selection_known_at=selection))
+        self.assertEqual([e['event_root_id'] for e in result['events']],
+                         [bar.id for bar in children[1:]])
+        self.assertEqual(self.tbs(children[1:])['state'], 'SOURCE_GAP')
+
     def test_accepted_break_expiry_missing_and_gap(self):
         b=self.five([(109,111,108,110.5),(110.5,111,110,110.6),(110.6,111,110,110.7)])
         self.assertEqual(self.tbs(b)['state'],'ACCEPTED_OUTSIDE')
@@ -96,6 +127,16 @@ class ShadowMethods(unittest.TestCase):
         self.assertEqual(self.tbs([b[0],b[2]])['state'],'SOURCE_GAP')
         self.assertEqual(self.tbs(b[:2],cutoff=b[2].end,as_of=b[2].end)['state'],'SOURCE_GAP')
         self.assertEqual(self.tbs(b[1:])['state'],'SOURCE_GAP')
+
+    def test_parent_received_after_evaluation_is_a_source_gap(self):
+        parent = self.parent()
+        children = self.five([(109, 111, 108, 110.5), (110.3, 110.4, 109, 109.5)])
+        late = (utc(children[-1].end) + timedelta(microseconds=1)).isoformat()
+        parent = replace(parent, available_at=parent.end, received_at=late)
+        result = self.tbs(children, parent=parent)
+        self.assertEqual(result['state'], 'SOURCE_GAP')
+        self.assertEqual(result['reason'], 'PARENT_NOT_RECEIVED_AT_EVALUATION')
+        self.assertEqual(result['events'], [])
 
     def test_close_beyond_opposite_parent_edge_is_not_a_reclaim(self):
         b=self.five([(109,111,108,110.5),(110,111,88,89)])
