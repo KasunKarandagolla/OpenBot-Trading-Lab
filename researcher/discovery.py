@@ -364,7 +364,7 @@ def scan_live(*, qualification=False, api=None, client=None, config=None, ledger
 
 def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clock=now_utc,
                          mode='LIVE',crash_hook=None,sources=None,context_prioritized=True,route_ablation=None,
-                         native_review_dir=None,native_audit_config=None,native_wait_seconds=0,native_max_cards=4,progress=None,native_progress=None,job_id=None,native_identity=None,ai_research=None):
+                         native_review_dir=None,native_audit_config=None,native_wait_seconds=0,native_max_cards=4,progress=None,native_progress=None,job_id=None,native_identity=None,ai_research=None,offline_graph=None):
     """One on-demand read-only path: live sources → remote packs → saved research.
 
     Historical price precursors nominate questions independently. The protected
@@ -390,6 +390,10 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
     from .structures import Reference,swing_references,equal_level_references,boundary_events,selected_family_facts,gap_lifecycle
     from .transport import PublicHTTP
     if mode not in {'LIVE','SYNTHETIC','AUTHENTIC_REPLAY'}:raise ContractError('FACT_PROVENANCE')
+    if offline_graph is not None and (mode == 'LIVE' or ledger_path != ':memory:'
+                                      or api is None or client is None or sources is None
+                                      or native_review_dir is not None or ai_research is not None):
+        raise ContractError('OFFLINE_REPLAY_SCOPE')
     if native_audit_config or (mode=='LIVE' and native_review_dir is not None):
         raise ContractError('NATIVE_AI_REQUIRES_OPENBOT_OWNER_RUNNER')
     if mode=='LIVE' and ai_research is None and api is None and client is None and sources is None:
@@ -475,6 +479,8 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                 report['inventory']['source_total_rows']=len(inventory.symbols)+len(inventory.excluded)
                 report['coverage']['eligible_contracts']=ir['eligible_contracts']
                 if inventory.mode!='VERIFIED_INVENTORY' and mode=='LIVE':raise ContractError('LIVE_INVENTORY_PARTIAL')
+                if mode != 'LIVE' and not members:
+                    raise ContractError('OFFLINE_INPUT_EMPTY')
                 identity={n:digest(encode([i.venue,n,i.contract_type,i.quote,i.settlement,i.onboard_at_utc,
                     i.contract_multiplier,i.tick_size,i.quantity_rules]).encode()) for n,i in members.items()}
                 report['inventory']['identity_hashes']=identity
@@ -1486,6 +1492,11 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                         'failed':len(specialist_faults) if route=='B' else 0} for route in ('A','B','C')}
                     report['research_comparisons']=reviewed['pairwise_comparison']
                     report['family_fronts']=reviewed['family_fronts'];report['exposure_groups']=reviewed['exposure_groups']
+                    if offline_graph is not None:
+                        offline_graph['selected_analytical_engine'] = [
+                            {'native_symbol': s['native_symbol'], 'timeframe': s['timeframe'],
+                             'analytical_engine': dict(s['analytical_engine'])}
+                            for s in report['selected_research']]
                     # Detectors execute in full; reports retain decisions and
                     # content hashes rather than replicate each method's large
                     # shared reference/event graph dozens of times.
@@ -1516,6 +1527,9 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                         'next_review':'Source recovery required; retain last viable frozen reference'} for w in previous['watches']]
             receipts=[*api.http.receipts,*client.http.receipts];durations=sorted(r['elapsed_ms'] for r in receipts)
             report['request_receipts']=receipts;report['completed_at_utc']=evaluation_time()
+            if mode != 'LIVE':
+                from .replay import offline_price_coverage
+                report['offline_price_coverage'] = offline_price_coverage(report, sources.screen_source)
             if report['shortlist'] and cards:
                 # Admission evidence may age while the remaining cards are
                 # reviewed. Validate the exported shortlist at completion too.
@@ -1739,6 +1753,9 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                 for h in hypotheses:item[2][h['id']]=h
             merged_bundles=[(ref,sorted(events.values(),key=lambda e:(utc(e['known_at']),e['id'])),list(hs.values()))
                 for ref,events,hs in grouped.values()]
+            if offline_graph is not None:
+                offline_graph.update(facts=facts, references=references, cards=cards,
+                                     reviews=reviews, ledger_bundles=merged_bundles)
             report['run_id']=report['run_key'];report['as_of_utc']=report['completed_at_utc']
             report['parameter_versions']={'interpretation':'6b.1','resource_plan':'6b.1','family_engine':'6a.1',
                 'recovery':recovery.get('version'),'current_episode_selection':bool(recovery)}

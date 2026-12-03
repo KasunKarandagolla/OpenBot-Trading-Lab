@@ -1,3 +1,40 @@
+# December 3 offline evidence preservation and replay
+
+- The clean accepted baseline was `d9027f2a9b710879bcbd9032961c5da666cedde0`.
+  Named offline replays can now write an explicit source-and-evidence archive with
+  `python3 -m researcher scan now --replay synthetic-6b --archive-output work/replay.json`.
+  Replay it with `python3 -m researcher scan now --replay-archive work/replay.json`.
+  Both operations use a fresh in-memory ledger. The archive binds original inputs,
+  configuration and implementation hashes, deterministic report fields, and
+  pre-compaction graph sections. Individual graph sections outside the detail
+  budget retain hashes and are independently regenerated during replay.
+- Empty inventory blocks explicitly. An unavailable or invalid synthetic history
+  no longer discards the other records in its batch. Offline coverage identifies
+  completed, unavailable, invalid and budget-deferred rows by price timeframe.
+  The 401-instrument scan evaluated 401 in both price lanes with zero network
+  calls and the existing 26-request budget. A separate eight-request fixture
+  retained 400 results and reported one deferred record.
+- Both named replay sources recomputed in fresh processes under independent
+  Python hash seeds. The synthetic archive retained all six graph sections.
+  A separate verifier checked 1,600 bar records, eight series hashes and
+  18 independently recalculated values. The retained replay recomputed five
+  contracts per price lane out of 519 source-reported eligible instruments.
+  Its three oversized graph sections matched their recomputed hashes.
+- All 775 tests passed in eight network-isolated Linux groups. Configuration
+  returned VALID with zero production detectors and full CORE packs enabled.
+  An earlier baseline timing-sensitive cache test failed under concurrent load
+  and passed in isolation. The final run also passed that test.
+- The two original December ZIPs retained their SHA-256 hashes. Requests and
+  replies from the December 2 export validated with eight Discovery and 28
+  Shortlist rows. A full original December replay remains blocked by missing
+  source bodies and graph detail. Exact local reviewer acceptance files were
+  absent from the export. Live collection, specialist and method qualification,
+  review limits, M32/M33 shadow scope, scheduling and trading gates stay in
+  their approved state.
+
+---
+
+
 # December 3 Stage A2 offline analytical correctness
 
 - Stage A2 started in a clean isolated worktree at accepted

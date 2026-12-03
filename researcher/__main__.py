@@ -8,7 +8,7 @@ from .contracts import now_utc
 from .settings import ROOT, load_config, provider_status, validate_config
 
 
-def write_report(path, value):
+def write_report(path, value, *, compact=False):
     import os
     import tempfile
     path = Path(path).absolute()
@@ -21,7 +21,7 @@ def write_report(path, value):
     try:
         with tempfile.NamedTemporaryFile(mode='w',encoding='utf-8',dir=path.parent,
                 prefix='.openbot-report-',suffix='.tmp',delete=False) as stream:
-            temporary=Path(stream.name);stream.write(encode(value)+'\n');stream.flush();os.fsync(stream.fileno())
+            temporary=Path(stream.name);stream.write(encode(value, compact=compact)+'\n');stream.flush();os.fsync(stream.fileno())
         os.link(temporary,path)  # Atomic publication; existing user files win.
     finally:
         if temporary is not None:temporary.unlink(missing_ok=True)
@@ -50,7 +50,10 @@ def main():
     scan.add_argument("--inventory-provenance", help="required provenance manifest for --inventory")
     scan.add_argument('--db',help='research metadata SQLite below work/; default work/research-metadata.sqlite')
     scan.add_argument('--json',action='store_true',help='print full machine-readable report instead of the concise research summary')
-    scan.add_argument('--replay',choices=['retained-session5','synthetic-6b'],
+    replay = scan.add_mutually_exclusive_group()
+    replay.add_argument('--replay-archive', help='recompute a saved offline evidence archive')
+    scan.add_argument('--archive-output', help='save offline sources and evidence in a new JSON file below work/')
+    replay.add_argument('--replay',choices=['retained-session5','synthetic-6b'],
         help='offline sources through the ordinary scan now pipeline; zero provider network')
     scan.add_argument('--qualifications',help='operator-reviewed Local source manifest and hashed oracle proofs under work/')
     scan.add_argument('--native-review-dir',help='historical replay request export below work/; live AI research uses the owner-authorized OpenBot runner')
@@ -101,13 +104,28 @@ def main():
                 raise ContractError("INVENTORY_PROVENANCE_REQUIRED")
             inventory = (OwnerOfficialSnapshot(Path(args.inventory), Path(args.inventory_provenance)).load(now_utc())
                          if args.inventory else None)
-            if args.replay:
+            if args.archive_output or args.replay_archive:
+                if (args.action != 'now' or args.inventory or args.qualifications
+                        or args.native_review_dir or args.db not in (None, ':memory:')
+                        or (args.archive_output and not args.replay)):
+                    raise ContractError('OFFLINE_REPLAY_SCOPE')
+            if args.replay_archive:
+                from .replay_archive import reproduce_archive
+                report = reproduce_archive(config, args.replay_archive)
+            elif args.replay:
                 if args.action!='now' or inventory is not None or args.qualifications:raise ContractError('OFFLINE_REPLAY_SCOPE')
                 from .replay import retained_session5,synthetic_6b
-                api,client,sources,at,provenance=(retained_session5 if args.replay=='retained-session5' else synthetic_6b)()
-                report=scan_market_research(config=config,api=api,client=client,sources=sources,clock=lambda:at,
-                    mode=sources.mode,ledger_path=args.db,native_review_dir=args.native_review_dir,native_max_cards=args.native_max_cards)
-                report['offline_source_provenance']=provenance
+                adapters = retained_session5(config=config) if args.replay == 'retained-session5' else synthetic_6b()
+                api, client, sources, at, _ = adapters
+                if args.archive_output:
+                    from .replay_archive import make_archive, run_capture, source_snapshot
+                    snapshot = source_snapshot(api, sources)
+                    report, graph = run_capture(config, adapters)
+                    write_report(args.archive_output, make_archive(config, snapshot, report, graph), compact=True)
+                else:
+                    report = scan_market_research(config=config, api=api, client=client, sources=sources,
+                        clock=lambda: at, mode=sources.mode, ledger_path=args.db,
+                        native_review_dir=args.native_review_dir, native_max_cards=args.native_max_cards)
             elif args.action in {'now','live'} and inventory is None:
                 if args.native_review_dir:
                     raise ContractError('NATIVE_AI_REQUIRES_OPENBOT_OWNER_RUNNER')
