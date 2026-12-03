@@ -553,7 +553,7 @@
           "Reference",
           "boundary_events"
         ],
-        "necessary_evidence": "Reference candle explicitly selected before outcome; excursion/reclaim/initiative",
+        "necessary_evidence": "Blueprint: preselected 1H/4H candle, excursion/reclaim/initiative. Automatic trial: first UTC candle on analyzed interval, including 15m.",
         "temporal_sequence": "Reference selection precedes later excursion",
         "valid_interpretation": "**Preselected** completed 1H/4H reference candle `[L0,H0]`; later edge excursion, reclaim and structural initiative toward opposite reference",
         "false_positive_traps": "Post-hoc candle selection; conflicting CRT variants",

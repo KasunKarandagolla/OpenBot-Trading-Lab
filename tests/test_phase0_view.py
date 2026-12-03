@@ -48,6 +48,8 @@ class CompactViewTests(unittest.TestCase):
         self.assertTrue(all(len(page.encode()) <= 12288 for page in pages))
         view = ''.join(json.loads(page)['text'] for page in pages)
         self.assertIn('100.123456789123456789', view)
+        self.assertIn('Blueprint: preselected 1H/4H candle', view)
+        self.assertIn('Automatic trial: first UTC candle on analyzed interval, including 15m.', view)
         self.assertNotIn('b' * 64, view)
         self.assertNotIn('deciding_factor', view)
         self.assertNotIn('material_sha256', view)
@@ -154,12 +156,14 @@ class CompactViewTests(unittest.TestCase):
             FINAL: {'status': 'ACCEPTED', 'accepted': 1, 'omitted_count': 3,
                     'contradiction_attributions': [{'interpretation': 'F4', 'contradicted_families': ['F2']}]}},
             'investigations': [{'status': 'VERIFIED_SOURCE_OBSERVATION',
-                                'analytical_resolution': 'INTERPRETATION_PENDING'}]}
+                                'analytical_resolution': 'INTERPRETATION_PENDING'},
+                               {'status': 'UNKNOWN', 'analytical_resolution': 'UNRESOLVED'}]}
         self.assertIn('3 unique contracts across 4 observed symbol-timeframes.', coverage_summary(report))
         summary = research_summary(report)
         self.assertIn('Discovery packet omitted 2 observed symbol-timeframes.', summary)
         self.assertIn('Shortlist packet omitted 3 cards', summary)
-        self.assertIn('1/1 verified source observations; 1 interpretations pending', summary)
+        self.assertIn('1/2 verified source observations; pending analytical interpretations: 1; '
+                      'investigations without returned observations: 1.', summary)
         self.assertIn('1 target another family', summary)
 
     def test_shortlist_sharing_round_trips_exact_records_and_text(self):

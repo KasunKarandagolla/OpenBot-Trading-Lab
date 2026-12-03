@@ -28,6 +28,7 @@ from researcher.pack_contracts import (CORE_COLUMNS,OPTIONAL_COLUMNS,Expr,Column
     scenario_budget,EARLY,early_oracle,quiet_near_oracle,CORRECTIONS,correction_oracle)
 from researcher.engine_capabilities import analyze_selected,manifest,qualified_route_a
 from researcher.settings import ROOT,load_config,validate_config
+from researcher.measurement_coverage import report_coverage
 
 START=1793059200  # 2026-10-27 00:00 UTC; divisible by 1H/15M/4H.
 TICK=D('.01')
@@ -123,6 +124,35 @@ class MeasurementOracles(unittest.TestCase):
         self.assertEqual(sector_strength('TESTUSDT',residuals,rows,at=at)[0]['residual_from_peer_median'],D(-3))
         self.assertEqual(sector_strength('TESTUSDT',residuals,rows[:-1],at=at)[0]['status'],'SOURCE_UNKNOWN')
         self.assertEqual(sector_strength('TESTUSDT',residuals,[],at=at)[0]['status'],'SOURCE_CAPABILITY_REQUIRED')
+
+    def test_selected_measurement_coverage_reports_actual_undefined_and_sector_values(self):
+        one = flat(1)
+        at = one[-1].end
+        measurements = analyze_selected(one, TICK, cutoff=at, as_of=at)['measurements']
+        self.assertEqual(measurements['VOL1']['status'], 'NOT_AVAILABLE')
+        self.assertEqual(measurements['VOL1']['reason'], 'PREVIOUS_CLOSE_REQUIRED')
+        self.assertIsNone(measurements['VOL1']['value_sha256'])
+
+        asset = flat(36)
+        benchmark = flat(36, name='BTCUSDT')
+        at = asset[-1].end
+        names = ['TESTUSDT'] + [f'P{i}USDT' for i in range(5)]
+        members = [{'native_symbol': name, 'venue': 'BINANCE_USDM', 'contract_type': 'PERPETUAL',
+                    'quote': 'USDT', 'sector': 'S', 'known_at': iso_seconds(START),
+                    'valid_from': iso_seconds(START), 'valid_until': iso_seconds(START + 40 * 3600)}
+                   for name in names]
+        residuals = {name: i for i, name in enumerate(names)}
+        for membership, expected in ((members, 'COMPUTED'), (members[:-1], 'SOURCE_UNQUALIFIED')):
+            with self.subTest(coverage=expected):
+                result = analyze_selected(asset, TICK, cutoff=at, as_of=at, benchmark=benchmark,
+                    inputs={'M29': {'residuals': residuals, 'memberships': membership}})
+                measurements = result['measurements']
+                self.assertEqual(measurements['REL2']['status'], 'SOURCE_UNKNOWN')
+                self.assertEqual(measurements['REL2']['reason'], 'ZERO_BENCHMARK_VARIANCE')
+                self.assertEqual(measurements['REL3']['status'], expected)
+                coverage = report_coverage({'selected_research': [{'analytical_engine': result}]})
+                self.assertEqual(coverage['REL3']['state_counts'], {expected: 1})
+                self.assertFalse(coverage['REL3']['qualified_complete_method'])
 
     def test_oi_mark_contribution_no_side_and_units_rejection(self):
         a={'venue':'BINANCE_USDM','native_symbol':'1000PEPEUSDT','contract_type':'LINEAR_USDT_PERPETUAL',

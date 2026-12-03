@@ -1808,9 +1808,10 @@ def research_summary(report):
             verified = sum(row.get('status') in {'VERIFIED_SOURCE_OBSERVATION', 'VERIFIED_POINT_OBSERVATION'}
                            for row in investigations)
             pending = sum(row.get('analytical_resolution') == 'INTERPRETATION_PENDING' for row in investigations)
-            unresolved = sum(row.get('analytical_resolution') == 'UNRESOLVED' for row in investigations)
+            without_observation = sum(row.get('analytical_resolution') == 'UNRESOLVED' for row in investigations)
             lines.append(f"Investigations: {verified}/{len(investigations)} verified source observations; "
-                         f"{pending} interpretations pending, {unresolved} unresolved.")
+                         f"pending analytical interpretations: {pending}; "
+                         f"investigations without returned observations: {without_observation}.")
         attributions = final.get('contradiction_attributions', ())
         if attributions:
             other = sum(bool(row['contradicted_families']) and

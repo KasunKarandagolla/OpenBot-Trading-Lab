@@ -1,3 +1,39 @@
+# December 3 Stage A2 offline analytical correctness
+
+- Stage A2 started in a clean isolated worktree at accepted
+  `a73b8fc759d79150e647fb62648f672f0652597e`. Structure evaluation now
+  excludes bars received after evaluation. Fair value gap evaluation retains
+  raw three-bar geometry if the prior volatility scale is zero or undefined,
+  leaving the optional displacement subclass unqualified.
+- Selected measurement coverage now reports the first true range as unavailable
+  without a previous close, preserves the zero-variance relative result, and
+  recognizes computed sector rows within their supplied scope. The reviewer
+  receives the distinction between the blueprint's preselected 1H/4H M12
+  reference and its existing automatic same-interval trial.
+- The report's investigation counts distinguish pending interpretation from
+  absent observations. Rendering the December 2 archive returned 8 verified
+  observations, 8 pending interpretations and 0 without a returned observation.
+  Original ZIP SHA-256
+  `a1285d25d18a43f2226c56c39cf603d567357c592aa8548e6d1b3eeb02ba313e`
+  and both archived reply hashes matched. Eight hypotheses, eight investigations
+  and 28 historical Shortlist decisions were present. Zero current handoffs,
+  zero orders, and `trade_authorization=false`.
+- The full repository suite passed 768 tests across eight network-isolated
+  unittest groups. The final focused selection passed 31 tests. Five new or
+  extended regression methods reproduced the issues at the baseline. The
+  configuration returned `VALID` with both production counters at zero.
+  130 retained comparisons matched the archived Basis and local oracle values.
+  The retained price fixture SHA-256 was
+  `ce3bebb8f247978d0611fba1f8d962c2ad11714a3e07cc9faa19843f7aea6638`.
+  A separate controlled vector passed 12 arithmetic assertions.
+- M13 remains a declared session experiment. M32/M33 remain shadow. The full
+  pre-trim evidence graph, complete December source inputs, authentic joined
+  higher-timeframe records, missing authoritative definitions and independent
+  calibration samples remain separate evidence requirements. No retrospective
+  reviewer conclusion or operational qualification was added.
+
+---
+
 # December 2 offline analytical research acceptance
 
 - Starting feature commit `19ef8377ac954321df53e59f697c431e5cc250a1`.

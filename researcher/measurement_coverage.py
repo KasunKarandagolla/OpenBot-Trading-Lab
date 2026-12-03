@@ -32,7 +32,9 @@ def selected(bars,tick,methods,refs,benchmark):
         row=measured[key];value=row['value']
         record(mid,'NOT_AVAILABLE' if value is None else row['status'],value,
             'ZERO_OR_INSUFFICIENT_BASELINE' if value is None else None)
-    record('VOL1','COMPUTED',true_ranges(bars)[-1])
+    tr = true_ranges(bars)[-1]
+    record('VOL1', 'COMPUTED' if tr is not None else 'NOT_AVAILABLE', tr,
+           'PREVIOUS_CLOSE_REQUIRED' if tr is None else None)
     record('LVL2','COMPUTED' if refs else 'NO_EVENT_IN_COMPLETE_WINDOW',[r.id for r in refs])
     try:record('PATH3','COMPUTED',displacement(bars[-2],bars[-1],wilder_atr(bars)[-2],tick))
     except (ContractError,IndexError):record('PATH3','NOT_EVALUATED',reason='INSUFFICIENT_OR_ZERO_ATR')
@@ -40,14 +42,18 @@ def selected(bars,tick,methods,refs,benchmark):
             'VALUE3':'M17','REL2':'M29','DER2':'M28','CTX2':'M31'}.items():
         row=by[method];state=row['status'];value=row['value']
         if state=='SOURCE_CAPABILITY_REQUIRED':state='SOURCE_UNQUALIFIED'
-        if mid=='REL2' and isinstance(value,dict):value=value.get('relative')
-        record(mid,state,value,row.get('reason'))
+        reason = row.get('reason')
+        if mid == 'REL2' and isinstance(value, dict):
+            value = value['relative']
+            state, reason = value['status'], value.get('reason')
+        record(mid, state, value, reason)
     if benchmark is not None:
         try:record('REL1','COMPUTED',relative_return(bars,benchmark))
         except (ContractError,IndexError):record('REL1','NOT_EVALUATED',reason='BENCHMARK_ALIGNMENT_OR_HISTORY')
     sector=by['M29'].get('value')
     if isinstance(sector,dict):
-        v=sector.get('sector');valid=isinstance(v,dict) and v.get('status')=='COMPUTED'
+        v = sector['sector']
+        valid = any(row['status'] == 'COMPUTED' for row in v)
         record('REL3','COMPUTED' if valid else 'SOURCE_UNQUALIFIED',v,'DATED_EXACT_PERP_SECTORS_REQUIRED' if not valid else None)
     deriv=[by[m] for m in ('M26','M27')]
     record('DER1','COMPUTED' if all(r['status']=='COMPUTED' for r in deriv) else 'SOURCE_UNQUALIFIED',

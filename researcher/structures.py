@@ -101,8 +101,9 @@ def event(ref,bar,kind,*,evidence="CLOSED_BAR_GEOMETRY; INTRABAR_PATH_UNKNOWN"):
 
 def visible_bars(bars,as_of):
     validate_bars(bars)
-    selected=[b for b in bars if utc(b.end)<=utc(as_of)
-              and (not b.available_at or utc(b.available_at)<=utc(as_of))]
+    evaluation = utc(as_of)
+    # Validation guarantees close and any publication time precede receipt.
+    selected = [b for b in bars if utc(b.received_at) <= evaluation]
     if selected:validate_bars(selected)  # Delayed publication cannot hide a middle gap.
     return selected
 
@@ -291,7 +292,9 @@ def gap_lifecycle(bars,tick,*,as_of):
         expires=(utc(b.end)+timedelta(days=7)).isoformat()
         if utc(available)>utc(expires):continue
         # ATR optional: a raw three-bar gap is distinguishable from meaningful displacement gap.
-        atr=wilder_atr(bars[:i+1])[-1] if i>=14 else None
+        scales = wilder_atr(bars[:i+1]) if i >= 14 else []
+        atr = scales[-1] if scales else None
+        prior_atr = scales[-3] if scales else None  # ATR before the middle candle.
         ref=Reference(b.native_symbol,b.timeframe,"FVG_CANDIDATE",lo,hi,atr or tick,tick,direction,
             iso_seconds(a.open_ms//1000),b.end,available,expires,(a.id,m.id,b.id),stable_id(a.id,b.id,"FVG"))
         ev=[event(ref,b,"ZONE_BIRTH")];breach=None;consecutive=0;state="BORN"
@@ -313,9 +316,9 @@ def gap_lifecycle(bars,tick,*,as_of):
             elif inverse and (later.close>hi+ref.buffer if direction==1 else later.close<lo-ref.buffer):
                 ev.append(event(ref,later,"IFVG_INVALIDATED"));state="IFVG_INVALIDATED";break
         meaningful=False
-        if atr and atr>0:
-            dp=displacement(a,m, wilder_atr(bars[:i])[-2],tick) if i>=16 else None
-            meaningful=bool(hi-lo>max(2*tick,D("0.1")*atr) and dp
+        if atr and prior_atr:
+            dp=displacement(a,m,prior_atr,tick)
+            meaningful=bool(hi-lo>max(2*tick,D("0.1")*atr)
                 and dp["tr_atr_previous"]>=D("1.2") and dp["body_fraction"]>=D("0.5"))
         gaps.append({"reference":ref,"events":[{**asdict(e),"id":e.id} for e in ev],"status":state,
             "mitigation_fraction_max_bar_overlap":mitigated,"meaningful_displacement_subclass":meaningful,
