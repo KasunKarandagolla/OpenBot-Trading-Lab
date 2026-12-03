@@ -74,7 +74,8 @@ class SavedReview(unittest.TestCase):
                 archive.write(self.source / path, path)
             archive.writestr(evidence, b'wrong bytes')
             archive.writestr('review/discovery/draft.json', '{')
-            archive.writestr('report.json', encode({'report': 'retained', 'session_id': 'synthetic-redaction'}))
+            archive.writestr('market-research-report-20261201.partial.json',
+                             encode({'report': 'retained', 'session_id': 'synthetic-redaction'}))
             archive.writestr('review/shortlist/draft.json', encode({'secret': 'synthetic-redaction'}))
         stamp = digest(transfer.read_bytes())
         output = self.root / 'export.zip'
@@ -87,6 +88,8 @@ class SavedReview(unittest.TestCase):
         self.assertFalse(manifest['stage_checks']['discovery']['evidence_sha256'])
         self.assertEqual(records[evidence]['status'], 'INVALID')
         self.assertEqual(records['report.json']['status'], 'REDUCED')
+        self.assertEqual(records['report.json']['source_member_name'],
+                         'market-research-report-20261201.partial.json')
         with zipfile.ZipFile(output) as archive:
             self.assertEqual(archive.read(evidence), b'wrong bytes')
             self.assertNotIn('synthetic-redaction', archive.read('report.json').decode())

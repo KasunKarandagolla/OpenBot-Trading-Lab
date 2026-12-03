@@ -55,7 +55,7 @@ def _retained(path):
                     raise ContractError('SAVED_REVIEW_ARCHIVE_INVALID')
                 by_name[member.filename] = member
             legacy_reports = [name for name in by_name
-                              if re.fullmatch(r'TradingLab-\d{8}T\d{6}Z-report\.json', name)]
+                              if re.fullmatch(r'(?:TradingLab-\d{8}T\d{6}Z-report|market-research-report-\d{8}\.partial)\.json', name)]
             if 'report.json' not in by_name and len(legacy_reports) > 1:
                 raise ContractError('SAVED_REVIEW_ARCHIVE_INVALID')
             for name, limit in RECORDS.items():
