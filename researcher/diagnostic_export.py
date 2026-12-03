@@ -20,7 +20,7 @@ def sanitize(value):
     if isinstance(value,(list,tuple)):return [sanitize(v) for v in value]
     if isinstance(value,str):
         # These artifacts contain research evidence, never machine-local paths.
-        value=re.sub(r'(?i)(?:[a-z]:[\\/]|/mnt/[a-z]/|/home/|/Users/)[^\s"<>]+','<PRIVATE_PATH>',value)
+        value=re.sub(r'(?i)(?:(?<![\w])[a-z]:[\\/]|/mnt/[a-z]/|/home/|/Users/)[^\s"<>]+','<PRIVATE_PATH>',value)
         value=re.sub(r'(?i)(bearer\s+)[^\s]+',r'\1<REDACTED>',value)
         return value
     return value
@@ -78,11 +78,13 @@ def export_job(folder,report,config):
         'private_native_data_included':False}
 
 
-def verify_zip(raw):
+def verify_zip(raw, *, allowed_names=None):
     import io
     with zipfile.ZipFile(io.BytesIO(raw)) as z:
         names=z.namelist()
-        if len(set(names))!=len(names) or any('/' in n or '\\' in n or n.startswith('.') for n in names):
+        unsafe = (any('/' in n or '\\' in n or n.startswith('.') for n in names)
+                  if allowed_names is None else not set(names) <= allowed_names)
+        if len(set(names)) != len(names) or unsafe:
             raise ContractError('DIAGNOSTIC_ARCHIVE_INVALID')
         if z.testzip() is not None:raise ContractError('DIAGNOSTIC_ARCHIVE_INVALID')
         hashes=json.loads(z.read('SHA256SUMS.json'))

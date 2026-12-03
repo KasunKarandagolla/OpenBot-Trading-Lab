@@ -44,6 +44,9 @@ def main():
     review = sub.add_parser('review')
     review.add_argument('action',choices=['replay-session3','probe-precursors'])
     review.add_argument('--output',help='new JSON file below work/; never overwrites')
+    saved_review = sub.add_parser('archive-review', help='preserve already-supplied file review artifacts offline')
+    saved_review.add_argument('source', help='saved run directory or historical transfer ZIP')
+    saved_review.add_argument('output', help='ZIP below work/; never overwrites different bytes')
     scan = sub.add_parser("scan"); scan.add_argument("action", choices=["smoke", "now", "live", "qualify"])
     scan.add_argument("--output", help="new JSON file below work/; never overwrites")
     scan.add_argument("--inventory", help="owner-supplied official exchangeInfo JSON")
@@ -65,6 +68,10 @@ def main():
     show.add_argument('--json',action='store_true',help='full saved evidence instead of the readable operator view')
     args = parser.parse_args()
     try:
+        if args.command == 'archive-review':
+            from .saved_review import export_saved_review
+            print(encode(export_saved_review(args.source, args.output)))
+            return 0
         config = load_config()
         if args.command == "config":
             report = validate_config(config)

@@ -44,9 +44,27 @@ def alias_map(request):
     seen = {}
     for row in evidence:
         for key, fact in sorted(row['citations'].items()):
-            if key in seen and seen[key] != fact:
+            encoded = encode(fact, compact=True)
+            if key in seen and seen[key] != encoded:
                 raise ContractError('AGENT_INPUT_ALIAS_COLLISION')
-            seen[key] = fact
+            seen[key] = encoded
+    if seen.keys() & request.get('assessment_evidence', {}).keys():
+        raise ContractError('AGENT_INPUT_ALIAS_COLLISION')
+    observed = {}
+    for investigation in request.get('investigations', ()):
+        key = investigation.get('evidence_id')
+        if key is None:
+            if ('observation' in investigation or investigation.get('status') in
+                    {'VERIFIED_SOURCE_OBSERVATION', 'VERIFIED_POINT_OBSERVATION'}):
+                raise ContractError('AGENT_INPUT_INVESTIGATION_LINK')
+            continue
+        if key not in request.get('assessment_evidence', {}) or 'observation' not in investigation:
+            raise ContractError('AGENT_INPUT_INVESTIGATION_LINK')
+        identity = encode([investigation.get(field) for field in
+                          ('native_symbol', 'status', 'observation')], compact=True)
+        if key in observed and observed[key] != identity:
+            raise ContractError('AGENT_INPUT_ALIAS_COLLISION')
+        observed[key] = identity
     prefix = 'R' if request['stage'] == 'DISCOVERY' else 'C'
     # Distinct prefixes stop even a same-position citation crossing stages.
     citations = _labels((key for row in evidence for key in sorted(row['citations'])),

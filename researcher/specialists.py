@@ -198,14 +198,17 @@ def profile_nodes(profile, *, separation=3):
 
 def first_profile_revisit(profile, later):
     later.require_complete()
-    if (later.native_symbol != profile['native_symbol'] or later.venue != profile['venue']
-            or utc(later.start) != utc(profile['window_end'])):
+    if (not profile.get('true_profile') or profile.get('coverage') != 'COMPLETE'
+            or later.native_symbol != profile['native_symbol'] or later.venue != profile['venue']
+            or later.mode != profile['mode'] or utc(later.start) != utc(profile['window_end'])):
         raise ContractError('NAKED_POC_CONTIGUOUS_HISTORY_REQUIRED')
     lo, hi = profile['poc_interval']
     hit = next((t for t in later.trades if lo <= t.price < hi), None)
     return {'profile_id':profile['id'],'status':'FIRST_REVISIT' if hit else 'NAKED_THROUGH_COMPLETE_WINDOW',
             'first_trade_id':hit.id if hit else None,'known_at':hit.at if hit else later.end,
-            'available_at':later.available_at}
+            'available_at': max(profile['available_at'], later.available_at, key=utc),
+            'received_at': max(profile['received_at'], later.received_at, key=utc),
+            'later_tape_id': later.id, 'later_source_hash': later.source_hash}
 
 
 def profile_analysis(profile,*,later=None,separation=3):
@@ -251,20 +254,23 @@ def aggression_attempts(attempts, response, *, direction, lo, hi, max_progress, 
     for t in all_tapes:
         t.require_complete()
         if (t.native_symbol!=first.native_symbol or t.venue!=first.venue or t.tick!=first.tick
-                or utc(t.start)<prior or not t.trades):raise ContractError('ATTEMPT_SCOPE_OR_ORDER')
+                or t.mode!=first.mode or utc(t.start)<prior or not t.trades):raise ContractError('ATTEMPT_SCOPE_OR_ORDER')
         prior=utc(t.end)
     side='BUY' if direction==1 else 'SELL'
     for t in attempts:
         durations.append((utc(t.end)-utc(t.start)).total_seconds())
         aggression=sum((x.base for x in t.trades if x.aggressor==side and lo<=x.price<=hi),D(0))
         progress=max(D(0),direction*(t.trades[-1].price-t.trades[0].price))
-        rows.append({'aggression':aggression,'progress':progress,'source_id':t.id})
+        rows.append({'aggression':aggression,'progress':progress,'source_id':t.id,'source_hash':t.source_hash})
     if len(set(durations))!=1:raise ContractError('ATTEMPTS_DURATION_MISMATCH')
     later_response=direction*(response.trades[-1].price-attempts[-1].trades[-1].price)<0
     absorption=all(r['aggression']>=minimum_aggression and r['progress']<=max_progress for r in rows) and later_response
     exhaustion=all(b['aggression']<a['aggression'] and b['progress']<a['progress'] for a,b in zip(rows,rows[1:]))
     return {'absorption_candidate':absorption,'exhaustion_candidate':exhaustion,
             'later_opposing_response':later_response,'attempts':rows,'institutional_identity':None,
+            'response_tape_id':response.id,'response_source_hash':response.source_hash,
+            'available_at':max((t.available_at for t in all_tapes),key=utc),
+            'received_at':max((t.received_at for t in all_tapes),key=utc),
             'rival':'DELAYED_BREAKOUT_OR_ORDINARY_TWO_WAY_EXECUTION'}
 
 
@@ -276,7 +282,8 @@ def liquidations(rows, *, native_symbol, venue, start, end, coverage, source_has
         return {'classification':'MODELED_CLUSTERS_NOT_OBSERVED','observed_notional_usdt':None,'coverage':coverage}
     total=D(0);ids=set()
     for r in rows:
-        if (r['native_symbol']!=native_symbol or r['venue']!=venue or r['id'] in ids
+        if (r['native_symbol']!=native_symbol or r['venue']!=venue
+                or not isinstance(r['id'],str) or not r['id'] or r['id'] in ids
                 or not utc(start)<=utc(r['at'])<utc(end) or r['kind']!='OBSERVED_FORCED_EXECUTION'):
             raise ContractError('FORCED_ORDER_IDENTITY_OR_WINDOW')
         total+=number(r['price'],positive=True)*number(r['base'],positive=True);ids.add(r['id'])

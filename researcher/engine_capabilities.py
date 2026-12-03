@@ -5,6 +5,12 @@ from .pack_contracts import contracts, scenario_budget
 OFFLINE='IMPLEMENTED_AND_INDEPENDENTLY_ORACLE_TESTED_OFFLINE'
 SOURCE='SOURCE_CAPABILITY_REQUIRED'
 PENDING='DEFINITION_PENDING'
+COMPONENT_VERIFICATION = {
+    'M12': 'SUPPLIED_REFERENCE_AND_DECLARED_AUTOMATIC_SAME_INTERVAL_TRIAL',
+    'M13': 'EXPERIMENTAL_UTC_SESSION_VARIANT_ONLY',
+    'M14': 'DECLARED_TIME_WINDOW_AND_TIMEZONE_COMPONENT_ONLY',
+    'M15': 'NONE_DEFINITION_PENDING',
+}
 METHOD_PATHS={
     'M01':'numerics.confirmed_swings/swing_ladder','M02':'method_engine.evaluate_methods/swing_breaks',
     'M03':'method_engine.evaluate_methods/order_blocks','M04':'structures.equal_level_references',
@@ -35,7 +41,9 @@ def manifest(config):
         methods.append({'id':mid,'name':m['name'],'code_path':METHOD_PATHS[mid],
             'status':PENDING if pending else SOURCE if dependent else OFFLINE,
             'implemented_code':mid!='M15','source_supported':False,
-            'algorithm_oracle_tested':mid!='M15','method_formation_verified':False,
+            'algorithm_oracle_tested':not pending,
+            'component_verification_scope':COMPONENT_VERIFICATION.get(mid, 'BOUNDED_OFFLINE_COMPONENTS'),
+            'method_formation_verified':False,
             'whole_universe_coverage':False,'empirically_useful':False,
             'production_enabled':False,'required_source':DEPENDENCIES.get(mid,'CLOSED_SOURCE_ALIGNED_SELECTED_OHLCQV'),
             'test_oracle':'tests/test_session6a.py + inherited authentic regression suites',

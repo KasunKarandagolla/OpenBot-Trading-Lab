@@ -164,7 +164,9 @@ def auction(refs,bars,*,as_of,profiles=()):
     if len(profiles)==2:
         a,b=profiles
         if (any(a[k]!=b[k] for k in ('venue','native_symbol','bin_width','bin_origin','units','va_algorithm'))
-                or not a['true_profile'] or not b['true_profile'] or a['window_end']!=b['window_start']):
+                or any(not p.get('true_profile') or p.get('coverage')!='COMPLETE'
+                       or utc(p['received_at'])>utc(as_of) for p in (a,b))
+                or a['mode']!=b['mode'] or utc(a['window_end'])!=utc(b['window_start'])):
             raise ContractError('PROFILE_MIGRATION_SCOPE_MISMATCH')
         migration=b['poc_interval'][0]-a['poc_interval'][0]
     return {'price_only_branches':branches,'true_value_migration':migration,
@@ -176,13 +178,17 @@ def depth_walls(snapshot,*,bps=D(10),minimum_notional=D(1000)):
         raise ContractError('DEPTH_IDENTITY_UNITS')
     if not 0<=(utc(snapshot['received'])-utc(snapshot['time'])).total_seconds()<=30:
         raise ContractError('STALE_DEPTH')
-    s=snapshot['levels'];bid=s['bids'][0][0];ask=s['asks'][0][0]
+    levels = snapshot.get('levels')
+    if not isinstance(levels, dict) or set(levels) != {'bids', 'asks'} or not all(levels.values()):
+        raise ContractError('TWO_SIDED_DEPTH_REQUIRED')
+    s = {side: [(number(p, positive=True), number(q, positive=True)) for p, q in rows]
+         for side, rows in levels.items()}
+    bid, ask = s['bids'][0][0], s['asks'][0][0]
     if bid>=ask:raise ContractError('CROSSED_BOOK')
     mid=(bid+ask)/2;totals={};walls={}
     for side,rows in s.items():
         if rows!=sorted(rows,reverse=side=='bids') or len({p for p,q in rows})!=len(rows):
             raise ContractError('ORDERED_DEPTH_REQUIRED')
-        for p,q in rows:number(p,positive=True);number(q,positive=True)
         inside=[(p,q) for p,q in rows if abs(p-mid)/mid*10000<=bps]
         totals[side]=sum((p*q for p,q in inside),D(0))
         walls[side]=[(p,q) for p,q in inside if p*q>=minimum_notional]
@@ -199,7 +205,10 @@ def specialist_method(method,**inputs):
         'M23':aggression_attempts,'M24':aggression_attempts,'M25':depth_walls,
         'M26':oi_decomposition,'M27':funding_basis,'M28':liquidations,'M31':catalyst}
     if method not in reducers:raise ContractError('SPECIALIST_METHOD_ADAPTER_REQUIRED')
-    return result(method,reducers[method](**inputs))
+    value = reducers[method](**inputs)
+    if method == 'M31' and value['status'] == 'SOURCE_UNKNOWN':
+        return result(method, value, status='SOURCE_UNKNOWN', reason='DATED_EXACT_CONTRACT_CATALYST_REQUIRED')
+    return result(method,value)
 
 
 def analyze_specialist_envelope(method,envelope,*,as_of):

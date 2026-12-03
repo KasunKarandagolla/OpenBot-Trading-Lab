@@ -122,7 +122,7 @@ def oi_decomposition(before, after, *, multiplier=None):
     if (any(before[k] != after[k] for k in keys) or before['contract_type'] != 'LINEAR_USDT_PERPETUAL'
             or before['native_units'] not in {'CONTRACTS','BASE_ASSET','USDT_NOTIONAL'}
             or utc(before['at']) >= utc(after['at'])
-            or any(r['at'] != r['mark_at'] for r in (before, after))):
+            or any(utc(r['at']) != utc(r['mark_at']) for r in (before, after))):
         raise ContractError('OI_IDENTITY_UNITS_OR_MARK_ALIGNMENT')
     symbol(before['native_symbol']);units=before['native_units']
     if units=='CONTRACTS':multiplier=number(multiplier,positive=True)
@@ -144,7 +144,7 @@ def funding_basis(row):
         raise ContractError('FUNDING_KIND_OR_UNITS')
     if type(row['interval_seconds']) is not int or row['interval_seconds'] <= 0:
         raise ContractError('FUNDING_ACTUAL_INTERVAL_REQUIRED')
-    if row['mark_at'] != row['index_at']:
+    if utc(row['mark_at']) != utc(row['index_at']):
         raise ContractError('BASIS_CLOCK_ALIGNMENT')
     utc(row['mark_at']); utc(row['settlement_at'])
     rate = number(row['rate'])/(100 if row['units'] == 'PERCENT' else 1)
@@ -167,4 +167,5 @@ def catalyst(row, *, native_symbol, at):
     return {'status': 'SUPPORTED' if impacted and utc(row['received_at']) <= utc(at) else 'SOURCE_UNKNOWN',
         'publisher': row['publisher'], 'source_url': row['source_url'], 'kind': row['kind'],
         'published_at': row['published_at'], 'first_known_at': row['first_known_at'],
-        'causal_price_effect': None, 'external_text_is_data_only': True}
+        'received_at': row['received_at'], 'response_hash': row['response_hash'],
+        'native_symbol': native_symbol, 'causal_price_effect': None, 'external_text_is_data_only': True}

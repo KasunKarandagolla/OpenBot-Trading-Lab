@@ -1,3 +1,29 @@
+# December 4 offline functional closure
+
+- Use `python3 -m researcher archive-review <saved-run-directory-or-transfer.zip> work/review.zip`
+  to preserve supplied file-review records. This explicit read-only command
+  keeps original stage bytes, timestamps and source hash links, writes a
+  member digest list, and identifies missing, unavailable, invalid, redacted
+  and reduced material. It revalidates saved drafts and accepted replies
+  against the supplied request where available. It does not start a worker,
+  call a model or make old evidence current. The deterministic scan replay
+  continues to use a fresh ledger and its original scope.
+- The offline fixes reject ambiguous citation and observation identities,
+  retain distinct observation and interpretation statuses, reject incomplete
+  profile joins or comparisons across evidence modes, admit equivalent UTC
+  timestamp encodings, and correct depth, liquidation and catalyst evidence
+  representation. M14 exposes tested timing separately from pending method
+  definition. M13 remains experimental. M32/M33 remain shadow-only.
+- The December 2 transfer contains the original requests, drafts, ready and
+  submission files. Both rendered texts and both acceptance records are
+  unavailable in the transfer. A valid draft readback does not recover those
+  files or their timestamps. The accompanying consolidated verification
+  package records exact commands, test counts and archive integrity.
+  Original source windows and unresolved definitions continue to limit
+  historical and operational qualification. Trading remains disabled.
+
+---
+
 # December 3 offline evidence preservation and replay
 
 - The clean accepted baseline was `d9027f2a9b710879bcbd9032961c5da666cedde0`.
