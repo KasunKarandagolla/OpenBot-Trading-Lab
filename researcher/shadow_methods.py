@@ -38,22 +38,13 @@ def _event(kind, bar, reference_ids):
         'available_at':bar.available_at or bar.received_at,'received_at':bar.received_at}
 
 
-def _effort(baseline, refs):
-    """Compare two non-overlapping two-bar episodes, or state UNKNOWN."""
-    episodes=[]
-    for ref in refs:
-        touches=touch_episodes(baseline,lo=ref.lo,hi=ref.hi,atr=ref.atr,buffer=ref.buffer)
-        lookup={b.id:i for i,b in enumerate(baseline)}
-        for t in touches:
-            i=lookup[t['bar_id']]
-            if i>0:episodes.append((i,ref.direction))
-    episodes.sort()
+def _effort(baseline, episodes):
+    """Compare two non-overlapping two-bar episodes at one frozen edge."""
     if len(episodes)<2:return {'state':'EFFORT_RESULT_UNKNOWN','reason':'TWO_COMPARABLE_EPISODES_REQUIRED'}
-    j,side=episodes[-1]
-    previous=next(((i,s) for i,s in reversed(episodes[:-1]) if s==side and j-i>=2),None)
-    if previous is None:
+    j=episodes[-1]
+    i=next((index for index in reversed(episodes[:-1]) if j-index>=2),None)
+    if i is None:
         return {'state':'EFFORT_RESULT_UNKNOWN','reason':'MATCHED_SEPARATED_EDGE_EPISODES_REQUIRED'}
-    i,_=previous
     a,b=baseline[i-1:i+1],baseline[j-1:j+1]
     if (len({x.source_hash for x in (*a,*b)})!=1 or
             any(x.volume_units!='BASE_ASSET_AND_USDT_QUOTE' or x.quote_volume<=0 for x in (*a,*b))):
@@ -65,6 +56,21 @@ def _effort(baseline, refs):
         'episode_roots':[a[-1].id,b[-1].id],'effort_ratio':effort_b/effort_a,
         'progress_ratio':progress_b/progress_a,'units':'USDT_QUOTE_PER_CLOSED_BAR',
         'interpretation':'PRICE_VOLUME_COMPARISON_NOT_ABSORPTION'}
+
+
+def _range_effort(baseline, low, high):
+    lookup = {bar.id: index for index, bar in enumerate(baseline)}
+    comparisons = {}
+    for edge, ref in [('LOWER', low), ('UPPER', high)]:
+        touches = touch_episodes(baseline, lo=ref.lo, hi=ref.hi, atr=ref.atr, buffer=ref.buffer)
+        indices = [lookup[touch['bar_id']] for touch in touches if lookup[touch['bar_id']] > 0]
+        comparisons[edge] = {**_effort(baseline, indices), 'reference_id': ref.id}
+    known = [value for value in comparisons.values() if 'episode_roots' in value]
+    if known:
+        latest = max(known, key=lambda value: lookup[value['episode_roots'][-1]])
+    else:
+        latest = {'state': 'EFFORT_RESULT_UNKNOWN', 'reason': 'NO_COMPARABLE_EDGE_EPISODES'}
+    return latest, comparisons
 
 
 def wyckoff_shadow(bars,tick,*,cutoff,as_of):
@@ -128,9 +134,11 @@ def wyckoff_shadow(bars,tick,*,cutoff,as_of):
                 ((attempt=='SPRING' and bar.close>retest.close) or (attempt=='UTAD' and bar.close<retest.close))):
             state='LPS_CANDIDATE' if attempt=='SPRING' else 'LPSY_CANDIDATE'
             events.append(_event(state,bar,reference_ids));break
+    effort, by_edge = _range_effort(baseline, low, high)
     return _result('M32',state,reference_ids=list(reference_ids),range_low=lower,range_high=upper,
         range_known_at=low.known_at,range_available_at=known,
-        baseline_source_ids=[b.id for b in baseline],events=events,effort_result=_effort(baseline,refs),
+        baseline_source_ids=[b.id for b in baseline],events=events,effort_result=effort,
+        effort_result_by_edge=by_edge,
         rivals=['F2_BREAKOUT','F4_FAILED_BREAK','F6_ROTATION','NULL'],
         next_question='VERIFY_LATER_ACCEPTANCE_OR_RESPONSE',
         limitations=['FIXED_FIRST_32_BAR_BALANCE_TRIAL','NO_INSTITUTIONAL_INTENT','NO_ROOM_OR_FRICTION_GATE'])

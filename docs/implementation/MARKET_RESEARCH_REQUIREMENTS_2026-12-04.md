@@ -94,6 +94,8 @@ The following rows preserve the implementation, verification and historical scop
 
 ### December 4 dispositions
 
+- Follow-up for R41/R42. File mode supports a structured answer to an explicit M05 reclaim-versus-acceptance question at one frozen reference. A decisive event and the investigation's own observation alias are required for closure. Generic questions, late references and incomplete sequences remain unresolved. The December 2 replies preserve their original status.
+- Follow-up for R35. M32 preserves valid upper and lower range-edge effort comparisons independently, even if one edge lacks volume. The work verifies a shadow measurement component. Stopping action, automatic reactions and secondary tests still need a complete causal implementation and authentic acceptance evidence.
 - M12 and R10 gain a controlled preselected HTF path using the existing F4 reducer. Authentic qualified provider joins and a runtime parent-selection policy remain open. The legacy same-interval run remains historical within its own trial scope.
 - R38/R41/R42 gain explicit question identity and reference correspondence in new records. A mismatch leaves the question unresolved. A same-reference observation still requires interpretation and full sequence evidence. Actual model factual correctness remains unverified.
 - R39/R47 gain a controlled provider response test and distinct rejection causes. Current account and market coverage remain unverified.

@@ -1,3 +1,22 @@
+# December 4 follow-up on investigation closure and Wyckoff evidence
+
+- File mode can ask a typed M05/F4 question about reclaim before outside
+  acceptance at one cited, frozen reference. The Shortlist can return a verdict
+  deduced from the first qualifying event in the actual selected sequence. The
+  validator binds that verdict to the question and its observation. An omitted
+  answer, unmatched reference, late reference, missing window or inconclusive
+  sequence stays unresolved. The original historical review contract is
+  preserved. General free-text analytical conclusions remain unverified.
+- M32 now retains separate effort and progress comparisons for the upper and
+  lower edges of the frozen range. Incomplete volume on one edge does not erase
+  the comparison at the other. Its state and admission remain shadow only.
+- Still open: prospective M12 parent selection and authentic joined history,
+  the wider M32 lifecycle and M33 interpretation, specialist source integration
+  and availability, full analytical closure for other question types,
+  authoritative M14/M15 rules, and independent factual/empirical evaluation.
+
+---
+
 # December 4 comprehensive reconciliation and offline corrections
 
 - Starting branch and isolated checkout matched the accepted commit

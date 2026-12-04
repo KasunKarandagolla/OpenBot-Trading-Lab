@@ -1833,6 +1833,12 @@ def research_summary(report):
                          f"investigations without returned observations: {without_observation}.")
             if mismatches:
                 lines.append(f"Investigations still unresolved after a different-reference observation: {mismatches}.")
+            if 'investigation_answers' in final:
+                answers = final['investigation_answers']
+                counts = {outcome: sum(row['outcome'] == outcome for row in answers)
+                          for outcome in ('SUPPORTED', 'CONTRADICTED', 'UNRESOLVED')}
+                lines.append(f"Shortlist investigation answers: {counts['SUPPORTED']} supported, "
+                             f"{counts['CONTRADICTED']} contradicted, {counts['UNRESOLVED']} unresolved.")
         attributions = final.get('contradiction_attributions', ())
         if attributions:
             other = sum(bool(row['contradicted_families']) and

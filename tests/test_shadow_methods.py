@@ -82,6 +82,20 @@ class ShadowMethods(unittest.TestCase):
         self.assertEqual(updated['progress_ratio'], original['progress_ratio'])
         self.assertEqual(updated['progress_ratio'], D(1))
 
+    def test_wyckoff_preserves_other_edge_when_one_effort_window_is_missing(self):
+        b = self.balance()
+        comparisons = self.wy(b)['effort_result_by_edge']
+        upper_touch = comparisons['UPPER']['episode_roots'][-1]
+        index = next(i for i, bar in enumerate(b) if bar.id == upper_touch)
+        b[index] = replace(b[index], base_volume=D(0), quote_volume=D(0), buy_base=D(0), buy_quote=D(0))
+        result = self.wy(b)
+        self.assertEqual(result['effort_result_by_edge']['UPPER']['state'], 'EFFORT_RESULT_UNKNOWN')
+        lower = result['effort_result_by_edge']['LOWER']
+        self.assertEqual(lower['reference_id'], result['reference_ids'][0])
+        for field in ('state', 'effort_ratio', 'progress_ratio', 'episode_roots'):
+            self.assertEqual(lower[field], comparisons['LOWER'][field])
+        self.assertEqual(result['effort_result'], lower)
+
     def test_wyckoff_append_future_keeps_the_old_cutoff(self):
         b=self.balance([(100,101,97,100),(100,105,99,104)])
         at=b[-1].end

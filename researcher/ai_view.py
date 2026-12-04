@@ -229,8 +229,10 @@ def analytical_view(request):
     else:
         investigations = []
         observations_by_citation = set()
-        for item in request.get('investigations', ()):
+        for index, item in enumerate(request.get('investigations', ()), 1):
             entry = deepcopy(item)
+            if request.get('investigation_reply_policy') == 'M05_RECLAIM_V1':
+                entry['question_id'] = f'Q{index:02}'
             key = entry.pop('evidence_id', None)
             if key in assessment:
                 entry['cite'] = assessment[key]

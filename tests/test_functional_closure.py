@@ -114,6 +114,45 @@ class CapabilityStatus(unittest.TestCase):
 
 
 class EvidenceLinks(unittest.TestCase):
+    def test_typed_shortlist_answer_is_bound_to_question_and_decisive_event(self):
+        from types import SimpleNamespace
+        from researcher.ai_core import _reclaim_test, validate
+
+        start, end = '2026-01-01T00:00:00Z', '2026-01-01T01:00:00Z'
+        investigation = {'question_id': 'question', 'evidence_id': 'reading',
+                         'reference_correspondence': 'SAME_REFERENCE', 'original_reference_ids': ['ref'],
+                         'origin_citations': {'ref': {'reference': {'known_at': start, 'available_at': start}}},
+                         'observation': {}}
+        event = {'kind': 'RECLAIM', 'id': 'event', 'reference_id': 'ref', 'occurred_to': end}
+        value = {'scope': 'COMPLETE_SELECTED_METHOD_VALUE', 'selected_window_start': start,
+                 'value': [{'reference_id': 'ref', 'timeline': [event]}]}
+        fact = SimpleNamespace(value=value, window_end=end)
+        request = {'stage': 'SHORTLIST', 'model_view': ai_view.VIEW, 'card_limit': 1, 'evidence': [],
+                   'assessment_evidence': {'other': {}, 'reading': {}},
+                   'investigations': [investigation], 'investigation_reply_policy': 'M05_RECLAIM_V1'}
+        outcome = {'question_id': 'Q01', 'outcome': 'SUPPORTED', 'citation': 'A02'}
+        reply = {'stage': 'SHORTLIST', 'schema_version': ai_view.REPLY, 'rows': [],
+                 'trade_authorization': False, 'assessment': {'finding': 'WATCH_ONLY', 'citations': ['A01']}}
+        self.assertEqual(validate(reply, request)['investigation_answers'][0]['outcome'], 'UNRESOLVED')
+        for kind, expected in [('RECLAIM', 'SUPPORTED'), ('LATER_OUTSIDE_ACCEPTANCE', 'CONTRADICTED')]:
+            event['kind'] = kind
+            investigation['reclaim_test'] = _reclaim_test(investigation, fact)
+            outcome['outcome'] = expected
+            self.assertEqual(validate({**reply, 'investigation_answers': [outcome]}, request)['investigation_answers'],
+                             [{'question_id': 'question', 'outcome': expected, 'evidence_id': 'reading'}])
+        with self.assertRaisesRegex(ContractError, 'AGENT_REPLY_INVESTIGATION'):
+            validate({**reply, 'investigation_answers': [{**outcome, 'citation': 'A01'}]}, request)
+        reference = investigation['origin_citations']['ref']['reference']
+        reference['available_at'] = end
+        self.assertEqual(_reclaim_test(investigation, fact)['observed_outcome'], 'UNRESOLVED')
+        reference['available_at'] = start
+        for scope, reference in [('RECENT_METHOD_EXCERPT', 'ref'), ('COMPLETE_SELECTED_METHOD_VALUE', 'other')]:
+            value['scope'], event['reference_id'] = scope, reference
+            investigation['reclaim_test'] = _reclaim_test(investigation, fact)
+            self.assertEqual(investigation['reclaim_test']['observed_outcome'], 'UNRESOLVED')
+            with self.assertRaisesRegex(ContractError, 'AGENT_REPLY_INVESTIGATION'):
+                validate({**reply, 'investigation_answers': [outcome]}, request)
+
     def test_reference_correspondence_never_certifies_an_interpretation(self):
         from researcher.ai_core import _investigation_link, _observation_reference_ids
 

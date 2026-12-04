@@ -191,7 +191,16 @@ def _validate_view(reply, request):
                     try:
                         _choice(rival_direction, DIRECTIONS | {'NULL'})
                         _need(raw['rival'] != 'NULL' or rival_direction == 'NULL', 'AGENT_REPLY_ADVICE')
-                        _choice(raw['objective'], ai_view.OBJECTIVES)
+                        objectives = ai_view.OBJECTIVES
+                        if request.get('investigation_reply_policy') == 'M05_RECLAIM_V1':
+                            objectives = objectives | {'TEST_SAME_REFERENCE_RECLAIM'}
+                        _choice(raw['objective'], objectives)
+                        if raw['objective'] == 'TEST_SAME_REFERENCE_RECLAIM':
+                            origin = supplied[row['row_id']]['citations']
+                            _need(row['method'] == 'M05' and row['family'] == 'F4' and isinstance(raw['support'], list) and
+                                  sum(origin.get(row_aliases.get(key), {}).get('scope') == 'FROZEN_REFERENCE'
+                                      for key in raw['support'] if isinstance(key, str)) == 1,
+                                  'AGENT_REPLY_ADVICE')
                         _need(raw['objective'] != 'CHECK_CURRENT_POINT' or raw['method'] in ('M25', 'M26', 'M27'),
                               'AGENT_REPLY_ADVICE')
                         ai_view.normalize_citations(row, row_aliases)
@@ -208,6 +217,10 @@ def _validate_view(reply, request):
                 accepted.append(row)
         return {'reply': {**reply, 'rows': accepted}, 'accepted': len(accepted),
                 'accepted_rows': accepted, 'rejected_rows': rejected}
+    investigation_answers = None
+    if request.get('investigation_reply_policy') == 'M05_RECLAIM_V1':
+        investigation_answers = _validate_investigation_answers(envelope.pop('investigation_answers', []),
+                                                                request, assessment)
     rows = []
     for original in reply['rows']:
         _need(isinstance(original, dict), 'AGENT_REPLY_CONTRACT')
@@ -239,7 +252,36 @@ def _validate_view(reply, request):
                 'contradicted_families': targets,
             })
     checked['contradiction_attributions'] = attributions
+    if investigation_answers is not None:
+        checked['investigation_answers'] = investigation_answers
     return checked
+
+
+def _validate_investigation_answers(rows, request, aliases):
+    """Accept factual closure only for a typed test with an explicit observed event."""
+    investigations = {f'Q{index:02}': item for index, item in enumerate(request['investigations'], 1)}
+    _need(isinstance(rows, list) and len(rows) <= len(investigations), 'AGENT_REPLY_INVESTIGATION')
+    answers = {}
+    for row in rows:
+        _need(isinstance(row, dict) and set(row) == {'question_id', 'outcome', 'citation'},
+              'AGENT_REPLY_INVESTIGATION')
+        question = row['question_id']
+        _choice(question, investigations, 'AGENT_REPLY_INVESTIGATION')
+        _need(question not in answers, 'AGENT_REPLY_INVESTIGATION')
+        item = investigations[question]
+        outcome = row['outcome']
+        _choice(outcome, {'SUPPORTED', 'CONTRADICTED', 'UNRESOLVED'}, 'AGENT_REPLY_INVESTIGATION')
+        evidence_id = item.get('evidence_id')
+        expected = item.get('reclaim_test', {}).get('observed_outcome')
+        if outcome != 'UNRESOLVED':
+            _need(expected == outcome and evidence_id in aliases and row['citation'] == aliases[evidence_id],
+                  'AGENT_REPLY_INVESTIGATION')
+        else:
+            _need(row['citation'] is None, 'AGENT_REPLY_INVESTIGATION')
+        answers[question] = {'question_id': item['question_id'], 'outcome': outcome,
+                             'evidence_id': evidence_id if outcome != 'UNRESOLVED' else None}
+    return [answers.get(question, {'question_id': item['question_id'], 'outcome': 'UNRESOLVED', 'evidence_id': None})
+            for question, item in investigations.items()]
 
 
 def validate(reply, request):
@@ -406,6 +448,18 @@ def file_brief(request):
                      'observation does not itself resolve the analytical question.')
     if request.get('shortlist_layout'):
         guidance += '\n' + ai_view.SHORTLIST_LEGEND
+    if request.get('investigation_reply_policy') == 'M05_RECLAIM_V1':
+        if request['stage'] == DISCOVERY:
+            guidance += ('\nFor F4/M05 with exactly one supporting frozen reference, you may use '
+                         'TEST_SAME_REFERENCE_RECLAIM to ask whether a reclaim was observed before '
+                         'qualified outside acceptance in the selected sequence. Use another objective '
+                         'for any different question.')
+        else:
+            guidance += ('\nOptionally add investigation_answers to your reply. Each entry has question_id, '
+                         'outcome and citation. Use the Q alias shown as question_id. Use '
+                         'SUPPORTED or CONTRADICTED only if reclaim_test.observed_outcome matches, and '
+                         'cite that investigation\'s A alias. Otherwise use UNRESOLVED and null citation. '
+                         'Missing answers remain UNRESOLVED. This verdict covers the typed question only.')
     brief = guidance + '\n<analytical-view>\n' + encode(ai_view.analytical_view(request), compact=True) + '\n</analytical-view>'
     if len(brief.encode()) > request['max_input_bytes']:
         raise ContractError('AGENT_INPUT_SIZE')
@@ -472,6 +526,8 @@ class AIResearch:
             body['model_view'] = self.model_view
             body['guidance_sha256'] = digest(ai_view.GUIDANCE.read_bytes())
             body['reply_binding_policy'] = 'SERVER_BOUND_MATERIAL_V1'
+            if self.transport == FILE_TRANSPORT:
+                body['investigation_reply_policy'] = 'M05_RECLAIM_V1'
             if stage == FINAL and self.offline_frame_trial:
                 _need(mode in {'AUTHENTIC_REPLAY', 'SYNTHETIC'}, 'AGENT_INPUT_SIZE')
                 body.update(max_input_bytes=OFFLINE_TRIAL_BYTES, input_budget_policy=OFFLINE_TRIAL)
@@ -650,6 +706,13 @@ class AIResearch:
                     detail.update(status=verified,reply=checked['reply'],accepted=checked['accepted'])
                     if checked.get('contradiction_attributions'):
                         detail['contradiction_attributions'] = checked['contradiction_attributions']
+                    if 'investigation_answers' in checked:
+                        detail['investigation_answers'] = checked['investigation_answers']
+                        answers = {row['question_id']: row for row in checked['investigation_answers']}
+                        self.status['investigations'] = [
+                            {**item, 'analytical_resolution': answers[item['question_id']]['outcome']}
+                            if item['question_id'] in answers else item
+                            for item in self.status['investigations']]
                     self.status['state']=verified
                     return checked['reply']['rows']
             except ContractError as error:
@@ -1168,6 +1231,33 @@ def _investigation_link(hypothesis, citations, fact, observation_references, rea
             'reference_correspondence': correspondence, 'remaining_uncertainty': uncertainty}
 
 
+def _reclaim_test(entry, fact, complete_results=None):
+    """Use the first decisive event from a complete supplied selected-window result."""
+    if fact is None or entry['reference_correspondence'] != 'SAME_REFERENCE':
+        return {'observed_outcome': 'UNRESOLVED'}
+    if complete_results is None:
+        if fact.value.get('scope') != 'COMPLETE_SELECTED_METHOD_VALUE':
+            return {'observed_outcome': 'UNRESOLVED'}
+        complete_results = fact.value['value']
+    reference_id, = entry['original_reference_ids']
+    reference = entry['origin_citations'][reference_id]['reference']
+    start = fact.value.get('selected_window_start')
+    if (start is None or utc(start) > utc(reference['known_at'])
+            or utc(reference['available_at']) > utc(reference['known_at'])):
+        return {'observed_outcome': 'UNRESOLVED'}
+    results = [row for row in complete_results if row['reference_id'] == reference_id]
+    if len(results) != 1:
+        return {'observed_outcome': 'UNRESOLVED'}
+    for event in results[0]['timeline']:
+        if (event['reference_id'] != reference_id or utc(event['occurred_to']) > utc(fact.window_end)
+                or utc(event['occurred_to']) <= utc(reference['known_at'])):
+            return {'observed_outcome': 'UNRESOLVED'}
+        if event['kind'] in {'RECLAIM', 'LATER_OUTSIDE_ACCEPTANCE'}:
+            return {'observed_outcome': 'SUPPORTED' if event['kind'] == 'RECLAIM' else 'CONTRADICTED',
+                    'event': {key: event[key] for key in ('id', 'kind', 'reference_id', 'occurred_to')}}
+    return {'observed_outcome': 'UNRESOLVED'}
+
+
 def reserve_opportunity_history(research, hypotheses, *, capacity, selected, fetch_selected):
     """Let verified model questions allocate existing history before reconstruction."""
     allocated, deferred, names = set(), set(), []
@@ -1245,7 +1335,7 @@ def investigate_opportunities(research, hypotheses, *, capacity, fetch_selected,
                               points=None, specialist=None, deferred=()):
     from datetime import timedelta
     from .method_engine import evaluate_methods
-    from .observations import WIDTHS
+    from .observations import WIDTHS, iso_seconds
     from .query_planner import QueryPlanner
     from .research import Fact
     from .structures import equal_level_references, swing_references
@@ -1256,6 +1346,7 @@ def investigate_opportunities(research, hypotheses, *, capacity, fetch_selected,
     history = set()
     method_results = {}
     observation_references = {}
+    reclaim_results = {}
     selected_names = []
 
     def calculate(query):
@@ -1287,7 +1378,11 @@ def investigate_opportunities(research, hypotheses, *, capacity, fetch_selected,
         summary = {'method_status': method['status'], 'method_version': method['version'],
                    'reason': method['reason'], 'formation_qualification': 'SELECTED_OBSERVATIONS_ONLY',
                    **_method_projection(method['value'])}
+        if method['method_id'] == 'M05':
+            summary['selected_window_start'] = iso_seconds(bars[0].open_ms // 1000)
         observation_id = fact_id(query.key, response_hash)
+        if method['method_id'] == 'M05':
+            reclaim_results[observation_id] = method['value']
         observation_references[observation_id] = _observation_reference_ids(method['value'])
         return Fact(observation_id, members[name], query.fact, summary, query.units,
                     tf, query.end, stamp, stamp, stamp, query.source_id, response_hash,
@@ -1324,6 +1419,8 @@ def investigate_opportunities(research, hypotheses, *, capacity, fetch_selected,
         if refs is None and fact:
             refs = _observation_reference_ids(fact.value)
         entry.update(_investigation_link(hypothesis, entry['origin_citations'], fact, refs, entry['reason']))
+        if hypothesis.get('objective') == 'TEST_SAME_REFERENCE_RECLAIM':
+            entry['reclaim_test'] = _reclaim_test(entry, fact, reclaim_results.get(fact.id) if fact else None)
         entry['analytical_resolution'] = ('INTERPRETATION_PENDING' if fact and
             entry['reference_correspondence'] != 'DIFFERENT_REFERENCE' else 'UNRESOLVED')
         if fact:
