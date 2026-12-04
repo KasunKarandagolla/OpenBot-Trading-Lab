@@ -8,3 +8,9 @@ docs/implementation/CODEX_SESSION_01_PROMPT.md text eol=lf
 .agents/skills/market-research-review/SKILL.md text eol=lf
 .agents/skills/market-research-review/ai-core*.md text eol=lf
 integration/openbot-market-research/SKILL.md text eol=lf
+
+# Configuration validation checks these retained qualification files byte for byte.
+evidence/external-first/session1/runtime-samples-001.json -text
+evidence/external-first/session1/oracle-results.json -text
+evidence/external-first/session5/core-qualification.json -text
+evidence/external-first/session55/causal-qualification.json -text

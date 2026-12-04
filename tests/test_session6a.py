@@ -548,6 +548,27 @@ class NamedMethodOracles(unittest.TestCase):
         self.assertEqual(len(x['branches']),2)
         with self.assertRaises(ContractError):amd(source[1:],TICK,**args)
 
+    def test_m12_preserves_completed_parent_identity_and_missing_child_scope(self):
+        parent = ref(flat(1, tf='4h'), lo=95, hi=100, kind='CRT_CANDLE')
+        child = bars([(99, 102, 98, 99), (99, 100, 97, 98), (98, 99, 96, 97)],
+                     tf='15m', start=START + WIDTHS['4h'])
+        at = child[-1].end
+        observed = crt(parent, child, as_of=at)
+        reclaim = next(event for event in observed['timeline'] if event['kind'] == 'RECLAIM')
+        self.assertEqual(reclaim['reference_id'], parent.id)
+        self.assertEqual(utc(reclaim['occurred_to']), utc(child[0].end))
+        self.assertEqual(observed['details']['observation_timeframe'], '15m')
+
+        delayed = replace(parent, available_at=child[0].end)
+        self.assertFalse(any(e['kind'] == 'RECLAIM' for e in crt(delayed, child, as_of=at)['timeline']))
+        with self.assertRaisesRegex(ContractError, 'INCOMPLETE_CRT_CHILD_WINDOW'):
+            crt(parent, child[1:], as_of=at)
+        methods = {m['method_id']: m for m in evaluate_methods(child[1:], TICK, cutoff=at,
+                                                               as_of=at, inputs={'M12': parent})}
+        self.assertEqual(methods['M12']['status'], 'INCOMPLETE_HISTORY')
+        self.assertIsNone(methods['M12']['value'])
+        self.assertEqual(methods['M01']['status'], 'COMPUTED')
+
     def test_m14_timing_dst_only_does_not_qualify_silver_bullet_m15_pending(self):
         d=TimingDefinition('https://primary.example/SYNTHETIC_TEST','TEST_ONLY_WINDOW_NOT_CANONICAL',
             'America/New_York',10,11)

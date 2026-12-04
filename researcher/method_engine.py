@@ -122,7 +122,26 @@ def ote(*,start,end,price,known_at,at,zones):
 
 def crt(ref,bars,*,as_of):
     if ref.kind!='CRT_CANDLE':raise ContractError('PRESELECTED_COMPLETED_CRT_REFERENCE_REQUIRED')
-    return boundary_family('F4',ref,bars,as_of=as_of)
+    if not bars or bars[0].timeframe == ref.timeframe:
+        return boundary_family('F4',ref,bars,as_of=as_of)
+    from .observations import WIDTHS
+
+    timeframe = bars[0].timeframe
+    if ref.timeframe not in {'1h', '4h'} or WIDTHS[timeframe] >= WIDTHS[ref.timeframe]:
+        raise ContractError('INVALID_CRT_TIMEFRAME_PAIR')
+    if any(bar.native_symbol != ref.native_symbol or bar.timeframe != timeframe for bar in bars):
+        raise ContractError('REFERENCE_BAR_IDENTITY')
+    if utc(ref.known_at).timestamp() % WIDTHS[ref.timeframe]:
+        raise ContractError('MISALIGNED_CRT_PARENT_CLOSE')
+    available = utc(ref.available_at)
+    visible = [bar for bar in bars if utc(bar.received_at) <= utc(as_of)]
+    children = [bar for bar in visible if bar.open_ms >= available.timestamp() * 1000]
+    if (not children or children[0].open_ms - available.timestamp() * 1000 >= WIDTHS[timeframe] * 1000
+            or any(left.end_ms != right.open_ms for left, right in zip(children, children[1:]))):
+        raise ContractError('INCOMPLETE_CRT_CHILD_WINDOW')
+    formation = boundary_family('F4', ref, children, as_of=as_of, observation_timeframe=timeframe)
+    formation['details'].update(selection='SUPPLIED_PRESELECTED_HTF_CANDLE', observation_timeframe=timeframe)
+    return formation
 
 
 def amd(bars,tick,*,session_start,balance_end,as_of):
@@ -286,7 +305,13 @@ def evaluate_methods(bars,tick,*,cutoff,as_of,benchmark=None,references=(),famil
         end=swings[-1];starts=[s for s in swings[:-1] if s['kind']!=end['kind'] and s['index']<end['index']]
         if starts:results['M11']=result('M11',ote(start=starts[-1],end=end,price=bars[-1].close,
             known_at=end['known_at'],at=cutoff,zones=zones))
-    if 'M12' in inputs:results['M12']=result('M12',crt(inputs['M12'],bars,as_of=as_of))
+    if 'M12' in inputs:
+        try:
+            results['M12'] = result('M12', crt(inputs['M12'], bars, as_of=as_of))
+        except ContractError as error:
+            reason = error.args[0]
+            status = 'INCOMPLETE_HISTORY' if reason == 'INCOMPLETE_CRT_CHILD_WINDOW' else 'INVALID_SOURCE_INPUT'
+            results['M12'] = result('M12', status=status, reason=reason)
     else:
         # Fixed UTC first completed source candle. Selection rule is declared
         # here, before observing any subsequent excursion, and never optimized.

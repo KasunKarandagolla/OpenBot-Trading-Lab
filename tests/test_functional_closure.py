@@ -114,6 +114,26 @@ class CapabilityStatus(unittest.TestCase):
 
 
 class EvidenceLinks(unittest.TestCase):
+    def test_reference_correspondence_never_certifies_an_interpretation(self):
+        from researcher.ai_core import _investigation_link, _observation_reference_ids
+
+        hypothesis = {'row_id': 'ROW', 'support': ['REF', 'BAR'], 'contradiction': ['RIVAL'],
+                      'method': 'M05', 'question': 'VERIFY_METHOD_SEQUENCE'}
+        citations = {'REF': {'scope': 'FROZEN_REFERENCE'}, 'BAR': {},
+                     'RIVAL': {'scope': 'FROZEN_REFERENCE'}}
+        unrelated = _observation_reference_ids({'events': [{'reference_id': 'RIVAL'}]})
+        cases = ((None, None, 'NO_OBSERVATION'), (True, set(), 'OBSERVATION_REFERENCE_UNSPECIFIED'),
+                 (True, unrelated, 'DIFFERENT_REFERENCE'),
+                 (True, unrelated | {'REF'}, 'SAME_REFERENCE'))
+        links = []
+        for reading, references, correspondence in cases:
+            link = _investigation_link(hypothesis, citations, reading, references, 'INCOMPLETE_HISTORY')
+            self.assertEqual(link['original_reference_ids'], ['REF'])
+            self.assertEqual(link['reference_correspondence'], correspondence)
+            self.assertTrue(link['remaining_uncertainty'])
+            links.append(link['question_id'])
+        self.assertEqual(len(set(links)), 1)
+
     def test_wire_type_and_scope_substitution_are_rejected(self):
         request = {'stage': 'SHORTLIST', 'evidence': [
             {'id': 'room-1', 'citations': {'reading': {'value': True, 'known_at': '09:00'}}},

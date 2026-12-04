@@ -4,8 +4,9 @@ Adapters are injected read-only callables; the default specialist registry is
 empty. No agent tool entitlement is treated as a runtime Python capability.
 """
 from dataclasses import dataclass
-from .contracts import ContractError, utc
+from .contracts import ContractError, encode, utc
 from .research import Fact, fact_id
+from .transport import ProviderError
 
 OPERATIONS=frozenset({'market_candles','formula_evaluate','screener_run',
                      'binance_book','binance_premium','binance_klines','specialist_envelope'})
@@ -20,6 +21,22 @@ def _answer_valid(q, f, as_of):
             venue=q.venue,units=q.units,qualified=True,cutoff=None if point else q.end)
         and (not point or utc(q.start)<=utc(f.window_end)<=utc(q.end)
              and (utc(as_of)-utc(f.window_end)).total_seconds()<=30))
+
+
+def _response_failure(q, fact, as_of, previous):
+    if fact is None:
+        return 'EMPTY_SOURCE_RESPONSE'
+    if not isinstance(fact, Fact):
+        return 'INVALID_RESPONSE_FORMAT'
+    if fact.units != q.units:
+        return 'UNIT_MISMATCH'
+    if not fact.complete:
+        return 'INCOMPLETE_SOURCE_WINDOW'
+    if not _answer_valid(q, fact, as_of):
+        return 'QUERY_RESPONSE_SCOPE_OR_FRESHNESS'
+    if previous is not None and encode(previous, compact=True) != encode(fact, compact=True):
+        return 'OBSERVATION_ID_COLLISION'
+    return None
 
 
 @dataclass(frozen=True)
@@ -185,8 +202,10 @@ class QueryPlanner:
         if answers:
             return {'status': 'VERIFIED_SOURCE_OBSERVATION', 'fact': next(iter(answers.values())),
                     'cache_reused': plans[0]['status'] == 'CACHED'}
-        return {'status': 'UNKNOWN', 'reason': plans[0]['status'] if plans[0]['status'] != 'QUERY'
-                else 'METHOD_RESULT_OR_HISTORY_UNAVAILABLE'}
+        plan_status = plans[0]['status']
+        if plan_status in {'QUERY', 'CACHED'}:
+            plan_status = self.audit[-1]['reason']
+        return {'status': 'UNKNOWN', 'reason': plan_status}
 
     def investigate(self, card, questions, queries, facts, *, as_of, adapters, max_steps=8, answer_clock=None):
         if type(max_steps) is not int or not 0<=max_steps<=16:raise ContractError('QUERY_BUDGET')
@@ -195,7 +214,16 @@ class QueryPlanner:
             plan=self.next(card,[q for q in questions if q.fact not in resolved],queries,facts,as_of=as_of)
             decisions.append(plan)
             if plan['status']=='CACHED':
-                f=plan['fact'];facts[f.id]=f;resolved.add(plan['question'].fact);continue
+                f = plan['fact']
+                q = plan['query']
+                reason = _response_failure(q, f, as_of, facts.get(f.id))
+                if reason:
+                    self.audit.append({'card_id':card.id,'fact':q.fact,'status':'UNKNOWN',
+                                       'query':q.key,'reason':reason})
+                else:
+                    facts[f.id] = f
+                resolved.add(q.fact)
+                continue
             if plan['status']!='QUERY':
                 if plan.get('question'):
                     resolved.add(plan['question'].fact)
@@ -208,10 +236,27 @@ class QueryPlanner:
             self.budgets[q.pool]-=q.quota;self.byte_budget-=q.response_bytes
             try:
                 f=adapters[(q.source_id,q.operation)](q)
-                if not _answer_valid(q,f,answer_clock() if answer_clock else as_of):
-                    raise ContractError('QUERY_RESPONSE_SCOPE_OR_FRESHNESS')
-            except (ContractError,OSError,KeyError,ValueError,TypeError):
-                self.audit.append({'card_id':card.id,'fact':q.fact,'status':'UNKNOWN','reason':'SOURCE_OR_VALIDATION_FAILURE'})
+                previous = facts.get(f.id) if isinstance(f, Fact) else None
+                reason = _response_failure(q, f, answer_clock() if answer_clock else as_of, previous)
+            except TimeoutError:
+                reason = 'SOURCE_TIMEOUT'
+            except ProviderError as error:
+                status = error.receipt.get('http_status')
+                reason = 'SOURCE_RATE_LIMITED' if status in (418, 429) else 'PROVIDER_ERROR'
+            except KeyError:
+                reason = 'MISSING_RESPONSE_FIELD'
+            except OSError:
+                reason = 'SOURCE_IO_FAILURE'
+            except ContractError as error:
+                code = error.args[0] if len(error.args) == 1 else None
+                reason = (code if code in ('OFFLINE_SOURCE_UNAVAILABLE', 'INSUFFICIENT_HISTORY',
+                                           'SELECTED_RECONSTRUCTION_UNAVAILABLE')
+                          else 'SOURCE_OR_VALIDATION_FAILURE')
+            except (ValueError, TypeError):
+                reason = 'SOURCE_OR_VALIDATION_FAILURE'
+            if reason:
+                self.audit.append({'card_id':card.id,'fact':q.fact,'status':'UNKNOWN',
+                                   'query':q.key,'reason':reason})
                 resolved.add(q.fact);continue
             self.cache[q.key]=f;facts[f.id]=f;resolved.add(q.fact)
             self.audit.append({'card_id':card.id,'status':'VALIDATED','query':q.key,'evidence_id':f.id})

@@ -1,3 +1,35 @@
+# December 4 comprehensive reconciliation and offline corrections
+
+- Starting branch and isolated checkout matched the accepted commit
+  `8037411129310bc888ff44e8c25dd09ac7740362`. The
+  [requirements register](MARKET_RESEARCH_REQUIREMENTS_2026-12-04.md) and
+  [completion report](MARKET_RESEARCH_COMPLETION_2026-12-04.md) record the
+  governing decisions, scope-specific dispositions and remaining requirements.
+- Investigations retain stable question identity, cited frozen references and
+  the returned observation's explicit references. A different reference leaves
+  the question unresolved and appears separately in the report. A match alone
+  leaves the chronology and interpretation pending.
+- The existing bounded planner now reports distinct adapter failures and keeps
+  independent valid observations. It rejects an attempt to reuse an observation
+  ID with different contents. A synthetic non-financial adapter test checks
+  mixed responses, units, cutoffs, quotas, and repeatability.
+- M12 accepts a supplied preselected 1H or 4H reference on compatible complete
+  lower-timeframe bars, with the original reference identity and no children
+  before parent availability. Missing child history affects this method only.
+  The same-interval trial remains separate. Production settings are unchanged.
+- A fresh Windows checkout with Git's automatic line-ending conversion now
+  preserves the four pinned qualification files and passes configuration
+  validation and 39 Session 1 tests under UTF-8 mode. The network-isolated
+  focused Linux suite passed 88 tests. The retained five-contract replay and
+  controlled synthetic replay reproduced. Both December 2 draft contracts
+  validated and the transfer hash matched. Missing original records and actual
+  model factual reasoning remain unverified.
+- The full network-isolated Ubuntu regression passed 784 tests at the clean
+  baseline and 787 after the corrections. The new M12 and simulated provider
+  regressions reproduced the targeted defects on the baseline.
+
+---
+
 # December 4 offline functional closure
 
 - Use `python3 -m researcher archive-review <saved-run-directory-or-transfer.zip> work/review.zip`

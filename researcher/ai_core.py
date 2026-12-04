@@ -1128,6 +1128,46 @@ def _method_projection(value):
             'scope': 'RECENT_METHOD_EXCERPT', 'value_sha256': digest(encode(value).encode())}
 
 
+def _observation_reference_ids(value):
+    """Read only explicit reference links, never infer a match from prices."""
+    from .structures import Reference, StructuralEvent
+
+    if isinstance(value, Reference):
+        return {value.id}
+    if isinstance(value, StructuralEvent):
+        return {value.reference_id}
+    if isinstance(value, dict):
+        ids = set()
+        if isinstance(value.get('reference_id'), str):
+            ids.add(value['reference_id'])
+        for item in value.values():
+            ids.update(_observation_reference_ids(item))
+        return ids
+    if isinstance(value, (list, tuple)):
+        return set().union(*(_observation_reference_ids(item) for item in value))
+    return set()
+
+
+def _investigation_link(hypothesis, citations, fact, observation_references, reason):
+    original = sorted(key for key in hypothesis['support'] if
+                      citations[key].get('scope') == 'FROZEN_REFERENCE')
+    if fact is None:
+        correspondence, uncertainty = 'NO_OBSERVATION', reason or 'SOURCE_UNAVAILABLE'
+    elif not original:
+        correspondence, uncertainty = 'ORIGINAL_REFERENCE_UNSPECIFIED', 'QUESTION_RELEVANCE_UNVERIFIED'
+    elif len(original) != 1:
+        correspondence, uncertainty = 'ORIGINAL_REFERENCE_AMBIGUOUS', 'QUESTION_RELEVANCE_UNVERIFIED'
+    elif not observation_references:
+        correspondence, uncertainty = 'OBSERVATION_REFERENCE_UNSPECIFIED', 'QUESTION_RELEVANCE_UNVERIFIED'
+    elif original[0] not in observation_references:
+        correspondence, uncertainty = 'DIFFERENT_REFERENCE', 'QUESTION_REMAINS_UNANSWERED'
+    else:
+        correspondence, uncertainty = 'SAME_REFERENCE', 'SEQUENCE_AND_INTERPRETATION_UNVERIFIED'
+    return {'question_id': fact_id(hypothesis), 'original_reference_ids': original,
+            'observation_reference_ids': sorted(observation_references or ()),
+            'reference_correspondence': correspondence, 'remaining_uncertainty': uncertainty}
+
+
 def reserve_opportunity_history(research, hypotheses, *, capacity, selected, fetch_selected):
     """Let verified model questions allocate existing history before reconstruction."""
     allocated, deferred, names = set(), set(), []
@@ -1215,6 +1255,7 @@ def investigate_opportunities(research, hypotheses, *, capacity, fetch_selected,
                            byte_budget=65536 * research.question_limit)
     history = set()
     method_results = {}
+    observation_references = {}
     selected_names = []
 
     def calculate(query):
@@ -1246,7 +1287,9 @@ def investigate_opportunities(research, hypotheses, *, capacity, fetch_selected,
         summary = {'method_status': method['status'], 'method_version': method['version'],
                    'reason': method['reason'], 'formation_qualification': 'SELECTED_OBSERVATIONS_ONLY',
                    **_method_projection(method['value'])}
-        return Fact(fact_id(query.key, response_hash), members[name], query.fact, summary, query.units,
+        observation_id = fact_id(query.key, response_hash)
+        observation_references[observation_id] = _observation_reference_ids(method['value'])
+        return Fact(observation_id, members[name], query.fact, summary, query.units,
                     tf, query.end, stamp, stamp, stamp, query.source_id, response_hash,
                     'EXACT_REPORTED', qualified, 'QUALIFIED' if qualified else 'UNQUALIFIED',
                     mode, 2 * WIDTHS[tf])
@@ -1276,9 +1319,14 @@ def investigate_opportunities(research, hypotheses, *, capacity, fetch_selected,
                  'origin_citations': {i: origin['citations'][i] for i in
                                       [*hypothesis['support'], *hypothesis['contradiction']]},
                  'status': answer['status'], 'reason': answer.get('reason')}
-        entry['analytical_resolution'] = 'INTERPRETATION_PENDING' if answer.get('fact') else 'UNRESOLVED'
-        if answer.get('fact'):
-            fact = answer['fact']
+        fact = answer.get('fact')
+        refs = observation_references.get(fact.id) if fact else None
+        if refs is None and fact:
+            refs = _observation_reference_ids(fact.value)
+        entry.update(_investigation_link(hypothesis, entry['origin_citations'], fact, refs, entry['reason']))
+        entry['analytical_resolution'] = ('INTERPRETATION_PENDING' if fact and
+            entry['reference_correspondence'] != 'DIFFERENT_REFERENCE' else 'UNRESOLVED')
+        if fact:
             facts[fact.id] = fact
             entry.update(evidence_id=fact.id, observation=_projection(fact, full=bool(research.model_view)),
                          cache_reused=answer['cache_reused'])

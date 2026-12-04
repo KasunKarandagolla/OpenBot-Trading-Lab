@@ -64,11 +64,12 @@ def transition(timeline, ref, bar, kind, stage):
     timeline.append({**asdict(e),'id':e.id,'stage':stage})
 
 
-def boundary_family(family, ref, bars, *, as_of, balance=False):
+def boundary_family(family, ref, bars, *, as_of, balance=False, observation_timeframe=None):
     if family not in {'F2','F4','F5','F6'}:raise ContractError('BOUNDARY_FAMILY_REQUIRED')
     observed_by=utc(as_of)
     if utc(ref.available_at)>observed_by:return hypothesis(family,ref,state='SOURCE_UNKNOWN')
-    if any(b.native_symbol!=ref.native_symbol or b.timeframe!=ref.timeframe for b in bars):
+    timeframe = observation_timeframe or ref.timeframe
+    if any(b.native_symbol!=ref.native_symbol or b.timeframe!=timeframe for b in bars):
         raise ContractError('REFERENCE_BAR_IDENTITY')
     direction=ref.direction if family in {'F2','F5'} else -ref.direction
     tl=[];touches=0;armed=True;excursion=None;reclaim=None;opposing=None;initiative=None;broken=None;holds=0;pressure_seen=False
