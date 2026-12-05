@@ -3420,3 +3420,16 @@ Starting commit: `a5fc19a0f927fefdc1d9a912a620b706ec1411e2`.
   WSL session ended and left no usable log, so the suite was re-run as bounded
   per-module batches above; the totals are from that run. No scratch or
   unsanitized response was committed.
+
+### Delivery of the activation increment
+
+- Commit `9881c1a15a66cb9879138f82710f3318cdfad54e` on
+  `feature/external-first-market-researcher`; remote HEAD verified at that
+  commit, `main` still `2343053ce68f6fff4525c5b67771ea445deb3779`. No force
+  push, no merge, no trading action.
+- CI run `47558642980` ("Read-only researcher contracts") completed with
+  `conclusion: success`, and the duplicate check run `47558637904` also
+  succeeded (https://github.com/KasunKarandagolla/OpenBot-Trading-Lab/actions/runs/47558642980).
+- Push authentication in this environment needed the Windows Git credential
+  manager through a small wrapper; the stored credential was used, never read
+  into a log or committed.
