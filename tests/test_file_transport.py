@@ -1,0 +1,383 @@
+"""Offline transport checks; responses are fixtures, not model executions."""
+import json
+import os
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import patch
+from pathlib import Path
+
+from researcher import file_transport as transport
+from researcher.contracts import ContractError, encode
+from researcher.settings import ROOT
+
+
+class FileTransport(unittest.TestCase):
+    def setUp(self):
+        (ROOT/'work').mkdir(exist_ok=True)
+        self.temp = tempfile.TemporaryDirectory(dir=ROOT/'work')
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.request = {'stage':'DISCOVERY', 'material_sha256':'a'*64, 'question_limit':1,
+            'evidence':[{'id':'R1','citations':{'E1':{'value':'fixture'}}}]}
+        self.reply = {'schema_version':'openbot.ai-research.reply.v1', 'stage':'DISCOVERY',
+            'material_sha256':'a'*64, 'trade_authorization':False, 'rows':[{
+                'row_id':'R1','family':'F4','method':'M05','direction':'BEARISH','stage':'EARLY',
+                'support':['E1'],'contradiction':[],'rival':'F2',
+                'question':'VERIFY_METHOD_SEQUENCE','expiry':'NEXT_CLOSED_RESPONSE'}]}
+
+    def draft(self, reply):
+        (self.root/'discovery'/'draft.json').write_text(encode(reply), encoding='utf-8')
+
+    def test_atomic_submission_duplicate_conflict_and_wait(self):
+        transport.publish(self.root, self.request, 'evidence', 20)
+        self.draft(self.reply)
+        self.assertEqual(transport.submit(self.root, 'DISCOVERY')['status'], 'ACCEPTED')
+        self.assertEqual(transport.submit(self.root, 'DISCOVERY')['status'], 'ALREADY_ACCEPTED')
+        self.assertEqual(json.loads(transport.wait(self.root, 'DISCOVERY', 2,
+            request=self.request, evidence='evidence')), self.reply)
+        self.draft({**self.reply, 'rows':[]})
+        with self.assertRaisesRegex(ContractError, 'FILE_SUBMISSION_CONFLICT'):
+            transport.submit(self.root, 'DISCOVERY')
+
+    def test_premature_invalid_citation_and_tampering(self):
+        with self.assertRaisesRegex(ContractError, 'FILE_STAGE_ORDER'):
+            transport.publish(self.root, {**self.request,'stage':'SHORTLIST'}, 'evidence', 20)
+        transport.publish(self.root, self.request, 'evidence', 20)
+        bad = {**self.reply, 'rows':[{**self.reply['rows'][0], 'support':['BAD']}]}
+        self.draft(bad)
+        with self.assertRaisesRegex(ContractError, 'NO_VALID_DISCOVERY_HYPOTHESES'):
+            transport.submit(self.root, 'DISCOVERY')
+        self.draft(self.reply)
+        (self.root/'discovery'/'evidence.txt').write_text('changed', encoding='utf-8')
+        with self.assertRaisesRegex(ContractError, 'FILE_STAGE_INTEGRITY'):
+            transport.submit(self.root, 'DISCOVERY')
+
+    def test_timeout_and_confined_root(self):
+        transport.publish(self.root, self.request, 'evidence', 20)
+        self.draft(self.reply)
+        with patch('researcher.file_transport.time.time', return_value=time.time()+60):
+            with self.assertRaisesRegex(ContractError, 'FILE_STAGE_TIMEOUT'):
+                transport.submit(self.root, 'DISCOVERY')
+        self.assertFalse((self.root/'discovery'/'accepted.json').exists())
+        with self.assertRaisesRegex(ContractError, 'FILE_STAGE_TIMEOUT'):
+            transport.wait(self.root, 'DISCOVERY', 0, request=self.request, evidence='evidence')
+        with self.assertRaises(ContractError):
+            transport.publish(ROOT.parent, self.request, 'evidence', 20)
+
+    def test_valid_in_time_submission_binds_deadline_and_draft_time(self):
+        ready = transport.publish(self.root, self.request, 'evidence', 30)
+        self.assertTrue(ready['submit_before_utc'].endswith('Z'))
+        self.assertTrue(ready['accept_until_utc'].endswith('Z'))
+        self.assertGreater(ready['accept_until_unix'], ready['deadline_unix'])
+        self.draft(self.reply)
+        draft_mtime = (self.root/'discovery'/'draft.json').stat().st_mtime
+        result = transport.submit(self.root, 'DISCOVERY')
+        self.assertEqual(result['status'], 'ACCEPTED')
+        accepted = json.loads((self.root/'discovery'/'accepted.json').read_text(encoding='utf-8'))
+        self.assertEqual(accepted['accepted_by'], 'submit')
+        self.assertEqual(accepted['deadline_unix'], ready['deadline_unix'])
+        self.assertEqual(accepted['draft_mtime_unix'], draft_mtime)
+        self.assertLessEqual(accepted['draft_mtime_unix'], accepted['deadline_unix'])
+
+    def test_near_deadline_draft_is_accepted_before_deadline(self):
+        ready = transport.publish(self.root, self.request, 'evidence', 30)
+        self.draft(self.reply)
+        stamp = ready['deadline_unix'] - .25
+        os.utime(self.root/'discovery'/'draft.json', (stamp, stamp))
+        result = transport.submit(self.root, 'DISCOVERY')
+        self.assertEqual(result['status'], 'ACCEPTED')
+        accepted = json.loads((self.root/'discovery'/'accepted.json').read_text(encoding='utf-8'))
+        self.assertLessEqual(accepted['draft_mtime_unix'], ready['deadline_unix'])
+
+    def test_late_draft_is_rejected_and_not_accepted(self):
+        ready = transport.publish(self.root, self.request, 'evidence', 30)
+        self.draft(self.reply)
+        stamp = ready['deadline_unix'] + 1
+        os.utime(self.root/'discovery'/'draft.json', (stamp, stamp))
+        with self.assertRaisesRegex(ContractError, 'FILE_STAGE_TIMEOUT'):
+            transport.submit(self.root, 'DISCOVERY')
+        self.assertFalse((self.root/'discovery'/'accepted.json').exists())
+        submission = json.loads((self.root/'discovery'/'submission.json').read_text(encoding='utf-8'))
+        self.assertEqual(submission['state'], 'REJECTED')
+        self.assertEqual(submission['reason'], 'FILE_STAGE_TIMEOUT')
+
+    def test_worker_waits_while_ai_prepares_then_accepts(self):
+        transport.publish(self.root, self.request, 'evidence', 1)
+        faults = []
+        def prepare():
+            try:
+                time.sleep(.25)
+                self.draft(self.reply)
+            except BaseException as error:
+                faults.append(error)
+        thread = threading.Thread(target=prepare, daemon=True)
+        thread.start()
+        with patch.object(transport, 'DRAFT_SETTLE_SECONDS', 0):
+            raw = transport.wait(self.root, 'DISCOVERY', 1, request=self.request, evidence='evidence')
+        thread.join(2)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(faults, [])
+        self.assertEqual(json.loads(raw), self.reply)
+        accepted = json.loads((self.root/'discovery'/'accepted.json').read_text(encoding='utf-8'))
+        self.assertEqual(accepted['accepted_by'], 'worker_deadline')
+
+    def test_written_but_not_submitted_draft_is_accepted_at_deadline(self):
+        transport.publish(self.root, self.request, 'evidence', 1)
+        self.draft(self.reply)
+        with patch.object(transport, 'DRAFT_SETTLE_SECONDS', 0):
+            raw = transport.wait(self.root, 'DISCOVERY', 1, request=self.request, evidence='evidence')
+        self.assertEqual(json.loads(raw), self.reply)
+        submission = json.loads((self.root/'discovery'/'submission.json').read_text(encoding='utf-8'))
+        self.assertEqual(submission['state'], 'ACCEPTED')
+
+    def test_late_submit_does_not_discard_pre_deadline_draft(self):
+        ready = transport.publish(self.root, self.request, 'evidence', 30)
+        self.draft(self.reply)
+        stamp = ready['deadline_unix'] - .5
+        os.utime(self.root/'discovery'/'draft.json', (stamp, stamp))
+        fake = {'now': ready['accept_until_unix'] + 1}
+        with patch('researcher.file_transport.time.time', side_effect=lambda: fake['now']):
+            with self.assertRaisesRegex(ContractError, 'FILE_STAGE_TIMEOUT'):
+                transport.submit(self.root, 'DISCOVERY')
+            submission = json.loads((self.root/'discovery'/'submission.json').read_text(encoding='utf-8'))
+            self.assertEqual(submission['state'], 'SUBMITTED')
+            fake['now'] = ready['accept_until_unix'] - 1
+            raw = transport.wait(self.root, 'DISCOVERY', 30, request=self.request, evidence='evidence')
+            self.assertEqual(json.loads(raw), self.reply)
+        accepted = json.loads((self.root/'discovery'/'accepted.json').read_text(encoding='utf-8'))
+        self.assertEqual(accepted['accepted_by'], 'worker_deadline')
+        self.assertLessEqual(accepted['accepted_unix'], ready['accept_until_unix'])
+
+    def test_invalid_then_corrected_draft_is_explicitly_rejected_then_accepted(self):
+        transport.publish(self.root, self.request, 'evidence', 30)
+        (self.root/'discovery'/'draft.json').write_text('{', encoding='utf-8')
+        with self.assertRaisesRegex(ContractError, 'AGENT_REPLY_JSON'):
+            transport.submit(self.root, 'DISCOVERY')
+        submission = json.loads((self.root/'discovery'/'submission.json').read_text(encoding='utf-8'))
+        self.assertEqual(submission['state'], 'REJECTED')
+        self.assertEqual(submission['reason'], 'AGENT_REPLY_JSON')
+        self.assertFalse((self.root/'discovery'/'accepted.json').exists())
+        self.draft(self.reply)
+        self.assertEqual(transport.submit(self.root, 'DISCOVERY')['status'], 'ACCEPTED')
+
+    def test_status_recovers_interrupted_worker_without_replay(self):
+        from researcher import openbot_runner as runner
+        job = '20261201T000000Z-' + 'd'*32
+        with patch.object(runner, 'BASE', self.root):
+            folder = runner._job(job)
+            review = folder/'review'
+            ready = transport.publish(review, self.request, 'evidence', 30)
+            (review/'discovery'/'draft.json').write_text(encode(self.reply), encoding='utf-8')
+            runner._write(folder/'state.json', {'job_id':job, 'state':'FILE_REVIEW_READY',
+                'review_transport':runner.FILE_TRANSPORT, 'ai_stage':'DISCOVERY', 'commit':'a'*40,
+                'authorization':'OWNER_REQUEST_REQUIRED; NOT_INDEPENDENTLY_ATTESTED',
+                'provider_model':{'provider':None,'model':None},
+                'created_at_utc':'2026-12-01T00:00:00Z', 'trade_authorization':False})
+            live = runner.file_status(job)
+            self.assertEqual(live['state'], 'FILE_REVIEW_READY')
+            self.assertEqual(live['draft_state'], 'DRAFT_WRITTEN')
+            self.assertEqual(live['deadline_unix'], ready['deadline_unix'])
+            self.assertGreater(live['remaining_seconds'], 0)
+            self.assertTrue(live['submit_before_utc'].endswith('+00:00'))
+            self.assertIn('file-submit --job-id '+job+' --stage DISCOVERY', live['submit_command'])
+            runner._write(folder/'process.json', {'pid':1})
+            with patch.object(runner, '_process_alive', return_value=False):
+                dead = runner.file_status(job)
+            self.assertEqual(dead['state'], 'INTERRUPTED')
+            self.assertEqual(dead['draft_state'], 'DRAFT_WRITTEN')
+            self.assertIn('no automatic replay', dead['next_action'])
+            with self.assertRaisesRegex(ContractError, 'FILE_STAGE_ORDER'):
+                runner.run_file_job(job)
+
+    def test_accepted_discovery_unlocks_next_stage(self):
+        shortlist = {'stage':'SHORTLIST', 'material_sha256':'b'*64, 'question_limit':1,
+            'evidence':[{'id':'R1','citations':{'E1':{'value':'fixture'}}}]}
+        with self.assertRaisesRegex(ContractError, 'FILE_STAGE_ORDER'):
+            transport.publish(self.root, shortlist, 'shortlist evidence', 30)
+        transport.publish(self.root, self.request, 'evidence', 30)
+        self.draft(self.reply)
+        transport.submit(self.root, 'DISCOVERY')
+        ready = transport.publish(self.root, shortlist, 'shortlist evidence', 30)
+        self.assertEqual(ready['stage'], 'SHORTLIST')
+        self.assertTrue((self.root/'shortlist'/'ready.json').is_file())
+
+    def test_file_worker_exports_complete_and_failed_reports_without_private_records(self):
+        from researcher import openbot_runner as runner
+        job = '20261201T000000Z-' + 'a'*32
+        with patch.object(runner, 'BASE', self.root), patch.object(runner, 'load_private', side_effect=AssertionError('private')):
+            folder = runner._job(job)
+            state = {'job_id':job,'state':'STARTING','review_transport':runner.FILE_TRANSPORT,
+                'commit':'a'*40,'authorization':'OWNER_REQUEST_REQUIRED; NOT_INDEPENDENTLY_ATTESTED',
+                'provider_model':{'provider':None,'model':None},'created_at_utc':'2026-12-01T00:00:00Z',
+                'trade_authorization':False}
+            runner._write(folder/'state.json', state)
+            report = {'ai_research':{'state':'AI_RESEARCH_COMPLETE'}, 'trade_authorization':False, 'shortlist':[]}
+            with patch('researcher.discovery.scan_market_research', return_value=report):
+                result = runner.run_file_job(job)
+            self.assertEqual(result['state'], 'COMPLETED')
+            self.assertTrue((folder/'report.json').is_file())
+            self.assertIn('attachment_path', result)
+            other = '20261201T000000Z-' + 'b'*32
+            folder = runner._job(other)
+            runner._write(folder/'state.json', {**state, 'job_id':other})
+            with patch('researcher.discovery.scan_market_research', side_effect=ContractError('TEST_FAILURE')):
+                result = runner.run_file_job(other)
+            self.assertEqual(result['state'], 'FAILED')
+            self.assertEqual(json.loads((folder/'report.json').read_text())['reason'], 'TEST_FAILURE')
+            runner._write(folder/'state.json', {**state, 'job_id':other, 'state':'FAILED',
+                'report_path':'/home/runner/report.json'})
+            with self.assertRaises(ContractError):
+                runner.file_status(other)
+            runner._write(folder/'state.json', {**state, 'job_id':other, 'state':'FILE_REVIEW_READY',
+                'ai_stage':'DISCOVERY'})
+            ready = runner.file_status(other)
+            self.assertTrue(ready['evidence_path'].endswith('/review/discovery/evidence.txt'))
+            runner._write(folder/'state.json', {**state, 'job_id':other, 'state':'FILE_REVIEW_READY',
+                'ai_stage':'../../outside'})
+            with self.assertRaisesRegex(ContractError, 'FILE_STAGE_INVALID'):
+                runner.file_status(other)
+
+    def test_file_reconciliation_admits_only_current_qualified_card(self):
+        from researcher import ai_view
+        from researcher.ai_core import AIResearch, FILE_TRANSPORT, FINAL, reconcile
+        research = AIResearch(model_view=ai_view.VIEW, transport=FILE_TRANSPORT)
+        research.status['stages'][FINAL] = {'primary_families':{'A':'F4'},
+            'qualified_alternatives':{}, 'supplied_ids':['A']}
+        decision = {'id':'A', 'interpretation':'F4', 'decision':'HANDOFF',
+            'stage':'READY_FOR_DEEP', 'next_question':'FIRST_OBSTACLE'}
+        qualified = {'card_id':'A','instrument':'TESTUSDT','stage':'READY_FOR_DEEP'}
+        report = {'mode':'SYNTHETIC','operation_status':'PARTIAL'}
+        reconcile(report, research, [decision], [qualified], [], as_of='2026-01-20T12:00:00Z')
+        self.assertEqual(report['shortlist'][0]['reasoning_status'], 'FILE_VALIDATED_SHORTLIST')
+        research = AIResearch(model_view=ai_view.VIEW, transport=FILE_TRANSPORT)
+        research.status['stages'][FINAL] = {'primary_families':{'A':'F4'},
+            'qualified_alternatives':{}, 'supplied_ids':['A']}
+        report = {'mode':'SYNTHETIC','operation_status':'PARTIAL'}
+        reconcile(report, research, [decision], [{**qualified,'stage':'LATE'}], [], as_of='2026-01-20T12:00:00Z')
+        self.assertEqual(report['shortlist'], [])
+
+    def test_missing_file_reply_cannot_complete_research(self):
+        from researcher.ai_core import research_with_files
+        from researcher.discovery import scan_market_research
+        from researcher.replay import synthetic_6b
+        api, client, sources, at, _ = synthetic_6b()
+        with patch('researcher.file_transport.wait', side_effect=ContractError('FILE_STAGE_TIMEOUT')):
+            research = research_with_files(self.root, clock=lambda:at)
+            report = scan_market_research(api=api, client=client, sources=sources, clock=lambda:at,
+                mode=sources.mode, ledger_path=':memory:', route_ablation=('B',), ai_research=research)
+        self.assertEqual(report['ai_research']['state'], 'AI_FILE_EXCHANGE_INCOMPLETE')
+        self.assertEqual(report['shortlist'], [])
+        self.assertEqual(report['operation_status'], 'AI_REQUIRED_INCOMPLETE')
+
+    def test_scanner_investigates_file_selected_rivals_and_reports_zero_handoffs(self):
+        from researcher.replay import synthetic_6b
+        report = self.run_file_scan(synthetic_6b, 'CONTROLUSDT')
+        stage = report['ai_research']['stages']['SHORTLIST']
+        self.assertGreaterEqual(stage['dossier_count'], 3)
+        self.assertGreaterEqual(len(stage['supplied_ids']), stage['dossier_count'])
+
+    def test_retained_source_scanner_runs_both_file_stages(self):
+        from researcher.replay import retained_session5
+        report = self.run_file_scan(retained_session5, None)
+        self.assertEqual(report['mode'], 'AUTHENTIC_REPLAY')
+
+    def test_retained_source_worker_writes_full_zero_handoff_report(self):
+        from researcher.replay import retained_session5
+        report = self.run_file_scan(retained_session5, None, worker=True)
+        self.assertEqual(report['mode'], 'AUTHENTIC_REPLAY')
+        self.assertEqual(report['file_orchestration']['provenance'],
+                         'FILE_SUBMISSION; MODEL_AUTHORSHIP_NOT_INDEPENDENTLY_VERIFIED')
+        self.assertEqual(report['file_orchestration']['owner_authorization_status'],
+                         'OWNER_REQUEST_REQUIRED; NOT_INDEPENDENTLY_ATTESTED')
+
+    def run_file_scan(self, factory, symbol, worker=False):
+        from researcher import ai_view
+        from researcher.ai_core import research_with_files
+        from researcher.discovery import scan_market_research
+        api, client, sources, at, _ = factory()
+        directory = self.root
+        if worker:
+            from researcher import openbot_runner as runner
+            job = '20261201T000000Z-'+'c'*32
+            base_patch = patch.object(runner, 'BASE', self.root)
+            base_patch.start(); self.addCleanup(base_patch.stop)
+            clock_patch = patch.object(runner, 'now_utc', return_value=at)
+            clock_patch.start(); self.addCleanup(clock_patch.stop)
+            folder = runner._job(job)
+            runner._write(folder/'state.json', {'job_id':job, 'state':'STARTING',
+                'review_transport':runner.FILE_TRANSPORT, 'commit':'a'*40,
+                'authorization':'OWNER_REQUEST_REQUIRED; NOT_INDEPENDENTLY_ATTESTED',
+                'provider_model':{'provider':None,'model':None}, 'created_at_utc':at,
+                'trade_authorization':False})
+            directory = folder/'review'
+        faults = []
+        def respond():
+            try:
+                for stage in ('DISCOVERY','SHORTLIST'):
+                    folder = directory/stage.lower()
+                    deadline = time.monotonic()+180
+                    while not (folder/'ready.json').exists():
+                        if time.monotonic() > deadline:
+                            raise AssertionError('stage not published')
+                        time.sleep(.05)
+                    request = json.loads((folder/'request.json').read_text(encoding='utf-8'))
+                    labels, citations, assessment, _ = ai_view.alias_map(request)
+                    reply = {'schema_version':ai_view.REPLY,'stage':stage,'trade_authorization':False,'rows':[]}
+                    if stage == 'DISCOVERY':
+                        row = next(r for r in request['evidence'] if
+                            (r['native_symbol'] == symbol if symbol else r['native_symbol'] not in {'BTCUSDT','ETHUSDT'}))
+                        base = {'row_id':labels[row['id']], 'family':'F3','method':'M08','direction':'BULLISH',
+                            'stage':'EARLY','support':[citations[next(iter(row['citations']))]],'contradiction':[],
+                            'rival':'F4','rival_direction':'BEARISH','objective':'DISTINGUISH_RIVAL',
+                            'expiry':'NEXT_CLOSED_RESPONSE','rationale':'Compare the gap with its rival',
+                            'falsifier':'A later accepted opposing response'}
+                        reply['rows'] = [base, {**base,'direction':'BEARISH','rival_direction':'BULLISH'},
+                            {**base,'method':'M22','family':'F4','rival':'F2','objective':'CHECK_SOURCE_SCOPE'}]
+                    else:
+                        self.assertTrue(request['investigations'])
+                        for card in request['evidence']:
+                            reply['rows'].append({'id':labels[card['id']], 'interpretation':'NULL','rival':'NULL',
+                                'stage':'UNKNOWN','decision':'DECLINE',
+                                'support':[citations[next(iter(card['citations']))]], 'contradiction':[],
+                                'next_question':'SOURCE_GAP','deciding_factor':'NO_SUPPORTED_FORMATION'})
+                        refs = list(assessment.values()) or list(citations.values())
+                        reply['assessment'] = {'finding':'NO_SUPPORTED_OPPORTUNITY','citations':[refs[0]]}
+                    (folder/'draft.json').write_text(encode(reply),encoding='utf-8')
+                    transport.submit(directory,stage)
+            except BaseException as error:
+                faults.append(error)
+        thread = threading.Thread(target=respond, daemon=True)
+        thread.start()
+        if worker:
+            def scan(**kwargs):
+                kwargs.update(api=api, client=client, sources=sources, clock=lambda:at,
+                              mode=sources.mode, ledger_path=':memory:')
+                return scan_market_research(**kwargs)
+            with patch('researcher.discovery.scan_market_research', side_effect=scan):
+                result = runner.run_file_job(job)
+            self.assertEqual(result['state'], 'COMPLETED', result)
+            report = json.loads((folder/'report.json').read_text(encoding='utf-8'))
+        else:
+            research = research_with_files(directory, clock=lambda:at)
+            report = scan_market_research(api=api, client=client, sources=sources, clock=lambda:at,
+                mode=sources.mode, ledger_path=':memory:',
+                route_ablation=('B',) if sources.mode == 'SYNTHETIC' else None, ai_research=research)
+        thread.join(3)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(faults, [])
+        self.assertEqual(report['ai_research']['state'], 'AI_RESEARCH_COMPLETE')
+        shortlist_request = json.loads((directory/'shortlist'/'request.json').read_text(encoding='utf-8'))
+        self.assertEqual(shortlist_request['max_input_bytes'], 180000)
+        self.assertEqual(shortlist_request['input_budget_policy'], 'FILE_ANALYTICAL_INPUT_V2')
+        self.assertGreaterEqual(len(report['ai_research']['investigations']), 2)
+        self.assertTrue(any(item['status'] == 'UNKNOWN' for item in report['ai_research']['investigations']))
+        self.assertEqual(report['shortlist'], [])
+        self.assertIsNone(report['llm_calls'])
+        self.assertFalse(report['trade_authorization'])
+        return report
+
+
+if __name__ == '__main__':
+    unittest.main()

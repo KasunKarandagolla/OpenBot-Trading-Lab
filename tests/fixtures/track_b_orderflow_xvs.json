@@ -1,0 +1,16 @@
+{
+  "description": "Retained Basis orderflow response; timestamp and grid qualification remain scoped.",
+  "request_arguments": {
+    "symbol": "XVSUSDT",
+    "exchange": "binance",
+    "market": "futures",
+    "timeframe": "1m",
+    "candleTime": 1796456340,
+    "levels": 40,
+    "includeSignals": true
+  },
+  "started_utc": "2026-12-05T07:41:40.928692+00:00",
+  "elapsed_ms": 1515,
+  "response_sha256": "ce637b941a1f933a0df7241d71a94d9132882fa2fa2b9915d6ee65b1da33237e",
+  "response_text": "{\"evidenceType\":\"executed_trades\",\"restingLiquidityAvailable\":false,\"mechanics\":{\"buyVolume\":\"executed taker buys consuming asks\",\"sellVolume\":\"executed taker sells consuming bids\"},\"symbol\":\"XVSUSDT\",\"exchange\":\"binance\",\"market\":\"futures\",\"requestedMinutes\":1,\"coveredMinutes\":1,\"candle\":{\"timeframe\":\"1m\",\"open\":\"2026-12-05T07:39:00.000Z\",\"close\":\"2026-12-05T07:40:00.000Z\",\"complete\":true},\"from\":\"2026-12-05T07:39:01.287Z\",\"to\":\"2026-12-05T07:40:00.000Z\",\"trades\":51,\"dataAvailable\":true,\"aggregateRows\":51,\"coverageComplete\":true,\"capped\":false,\"coveredSeconds\":58.713,\"buyVolume\":153.3,\"sellVolume\":298.8,\"buyVolumeShare\":33.91,\"delta\":-145.5,\"deltaShare\":-32.18,\"buyTradeShare\":9.8,\"buyAggregateRowShare\":9.8,\"units\":{\"volume\":\"base asset\",\"notional\":\"quote currency\",\"trades\":\"aggregate records, not individual fills\"},\"notionalFlow\":{\"buyQuote\":300.9613,\"sellQuote\":586.5135,\"deltaQuote\":-285.5522},\"priceProgress\":{\"first\":1.964,\"last\":1.961,\"changePercent\":-0.1527,\"vwap\":1.963},\"flowSegments\":[{\"from\":\"2026-12-05T07:39:01.287Z\",\"to\":\"2026-12-05T07:39:20.858Z\",\"aggregateRows\":18,\"buyVolume\":59.2,\"sellVolume\":23.8,\"delta\":35.4,\"priceChangePercent\":-0.0509},{\"from\":\"2026-12-05T07:39:20.858Z\",\"to\":\"2026-12-05T07:39:40.429Z\",\"aggregateRows\":13,\"buyVolume\":51.1,\"sellVolume\":2.2,\"delta\":48.9,\"priceChangePercent\":0},{\"from\":\"2026-12-05T07:39:40.429Z\",\"to\":\"2026-12-05T07:40:00.000Z\",\"aggregateRows\":20,\"buyVolume\":43,\"sellVolume\":272.8,\"delta\":-229.8,\"priceChangePercent\":-0.1019}],\"priceRange\":{\"low\":1.96,\"high\":1.964},\"bucketSize\":0.0002,\"pointOfControl\":{\"price\":1.963,\"buy\":0,\"sell\":230.5,\"delta\":-230.5},\"footprint\":[{\"price\":1.9640000000000002,\"buy\":110.3,\"sell\":22.9,\"delta\":87.4,\"trades\":15},{\"price\":1.963,\"buy\":0,\"sell\":230.5,\"delta\":-230.5,\"trades\":19},{\"price\":1.9620000000000002,\"buy\":9.1,\"sell\":37.5,\"delta\":-28.4,\"trades\":5},{\"price\":1.961,\"buy\":33.9,\"sell\":7.4,\"delta\":26.5,\"trades\":9},{\"price\":1.9600000000000002,\"buy\":0,\"sell\":0.5,\"delta\":-0.5,\"trades\":3}],\"levelsShown\":5,\"levelsTotal\":5,\"signals\":[]}"
+}
