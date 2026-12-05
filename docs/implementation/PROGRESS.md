@@ -3363,3 +3363,60 @@ Starting commit: `a5fc19a0f927fefdc1d9a912a620b706ec1411e2`.
 - Remaining gate: provider entitlement and routine historical-window limits
   beyond recent flow remain unverified; the diagnostic used only recent
   windows and did not claim routine history.
+
+## 2026-12-05 A1 ordinary-run live specialist activation
+
+- Activation scope: the manifest now names each permitted specialist operation
+  individually in `live_specialist_scope` (`orderflow_read`,
+  `market_derivatives`, `market_relationships`). An absent or empty list keeps
+  the previous default-deny behaviour, and any unknown, duplicate or malformed
+  entry is rejected with `PRODUCTION_SPECIALIST_SCOPE`. The validated manifest
+  summary reports the same sorted scope, so an operator can read what a run is
+  allowed to ask for.
+- Ordinary pipeline: `scan_market_research` accepts an opt-in
+  `live_specialists` scope, rejects it outside LIVE mode
+  (`LIVE_SPECIALIST_SCOPE_REQUIRES_LIVE_MODE`) and records the effective scope
+  in the report. Both the file-worker and native runner paths pass the
+  manifest scope, and the scope reaches the single `PublicHTTP`/`BasisMCP`
+  client of that run.
+- Transport boundary: inside a named scope the ordinary read tools stay
+  available to the same client, while every specialist outside the named scope
+  remains explicitly denied (`MCP_TOOL_NOT_ALLOWED`) without consuming the
+  request budget. The bounded specialist request shape is unchanged, so
+  activation does not widen symbol, level, timeframe or argument ranges.
+- Method-required triggering: an M22 hypothesis acquires executed flow whatever
+  objective the model chose, and M26/M27 acquire the current derivatives point
+  from the method rather than from a remembered `CHECK_CURRENT_POINT` request.
+  M29 still requires that objective. The current-point objective therefore
+  extends to M29 in both AI guidance files.
+- Reuse and failure memory: an already answered measurement, or an operation
+  that already failed for the same symbol and timeframe, is not asked again in
+  the same run, so one unavailable source costs one bounded attempt instead of
+  one per hypothesis row.
+- Shortlist visibility: the Shortlist stage receives a
+  `live_specialist_acquisition` summary of evidence, faults and partial fact
+  IDs, and an empty summary is reported explicitly, so the stage can say a
+  source was never consulted instead of implying it agreed. The two guidance
+  files also gained the reading rules that fit this material: forming structure
+  rather than move size, a named rival explanation and the observation that
+  would separate it, no re-investigation once the supplied evidence answers
+  the question, `UNKNOWN`/`UNRESOLVED` instead of a forced view, one source or
+  response as one line of evidence, and `UNKNOWN` rather than zero for missing
+  evidence.
+- Verification, `~/a1-work` at `12dd9f8` plus these edits: the new activation
+  suite passed 12 tests; focused suites passed `test_live_specialists` 9,
+  AI-core 17, file transport 18, phase-0 view 13 and the three Basis suites 14.
+  The full regression ran 838 tests across all 46 modules with `OK` and no
+  failures, in seven bounded batches totalling about 12 minutes
+  (76 + 86 + 172 + 83 + 119 + 260 + 42). `python3 -m researcher config
+  validate` returned `status: VALID`.
+- Not covered: this is activation wiring and visibility, not new source
+  qualification. Provider entitlement and routine historical windows beyond
+  recent flow stay unverified, no live Basis request was made by this
+  increment, derivatives/comparative depth and the remaining A1 acceptance
+  items stay open, and the 838-test offline result is not a live capability
+  claim.
+- Process note: two detached full-regression attempts were terminated when the
+  WSL session ended and left no usable log, so the suite was re-run as bounded
+  per-module batches above; the totals are from that run. No scratch or
+  unsanitized response was committed.

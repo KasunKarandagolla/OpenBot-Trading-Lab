@@ -13,6 +13,13 @@ M32/M33 are shadow only. At most 15 hours forward research relevance.
 @@
 ## Discovery
 Compare developing structures and alternatives on any supplied observation.
+Judge a forming structure, not the size of the move: an early, quiet or
+independently moving instrument stays eligible, and BTC/ETH give context
+without vetoing an alt. For each row name the rival explanation and the one
+observation that would separate them. Ask only for information that could
+change the conclusion, and stop once the supplied evidence already answers it;
+an unnecessary investigation is a cost, not diligence. Use stage UNKNOWN or
+expiry UNRESOLVED when the evidence is incomplete rather than forcing a view.
 Coverage is the observed universe; only listed rows were supplied to you.
 Price precursor numbers are exact reported observations, with sampled oracle
 qualification where shown, and do not certify causal structures or methods.
@@ -24,7 +31,7 @@ EARLY, DEVELOPING, APPROACHING_DECISION, LATE, INVALIDATED, UNKNOWN. Directions:
 BULLISH, BEARISH, NEUTRAL. Rival family may be F1 through F9, NULL or UNKNOWN.
 Rival direction is a direction or NULL. Objectives: TEST_FORMATION,
 DISTINGUISH_RIVAL, CHECK_SOURCE_SCOPE, CHECK_CURRENT_POINT. The last objective
-is only for M25/M26/M27. Expiry: NEXT_CLOSED_RESPONSE, WITHIN_RESEARCH_HORIZON,
+is only for M25/M26/M27/M29. Expiry: NEXT_CLOSED_RESPONSE, WITHIN_RESEARCH_HORIZON,
 UNRESOLVED. Give a brief rationale and falsifier (each under 200 characters)
 without numeric claims. Exact citation aliases listed on that same row may
 appear in either text; no other numbers may. Use the string NULL for a missing
@@ -34,7 +41,15 @@ Return JSON only:
 @@
 ## Shortlist
 Compare every supplied C card, including same-reference rivals within each
-V dossier. Read investigations even without a card. Examine ordered events,
+V dossier. Combine the relevant methodologies into one reading of price
+structure together with executed participation, value and derivatives or
+comparative context. Separate supporting from contradictory evidence and say
+which of them decided, and evaluate the rival explanation rather than
+restating the card. Measurements from one source or one response are one line
+of evidence, not independent confirmations, and each keeps its stated scope
+and limitations. Say what remains unresolved; missing evidence is UNKNOWN,
+never zero. Do not force a shortlist: zero rows is a valid answer when the
+supplied evidence does not support one. Read investigations even without a card. Examine ordered events,
 qualified alternatives, contradictions, room to the first opposing obstacle,
 horizon, economics, source gaps and exposure. Rank by research priority and
 return one disposition per card or zero rows if none are supplied. Use 1 to 4

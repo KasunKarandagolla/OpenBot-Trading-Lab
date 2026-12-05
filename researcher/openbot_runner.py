@@ -357,6 +357,7 @@ def run_file_job(key):
     try:
         from .ai_core import research_with_files
         from .discovery import scan_market_research
+        from .settings import live_specialist_scope
         from .__main__ import write_report
         from .diagnostic_export import sanitize
         def progress(stage, seconds):
@@ -365,7 +366,8 @@ def run_file_job(key):
             _transition(folder, state, **fields)
         research = research_with_files(folder/'review', clock=now_utc, progress=file_progress)
         report = scan_market_research(ledger_path=BASE/'research.sqlite', progress=progress,
-                                      job_id=key, clock=now_utc, ai_research=research)
+                                      job_id=key, clock=now_utc, ai_research=research,
+                                      live_specialists=live_specialist_scope())
         report['file_orchestration'] = {'job_id':key, 'commit':state['commit'],
             'owner_authorization_status':state['authorization'], 'provider_model':state['provider_model'],
             'provenance':'FILE_SUBMISSION; MODEL_AUTHORSHIP_NOT_INDEPENDENTLY_VERIFIED',
@@ -555,13 +557,14 @@ def run_job(key):
         else:
             _transition(folder,'SCANNING',scanner_started_at_utc=now_utc())
             from .ai_core import research_with_native
-            from .settings import load_config
+            from .settings import load_config, live_specialist_scope
             research=research_with_native(folder/'review',audit_config=PRIVATE,
                 identity=state['native_identity'],clock=now_utc,model_view=load_config().get('ai_model_view'),
                 progress=lambda s,**v:native_progress(s,
                     review_scope='CURRENT_MARKET_AI_RESEARCH',**v))
             report=scan_market_research(ledger_path=BASE/'research.sqlite',
-                progress=progress,job_id=key,clock=now_utc,ai_research=research)
+                progress=progress,job_id=key,clock=now_utc,ai_research=research,
+                live_specialists=live_specialist_scope())
             report['market_scan_started']=True
         if transport:report['native_transport_preflight']=transport
         report['openbot_orchestration']={'job_id':key,'commit':state['commit'],'start_proof':proof,

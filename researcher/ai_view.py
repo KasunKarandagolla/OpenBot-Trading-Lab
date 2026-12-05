@@ -247,6 +247,8 @@ def analytical_view(request):
                 for key, label in assessment.items() if label not in used])
         view['times_utc'] = {alias: time for time, alias in timestamps.items()}
         view['investigation_scope'] = request.get('investigation_scope')
+        if 'live_specialist_acquisition' in request:
+            view['live_specialist_acquisition'] = render(request['live_specialist_acquisition'])
     if 'shortlist_layout' in request:
         if discoveries or request['shortlist_layout'] != SHARED_SHORTLIST:
             raise ContractError('NATIVE_REVIEW_REQUEST_HASH')

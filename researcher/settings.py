@@ -39,6 +39,7 @@ def validate_config(config):
         "max_shortlist": 5, "scheduling_enabled": False, "whole_market_history_enabled": False,
     }:
         raise ContractError("RESEARCH_BOUNDARY_CHANGED")
+    live_specialist_scope(config)
     if [f["id"] for f in config["families"]] != [f"F{i}" for i in range(1, 10)]:
         raise ContractError("ALL_NINE_FAMILIES_REQUIRED")
     if [m["id"] for m in config["methods"]] != [f"M{i:02d}" for i in range(1, 32)]:
@@ -103,7 +104,8 @@ def validate_config(config):
             "release": discovery["release"], "research_review_release":s4['release'],
             "full_core_packs_enabled": 0,
             "market_research_release":config.get('session5',{}).get('release'),
-            "qualified_remote_price_columns":len(config.get('session5',{}).get('qualified_price_columns',()))}
+            "qualified_remote_price_columns":len(config.get('session5',{}).get('qualified_price_columns',())),
+            'live_specialist_scope':sorted(live_specialist_scope(config))}
 
 
 def provider_status(config):
@@ -122,6 +124,22 @@ def provider_status(config):
             "optional_basis_key_present": basis_configured,
             "basis_authentication_mode": "CONFIGURED_KEY" if basis_configured else "ANONYMOUS",
             "basis_authentication_verified": False}
+
+
+def live_specialist_scope(config=None):
+    """The exact specialist operations an ordinary run may activate.
+
+    The manifest names each operation individually; an absent or empty scope
+    keeps the same explicit denial as before activation existed.
+    """
+    from .transport import MCP_LIVE_SPECIALISTS
+    if config is None:
+        config = load_config()
+    scope = config.get('live_specialist_scope', [])
+    if (not isinstance(scope, list) or any(not isinstance(name, str) for name in scope)
+            or len(scope) != len(set(scope)) or not set(scope) <= set(MCP_LIVE_SPECIALISTS)):
+        raise ContractError('PRODUCTION_SPECIALIST_SCOPE')
+    return frozenset(scope)
 
 
 def validate_session5(spec):

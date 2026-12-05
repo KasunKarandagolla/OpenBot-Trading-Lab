@@ -111,8 +111,10 @@ class PublicHTTP:
                 name=payload.get("params", {}).get("name")
                 if self.live_specialists:
                     # An exact production scope takes precedence over the
-                    # broader qualification probe switch.
-                    if name not in self.live_specialists:
+                    # broader qualification probe switch. Ordinary read
+                    # operations keep their pre-existing default so one client
+                    # can still serve the same run.
+                    if name not in MCP_READ_TOOLS and name not in self.live_specialists:
                         raise ProviderError("MCP_TOOL_NOT_ALLOWED")
                 elif (name not in MCP_READ_TOOLS
                         and not (self.specialist_qualification and name in MCP_SPECIALIST_PROBES)):

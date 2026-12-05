@@ -956,6 +956,7 @@ class AIResearch:
             'context': context, 'assessment_evidence': assessment_evidence, 'omitted_count': len(cards) - len(evidence),
             'discovery_material_sha256': self.status['stages'][DISCOVERY]['material_sha256'],
             'investigations': self.status['investigations'],
+            'live_specialist_acquisition': live_specialist_acquisition(self.status),
             **({'candidate_ids': candidate_ids, 'investigation_scope': self.status.get('investigation_scope')}
                if self.model_view else {})}, config=config)
 
@@ -1245,6 +1246,17 @@ def _investigation_link(hypothesis, citations, fact, observation_references, rea
             'reference_correspondence': correspondence, 'remaining_uncertainty': uncertainty}
 
 
+def live_specialist_acquisition(status):
+    """What specialist information was asked for, reused, partial or refused.
+
+    An empty result is reported explicitly: the Shortlist stage must be able to
+    say that a source was never consulted instead of implying it agreed.
+    """
+    return {'evidence': list(status.get('live_specialist_evidence', ())),
+        'faults': list(status.get('live_specialist_faults', ())),
+        'partial_fact_ids': list(status.get('live_specialist_partial_fact_ids', ()))}
+
+
 def shortlist_assessment_evidence(discovery_rows, supplied_ids, investigations):
     """Build the Shortlist evidence map from the linked investigation entries.
 
@@ -1417,8 +1429,17 @@ LIVE_SPECIALIST_METHODS = {'M22': 'orderflow_read', 'M26': 'market_derivatives',
 
 
 def live_specialist_observations(hypotheses, rows, members, *, client, as_of, mode,
-                                 existing_points=None, force=False):
+                                 existing_points=None, existing_specialist=None,
+                                 force=False):
     """Acquire only the live Basis observations a validated question needs.
+
+    Method-required evidence comes from the validated hypothesis itself, not
+    from a remembered request: an M22 row needs executed flow and an M26/M27 row
+    needs the current derivatives point whatever objective the model chose,
+    while M29 still requires the current-point objective. A measurement that is
+    already answered, or an operation that already failed for the same symbol
+    and timeframe, is skipped, so one unavailable source is never re-asked
+    inside the same run.
 
     The ordinary planner/consumer/Fact/Shortlist contracts are reused. One raw
     response is requested at most once per run (run-local cache) and may yield
@@ -1436,6 +1457,9 @@ def live_specialist_observations(hypotheses, rows, members, *, client, as_of, mo
 
     specialist, points, context, partials, evidence, faults = {}, {}, {}, [], [], []
     existing_points = existing_points or {}
+    existing_specialist = existing_specialist or {}
+    answered_flow = {key[:3] for key in existing_specialist}
+    unavailable = set()
     cache = getattr(client, '_live_raw_cache', None)
     if cache is None:
         cache = {}
@@ -1480,6 +1504,7 @@ def live_specialist_observations(hypotheses, rows, members, *, client, as_of, mo
             'fact_ids': sorted(ids)})
 
     def fault(tool, symbol, timeframe, reason):
+        unavailable.add((tool, symbol, timeframe))
         faults.append({'route': 'LIVE_SPECIALIST', 'source_operation': tool,
             'native_symbol': symbol, 'timeframe': timeframe,
             'status': 'UNAVAILABLE_SOURCE', 'reason': reason})
@@ -1497,9 +1522,11 @@ def live_specialist_observations(hypotheses, rows, members, *, client, as_of, mo
         family = hypothesis.get('family')
         objective = hypothesis.get('objective')
 
-        if method == 'M22' and hypothesis.get('question') == 'CHECK_SOURCE_FIDELITY':
+        if method == 'M22':
             if tf not in ORDERFLOW_TIMEFRAMES:
                 fault('orderflow_read', symbol, tf, 'OPERATION_TIMEFRAME_UNSUPPORTED')
+                continue
+            if (symbol, tf, 'M22') in answered_flow or ('orderflow_read', symbol, tf) in unavailable:
                 continue
             key = ('orderflow_read', symbol, tf, cutoff)
             try:
@@ -1568,11 +1595,13 @@ def live_specialist_observations(hypotheses, rows, members, *, client, as_of, mo
             if not ids:
                 fault('orderflow_read', symbol, tf, 'INCOMPLETE_OR_INVALID_FLOW_EVIDENCE')
 
-        if method in {'M26', 'M27'} and objective == 'CHECK_CURRENT_POINT':
+        if method in {'M26', 'M27'}:
             if tf not in {'15m', '1h', '4h'}:
                 fault('market_derivatives', symbol, tf, 'OPERATION_TIMEFRAME_UNSUPPORTED')
                 continue
             if not force and (symbol, method) in existing_points:
+                continue
+            if ('market_derivatives', symbol, tf) in unavailable:
                 continue
             key = ('market_derivatives', symbol, tf)
             try:
@@ -1615,6 +1644,10 @@ def live_specialist_observations(hypotheses, rows, members, *, client, as_of, mo
         if method == 'M29' and objective == 'CHECK_CURRENT_POINT':
             if tf not in RELATIONSHIP_TIMEFRAMES:
                 fault('market_relationships', symbol, tf, 'OPERATION_TIMEFRAME_UNSUPPORTED')
+                continue
+            if not force and (symbol, 'M29') in existing_points:
+                continue
+            if ('market_relationships', symbol, tf) in unavailable:
                 continue
             benchmark = 'BTCUSDT' if symbol != 'BTCUSDT' else 'ETHUSDT'
             if benchmark not in members:
@@ -1670,7 +1703,8 @@ def investigate_opportunities(research, hypotheses, *, capacity, fetch_selected,
     if client is not None and mode == 'LIVE':
         observed_specialists, observed_points, observed_context, partials, live_evidence, live_faults = \
             live_specialist_observations(hypotheses, research.discovery_rows, members,
-                client=client, as_of=as_of or clock(), mode=mode, existing_points=points)
+                client=client, as_of=as_of or clock(), mode=mode, existing_points=points,
+                existing_specialist=specialist)
         for key in observed_specialists:
             specialist.setdefault(key, observed_specialists[key])
         for key in observed_points:

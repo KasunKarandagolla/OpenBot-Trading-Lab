@@ -9,6 +9,11 @@
     "scheduling_enabled": false,
     "whole_market_history_enabled": false
   },
+  "live_specialist_scope": [
+    "orderflow_read",
+    "market_derivatives",
+    "market_relationships"
+  ],
   "references": {
     "blueprint_sha256": "cf7a58fd9ed5f5d1010673406c26a405c8112b907216a47f88a9ebee1bd3d45c",
     "plan_sha256": "245591eea0f92cd185c51db3420043031c11c1d941f91ecdb31fd64a34e0c232"

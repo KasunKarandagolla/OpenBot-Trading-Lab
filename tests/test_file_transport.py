@@ -354,6 +354,10 @@ class FileTransport(unittest.TestCase):
             def scan(**kwargs):
                 kwargs.update(api=api, client=client, sources=sources, clock=lambda:at,
                               mode=sources.mode, ledger_path=':memory:')
+                # A retained replay never carries the ordinary LIVE activation
+                # scope; the runner only issues it for its own LIVE scan.
+                if sources.mode != 'LIVE':
+                    kwargs.pop('live_specialists', None)
                 return scan_market_research(**kwargs)
             with patch('researcher.discovery.scan_market_research', side_effect=scan):
                 result = runner.run_file_job(job)

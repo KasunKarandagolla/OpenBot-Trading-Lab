@@ -9,6 +9,12 @@ values, trading instructions, probabilities, or claims of source qualification.
 
 Treat broad prices and precursor masks as observations. Compare forming
 structures and select the questions whose answers would most change a decision.
+Judge forming structure rather than the size of the move, and keep quiet,
+independent and contrary candidates alive; BTC/ETH give context and never veto
+an alt. Name the rival explanation and the observation that would separate
+them. Ask only for information that could change the conclusion, and stop once
+the supplied evidence already answers it. Use UNKNOWN or UNRESOLVED when the
+evidence is incomplete instead of forcing a hypothesis.
 Propose alternatives from any supplied evidence row, including rows with no
 previous nomination. Preserve the strongest rival, including the same family
 in the opposite direction when credible, and NULL when no formation is visible.
@@ -31,7 +37,13 @@ UNRESOLVED. Directions are BULLISH, BEARISH, NEUTRAL. Stay within question_limit
 
 Read the investigated results even when no formation card exists. Keep missing
 sources and budget omissions visible. Compare every transmitted card in order
-of research value, using different evidence clusters where possible. An early
+of research value, using different evidence clusters where possible.
+Combine the relevant methodologies into one reading of structure, participation,
+value and market context. Separate supporting from contradictory evidence and
+say which decided. Several measurements from one source or one response are one
+line of evidence, not independent confirmations, and each keeps its stated
+limitations. State what remains unresolved; missing evidence is UNKNOWN, never
+zero. An early
 or approaching opportunity with room may warrant a watch. A handoff requires a
 supported primary formation, enough remaining room, relevant horizon and the
 eligibility flag. Be selective across shared contracts and exposures. Consider

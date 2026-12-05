@@ -436,6 +436,7 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
         'research_shortlist_version':'openbot.research-shortlist.6b.1',
         'offline_source_provenance':getattr(sources,'provenance',{}),
         'synthetic_route_ablation':route_ablation,
+        'live_specialist_scope':sorted(live_scope),
         'evidence_mode':{'LIVE':'LIVE_PARTIAL','SYNTHETIC':'SYNTHETIC_TEST','AUTHENTIC_REPLAY':'AUTHENTIC_RETAINED_REPLAY'}[mode],
         'source_faults':[],'capability_revision':REVISION,'method_coverage':capability_coverage(config),
         'empty_shortlist_reason':'INSUFFICIENT_QUALIFIED_CAUSAL_SOURCE_AND_ECONOMIC_COVERAGE; NOT_NO_OPPORTUNITIES',
