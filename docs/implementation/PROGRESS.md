@@ -3354,6 +3354,12 @@ Starting commit: `a5fc19a0f927fefdc1d9a912a620b706ec1411e2`.
   830 tests in 952.534 seconds, `OK` (`EXIT=0`); configuration validation also
   returned `status: VALID`. The overlay is a verification copy, not a commit
   target.
-- Remaining gates: provider entitlement and routine historical-window limits
-  beyond recent flow remain unverified; GitHub push authentication and CI on
-  the new commit are still to be confirmed. No merge to `main`, no force push.
+- Delivered commit `73bef3a0e43d5a95ebfcdb6ea86097be5abd971e` on
+  `feature/external-first-market-researcher`. Remote HEAD was verified at that
+  commit; `main` remains at `2343053ce68f6fff4525c5b67771ea445deb3779`. CI run
+  `47530829206` ("Read-only researcher contracts") completed with
+  `conclusion: success` (https://github.com/KasunKarandagolla/OpenBot-Trading-Lab/actions/runs/47530829206).
+  No force push and no merge to `main` were performed.
+- Remaining gate: provider entitlement and routine historical-window limits
+  beyond recent flow remain unverified; the diagnostic used only recent
+  windows and did not claim routine history.
