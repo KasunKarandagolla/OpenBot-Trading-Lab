@@ -3,7 +3,7 @@ import json
 import time
 from decimal import Decimal
 from .contracts import ContractError, symbol
-from .transport import MCP_READ_TOOLS, ProviderError, PublicHTTP
+from .transport import MCP_READ_TOOLS, MCP_SPECIALIST_PROBES, ProviderError, PublicHTTP
 
 READ_TOOLS = MCP_READ_TOOLS
 PROTOCOL = "2025-03-26"
@@ -81,8 +81,12 @@ def tool_object(result):
 
 
 class BasisMCP:
-    def __init__(self, http=None, *, qualification=False, session4=False, session5=False, session6a=False):
-        self.http = http or PublicHTTP()
+    def __init__(self, http=None, *, qualification=False, session4=False, session5=False, session6a=False,
+                 specialist_qualification=False):
+        if specialist_qualification and not qualification:
+            raise ContractError('SPECIALIST_QUALIFICATION_REQUIRED')
+        self.specialist_qualification = specialist_qualification is True
+        self.http = http or PublicHTTP(specialist_qualification=self.specialist_qualification)
         self.session = None
         self.counter = 0
         self.tools = {}
@@ -156,7 +160,7 @@ class BasisMCP:
                         or not isinstance(tool.get("inputSchema"), dict)
                         or not isinstance(tool.get("annotations", {}), dict)):
                     raise ProviderError("MCP_TOOLS_SCHEMA")
-                if tool["name"] in READ_TOOLS:
+                if tool["name"] in READ_TOOLS or (self.specialist_qualification and tool['name'] in MCP_SPECIALIST_PROBES):
                     if tool.get("annotations", {}).get("readOnlyHint") is not True:
                         raise ProviderError("READ_ONLY_ANNOTATION_CHANGED")
                     self.tools[tool["name"]] = tool
@@ -170,13 +174,16 @@ class BasisMCP:
     def call(self, name, arguments):
         if self.blocked_reason:
             raise ProviderError(self.blocked_reason,self.blocked_receipt)
-        if not self.initialized or name not in READ_TOOLS or name not in self.tools:
+        allowed=name in READ_TOOLS or (self.specialist_qualification and name in MCP_SPECIALIST_PROBES)
+        if not self.initialized or not allowed or name not in self.tools:
             raise ProviderError("RESEARCH_TOOL_NOT_ALLOWED")
         schema = self.tools[name]["inputSchema"]
         if (self.session5 or self.session6a) and name=='formula_evaluate' and 'ref' not in arguments:
             raise ContractError('TARGETED_BOUNDED_REF_REQUIRED')
         if set(arguments) - set(schema.get("properties", {})) or not set(schema.get("required", [])) <= set(arguments):
             raise ContractError("TOOL_ARGUMENT_SCHEMA")
+        if name in MCP_SPECIALIST_PROBES:
+            self._validate_specialist_probe(name,arguments)
         if name in {"formula_evaluate", "screener_run"}:
             if not self.qualification:
                 raise ContractError("UNQUALIFIED_OPERATION_USE_EXPLICIT_PROBE")
@@ -222,3 +229,32 @@ class BasisMCP:
                     symbol(native)
         result = self._rpc("tools/call", {"name": name, "arguments": arguments})
         return tool_object(result)
+
+    def _validate_specialist_probe(self,name,args):
+        """Explicit bounded research probes; never a production activation."""
+        if not self.qualification or not self.specialist_qualification:
+            raise ContractError('SPECIALIST_QUALIFICATION_REQUIRED')
+        if args.get('exchange')!='binance' or args.get('market')!='futures':
+            raise ContractError('EXPLICIT_SOURCE_REQUIRED')
+        if name=='orderflow_read':
+            if (set(args)!={'symbol','exchange','market','timeframe','candleTime','levels','includeSignals'}
+                    or args['timeframe'] not in {'1m','5m','15m','1h'}
+                    or type(args['candleTime']) is not int or args['candleTime']<=0
+                    or type(args['levels']) is not int or not 1<=args['levels']<=40
+                    or args['includeSignals'] is not False):
+                raise ContractError('BOUNDED_SPECIALIST_PROBE_REQUIRED')
+            symbol(args['symbol'])
+        elif name=='market_derivatives':
+            if set(args)!={'symbol','exchange','market','timeframe'} or args['timeframe'] not in {'15m','1h','4h'}:
+                raise ContractError('BOUNDED_SPECIALIST_PROBE_REQUIRED')
+            symbol(args['symbol'])
+        elif name=='market_relationships':
+            if (set(args)!={'symbols','benchmark','exchange','market','timeframe','bars','rollingWindow'}
+                    or not isinstance(args['symbols'],list) or not 2<=len(args['symbols'])<=10
+                    or any(not isinstance(n,str) for n in args['symbols'])
+                    or len(set(args['symbols']))!=len(args['symbols']) or args['benchmark'] not in args['symbols']
+                    or args['timeframe'] not in {'15m','1h','4h'}
+                    or type(args['bars']) is not int or not 3<=args['bars']<=300
+                    or type(args['rollingWindow']) is not int or not 2<=args['rollingWindow']<=args['bars']):
+                raise ContractError('BOUNDED_SPECIALIST_PROBE_REQUIRED')
+            for native in args['symbols']:symbol(native)

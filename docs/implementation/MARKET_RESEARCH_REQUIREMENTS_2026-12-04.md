@@ -265,3 +265,14 @@ Basis publishes a free terminal and MCP, with advertised tiers of 1,000 calls/da
 | Tables/workbooks and Pattern Radar | Terminal research and comparison | Unqualified for programme use. Custom tables are not equivalent to MCP interface access. |
 | Whales, options, dominance and modeled levels | Supplementary and venue-specific context | Outside this session's integration. Separate coverage, cohorts and estimators needed. |
 | Links, publication, alerts, journal and workspaces | Terminal features and some MCP preparation functions | Outside current scope. These do not supply analytical evidence by themselves. |
+
+## A1 partial implementation note
+
+R03/R06: provider matches and locally validated partition readings are distinct.
+R20/R21: retained BTC aggregate bins reach the existing footprint reducer in a
+scoped offline check without fabricated trade chronology; live source coverage,
+bin conventions and complete methodology qualification remain open. The XVS
+sample has an unresolved reported bucket-versus-row-spacing difference and is
+rejected for adjacency-dependent footprint calculations. Bounded
+qualification-only access exists for three Basis operations; it is not
+production enablement. R26/R27/R30 and AI investigation integration remain open.

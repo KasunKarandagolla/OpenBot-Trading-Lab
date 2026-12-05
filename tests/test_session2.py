@@ -94,6 +94,19 @@ class Source:
         return (self.fn(names, spec) if self.fn else response(names, spec.timeframe)), metadata()
 
 
+class ProviderMatchAccounting(unittest.TestCase):
+    def test_returned_match_with_stale_clock_is_not_validated(self):
+        def stale(names, spec):
+            data = response(names, spec.timeframe, extra=('FILLERUSDT',))
+            data['results'][0]['observationTime'] -= 3600
+            return data
+        result = PartitionEngine(Source(stale), budget()).run(provisional(), pack(), CUTOFF)
+        self.assertEqual(result['matched_symbols'], ['BTCUSDT', 'ETHUSDT'])
+        self.assertEqual(result['evaluated_symbols'], ['ETHUSDT'])
+        self.assertEqual(result['requested_failed_symbols']['BTCUSDT'], 'STALE_SOURCE_CUTOFF')
+        self.assertEqual(result['provider_added_fillers'], ['FILLERUSDT'])
+
+
 def budget(calls=8, retries=2):
     return RequestBudget(calls, retry_calls=min(retries, calls), interval_seconds=0)
 

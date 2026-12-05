@@ -3206,3 +3206,27 @@ Starting commit: `a5fc19a0f927fefdc1d9a912a620b706ec1411e2`.
 - Focused authentication, file transport, native workflow, depth reuse and
   slow-lane checks passed (15 tests). A broader focused set passed 36 tests;
   the full regression and remote CI are separate checks in progress.
+
+## 2026-12-05 A1 partial external-first increment
+
+- Explicit partition reports separate provider-declared matched identities from
+  locally validated measurements; stale rows remain failed and filler rows are
+  excluded. This is a coverage-accounting correction, not full-market qualification.
+- Retained BTC executed-flow bins can be checked on a caller-declared grid and
+  reduced through the existing M22 footprint consumer in offline replay. The
+  representation has no trade IDs or chronology. It rejects incomplete displayed
+  bins even when the provider reports complete tape coverage. The source response
+  and synthetic question-planner paths are tested separately; live acquisition,
+  provider-wide bin semantics and full M22 qualification remain unverified.
+  The retained XVS sample is rejected for adjacency because its reported bucket
+  size and observed row spacing differ; missing levels are not filled as zero.
+- Three additional Basis calls are available only through explicit, bounded
+  qualification probes; ordinary research leaves them disabled. No new Basis
+  HTTP or analytical requests were made by this increment. Account quota and
+  paid entitlement remain unknown. Derivatives and relationships evidence
+  integration, live specialist questions, AI evidence paths and the wider A1
+  requirements remain open.
+- The exact staged-only Linux snapshot passed 102 focused tests and configuration
+  validation. A full Linux regression passed 819 tests in 832.403 seconds on a
+  separate copy with the nine earlier owner edits overlaid and canonical Git
+  evidence bytes. CI for this increment is reported separately at handoff.

@@ -1,0 +1,181 @@
+{
+  "tools": [
+    {
+      "name": "market_relationships",
+      "description": "Professional multi-asset relationship analysis on timestamp-aligned closed-bar log returns. Returns a correlation matrix plus rolling correlation, OLS beta/alpha, R-squared, upside/downside correlation, relative performance, one-bar lead/lag diagnostics and a rolling log-price spread z-score versus a benchmark. Use this for BTC correlation, beta, pairs and relative-strength work; price-level correlation is deliberately not reported.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "symbols": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "2 to 10 markets, e.g. ETHUSDT, SOLUSDT. Benchmark is added if omitted."
+          },
+          "benchmark": {
+            "type": "string",
+            "description": "Default BTCUSDT."
+          },
+          "timeframe": {
+            "type": "string",
+            "description": "Default chart timeframe."
+          },
+          "bars": {
+            "type": "number",
+            "description": "Default 1500, max 10000 per market."
+          },
+          "rollingWindow": {
+            "type": "number",
+            "description": "Latest return observations. Default 90."
+          },
+          "exchange": {
+            "type": "string",
+            "enum": [
+              "binance",
+              "bybit",
+              "okx",
+              "hyperliquid"
+            ]
+          },
+          "market": {
+            "type": "string",
+            "enum": [
+              "spot",
+              "futures"
+            ]
+          }
+        },
+        "required": [
+          "symbols"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
+      }
+    },
+    {
+      "name": "market_derivatives",
+      "description": "Read current perpetual funding (fonlama/takas ücreti), open interest and positioning directly by symbol, without loading candles first. Optional ref reuses a fresh derivatives handle. Funding is a transfer between longs/shorts, NOT a maker/taker trading commission. Returns decimal and percentage rates, actual settlement interval and optional payment scenario.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "ref": {
+            "type": "string",
+            "description": "Optional existing data handle."
+          },
+          "symbol": {
+            "type": "string",
+            "description": "Default chart symbol; perpetual funding is read on futures even when the chart is spot."
+          },
+          "market": {
+            "type": "string",
+            "enum": [
+              "spot",
+              "futures"
+            ],
+            "description": "Default: the chart."
+          },
+          "exchange": {
+            "type": "string",
+            "enum": [
+              "binance",
+              "bybit",
+              "okx",
+              "hyperliquid"
+            ]
+          },
+          "timeframe": {
+            "type": "string",
+            "description": "Aggregation for OI/positioning; not the funding settlement interval."
+          },
+          "notionalQuote": {
+            "type": "number",
+            "description": "Optional hypothetical position value in quote units to estimate one funding payment."
+          },
+          "side": {
+            "type": "string",
+            "enum": [
+              "long",
+              "short"
+            ],
+            "description": "For payment estimate; default long."
+          }
+        }
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
+      }
+    },
+    {
+      "name": "orderflow_read",
+      "description": "EXECUTED trades only, not resting orders. For current resting liquidity or walls use orderbook_read. Aggressor-side order flow: buy and sell volume separated by who crossed the spread, delta, the footprint by price level, the point of control, and absorption or stacked imbalance. Measured from the venue aggressor tag, not inferred from bar direction — use it when the question is who is being aggressive, which candles cannot answer. For one candle pass candleTime, which reads exactly that bar; otherwise it reads the last `minutes`. Report coveredMinutes, not the minutes asked for.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "symbol": {
+            "type": "string",
+            "description": "Default: the chart."
+          },
+          "market": {
+            "type": "string",
+            "enum": [
+              "spot",
+              "futures"
+            ],
+            "description": "Default: the chart."
+          },
+          "exchange": {
+            "type": "string",
+            "enum": [
+              "binance",
+              "bybit",
+              "okx",
+              "hyperliquid"
+            ]
+          },
+          "minutes": {
+            "type": "number",
+            "description": "Default 3 for a responsive recent read, max 60. Explicit windows are preserved."
+          },
+          "endTime": {
+            "type": "number",
+            "description": "Window end, default now."
+          },
+          "candleTime": {
+            "type": "number",
+            "description": "A bar open time, s or ms: reads that whole candle."
+          },
+          "timeframe": {
+            "type": "string",
+            "description": "With candleTime. Defaults to the chart timeframe."
+          },
+          "levels": {
+            "type": "number",
+            "description": "Price rows. Default 12, max 40."
+          },
+          "bucketSize": {
+            "type": "number",
+            "description": "Price bucket width. Omit unless matching a footprint on screen."
+          },
+          "includeSignals": {
+            "type": "boolean",
+            "description": "Absorption and stacked imbalance. Default true."
+          }
+        }
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
+      }
+    }
+  ]
+}

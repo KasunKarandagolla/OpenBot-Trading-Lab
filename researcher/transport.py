@@ -25,6 +25,7 @@ ENDPOINTS = {
 MAX_BYTES = 2 * 1024 * 1024
 MCP_READ_TOOLS = frozenset({"catalog_search", "catalog_describe", "market_candles",
                             "formula_evaluate", "screener_run"})
+MCP_SPECIALIST_PROBES = frozenset({'orderflow_read','market_derivatives','market_relationships'})
 
 
 class ProviderError(ContractError):
@@ -60,7 +61,7 @@ def safe_retry_after(value):
 
 
 class PublicHTTP:
-    def __init__(self, *, max_requests=8, timeout=25, opener=None):
+    def __init__(self, *, max_requests=8, timeout=25, opener=None, specialist_qualification=False):
         if not 1 <= max_requests <= 80 or not 1 <= timeout <= 35:
             raise ContractError("BOUNDED_HTTP_REQUIRED")
         self.remaining = max_requests
@@ -68,6 +69,7 @@ class PublicHTTP:
         self.opener = opener or urllib.request.build_opener(NoRedirect())
         self.stopped = set()
         self.receipts = []
+        self.specialist_qualification = specialist_qualification is True
 
     def request(self, endpoint, *, payload=None, headers=None, query=None):
         if endpoint not in ENDPOINTS or endpoint in self.stopped:
@@ -98,8 +100,10 @@ class PublicHTTP:
             if (not isinstance(payload, dict) or payload.get("jsonrpc") != "2.0"
                     or payload.get("method") not in {"initialize", "notifications/initialized", "tools/list", "tools/call"}):
                 raise ProviderError("MCP_METHOD_NOT_ALLOWED")
-            if payload["method"] == "tools/call" and payload.get("params", {}).get("name") not in MCP_READ_TOOLS:
-                raise ProviderError("MCP_TOOL_NOT_ALLOWED")
+            if payload["method"] == "tools/call":
+                name=payload.get("params", {}).get("name")
+                if name not in MCP_READ_TOOLS and not (self.specialist_qualification and name in MCP_SPECIALIST_PROBES):
+                    raise ProviderError("MCP_TOOL_NOT_ALLOWED")
         self.remaining -= 1
         allowed_headers = {"Accept", "Content-Type", "MCP-Protocol-Version", "Mcp-Session-Id"}
         if set(headers or {}) - allowed_headers:

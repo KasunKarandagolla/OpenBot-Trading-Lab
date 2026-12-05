@@ -338,7 +338,8 @@ def calculation_report(receipt, pack, *, provider_counts=None):
         "formula_sha256": pack.formula_hash, "implementation_feasibility": "NATIVE_REMOTE",
         "fidelity": "EXACT_REPORTED", "qualification": "UNVERIFIED",
         "independent_source_accuracy": "UNVERIFIED", "valid_remote_core_evaluated": 0,
-        "history_status": "UNVERIFIED_PROVIDER_LOOKBACK", "matched_symbols": list(receipt.evaluated_symbols),
+        "history_status": "UNVERIFIED_PROVIDER_LOOKBACK", "matched_symbols": None,
+        "measurement_validated_symbols": list(receipt.evaluated_symbols),
         "missing_symbols": [n for n in receipt.requested_symbols if n not in receipt.returned_symbols],
         "provider_aggregate_counts_including_fillers": provider_counts,
         "zero_opportunities_established": False}
@@ -369,6 +370,7 @@ class PartitionEngine:
         def execute(names, recovery=False):
             nonlocal cutoff,anchor
             metadata, data, acquired, sent = {}, None, False, False
+            provider_matches = []
             try:
                 if self.unavailable_reason:raise ProviderError(self.unavailable_reason)
                 if self.transport_remaining is not None and self.transport_remaining()<=0:
@@ -417,6 +419,17 @@ class PartitionEngine:
                     if ends:candidate=max(ends,key=utc)
                 receipt, values = normalize_screen(names, data, metadata, pack=pack,
                     instruments=instruments, cutoff=candidate)
+                # A provider match is an output of the pass-through rules, not
+                # proof that its reading or timestamp passed local validation.
+                rule_ids = [rule['id'] for rule in data['rules']]
+                for row in data['results']:
+                    readings = row.get('values') if isinstance(row, dict) else None
+                    if (row.get('symbol') in names and isinstance(readings, list)
+                            and len(readings) == len(rule_ids)
+                            and all(isinstance(value, dict) and value.get('ruleId') == rule_id
+                                    and value.get('matched') is True
+                                    for value, rule_id in zip(readings, rule_ids))):
+                        provider_matches.append(row['symbol'])
                 if self.anchor_first_response and anchor is None and values:
                     cutoff=candidate
                     anchor={'policy':'FIRST_VALID_CLOSED_REMOTE_PARTITION_THEN_IMMUTABLE',
@@ -446,6 +459,7 @@ class PartitionEngine:
                     if isinstance(row, dict) and row.get("symbol") in names and type(row.get("observationTime")) is int:
                         row_times[row["symbol"]] = row["observationTime"]
             attempts.append({**calculation_report(receipt, pack, provider_counts=counts),
+                'matched_symbols': provider_matches,
                 "dispatched": sent, "provider_reported_bar_open_seconds": row_times,
                 "received_at_utc":metadata.get('received_at_utc'),
                 "provider_as_of":data.get('evidence',{}).get('asOfUtc') if isinstance(data,dict) else None,
@@ -538,7 +552,7 @@ class PartitionEngine:
             "rejected_after_cutoff":sorted(n for n,v in rejected.items() if v=='AFTER_FROZEN_CUTOFF'),
             "recognized_symbols": sorted({n for r in effective for n in r.recognized_symbols}),
             "returned_symbols": sorted({n for r in effective for n in r.returned_symbols}),
-            "matched_symbols": list(evaluated),
+            "matched_symbols": sorted({n for a in attempts for n in a['matched_symbols']}),
             "missing_symbols": sorted(requested-returned),
             "provider_added_fillers": sorted({n for a in attempts for n in a["filler_symbols"]}),
             "truncated_attempts": sum(a["truncated"] for a in attempts),

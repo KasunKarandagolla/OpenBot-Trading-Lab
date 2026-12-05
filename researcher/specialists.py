@@ -5,7 +5,7 @@ provider's entitlement, tape completeness, or Binance production capability.
 """
 from dataclasses import dataclass
 from decimal import Decimal as D, ROUND_FLOOR
-from .contracts import ContractError, number, symbol, utc, digest, encode
+from .contracts import ContractError, Instrument, number, symbol, utc, digest, encode
 
 VERSION = 'executed-specialists-6a.1'
 
@@ -33,6 +33,15 @@ class SpecialistEnvelope:
                 or self.coverage not in {'COMPLETE','PARTIAL','SAMPLED','MODELED'}
                 or self.mode not in {'LIVE','AUTHENTIC_REPLAY','SYNTHETIC'}
                 or not utc(self.start)<utc(self.end)<=utc(self.known_at)<=utc(self.available_at)<=utc(self.received_at)):
+            raise ContractError('SPECIALIST_ENVELOPE_SCOPE_OR_TIME')
+        aggregate=self.payload.get('tape')
+        if isinstance(aggregate,AggregateBinWindow) and (
+                aggregate.native_symbol!=self.native_symbol or aggregate.venue!=self.venue
+                or aggregate.contract_type!=self.contract_type or aggregate.mode!=self.mode
+                or aggregate.source_hash!=self.source_hash or aggregate.coverage!=self.coverage
+                or utc(aggregate.start)!=utc(self.start) or utc(aggregate.end)!=utc(self.end)
+                or utc(aggregate.available_at)!=utc(self.available_at)
+                or utc(aggregate.received_at)!=utc(self.received_at)):
             raise ContractError('SPECIALIST_ENVELOPE_SCOPE_OR_TIME')
 
 
@@ -217,8 +226,146 @@ def profile_analysis(profile,*,later=None,separation=3):
             {'status':'SOURCE_CAPABILITY_REQUIRED','reason':'CONTIGUOUS_LATER_EXECUTED_HISTORY'}}
 
 
+@dataclass(frozen=True)
+class AggregateBinWindow:
+    """Price-level totals, not a sequence of individual executions."""
+    native_symbol: str
+    venue: str
+    contract_type: str
+    start: str
+    end: str
+    available_at: str
+    received_at: str
+    source_hash: str
+    coverage: str
+    mode: str
+    width: D
+    origin: D
+    bins: tuple
+    timeframe: str
+    provider_bucket_size: D
+    coverage_from: str
+    coverage_to: str
+    price_convention: str = 'CENTER_GRID_CALLER_DECLARED'
+    rounding: str = 'UNKNOWN'
+    source_operation: str = 'orderflow_read'
+
+    def __post_init__(self):
+        symbol(self.native_symbol)
+        if (self.venue!='BINANCE_USDM' or self.contract_type!='LINEAR_USDT_PERPETUAL'
+                or self.coverage!='COMPLETE' or not self.source_hash
+                or self.mode not in {'AUTHENTIC_REPLAY','SYNTHETIC'}
+                or self.price_convention!='CENTER_GRID_CALLER_DECLARED'
+                or self.rounding!='UNKNOWN' or self.source_operation!='orderflow_read'
+                or self.timeframe not in {'1m','5m','15m','1h'}
+                or not utc(self.start)<utc(self.end)<=utc(self.available_at)<=utc(self.received_at)
+                or not utc(self.start)<=utc(self.coverage_from)<=utc(self.coverage_to)<=utc(self.end)
+                or number(self.provider_bucket_size,positive=True)!=number(self.width,positive=True)
+                or number(self.width,positive=True)<=0 or not isinstance(self.bins,dict)
+                or not self.bins or len(self.bins)>10001 or any(type(k) is not int for k in self.bins)
+                or max(self.bins)-min(self.bins)>10000
+                or sorted(self.bins)!=list(range(min(self.bins),max(self.bins)+1))):
+            raise ContractError('AGGREGATE_BIN_SCOPE_OR_TIME')
+        number(self.origin)
+        width_seconds={'1m':60,'5m':300,'15m':900,'1h':3600}[self.timeframe]
+        if ((utc(self.end)-utc(self.start)).total_seconds()!=width_seconds
+                or utc(self.start).timestamp()%width_seconds!=0):
+            raise ContractError('AGGREGATE_FLOW_WINDOW')
+        for row in self.bins.values():
+            if (not isinstance(row,dict) or set(row)!={'BUY','SELL'}
+                    or number(row['BUY'])<0 or number(row['SELL'])<0):
+                raise ContractError('AGGREGATE_BIN_SCHEMA')
+        # A frozen dataclass alone does not freeze its nested dictionaries.
+        # Copy values into immutable tuples so source-backed evidence cannot be
+        # changed after it has been checked or shared with another consumer.
+        object.__setattr__(self,'bins',tuple((k,number(v['BUY']),number(v['SELL']))
+            for k,v in sorted(self.bins.items())))
+        object.__setattr__(self,'width',number(self.width,positive=True))
+        object.__setattr__(self,'origin',number(self.origin))
+        object.__setattr__(self,'provider_bucket_size',number(self.provider_bucket_size,positive=True))
+
+    @property
+    def id(self):
+        return digest(encode({'source_hash':self.source_hash,'symbol':self.native_symbol,
+            'start':self.start,'end':self.end,'width':self.width,'origin':self.origin,
+            'price_convention':self.price_convention,'rounding':self.rounding,'timeframe':self.timeframe,
+            'coverage_from':self.coverage_from,'coverage_to':self.coverage_to,
+            'bins':self.bins}).encode())
+
+
+def basis_aggregate_bins(data, *, instrument, timeframe, start, end, received_at, source_hash,
+                         width, origin, mode='AUTHENTIC_REPLAY'):
+    """Convert a scoped Basis response only under a separately qualified bin grid.
+
+    Width and origin are supplied by the caller: Basis bucketSize alone does not
+    establish the displayed center spacing or its rounding convention.
+    """
+    if (not isinstance(instrument,Instrument) or instrument.identity_status!='EXCHANGE_VERIFIED'
+            or utc(instrument.captured_at_utc)>utc(received_at)):
+        raise ContractError('AGGREGATE_FLOW_INSTRUMENT_UNVERIFIED')
+    native_symbol=instrument.native_symbol
+    width,origin=number(width,positive=True),number(origin)
+    if (not isinstance(data,dict) or data.get('symbol')!=native_symbol
+            or data.get('exchange')!='binance' or data.get('market')!='futures'
+            or data.get('evidenceType')!='executed_trades'
+            or not isinstance(data.get('units'),dict) or data['units'].get('volume')!='base asset'
+            or not source_hash or mode not in {'AUTHENTIC_REPLAY','SYNTHETIC'}
+            or not utc(start)<utc(end)<=utc(received_at)):
+        raise ContractError('AGGREGATE_FLOW_SCOPE_OR_TIME')
+    widths={'1m':60,'5m':300,'15m':900,'1h':3600}
+    seconds=widths.get(timeframe)
+    candle=data.get('candle',{})
+    if (not isinstance(candle,dict) or candle.get('complete') is not True
+            or seconds is None or candle.get('timeframe')!=timeframe
+            or utc(candle.get('open'))!=utc(start) or utc(candle.get('close'))!=utc(end)
+            or (utc(end)-utc(start)).total_seconds()!=seconds
+            or utc(start).timestamp()%seconds!=0
+            or not utc(start)<=utc(data.get('from'))<=utc(data.get('to'))<=utc(end)):
+        raise ContractError('AGGREGATE_FLOW_WINDOW')
+    rows=data.get('footprint');shown=data.get('levelsShown');total=data.get('levelsTotal')
+    if (data.get('dataAvailable') is not True or data.get('coverageComplete') is not True
+            or data.get('capped') is not False or not isinstance(rows,list)
+            or type(shown) is not int or type(total) is not int
+            or shown!=total or shown!=len(rows) or not rows or total>10001):
+        raise ContractError('AGGREGATE_BINS_INCOMPLETE')
+    # A caller cannot substitute a coarser apparent spacing for the provider's
+    # declared bucket: absent intervening levels are not necessarily zero.
+    bucket=number(data.get('bucketSize'),positive=True)
+    if bucket!=width:
+        raise ContractError('AGGREGATE_BIN_WIDTH_MISMATCH')
+    bins={}
+    for row in rows:
+        if not isinstance(row,dict):raise ContractError('AGGREGATE_BIN_SCHEMA')
+        price=number(row.get('price'),positive=True)
+        position=(price-origin)/width
+        index=int(position.to_integral_value())
+        # Provider JSON can contain binary-float display artifacts.
+        if abs(position-index)>D('0.000001') or index in bins:
+            raise ContractError('AGGREGATE_BIN_GRID')
+        buy,sell=number(row.get('buy')),number(row.get('sell'))
+        if buy<0 or sell<0 or abs(number(row.get('delta'))-(buy-sell))>D('0.000001'):
+            raise ContractError('AGGREGATE_BIN_ARITHMETIC')
+        bins[index]={'BUY':buy,'SELL':sell}
+    if max(bins)-min(bins)>10000 or sorted(bins)!=list(range(min(bins),max(bins)+1)):
+        raise ContractError('AGGREGATE_BIN_ADJACENCY_UNKNOWN')
+    buy=sum((v['BUY'] for v in bins.values()),D(0))
+    sell=sum((v['SELL'] for v in bins.values()),D(0))
+    if (abs(buy-number(data.get('buyVolume')))>D('0.000001')
+            or abs(sell-number(data.get('sellVolume')))>D('0.000001')
+            or abs(buy-sell-number(data.get('delta')))>D('0.000001')):
+        raise ContractError('AGGREGATE_FLOW_TOTAL_MISMATCH')
+    return AggregateBinWindow(native_symbol,'BINANCE_USDM','LINEAR_USDT_PERPETUAL',start,end,
+        received_at,received_at,source_hash,'COMPLETE',mode,width,origin,dict(sorted(bins.items())),timeframe,bucket,
+        data['from'],data['to'])
+
+
 def footprint(tape, *, width, origin=D(0), ratio=D(3), minimum=D(1), stack=3):
-    bins = price_bins(tape,width=width,origin=origin)
+    if isinstance(tape,AggregateBinWindow):
+        if number(width)!=tape.width or number(origin)!=tape.origin or tape.coverage!='COMPLETE':
+            raise ContractError('AGGREGATE_BIN_GRID')
+        bins={k:{'BUY':buy,'SELL':sell} for k,buy,sell in tape.bins}
+    else:
+        bins = price_bins(tape,width=width,origin=origin)
     ratio,minimum=number(ratio,positive=True),number(minimum,positive=True)
     if ratio < 1 or type(stack) is not int or stack < 3:
         raise ContractError('FOOTPRINT_TRIAL_PARAMETERS')
@@ -238,8 +385,22 @@ def footprint(tape, *, width, origin=D(0), ratio=D(3), minimum=D(1), stack=3):
             run.append(k)
         if len(run)>=stack:runs.append(tuple(run))
         rows.append({'side':side,'qualifying_bins':hits,'stacks':runs})
-    return {'rows':rows,'units':'EXECUTED_BASE','tape_id':tape.id,'zero_denominator':'ABSOLUTE_MINIMUM_REQUIRED_NO_INFINITY',
+    result={'rows':rows,'units':'EXECUTED_BASE','tape_id':tape.id,
+            'zero_denominator':'ABSOLUTE_MINIMUM_REQUIRED_NO_INFINITY',
             'diagonal':'BUY_AT_P_VS_SELL_P_MINUS_BIN; SELL_AT_P_VS_BUY_P_PLUS_BIN'}
+    if isinstance(tape,AggregateBinWindow):
+        buy=sum((number(row['BUY']) for row in bins.values()),D(0))
+        sell=sum((number(row['SELL']) for row in bins.values()),D(0))
+        result.update(tape_id=None,aggregate_bin_id=tape.id,source_hash=tape.source_hash,
+                      chronology='NOT_AVAILABLE_FROM_AGGREGATE_BINS',source_operation=tape.source_operation,timeframe=tape.timeframe,
+                      grid_width=tape.width,grid_origin=tape.origin,price_convention=tape.price_convention,
+                      rounding=tape.rounding,provider_bucket_size=tape.provider_bucket_size,
+                      coverage_from=tape.coverage_from,coverage_to=tape.coverage_to,
+                      buy_volume=buy,sell_volume=sell,delta=buy-sell,
+                      returned_bins=len(tape.bins),reported_total_bins=len(tape.bins),
+                      coverage='PROVIDER_REPORTED_COMPLETE_TAPE_AND_DISPLAYED_BINS',
+                      qualification='OFFLINE_SCOPED_NOT_LIVE_CERTIFIED')
+    return result
 
 
 def aggression_attempts(attempts, response, *, direction, lo, hi, max_progress, minimum_aggression):

@@ -397,6 +397,10 @@ class ResearchSources:
         for n in self.nominations:
             try:
                 e=n['envelope'];mid=n['method_id'];fam=n['family']
+                from .specialists import AggregateBinWindow
+                aggregate=e.payload.get('tape')
+                if isinstance(aggregate,AggregateBinWindow) and n['timeframe']!=aggregate.timeframe:
+                    raise ContractError('SPECIALIST_SOURCE_SCOPE_UNQUALIFIED')
                 cert=next((c for c in self.certificates if c['source_id']==n['source_id']
                     and e.native_symbol in c['exact_contracts'] and n['timeframe'] in c['timeframes']
                     and mid in c.get('methods',()) and fam in c.get('families',())
