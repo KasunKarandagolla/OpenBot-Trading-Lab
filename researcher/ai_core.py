@@ -142,7 +142,10 @@ def _discovery_row_rejection(row, supplied, previous):
     if (not isinstance(row['rival'],str)
             or row['rival'] not in ({'F'+str(i) for i in range(1,10)} | {'NULL','UNKNOWN'})):
         return {'code':'AGENT_REPLY_ADVICE','field':'rival'}
-    allowed_questions={'VERIFY_METHOD_SEQUENCE'} if row['method'] in CLOSED_METHODS else {'CHECK_SOURCE_FIDELITY'}
+    allowed_questions = ({'VERIFY_METHOD_SEQUENCE', 'CHECK_SOURCE_FIDELITY'}
+                         if row['method'] == 'M29' else
+                         {'VERIFY_METHOD_SEQUENCE'} if row['method'] in CLOSED_METHODS else
+                         {'CHECK_SOURCE_FIDELITY'})
     if not isinstance(row['question'],str) or row['question'] not in allowed_questions:
         return {'code':'AGENT_REPLY_ADVICE','field':'question'}
     if not isinstance(row['expiry'],str) or row['expiry'] not in EXPIRY:
@@ -203,11 +206,18 @@ def _validate_view(reply, request):
                                   sum(origin.get(row_aliases.get(key), {}).get('scope') == 'FROZEN_REFERENCE'
                                       for key in raw['support'] if isinstance(key, str)) == 1,
                                   'AGENT_REPLY_ADVICE')
-                        _need(raw['objective'] != 'CHECK_CURRENT_POINT' or raw['method'] in ('M25', 'M26', 'M27'),
+                        _need(raw['objective'] != 'CHECK_CURRENT_POINT'
+                              or raw['method'] in ('M25', 'M26', 'M27', 'M29'),
                               'AGENT_REPLY_ADVICE')
                         ai_view.normalize_citations(row, row_aliases)
-                        row['question'] = ('VERIFY_METHOD_SEQUENCE' if isinstance(row['method'], str)
-                                           and row['method'] in CLOSED_METHODS else 'CHECK_SOURCE_FIDELITY')
+                        # A validated current-point question is a scoped point
+                        # observation, not the closed method sequence, even for
+                        # a method that also has a closed-history definition.
+                        row['question'] = ('CHECK_SOURCE_FIDELITY'
+                            if raw['objective'] == 'CHECK_CURRENT_POINT'
+                            or not (isinstance(row['method'], str)
+                                    and row['method'] in CLOSED_METHODS)
+                            else 'VERIFY_METHOD_SEQUENCE')
                         error = _discovery_row_rejection(
                             {key: row[key] for key in Opportunity.__dataclass_fields__}, supplied, previous)
                     except ContractError as exc:
@@ -940,14 +950,8 @@ class AIResearch:
                         current['citations'].setdefault(citation,other['citations'][citation])
             if alternatives:current['qualified_alternatives']=alternatives
         # Give a zero-card comparison a source-cited observation to interpret.
-        baseline = next(r for r in self.discovery_rows.values()
-                        if r['id'] in self.status['stages'][DISCOVERY]['supplied_ids'])
-        baseline_id = next(iter(baseline['citations']))
-        assessment_evidence = {baseline_id: baseline['citations'][baseline_id]}
-        for investigation in self.status['investigations']:
-            if investigation.get('evidence_id'):
-                assessment_evidence[investigation['evidence_id']] = {
-                    'hypothesis': investigation['hypothesis'], 'status': investigation['status']}
+        assessment_evidence = shortlist_assessment_evidence(self.discovery_rows,
+            self.status['stages'][DISCOVERY]['supplied_ids'], self.status['investigations'])
         return self._run(FINAL, evidence, at=at, mode=mode, extra={
             'context': context, 'assessment_evidence': assessment_evidence, 'omitted_count': len(cards) - len(evidence),
             'discovery_material_sha256': self.status['stages'][DISCOVERY]['material_sha256'],
@@ -1241,6 +1245,29 @@ def _investigation_link(hypothesis, citations, fact, observation_references, rea
             'reference_correspondence': correspondence, 'remaining_uncertainty': uncertainty}
 
 
+def shortlist_assessment_evidence(discovery_rows, supplied_ids, investigations):
+    """Build the Shortlist evidence map from the linked investigation entries.
+
+    This is the exact material the existing FINAL stage receives. A partial
+    observation is included under an explicit context-only status so the model
+    can reason about uncertainty without seeing it as a qualified method result.
+    """
+    baseline = next(r for r in discovery_rows.values() if r['id'] in supplied_ids)
+    baseline_id = next(iter(baseline['citations']))
+    assessment_evidence = {baseline_id: baseline['citations'][baseline_id]}
+    for investigation in investigations:
+        if investigation.get('evidence_id'):
+            assessment_evidence[investigation['evidence_id']] = {
+                'hypothesis': investigation['hypothesis'], 'status': investigation['status']}
+        context_id = investigation.get('context_evidence_id')
+        if context_id:
+            assessment_evidence[context_id] = {
+                'hypothesis': investigation['hypothesis'],
+                'status': 'CONTEXT_ONLY_PARTIAL_OR_UNQUALIFIED_OBSERVATION',
+                'observation': investigation.get('context_observation')}
+    return assessment_evidence
+
+
 def _reclaim_test(entry, fact, complete_results=None):
     """Use the first decisive event from a complete supplied selected-window result."""
     if fact is None or entry['reference_correspondence'] != 'SAME_REFERENCE':
@@ -1385,15 +1412,274 @@ def specialist_points(report, members, *, as_of, mode):
     return points
 
 
+LIVE_SPECIALIST_METHODS = {'M22': 'orderflow_read', 'M26': 'market_derivatives',
+                           'M27': 'market_derivatives', 'M29': 'market_relationships'}
+
+
+def live_specialist_observations(hypotheses, rows, members, *, client, as_of, mode,
+                                 existing_points=None, force=False):
+    """Acquire only the live Basis observations a validated question needs.
+
+    The ordinary planner/consumer/Fact/Shortlist contracts are reused. One raw
+    response is requested at most once per run (run-local cache) and may yield
+    several qualified facts. Missing, partial or malformed responses become
+    explicit faults; they never abort the independent investigations. Returns
+    specialist, point, context, partial, evidence and fault maps.
+    """
+    from datetime import timedelta
+    from .method_engine import analyze_specialist_envelope
+    from .research import Fact
+    from .specialists import (ORDERFLOW_TIMEFRAMES, RELATIONSHIP_TIMEFRAMES,
+        SpecialistEnvelope, live_aggregate_bins, orderflow_flow_totals,
+        derivatives_observation, relationships_observation)
+    from .transport import ProviderError
+
+    specialist, points, context, partials, evidence, faults = {}, {}, {}, [], [], []
+    existing_points = existing_points or {}
+    cache = getattr(client, '_live_raw_cache', None)
+    if cache is None:
+        cache = {}
+        try:
+            setattr(client, '_live_raw_cache', cache)
+        except (AttributeError, TypeError):
+            pass
+
+    def available():
+        return getattr(getattr(client, 'http', None), 'remaining', 1) >= 1
+
+    def acquire(key, tool, arguments):
+        if key in cache:
+            return cache[key]
+        if not available():
+            raise ProviderError('REQUEST_BUDGET_EXHAUSTED')
+        before = len(getattr(getattr(client, 'http', None), 'receipts', ()))
+        data = client.call(tool, arguments)
+        receipts = list(getattr(getattr(client, 'http', None), 'receipts', ()))[before:]
+        receipt = receipts[-1] if receipts else {}
+        if not receipt.get('response_sha256') or not receipt.get('received_at_utc'):
+            raise ContractError('LIVE_SOURCE_RECEIPT_REQUIRED')
+        cache[key] = (data, receipt, arguments)
+        return cache[key]
+
+    def fact(symbol, measurement, value, units, timeframe, window_end, received,
+             source_id, source_hash, max_age, *, complete=True,
+             cluster='SPECIALIST_POINT', fidelity='EXACT_REPORTED'):
+        instrument = members[symbol]
+        return Fact(fact_id(symbol, measurement, window_end, source_hash, units),
+            instrument, measurement, value, units, timeframe, window_end, window_end,
+            received, received, source_id, source_hash, fidelity, complete,
+            'QUALIFIED' if complete else 'TRIAL', mode, max_age, cluster=cluster)
+
+    def record(tool, symbol, timeframe, arguments, receipt, ids):
+        evidence.append({'source_operation': tool, 'native_symbol': symbol,
+            'timeframe': timeframe, 'request_scope': arguments,
+            'http_status': receipt.get('http_status'), 'elapsed_ms': receipt.get('elapsed_ms'),
+            'response_bytes': receipt.get('response_bytes'),
+            'response_sha256': receipt.get('response_sha256'),
+            'received_at_utc': receipt.get('received_at_utc'), 'mode': mode,
+            'fact_ids': sorted(ids)})
+
+    def fault(tool, symbol, timeframe, reason):
+        faults.append({'route': 'LIVE_SPECIALIST', 'source_operation': tool,
+            'native_symbol': symbol, 'timeframe': timeframe,
+            'status': 'UNAVAILABLE_SOURCE', 'reason': reason})
+
+    for hypothesis in hypotheses or ():
+        if not isinstance(hypothesis, dict):
+            continue
+        origin = rows.get(hypothesis.get('row_id'))
+        if not isinstance(origin, dict):
+            continue
+        symbol, tf, cutoff = (origin.get(key) for key in ('native_symbol', 'timeframe', 'cutoff'))
+        if symbol not in members or tf not in {'1m', '15m', '1h', '4h'}:
+            continue
+        method = hypothesis.get('method')
+        family = hypothesis.get('family')
+        objective = hypothesis.get('objective')
+
+        if method == 'M22' and hypothesis.get('question') == 'CHECK_SOURCE_FIDELITY':
+            if tf not in ORDERFLOW_TIMEFRAMES:
+                fault('orderflow_read', symbol, tf, 'OPERATION_TIMEFRAME_UNSUPPORTED')
+                continue
+            key = ('orderflow_read', symbol, tf, cutoff)
+            try:
+                data, receipt, arguments = acquire(key, 'orderflow_read', {
+                    'symbol': symbol, 'exchange': 'binance', 'market': 'futures',
+                    'candleTime': int((utc(cutoff) - timedelta(seconds=ORDERFLOW_TIMEFRAMES[tf])).timestamp()),
+                    'timeframe': tf, 'levels': 40, 'includeSignals': False})
+            except ProviderError as error:
+                fault('orderflow_read', symbol, tf,
+                      'NOT_REVIEWED_BUDGET' if str(error) == 'REQUEST_BUDGET_EXHAUSTED' else 'PROVIDER_ERROR')
+                continue
+            except (ContractError, KeyError, TypeError, ValueError, OSError):
+                fault('orderflow_read', symbol, tf, 'SOURCE_OR_VALIDATION_FAILURE')
+                continue
+            received, source_hash = receipt['received_at_utc'], receipt['response_sha256']
+            candle = data.get('candle') if isinstance(data, dict) else None
+            full_window = bool(isinstance(candle, dict)
+                               and utc(candle.get('close')) == utc(cutoff))
+            ids = []
+            observed = None
+            if full_window:
+                try:
+                    window = live_aggregate_bins(data, instrument=members[symbol],
+                        received_at=received, source_hash=source_hash)
+                    envelope = SpecialistEnvelope(members[symbol].native_symbol,
+                        'BINANCE_USDM', 'LINEAR_USDT_PERPETUAL', 'EXECUTED_BASE',
+                        window.start, window.end, window.end, received, received,
+                        window.source_hash, 'COMPLETE', 'LIVE',
+                        {'tape': window, 'width': window.width, 'origin': window.origin})
+                    result = analyze_specialist_envelope('M22', envelope, as_of=received)
+                    if result['status'] == 'COMPUTED':
+                        value = {'method_version': result['version'],
+                                 'observation': result['value'],
+                                 'scope': 'LIVE_COMPLETE_AGGREGATE_BINS; CARD_WINDOW; '
+                                          'PROVIDER_REPORTED_COMPLETE_TAPE_AND_DISPLAYED_BINS; '
+                                          'NOT_TRADE_CHRONOLOGY_OR_ABSORPTION_PROOF'}
+                        observed = fact(symbol, 'AI_METHOD_M22', value, 'METHOD_OBSERVATIONS',
+                            tf, cutoff, received, 'BASIS_ORDERFLOW_READ', source_hash,
+                            86400, cluster='SPECIALIST_ENVELOPE',
+                            fidelity='SYNCHRONIZED_REMOTE_RECONSTRUCTION')
+                        specialist[(symbol, tf, 'M22', family)] = observed
+                        ids.append(observed.id)
+                except (ContractError, KeyError, TypeError, ValueError):
+                    observed = None
+            if observed is None:
+                try:
+                    totals = orderflow_flow_totals(data, instrument=members[symbol],
+                        received_at=received, source_hash=source_hash)
+                    complete = totals['complete_window'] is True and full_window
+                    totals.update(full_card_window=complete,
+                        limitation=('FULL_DISPLAYED_BINS_AND_TAPE_UNAVAILABLE'
+                                    if not full_window else 'DISPLAYED_BINS_INCOMPLETE'))
+                    window_end = cutoff if complete else str(totals['covered_to'])
+                    observed = fact(symbol, 'AI_METHOD_M22', totals, 'EXECUTED_BASE',
+                        tf, window_end, received, 'BASIS_ORDERFLOW_READ', source_hash,
+                        86400, complete=False, cluster='SPECIALIST_ENVELOPE')
+                    context[(symbol, tf, 'M22', family)] = observed
+                    partials.append(observed)
+                    ids.append(observed.id)
+                except (ContractError, KeyError, TypeError, ValueError):
+                    observed = None
+            if ids and observed is not None:
+                record('orderflow_read', symbol, tf, {
+                    'candleTime': arguments['candleTime'], 'timeframe': tf,
+                    'levels': arguments['levels'], 'includeSignals': False}, receipt, ids)
+            if not ids:
+                fault('orderflow_read', symbol, tf, 'INCOMPLETE_OR_INVALID_FLOW_EVIDENCE')
+
+        if method in {'M26', 'M27'} and objective == 'CHECK_CURRENT_POINT':
+            if tf not in {'15m', '1h', '4h'}:
+                fault('market_derivatives', symbol, tf, 'OPERATION_TIMEFRAME_UNSUPPORTED')
+                continue
+            if not force and (symbol, method) in existing_points:
+                continue
+            key = ('market_derivatives', symbol, tf)
+            try:
+                data, receipt, arguments = acquire(key, 'market_derivatives', {
+                    'symbol': symbol, 'exchange': 'binance', 'market': 'futures',
+                    'timeframe': tf})
+            except ProviderError as error:
+                fault('market_derivatives', symbol, tf,
+                      'NOT_REVIEWED_BUDGET' if str(error) == 'REQUEST_BUDGET_EXHAUSTED' else 'PROVIDER_ERROR')
+                continue
+            except (ContractError, KeyError, TypeError, ValueError, OSError):
+                fault('market_derivatives', symbol, tf, 'SOURCE_OR_VALIDATION_FAILURE')
+                continue
+            received, source_hash = receipt['received_at_utc'], receipt['response_sha256']
+            try:
+                observed = derivatives_observation(data, instrument=members[symbol],
+                    received_at=received, source_hash=source_hash)
+            except (ContractError, KeyError, TypeError, ValueError):
+                fault('market_derivatives', symbol, tf, 'INVALID_DERIVATIVES_FIELDS')
+                continue
+            if method == 'M26':
+                value = {name: observed[name] for name in ('open_interest',
+                    'open_interest_notional', 'open_interest_units', 'open_interest_trend', 'scope')}
+                value['limitations'] = ['POINT_NOT_DATED_SERIES',
+                    'NO_ALIGNED_MARK_OR_MULTIPLIER_DECOMPOSITION',
+                    'POSITION_DIRECTION_NOT_IDENTIFIABLE']
+                units, age = 'NATIVE_OI_AND_REPORTED_USDT', 600
+            else:
+                value = {name: observed[name] for name in
+                    ('funding', 'basis_percent', 'taker_delta', 'scope')}
+                value['limitations'] = ['RATE_KIND_OR_ALIGNED_MARK_INDEX_NOT_SUPPLIED',
+                    'BASIS_PERCENT_IS_A_PROVIDER_FIELD_NOT_A_TIMED_PAIR',
+                    'INTERVAL_IS_FUNDING_CADENCE_NOT_AGGREGATION_SCOPE']
+                units, age = 'FUNDING_RATE_AND_BASIS_PERCENT', 90
+            current = fact(symbol, 'AI_METHOD_' + method, value, units, 'CURRENT',
+                observed['as_of'], received, 'BASIS_MARKET_DERIVATIVES', source_hash, age)
+            points[(symbol, method)] = current
+            record('market_derivatives', symbol, tf, {'timeframe': tf}, receipt, [current.id])
+
+        if method == 'M29' and objective == 'CHECK_CURRENT_POINT':
+            if tf not in RELATIONSHIP_TIMEFRAMES:
+                fault('market_relationships', symbol, tf, 'OPERATION_TIMEFRAME_UNSUPPORTED')
+                continue
+            benchmark = 'BTCUSDT' if symbol != 'BTCUSDT' else 'ETHUSDT'
+            if benchmark not in members:
+                fault('market_relationships', symbol, tf, 'BENCHMARK_NOT_ELIGIBLE')
+                continue
+            symbols = [symbol, benchmark]
+            key = ('market_relationships', symbol, tf, benchmark)
+            try:
+                data, receipt, arguments = acquire(key, 'market_relationships', {
+                    'symbols': symbols, 'benchmark': benchmark, 'exchange': 'binance',
+                    'market': 'futures', 'timeframe': tf, 'bars': 120, 'rollingWindow': 20})
+            except ProviderError as error:
+                fault('market_relationships', symbol, tf,
+                      'NOT_REVIEWED_BUDGET' if str(error) == 'REQUEST_BUDGET_EXHAUSTED' else 'PROVIDER_ERROR')
+                continue
+            except (ContractError, KeyError, TypeError, ValueError, OSError):
+                fault('market_relationships', symbol, tf, 'SOURCE_OR_VALIDATION_FAILURE')
+                continue
+            received, source_hash = receipt['received_at_utc'], receipt['response_sha256']
+            try:
+                observed = relationships_observation(data,
+                    instruments={name: members[name] for name in symbols},
+                    benchmark=benchmark, received_at=received, source_hash=source_hash)
+            except (ContractError, KeyError, TypeError, ValueError):
+                fault('market_relationships', symbol, tf, 'INVALID_RELATIONSHIP_FIELDS')
+                continue
+            current = fact(symbol, 'AI_METHOD_M29', observed,
+                'COMPARATIVE_RETURN_DIAGNOSTICS', 'CURRENT', observed['to_utc'], received,
+                'BASIS_MARKET_RELATIONSHIPS', source_hash,
+                max(3600, 2 * RELATIONSHIP_TIMEFRAMES[tf]))
+            points[(symbol, 'M29')] = current
+            record('market_relationships', symbol, tf, {
+                'symbols': symbols, 'benchmark': benchmark, 'timeframe': tf,
+                'bars': 120, 'rollingWindow': 20}, receipt, [current.id])
+
+    return specialist, points, context, partials, evidence, faults
+
+
 def investigate_opportunities(research, hypotheses, *, capacity, fetch_selected, selected,
                               members, facts, clock, mode, reconstructions=None,
-                              points=None, specialist=None, deferred=()):
+                              points=None, specialist=None, context=None, deferred=(),
+                              client=None, as_of=None):
     from datetime import timedelta
     from .method_engine import evaluate_methods
     from .observations import WIDTHS, iso_seconds
     from .query_planner import QueryPlanner
     from .research import Fact
     from .structures import equal_level_references, swing_references
+
+    points = dict(points or {})
+    specialist = dict(specialist or {})
+    context = dict(context or {})
+    if client is not None and mode == 'LIVE':
+        observed_specialists, observed_points, observed_context, partials, live_evidence, live_faults = \
+            live_specialist_observations(hypotheses, research.discovery_rows, members,
+                client=client, as_of=as_of or clock(), mode=mode, existing_points=points)
+        for key in observed_specialists:
+            specialist.setdefault(key, observed_specialists[key])
+        for key in observed_points:
+            points.setdefault(key, observed_points[key])
+        context.update(observed_context)
+        research.status.setdefault('live_specialist_evidence', []).extend(live_evidence)
+        research.status.setdefault('live_specialist_faults', []).extend(live_faults)
+        research.status.setdefault('live_specialist_partial_fact_ids', []).extend(
+            item.id for item in partials)
 
     planner = QueryPlanner(budgets={'broad': 0, 'targeted': research.question_limit,
                                    'exception': 0, 'watch': 0},
@@ -1457,7 +1743,8 @@ def investigate_opportunities(research, hypotheses, *, capacity, fetch_selected,
         else:
             if new_history:
                 history.add(key)
-            start = (utc(cutoff) - timedelta(seconds=34 * WIDTHS[tf])).isoformat()
+            width = WIDTHS[tf] if tf in WIDTHS else {'1m': 60, '5m': 300}.get(tf)
+            start = (utc(cutoff) - timedelta(seconds=34 * width)).isoformat()
             answer = planner.opportunity(hypothesis, origin, start=start, as_of=clock(),
                                          adapter=calculate, clock=clock, points=points, specialist=specialist)
         if reconstructions is not None and closed and answer['status'] == 'UNKNOWN':
@@ -1484,6 +1771,12 @@ def investigate_opportunities(research, hypotheses, *, capacity, fetch_selected,
             facts[fact.id] = fact
             entry.update(evidence_id=fact.id, observation=_projection(fact, full=bool(research.model_view)),
                          cache_reused=answer['cache_reused'])
+        else:
+            partial = context.get((name, tf, hypothesis['method'], hypothesis['family']))
+            if isinstance(partial, Fact):
+                facts[partial.id] = partial
+                entry['context_evidence_id'] = partial.id
+                entry['context_observation'] = _projection(partial, full=bool(research.model_view))
         if key in selected and name not in selected_names and name not in {'BTCUSDT', 'ETHUSDT'}:
             selected_names.append(name)
         research.status['investigations'].append(entry)

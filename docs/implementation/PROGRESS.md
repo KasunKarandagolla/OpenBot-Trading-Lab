@@ -3230,3 +3230,130 @@ Starting commit: `a5fc19a0f927fefdc1d9a912a620b706ec1411e2`.
   validation. A full Linux regression passed 819 tests in 832.403 seconds on a
   separate copy with the nine earlier owner edits overlaid and canonical Git
   evidence bytes. CI for this increment is reported separately at handoff.
+
+## 2026-12-05 A1 live Basis completion — context acceptance and work log
+
+### Context Acceptance Receipt
+
+- **HEAD/worktree:** `1ddd47c076293e69a863532916c5f783f869629a`, branch
+  `feature/external-first-market-researcher`, edited in `~/a1-work` (detached
+  HEAD; the branch ref is held by another worktree). Working tree changes at the
+  time of this receipt: `researcher/ai_core.py`, `researcher/basis.py`,
+  `researcher/discovery.py`, `researcher/specialists.py`,
+  `researcher/transport.py`, `tests/test_basis_aggregate_bins.py`,
+  `tests/test_basis_specialist_probes.py`, `tests/test_phase0_view.py`, plus the
+  new `tests/test_live_specialists.py`. No owner edit was reverted.
+- **Documents read in full this session:** `AGENTS.md`; the December 5
+  `OPENBOT_SELECTIVE_EXTERNAL_FIRST_AMENDMENT_2026-12-05.md`; the retained final
+  live-completion handoff; the earlier December 5 handoff and both supplied
+  archive contents as reported there; the relevant source seams
+  (`query_planner.py`, `specialists.py`, `research.py`, `method_engine.py`,
+  `ai_core.py`, `discovery.py`, `transport.py`, `basis.py`,
+  `candidate_review.py`, `measurements.py`); and the retained live probe
+  responses under `work/live-probe/`.
+- **Precedence:** the immutable blueprint and the December 5 amendment govern
+  acquisition and measurement scope; the handoff is an implementation aid only.
+  The accepted checkpoint and the nine unrelated owner edits stay separate. No
+  architecture, method definition, admission rule, detector flag, M32/M33
+  status or historical research was reopened.
+- **Module map (verified):** `BasisMCP`/`PublicHTTP` expose read tools plus
+  default-denied specialist tool enumeration; `QueryPlanner.opportunity`
+  consumes qualified specialist/point facts; `AIResearch` owns discovery,
+  investigation and Shortlist stages; `discovery.scan_market_research` is the
+  ordinary pipeline seam; `research.Fact` is the single provenance contract;
+  `specialists.py` holds the aggregate-bin, footprint, derivative and
+  relationship adapters; `method_engine.analyze_specialist_envelope` is the
+  existing reducer boundary.
+- **Verified capabilities:** authenticated Basis responses for all three
+  priority operations were retained and revalidated against the strict
+  adapters; 1m ETH `orderflow_read` was complete (20/20 bins, `capped=false`,
+  `coverageComplete=true`); 5m BTC was capped and is retained only as a partial
+  flow observation; `market_derivatives` supplied a current point with
+  quote-notional OI and funding fields but no dated OI series or aligned
+  mark/index pair; `market_relationships` supplied one latest aligned 1h
+  log-return window with row-level `from`/`to` epoch seconds and no `endTime`
+  request argument.
+- **Unknown/blocked at receipt:** provider entitlement and historical-window
+  limits beyond recent flow remain unverified; GitHub push authentication and
+  CI on the new commit remain to be checked; real owner-host model access for
+  the two-stage file workflow was not established in this environment.
+- **Invariants kept:** default-deny specialist dispatch; read-only/explicit
+  exchange and market guards; no fabricated bins, ticks, chronology, OI series,
+  mark/index pair or forced executions; README/COMMIT scope; no universal
+  missing-data veto; no new planner, engine, database, history service or
+  statistics implementation; no trading and no credential disclosure.
+- **Scoped plan:** narrow LIVE opt-in for exactly the three named operations;
+  reuse one response for M26/M27; accept LIVE only under the complete-bin
+  arithmetic/adjacency/grid checks; project orderflow to M22 via
+  `AggregateBinWindow`/`SpecialistEnvelope`/`footprint`; route M29 as a
+  current-point fact under the existing `CHECK_CURRENT_POINT` objective and
+  extend that objective only to M29; preserve partial totals as scoped context;
+  surface faults and unknowns into the existing investigation/Shortlist material.
+
+### Work log (continued below as evidence is collected)
+
+- Scope: `MCP_LIVE_SPECIALISTS` is an exact subset of the three specialist
+  operations and stays empty unless a caller names it. `scan_market_research`
+  gained an opt-in `live_specialists` argument; non-LIVE use is rejected and all
+  existing tests keep the empty default.
+- Live adapters: `live_aggregate_bins`, `orderflow_flow_totals`,
+  `derivatives_observation` and `relationships_observation` validate identity,
+  units, clocks, window, coverage and arithmetic. Complete flow is reduced
+  through the existing envelope and footprint consumer; capped bins keep only
+  the explicitly scoped executed totals.
+- Planner/consumer: `live_specialist_observations` checks the validated
+  hypotheses, caches one raw response per run, emits qualified M22/M26/M27/M29
+  facts and negative faults. `investigate_opportunities` merges them into the
+  existing maps, links `evidence_id` or a partial `context_evidence_id`, and
+  `SHORTLIST` assessment material includes the linked fact. M29 is a
+  `CURRENT` point, not a claim about the earlier frozen cutoff.
+- Child-window scope: a live 15m `orderflow_read` probe returned all 13
+  displayed levels but `capped=true` and `coverageComplete=false`, and a later
+  15m call failed transiently. The complete 1m ETH response is therefore used
+  as a separately bound child-window observation (`timeframe=1m`,
+  `window_end` equal to that child close), never as the 15m event. The
+  complete-bin arithmetic, adjacency, grid and coverage checks are unchanged.
+- Live diagnostic (sanitized, integration wiring only): at
+  `2026-12-05T14:09:42Z`, `work/live-probe/live_diagnostic_2026-12-05.json`
+  records the real installed credential path, inventory 519 instruments with
+  no faults, and four specialist requests plus inventory receipts. The
+  `orderflow_read` call returned HTTP 200, 24,668 ms, 4,328 bytes,
+  `750ed3b99152793b...`, and produced M22 fact
+  `68330f01c1330b11...` at the 14:09:00Z child close. `market_derivatives`
+  served M26 (`edfeb21ad4cc8462...`) and M27
+  (`681731696225897c...`) from one response design; both are current point
+  facts. `market_relationships` produced M29
+  (`7c8564b1cb688479...`) from the latest aligned 1h window; the same provider
+  window reused the earlier response hash. The ordinary consumer returned
+  `VERIFIED_SOURCE_OBSERVATION` for M22 and `VERIFIED_POINT_OBSERVATION` for
+  M26/M27/M29, with `POINT_ONLY` limits stated. Every investigation evidence
+  ID is present in the Shortlist assessment map; partial observations enter
+  only as `CONTEXT_ONLY_PARTIAL_OR_UNQUALIFIED_OBSERVATION`. This is
+  integration-wiring evidence, not AI reasoning, not a source certificate and
+  not a trade signal.
+- Resilience: a separate live diagnostic run hit a transient
+  `PROVIDER_ERROR` on `orderflow_read` while `market_derivatives` and
+  `market_relationships` still completed and linked; no investigation was
+  aborted. The retained 5m BTC capped response and 1m ETH complete response
+  were revalidated against the adapters. No request ceiling was fabricated
+  beyond the transport's own bound.
+- Focused verification in `~/a1-work`: 8 aggregate-bin tests, 4 specialist
+  scope tests, 13 phase-0 view tests, 9 live-specialist tests, 17 AI-core
+  tests and 18 file-transport tests passed; configuration validation returned
+  `status: VALID`. Full canonical and owner-overlay regressions are recorded
+  below.
+
+### Full regression and delivery status
+
+- Canonical worktree (`~/a1-work`, our edited bytes): `python3 -m unittest
+  discover -s tests -v` ran 826 tests in 972.623 seconds, `OK` (`EXIT=0`).
+  `python3 -m researcher config validate` returned `status: VALID` with
+  manifest `c3e0f22efd41173ee1704f9d8dafe7b60e38a467468e2ef5be15503255cd3e5c`.
+- Owner-overlay copy (`/tmp/a1-overlay`, our bytes plus the nine unrelated
+  owner edits, excluding only the conflicting `PROGRESS.md` delivery note):
+  830 tests in 952.534 seconds, `OK` (`EXIT=0`); configuration validation also
+  returned `status: VALID`. The overlay is a verification copy, not a commit
+  target.
+- Remaining gates: provider entitlement and routine historical-window limits
+  beyond recent flow remain unverified; GitHub push authentication and CI on
+  the new commit are still to be confirmed. No merge to `main`, no force push.

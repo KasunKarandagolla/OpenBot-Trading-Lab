@@ -82,11 +82,15 @@ def tool_object(result):
 
 class BasisMCP:
     def __init__(self, http=None, *, qualification=False, session4=False, session5=False, session6a=False,
-                 specialist_qualification=False):
+                 specialist_qualification=False, live_specialists=None):
         if specialist_qualification and not qualification:
             raise ContractError('SPECIALIST_QUALIFICATION_REQUIRED')
         self.specialist_qualification = specialist_qualification is True
-        self.http = http or PublicHTTP(specialist_qualification=self.specialist_qualification)
+        self.live_specialists = frozenset(live_specialists or ())
+        if not self.live_specialists <= MCP_SPECIALIST_PROBES:
+            raise ContractError('PRODUCTION_SPECIALIST_SCOPE')
+        self.http = http or PublicHTTP(specialist_qualification=self.specialist_qualification,
+                                       live_specialists=self.live_specialists)
         self.session = None
         self.counter = 0
         self.tools = {}
@@ -160,7 +164,8 @@ class BasisMCP:
                         or not isinstance(tool.get("inputSchema"), dict)
                         or not isinstance(tool.get("annotations", {}), dict)):
                     raise ProviderError("MCP_TOOLS_SCHEMA")
-                if tool["name"] in READ_TOOLS or (self.specialist_qualification and tool['name'] in MCP_SPECIALIST_PROBES):
+                if tool["name"] in READ_TOOLS or (self.specialist_qualification and tool['name'] in MCP_SPECIALIST_PROBES) \
+                        or tool['name'] in self.live_specialists:
                     if tool.get("annotations", {}).get("readOnlyHint") is not True:
                         raise ProviderError("READ_ONLY_ANNOTATION_CHANGED")
                     self.tools[tool["name"]] = tool
@@ -174,7 +179,9 @@ class BasisMCP:
     def call(self, name, arguments):
         if self.blocked_reason:
             raise ProviderError(self.blocked_reason,self.blocked_receipt)
-        allowed=name in READ_TOOLS or (self.specialist_qualification and name in MCP_SPECIALIST_PROBES)
+        allowed=(name in READ_TOOLS
+                 or (self.specialist_qualification and name in MCP_SPECIALIST_PROBES)
+                 or name in self.live_specialists)
         if not self.initialized or not allowed or name not in self.tools:
             raise ProviderError("RESEARCH_TOOL_NOT_ALLOWED")
         schema = self.tools[name]["inputSchema"]
@@ -183,7 +190,10 @@ class BasisMCP:
         if set(arguments) - set(schema.get("properties", {})) or not set(schema.get("required", [])) <= set(arguments):
             raise ContractError("TOOL_ARGUMENT_SCHEMA")
         if name in MCP_SPECIALIST_PROBES:
-            self._validate_specialist_probe(name,arguments)
+            if self.live_specialists:
+                self._validate_live_specialist(name,arguments)
+            else:
+                self._validate_specialist_probe(name,arguments)
         if name in {"formula_evaluate", "screener_run"}:
             if not self.qualification:
                 raise ContractError("UNQUALIFIED_OPERATION_USE_EXPLICIT_PROBE")
@@ -234,6 +244,15 @@ class BasisMCP:
         """Explicit bounded research probes; never a production activation."""
         if not self.qualification or not self.specialist_qualification:
             raise ContractError('SPECIALIST_QUALIFICATION_REQUIRED')
+        self._validate_specialist_shape(name,args)
+
+    def _validate_live_specialist(self,name,args):
+        """A named production scope reuses the same bounded request shapes."""
+        if name not in self.live_specialists:
+            raise ContractError('PRODUCTION_SPECIALIST_SCOPE')
+        self._validate_specialist_shape(name,args)
+
+    def _validate_specialist_shape(self,name,args):
         if args.get('exchange')!='binance' or args.get('market')!='futures':
             raise ContractError('EXPLICIT_SOURCE_REQUIRED')
         if name=='orderflow_read':

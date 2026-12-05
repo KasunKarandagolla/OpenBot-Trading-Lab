@@ -124,7 +124,7 @@ class AggregateBinTests(unittest.TestCase):
         with self.assertRaisesRegex(ContractError,'SPECIALIST_ENVELOPE_SCOPE_OR_TIME'):
             replace(envelope,source_hash='unrelated-root')
 
-    def test_bad_grid_totals_identity_and_live_are_rejected(self):
+    def test_bad_grid_totals_identity_and_live_scope_are_rejected(self):
         for mutate in (lambda d:d['footprint'][1].update(price=1),
                        lambda d:d['footprint'][1].update(price=100000000),
                        lambda d:d['candle'].update(timeframe='5m'),
@@ -135,8 +135,15 @@ class AggregateBinTests(unittest.TestCase):
             with self.assertRaises(ContractError):adapt(data)
         api,_,_,_,_=synthetic_6b()
         instrument=replace(api.instruments[0],native_symbol='XVSUSDT',captured_at_utc='2026-12-05T07:41:00Z')
-        with self.assertRaises(ContractError):
-            basis_aggregate_bins(fixture(),instrument=instrument,timeframe='1m',start='2026-12-05T07:39:00Z',
+        # LIVE is a scope label, not an arithmetic relaxation: the same complete
+        # displayed tape is accepted, but an unverified instrument is not.
+        live=basis_aggregate_bins(fixture(),instrument=instrument,timeframe='1m',start='2026-12-05T07:39:00Z',
+            end='2026-12-05T07:40:00Z',received_at='2026-12-05T07:41:00Z',
+            source_hash='fixture-hash',width=1,origin=0,mode='LIVE')
+        self.assertEqual(live.mode,'LIVE');self.assertEqual(live.coverage,'COMPLETE')
+        incomplete=copy.deepcopy(fixture());incomplete.update(capped=True)
+        with self.assertRaisesRegex(ContractError,'AGGREGATE_BINS_INCOMPLETE'):
+            basis_aggregate_bins(incomplete,instrument=instrument,timeframe='1m',start='2026-12-05T07:39:00Z',
                 end='2026-12-05T07:40:00Z',received_at='2026-12-05T07:41:00Z',
                 source_hash='fixture-hash',width=1,origin=0,mode='LIVE')
         with self.assertRaisesRegex(ContractError,'AGGREGATE_FLOW_INSTRUMENT_UNVERIFIED'):

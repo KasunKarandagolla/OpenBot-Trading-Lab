@@ -129,6 +129,24 @@ class CompactViewTests(unittest.TestCase):
             start=CUTOFF, as_of=at, points=points, adapter=lambda _: self.fail('unsupported history read'))
         self.assertEqual(gap, {'status': 'UNKNOWN', 'reason': 'RATE_KIND_ACTUAL_INTERVAL_UNITS_AND_ALIGNED_MARK_INDEX'})
 
+    def test_current_point_route_is_narrowly_bound_to_declared_methods(self):
+        research = AIResearch(model_view=ai_view.VIEW)
+        request = research._request(DISCOVERY, [discovery_row('AAA', 'b' * 64)], at=AT,
+            mode='AUTHENTIC_REPLAY', extra={'omitted_count': 0}, config=load_config())
+        point = hypothesis('R01', 'D01', family='F8', method='M29',
+                           objective='CHECK_CURRENT_POINT')
+        checked = validate(reply(DISCOVERY, [point]), request)
+        self.assertEqual(checked['accepted'], 1)
+        self.assertEqual(checked['accepted_rows'][0]['question'], 'CHECK_SOURCE_FIDELITY')
+        closed = hypothesis('R01', 'D01', family='F8', method='M29')
+        checked = validate(reply(DISCOVERY, [closed]), request)
+        self.assertEqual(checked['accepted_rows'][0]['question'], 'VERIFY_METHOD_SEQUENCE')
+        unsupported = hypothesis('R01', 'D01', family='F4', method='M22',
+                                 objective='CHECK_CURRENT_POINT')
+        checked = validate(reply(DISCOVERY, [unsupported]), request)
+        self.assertEqual(checked['accepted'], 0)
+        self.assertEqual(checked['rejected_rows'][0]['code'], 'AGENT_REPLY_ADVICE')
+
     def test_shortlist_contradictions_retain_their_explicit_family_targets(self):
         card = {'id': 'card', 'primary_family': 'F4', 'families': ['F4', 'F2'],
                 'reference': {'id': 'frozen-reference'}, 'formation_citations': [],

@@ -26,6 +26,9 @@ MAX_BYTES = 2 * 1024 * 1024
 MCP_READ_TOOLS = frozenset({"catalog_search", "catalog_describe", "market_candles",
                             "formula_evaluate", "screener_run"})
 MCP_SPECIALIST_PROBES = frozenset({'orderflow_read','market_derivatives','market_relationships'})
+# A production caller must name the exact operations it is allowed to use.
+# The ordinary default is the same explicit denial as before.
+MCP_LIVE_SPECIALISTS = MCP_SPECIALIST_PROBES
 
 
 class ProviderError(ContractError):
@@ -61,7 +64,8 @@ def safe_retry_after(value):
 
 
 class PublicHTTP:
-    def __init__(self, *, max_requests=8, timeout=25, opener=None, specialist_qualification=False):
+    def __init__(self, *, max_requests=8, timeout=25, opener=None, specialist_qualification=False,
+                 live_specialists=None):
         if not 1 <= max_requests <= 80 or not 1 <= timeout <= 35:
             raise ContractError("BOUNDED_HTTP_REQUIRED")
         self.remaining = max_requests
@@ -70,6 +74,9 @@ class PublicHTTP:
         self.stopped = set()
         self.receipts = []
         self.specialist_qualification = specialist_qualification is True
+        self.live_specialists = frozenset(live_specialists or ())
+        if not self.live_specialists <= MCP_LIVE_SPECIALISTS:
+            raise ContractError('PRODUCTION_SPECIALIST_SCOPE')
 
     def request(self, endpoint, *, payload=None, headers=None, query=None):
         if endpoint not in ENDPOINTS or endpoint in self.stopped:
@@ -102,7 +109,13 @@ class PublicHTTP:
                 raise ProviderError("MCP_METHOD_NOT_ALLOWED")
             if payload["method"] == "tools/call":
                 name=payload.get("params", {}).get("name")
-                if name not in MCP_READ_TOOLS and not (self.specialist_qualification and name in MCP_SPECIALIST_PROBES):
+                if self.live_specialists:
+                    # An exact production scope takes precedence over the
+                    # broader qualification probe switch.
+                    if name not in self.live_specialists:
+                        raise ProviderError("MCP_TOOL_NOT_ALLOWED")
+                elif (name not in MCP_READ_TOOLS
+                        and not (self.specialist_qualification and name in MCP_SPECIALIST_PROBES)):
                     raise ProviderError("MCP_TOOL_NOT_ALLOWED")
         self.remaining -= 1
         allowed_headers = {"Accept", "Content-Type", "MCP-Protocol-Version", "Mcp-Session-Id"}

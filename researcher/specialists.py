@@ -4,6 +4,7 @@ No network or implicit OHLC conversion. These algorithms do not establish a
 provider's entitlement, tape completeness, or Binance production capability.
 """
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from decimal import Decimal as D, ROUND_FLOOR
 from .contracts import ContractError, Instrument, number, symbol, utc, digest, encode
 
@@ -254,7 +255,7 @@ class AggregateBinWindow:
         symbol(self.native_symbol)
         if (self.venue!='BINANCE_USDM' or self.contract_type!='LINEAR_USDT_PERPETUAL'
                 or self.coverage!='COMPLETE' or not self.source_hash
-                or self.mode not in {'AUTHENTIC_REPLAY','SYNTHETIC'}
+                or self.mode not in {'AUTHENTIC_REPLAY','SYNTHETIC','LIVE'}
                 or self.price_convention!='CENTER_GRID_CALLER_DECLARED'
                 or self.rounding!='UNKNOWN' or self.source_operation!='orderflow_read'
                 or self.timeframe not in {'1m','5m','15m','1h'}
@@ -309,7 +310,7 @@ def basis_aggregate_bins(data, *, instrument, timeframe, start, end, received_at
             or data.get('exchange')!='binance' or data.get('market')!='futures'
             or data.get('evidenceType')!='executed_trades'
             or not isinstance(data.get('units'),dict) or data['units'].get('volume')!='base asset'
-            or not source_hash or mode not in {'AUTHENTIC_REPLAY','SYNTHETIC'}
+            or not source_hash or mode not in {'AUTHENTIC_REPLAY','SYNTHETIC','LIVE'}
             or not utc(start)<utc(end)<=utc(received_at)):
         raise ContractError('AGGREGATE_FLOW_SCOPE_OR_TIME')
     widths={'1m':60,'5m':300,'15m':900,'1h':3600}
@@ -399,7 +400,8 @@ def footprint(tape, *, width, origin=D(0), ratio=D(3), minimum=D(1), stack=3):
                       buy_volume=buy,sell_volume=sell,delta=buy-sell,
                       returned_bins=len(tape.bins),reported_total_bins=len(tape.bins),
                       coverage='PROVIDER_REPORTED_COMPLETE_TAPE_AND_DISPLAYED_BINS',
-                      qualification='OFFLINE_SCOPED_NOT_LIVE_CERTIFIED')
+                      qualification=('LIVE_PROVIDER_REPORTED_BINS; NOT_METHOD_OR_SOURCE_CERTIFICATION'
+                          if tape.mode=='LIVE' else 'OFFLINE_SCOPED_NOT_LIVE_CERTIFIED'))
     return result
 
 
@@ -433,6 +435,213 @@ def aggression_attempts(attempts, response, *, direction, lo, hi, max_progress, 
             'available_at':max((t.available_at for t in all_tapes),key=utc),
             'received_at':max((t.received_at for t in all_tapes),key=utc),
             'rival':'DELAYED_BREAKOUT_OR_ORDINARY_TWO_WAY_EXECUTION'}
+
+
+ORDERFLOW_TIMEFRAMES = {'1m': 60, '5m': 300, '15m': 900, '1h': 3600}
+RELATIONSHIP_TIMEFRAMES = {'15m': 900, '1h': 3600, '4h': 14400}
+
+
+def _verified_instrument(instrument, received_at):
+    if (not isinstance(instrument, Instrument) or instrument.identity_status != 'EXCHANGE_VERIFIED'
+            or instrument.captured_at_utc is None
+            or utc(instrument.captured_at_utc) > utc(received_at)):
+        raise ContractError('LIVE_SOURCE_INSTRUMENT_UNVERIFIED')
+
+
+def live_aggregate_bins(data, *, instrument, received_at, source_hash, origin=D(0)):
+    """Bind a live orderflow_read candle to the strict aggregate-bin contract.
+
+    The caller still declares the provider's observed bucket width and grid
+    origin. Completeness, adjacency, arithmetic and symbol identity are checked
+    by basis_aggregate_bins; LIVE mode never weakens them.
+    """
+    _verified_instrument(instrument, received_at)
+    candle = data.get('candle') if isinstance(data, dict) else None
+    if (not isinstance(candle, dict) or candle.get('timeframe') not in ORDERFLOW_TIMEFRAMES
+            or data.get('symbol') != instrument.native_symbol):
+        raise ContractError('AGGREGATE_FLOW_SCOPE_OR_TIME')
+    return basis_aggregate_bins(data, instrument=instrument, timeframe=candle['timeframe'],
+        start=candle.get('open'), end=candle.get('close'), received_at=received_at,
+        source_hash=source_hash, width=data.get('bucketSize'), origin=origin, mode='LIVE')
+
+
+def orderflow_flow_totals(data, *, instrument, received_at, source_hash):
+    """Retain executed buy/sell totals separately from displayed-bin completeness.
+
+    A capped response can still describe exactly the covered subwindow. The
+    returned ``complete_window`` refers to the requested candle, not to the
+    covered subwindow, and the scope names that distinction explicitly.
+    """
+    _verified_instrument(instrument, received_at)
+    candle = data.get('candle') if isinstance(data, dict) else None
+    if (not isinstance(data, dict) or data.get('symbol') != instrument.native_symbol
+            or data.get('exchange') != 'binance' or data.get('market') != 'futures'
+            or data.get('evidenceType') != 'executed_trades'
+            or not isinstance(data.get('units'), dict) or data['units'].get('volume') != 'base asset'
+            or not source_hash or not isinstance(candle, dict)
+            or candle.get('timeframe') not in ORDERFLOW_TIMEFRAMES
+            or candle.get('complete') is not True or data.get('dataAvailable') is not True):
+        raise ContractError('AGGREGATE_FLOW_SCOPE_OR_TIME')
+    start, end = utc(candle.get('open')), utc(candle.get('close'))
+    seconds = ORDERFLOW_TIMEFRAMES[candle['timeframe']]
+    if ((end - start).total_seconds() != seconds or start.timestamp() % seconds
+            or end > utc(received_at)
+            or not start <= utc(data.get('from')) <= utc(data.get('to')) <= end):
+        raise ContractError('AGGREGATE_FLOW_WINDOW')
+    buy, sell = number(data.get('buyVolume')), number(data.get('sellVolume'))
+    delta = number(data.get('delta'))
+    if buy < 0 or sell < 0 or abs((buy - sell) - delta) > D('0.000001'):
+        raise ContractError('AGGREGATE_FLOW_TOTAL_MISMATCH')
+    covered = data.get('coveredSeconds')
+    complete_window = data.get('coverageComplete') is True and data.get('capped') is False
+    return {'buy_volume': buy, 'sell_volume': sell, 'delta': delta,
+        'units': 'BASE_ASSET', 'complete_window': complete_window,
+        'coverage_complete': data.get('coverageComplete') is True,
+        'capped': data.get('capped') is True,
+        'covered_seconds': number(covered) if covered is not None else None,
+        'requested_minutes': data.get('requestedMinutes'),
+        'requested_candle': {'open': candle.get('open'), 'close': candle.get('close'),
+                             'timeframe': candle['timeframe']},
+        'covered_from': data.get('from'), 'covered_to': data.get('to'),
+        'scope': ('PROVIDER_REPORTED_EXECUTED_TOTALS; COMPLETE_REQUESTED_CANDLE'
+                  if complete_window else
+                  'PROVIDER_REPORTED_EXECUTED_TOTALS; PARTIAL_CANDLE_COVERED_SUBWINDOW; '
+                  'NOT_FULL_REQUESTED_CANDLE'),
+        'source_operation': 'orderflow_read'}
+
+
+def derivatives_observation(data, *, instrument, received_at, source_hash):
+    """Field-specific derivatives point adapter.
+
+    A response timestamp is the observation time. The summary trend is a set of
+    provider-computed statistics, not a dated series, and the response does not
+    contain an aligned mark/index pair; those claims remain unavailable.
+    """
+    _verified_instrument(instrument, received_at)
+    if (not isinstance(data, dict) or data.get('symbol') != instrument.native_symbol
+            or data.get('exchange') != 'binance' or data.get('market') != 'futures'
+            or not source_hash or not isinstance(data.get('asOfUtc'), str)):
+        raise ContractError('DERIVATIVES_SCOPE_OR_IDENTITY')
+    as_of = utc(data['asOfUtc'])
+    fetched = data.get('fetchedAt')
+    if type(fetched) is not int or fetched <= 0 or as_of > utc(received_at):
+        raise ContractError('DERIVATIVES_TIMESTAMP_ORDER')
+    units = data.get('openInterestUnits')
+    if units not in {'quote notional', 'native', 'contracts'}:
+        raise ContractError('DERIVATIVES_OI_UNITS')
+    oi = number(data.get('openInterest'), positive=True)
+    notional = number(data.get('openInterestNotional'), positive=True)
+    funding = data.get('funding')
+    if not isinstance(funding, dict):
+        raise ContractError('DERIVATIVES_FUNDING_FIELDS')
+    interval = funding.get('intervalHours')
+    if type(interval) is not int or interval <= 0:
+        raise ContractError('DERIVATIVES_FUNDING_INTERVAL')
+    next_ms = funding.get('nextFundingTime')
+    next_at = None
+    if next_ms is not None:
+        if type(next_ms) is not int or next_ms <= 0:
+            raise ContractError('DERIVATIVES_FUNDING_TIME')
+        next_at = datetime.fromtimestamp(next_ms / 1000, tz=timezone.utc).isoformat()
+    trend = data.get('openInterestTrend')
+    trend_summary = None
+    if isinstance(trend, dict):
+        trend_summary = {key: number(trend[key]) for key in
+                         ('last', 'min', 'max', 'mean', 'median') if trend.get(key) is not None}
+        trend_summary.update(defined=trend.get('defined'), of=trend.get('of'))
+    ratios = {}
+    for key in ('longShortRatio', 'topTraderRatio'):
+        if data.get(key) is not None:
+            ratios[key] = number(data[key], positive=True)
+    basis = number(data.get('basisPercent')) if data.get('basisPercent') is not None else None
+    taker = number(data.get('takerDelta')) if data.get('takerDelta') is not None else None
+    return {'as_of': data['asOfUtc'], 'fetched_at_ms': fetched,
+        'open_interest': oi, 'open_interest_notional': notional,
+        'open_interest_units': units, 'open_interest_trend': trend_summary,
+        'funding': {'current': funding.get('current'),
+                    'current_percent': funding.get('currentPercent'),
+                    'annualised_percent': funding.get('annualisedPercent'),
+                    'last_settled_rate': funding.get('lastSettledRate'),
+                    'interval_hours': interval, 'next_funding_time': next_at,
+                    'history_summary': funding.get('history')
+                        if isinstance(funding.get('history'), dict) else None},
+        'basis_percent': basis, 'taker_delta': taker, **ratios,
+        'scope': 'PROVIDER_REPORTED_DERIVATIVES_POINT; NO_DATED_OI_SERIES; '
+                 'NO_ALIGNED_MARK_INDEX_PAIR; RATIO_POPULATION_AND_WINDOW_UNVERIFIED',
+        'source_operation': 'market_derivatives'}
+
+
+def relationships_observation(data, *, instruments, benchmark, received_at, source_hash):
+    """Selected aligned-return diagnostics, never a dated sector membership."""
+    if not isinstance(data, dict) or not source_hash:
+        raise ContractError('RELATIONSHIPS_SCOPE')
+    symbols = data.get('symbols')
+    if (not isinstance(symbols, list) or not 2 <= len(symbols) <= 10
+            or len(set(symbols)) != len(symbols) or benchmark not in symbols
+            or any(s not in instruments for s in symbols)):
+        raise ContractError('RELATIONSHIPS_SYMBOLS')
+    for native in symbols:
+        _verified_instrument(instruments[native], received_at)
+    if (data.get('benchmark') != benchmark
+            or data.get('timeframe') not in RELATIONSHIP_TIMEFRAMES
+            or data.get('returnType') != 'log'
+            or type(data.get('rollingWindow')) is not int or data['rollingWindow'] < 2):
+        raise ContractError('RELATIONSHIPS_SCOPE')
+    rows = data.get('relationships')
+    expected = set(symbols) - {benchmark}
+    if (not isinstance(rows, list) or not rows
+            or {row.get('symbol') for row in rows if isinstance(row, dict)} != expected
+            or any(not isinstance(row, dict) for row in rows)):
+        raise ContractError('RELATIONSHIPS_ROWS')
+    # The provider sample echoed the aligned window on each relationship row,
+    # not necessarily at the top level. Accept either only when all agree.
+    windows = {(row.get('from'), row.get('to')) for row in rows}
+    declared = (data.get('from'), data.get('to'))
+    if declared[0] is not None or declared[1] is not None:
+        windows.add(declared)
+    if len(windows) != 1:
+        raise ContractError('RELATIONSHIPS_ALIGNMENT')
+    start_ms, end_ms = windows.pop()
+    if type(start_ms) is not int or type(end_ms) is not int or start_ms >= end_ms:
+        raise ContractError('RELATIONSHIPS_WINDOW')
+    end_at = datetime.fromtimestamp(end_ms, tz=timezone.utc).isoformat()
+    if utc(end_at) > utc(received_at):
+        raise ContractError('RELATIONSHIPS_CLOCK')
+    assets = []
+    for row in rows:
+        if (row.get('benchmark') != benchmark or row.get('from') != start_ms
+                or row.get('to') != end_ms):
+            raise ContractError('RELATIONSHIPS_ALIGNMENT')
+        correlation = number(row.get('correlation'))
+        if not -1 <= correlation <= 1:
+            raise ContractError('RELATIONSHIPS_CORRELATION')
+        observations = row.get('observations')
+        if type(observations) is not int or observations <= 0:
+            raise ContractError('RELATIONSHIPS_OBSERVATIONS')
+        assets.append({'symbol': row['symbol'], 'correlation': correlation,
+            'beta': number(row.get('beta')), 'r_squared': number(row.get('rSquared')),
+            'asset_return_pct': number(row.get('assetReturnPct')),
+            'benchmark_return_pct': number(row.get('benchmarkReturnPct')),
+            'relative_return_pct': number(row.get('relativeReturnPct')),
+            'alpha_per_bar_pct': number(row.get('alphaPerBarPct')),
+            'rolling_correlation': number(row.get('rollingCorrelation'))
+                if row.get('rollingCorrelation') is not None else None,
+            'downside_correlation': number(row.get('downsideCorrelation'))
+                if row.get('downsideCorrelation') is not None else None,
+            'upside_correlation': number(row.get('upsideCorrelation'))
+                if row.get('upsideCorrelation') is not None else None,
+            'observations': observations,
+            'lead_lag': row.get('leadLag') if isinstance(row.get('leadLag'), dict) else None,
+            'spread': row.get('spread') if isinstance(row.get('spread'), dict) else None})
+    return {'benchmark': benchmark, 'symbols': sorted(symbols),
+        'timeframe': data['timeframe'], 'return_type': 'log',
+        'rolling_window': data['rollingWindow'], 'from_epoch_seconds': start_ms,
+        'to_epoch_seconds': end_ms, 'to_utc': end_at,
+        'assets': sorted(assets, key=lambda item: item['symbol']),
+        'scope': 'PROVIDER_REPORTED_ALIGNED_RETURN_DIAGNOSTICS; LATEST_WINDOW; '
+                 'FROM_TO_EPOCH_SEMANTICS_UNVERIFIED; NO_DATED_SECTOR_MEMBERSHIP; '
+                 'NOT_PREDICTION_OR_VETO',
+        'source_operation': 'market_relationships'}
 
 
 def liquidations(rows, *, native_symbol, venue, start, end, coverage, source_hash):

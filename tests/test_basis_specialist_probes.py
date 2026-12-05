@@ -55,5 +55,37 @@ class SpecialistProbeTests(unittest.TestCase):
         with self.assertRaisesRegex(ContractError,'SPECIALIST_QUALIFICATION_REQUIRED'):
             BasisMCP(specialist_qualification=True)
 
+    def test_named_production_scope_is_exact_and_still_bounded(self):
+        with self.assertRaisesRegex(ContractError,'PRODUCTION_SPECIALIST_SCOPE'):
+            PublicHTTP(live_specialists={'unknown_tool'})
+        with self.assertRaisesRegex(ContractError,'PRODUCTION_SPECIALIST_SCOPE'):
+            BasisMCP(live_specialists={'unknown_tool'})
+        http=PublicHTTP(live_specialists={'orderflow_read'})
+        c=BasisMCP(qualification=True,live_specialists={'orderflow_read'},http=http)
+        c.initialized=True
+        c.tools['orderflow_read']={'inputSchema':{'properties':{k:{} for k in orderflow()},'required':[]}}
+        c._rpc=Mock(return_value={'structuredContent':{'synthetic':True}})
+        self.assertEqual(c.call('orderflow_read',orderflow()),{'synthetic':True})
+        with self.assertRaisesRegex(ProviderError,'RESEARCH_TOOL_NOT_ALLOWED'):
+            c.call('market_derivatives',{'symbol':'BTCUSDT','exchange':'binance',
+                                         'market':'futures','timeframe':'1h'})
+        self.assertEqual(c._rpc.call_count,1)
+        with self.assertRaisesRegex(ContractError,'BOUNDED_SPECIALIST_PROBE_REQUIRED'):
+            c.call('orderflow_read',{**orderflow(),'levels':41})
+        # If a caller also leaves the broader qualification probe switch on,
+        # the named production scope still wins and rejects other probes.
+        dual=PublicHTTP(specialist_qualification=True,live_specialists={'orderflow_read'})
+        exact=BasisMCP(qualification=True,specialist_qualification=True,
+                       live_specialists={'orderflow_read'},http=dual)
+        exact.initialized=True
+        exact.tools['orderflow_read']={'inputSchema':{'properties':{k:{} for k in orderflow()},'required':[]}}
+        exact.tools['market_derivatives']={'inputSchema':{'properties':{
+            'symbol':{},'exchange':{},'market':{},'timeframe':{}},'required':[]}}
+        exact._rpc=Mock(return_value={'structuredContent':{'synthetic':True}})
+        with self.assertRaisesRegex(ContractError,'PRODUCTION_SPECIALIST_SCOPE'):
+            exact.call('market_derivatives',{'symbol':'BTCUSDT','exchange':'binance',
+                                             'market':'futures','timeframe':'1h'})
+        exact._rpc.assert_not_called()
+
 
 if __name__=='__main__':unittest.main()

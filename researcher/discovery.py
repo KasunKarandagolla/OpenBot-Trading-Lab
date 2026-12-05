@@ -364,7 +364,7 @@ def scan_live(*, qualification=False, api=None, client=None, config=None, ledger
 
 def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clock=now_utc,
                          mode='LIVE',crash_hook=None,sources=None,context_prioritized=True,route_ablation=None,
-                         native_review_dir=None,native_audit_config=None,native_wait_seconds=0,native_max_cards=4,progress=None,native_progress=None,job_id=None,native_identity=None,ai_research=None,offline_graph=None):
+                         native_review_dir=None,native_audit_config=None,native_wait_seconds=0,native_max_cards=4,progress=None,native_progress=None,job_id=None,native_identity=None,ai_research=None,offline_graph=None,live_specialists=None):
     """One on-demand read-only path: live sources → remote packs → saved research.
 
     Historical price precursors nominate questions independently. The protected
@@ -390,6 +390,8 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
     from .structures import Reference,swing_references,equal_level_references,boundary_events,selected_family_facts,gap_lifecycle
     from .transport import PublicHTTP
     if mode not in {'LIVE','SYNTHETIC','AUTHENTIC_REPLAY'}:raise ContractError('FACT_PROVENANCE')
+    live_scope=frozenset(live_specialists or ())
+    if live_scope and mode!='LIVE':raise ContractError('LIVE_SPECIALIST_SCOPE_REQUIRES_LIVE_MODE')
     if offline_graph is not None and (mode == 'LIVE' or ledger_path != ':memory:'
                                       or api is None or client is None or sources is None
                                       or native_review_dir is not None or ai_research is not None):
@@ -421,7 +423,8 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
     history_limit=max(1,official_limit-(4+3+pending_point_reserve)) if recovery else 10
     api=api or OfficialResearchAPI(PublicHTTP(max_requests=official_limit),
         max_sample_symbols=max(5,history_limit//2),max_sample_calls=history_limit)
-    client=client or BasisMCP(PublicHTTP(max_requests=spec['max_http_requests']),qualification=True,session5=True,session6a=True)
+    client=client or BasisMCP(PublicHTTP(max_requests=spec['max_http_requests'],live_specialists=live_scope),
+        qualification=True,session5=True,session6a=True,live_specialists=live_scope)
     ledger=RunLedger(ledger_path or ROOT/'work/research-metadata.sqlite')
     report={'schema_version':'openbot.market-research.v5','environment':'CODEX_LOCAL' if mode=='LIVE' else 'OFFLINE_REPLAY_HOST','mode':mode,
         'created_at_utc':start,'frozen_cutoffs':cutoffs,'operation_status':'BLOCKED_OR_UNQUALIFIED',
@@ -1342,6 +1345,7 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                                 facts=facts,clock=evaluation_time,mode=mode,reconstructions=reconstructions,
                                 points=specialist_points(report,members,as_of=as_of,mode=mode),
                                 specialist=getattr(sources, 'method_observations', {}),
+                                client=(client if live_scope else None),as_of=as_of,
                                 deferred=deferred_ai_history)
                         from .candidate_review import conditional_research
                         conditional,_=conditional_research(reviews,cards,facts,references,as_of=as_of,
