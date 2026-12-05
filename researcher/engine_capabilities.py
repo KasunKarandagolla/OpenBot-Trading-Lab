@@ -6,7 +6,7 @@ OFFLINE='IMPLEMENTED_AND_INDEPENDENTLY_ORACLE_TESTED_OFFLINE'
 SOURCE='SOURCE_CAPABILITY_REQUIRED'
 PENDING='DEFINITION_PENDING'
 COMPONENT_VERIFICATION = {
-    'M12': 'SUPPLIED_REFERENCE_AND_DECLARED_AUTOMATIC_SAME_INTERVAL_TRIAL',
+    'M12': 'SUPPLIED_REFERENCE_OR_SELECTED_PARENT_HISTORY_AND_SAME_INTERVAL_TRIAL',
     'M13': 'EXPERIMENTAL_UTC_SESSION_VARIANT_ONLY',
     'M14': 'DECLARED_TIME_WINDOW_AND_TIMEZONE_COMPONENT_ONLY',
     'M15': 'NONE_DEFINITION_PENDING',
@@ -23,7 +23,7 @@ METHOD_PATHS={
     'M20':'measurements.value_extension/family_engine.value_reversion',
     'M21':'measurements.flow_divergence/specialists.trade_delta','M22':'specialists.footprint',
     'M23':'specialists.aggression_attempts','M24':'specialists.aggression_attempts',
-    'M25':'method_engine.depth_walls','M26':'measurements.oi_decomposition',
+    'M25':'method_engine.depth_walls/depth_sequence','M26':'measurements.oi_decomposition',
     'M27':'measurements.funding_basis','M28':'specialists.liquidations',
     'M29':'measurements.persistent_residual/sector_strength',
     'M30':'numerics.compression/context.build_context','M31':'measurements.catalyst'}

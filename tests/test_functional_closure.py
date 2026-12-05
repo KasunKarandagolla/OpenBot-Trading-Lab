@@ -114,6 +114,70 @@ class CapabilityStatus(unittest.TestCase):
 
 
 class EvidenceLinks(unittest.TestCase):
+    def test_opposing_response_question_uses_original_reference_and_later_events(self):
+        from types import SimpleNamespace
+        from dataclasses import asdict
+        from researcher.ai_core import _opposing_response_test, validate
+        from researcher.family_engine import boundary_family
+        from test_session6a import bars, mirror, ref
+        rows = [(96,97,95,96),(99,100,99,99.8),(97,98,96,97),(99,100,99,99.8),
+                (100,102,99,101),(99,99.5,98,99),(99,99,95,95.5),
+                (100,102,100,101),(101,103,101,102),(102,104,102,103)]
+        base = bars(rows)
+        for history, side in ((base,1), (mirror(base),-1)):
+            reference = ref(history, side=side)
+            formation = boundary_family('F4', reference, history, as_of=history[-1].end)
+            entry = {'question_id':'question', 'evidence_id':'reading',
+                     'hypothesis':{'objective':'TEST_OPPOSING_RESPONSE_AFTER_RECLAIM'},
+                     'reference_correspondence':'SAME_REFERENCE', 'original_reference_ids':[reference.id],
+                     'origin_citations':{reference.id:{'reference':asdict(reference)}}, 'observation':{}}
+            value = {'scope':'COMPLETE_SELECTED_METHOD_VALUE', 'selected_window_start':history[0].end,
+                     'value':[formation]}
+            fact = SimpleNamespace(value=value,window_end=history[-1].end)
+            answer = _opposing_response_test(entry,fact)
+            self.assertEqual(answer['observed_outcome'],'SUPPORTED')
+            self.assertEqual(answer['event']['kind'],'OPPOSING_INITIATIVE')
+            self.assertEqual(answer['subsequent_events'][-1]['kind'],'LATER_OUTSIDE_ACCEPTANCE')
+            entry['response_test'] = answer
+            request = {'stage':'SHORTLIST','model_view':ai_view.VIEW,'card_limit':1,'evidence':[],
+                       'assessment_evidence':{'other':{},'reading':{}},'investigations':[entry],
+                       'investigation_reply_policy':'M05_SEQUENCE_V2'}
+            reply = {'stage':'SHORTLIST','schema_version':ai_view.REPLY,'rows':[],
+                     'trade_authorization':False,'assessment':{'finding':'WATCH_ONLY','citations':['A01']},
+                     'investigation_answers':[{'question_id':'Q01','outcome':'SUPPORTED','citation':'A02'}]}
+            self.assertEqual(validate(reply,request)['investigation_answers'][0]['outcome'],'SUPPORTED')
+            with self.assertRaisesRegex(ContractError,'AGENT_REPLY_INVESTIGATION'):
+                validate({**reply,'investigation_answers':[{'question_id':'Q01','outcome':'SUPPORTED','citation':'A01'}]},request)
+            entry['reference_correspondence']='DIFFERENT_REFERENCE'
+            self.assertEqual(_opposing_response_test(entry,fact)['observed_outcome'],'UNRESOLVED')
+            entry['reference_correspondence']='SAME_REFERENCE'
+            value['scope']='RECENT_METHOD_EXCERPT'
+            self.assertEqual(_opposing_response_test(entry,fact)['observed_outcome'],'UNRESOLVED')
+
+    def test_opposing_response_question_acceptance_and_incomplete_sequence(self):
+        from types import SimpleNamespace
+        from dataclasses import asdict
+        from researcher.ai_core import _opposing_response_test
+        from researcher.family_engine import boundary_family
+        from test_session6a import bars, ref
+        history = bars([(96,97,95,96),(99,100,99,99.8),(97,98,96,97),(99,100,99,99.8),
+                        (100,102,99,101),(99,99.5,98,99),
+                        (100,102,100,101),(101,103,101,102),(102,104,102,103)])
+        reference = ref(history)
+        formation = boundary_family('F4',reference,history,as_of=history[-1].end)
+        entry = {'reference_correspondence':'SAME_REFERENCE','original_reference_ids':[reference.id],
+                 'origin_citations':{reference.id:{'reference':asdict(reference)}}}
+        value = {'scope':'COMPLETE_SELECTED_METHOD_VALUE','selected_window_start':history[0].end,'value':[formation]}
+        fact = SimpleNamespace(value=value,window_end=history[-1].end)
+        self.assertEqual(_opposing_response_test(entry,fact)['observed_outcome'],'CONTRADICTED')
+        formation['timeline'] = [event for event in formation['timeline'] if event['kind']!='LATER_OUTSIDE_ACCEPTANCE']
+        self.assertEqual(_opposing_response_test(entry,fact)['observed_outcome'],'UNRESOLVED')
+        self.assertEqual(_opposing_response_test(entry,None)['observed_outcome'],'UNRESOLVED')
+        formation['timeline'].reverse()
+        self.assertEqual(_opposing_response_test(entry,fact)['observed_outcome'],'UNRESOLVED')
+        formation['timeline']=[{'kind':'RECLAIM','reference_id':reference.id,'id':'bad','occurred_to':'not-a-time'}]
+        self.assertEqual(_opposing_response_test(entry,fact)['observed_outcome'],'UNRESOLVED')
+
     def test_typed_shortlist_answer_is_bound_to_question_and_decisive_event(self):
         from types import SimpleNamespace
         from researcher.ai_core import _reclaim_test, validate
@@ -249,6 +313,49 @@ class SpecialistIntegrity(unittest.TestCase):
         result = depth_walls({**base, 'levels': levels}, bps=200)
         self.assertEqual(result['displayed_usdt'], {'bids': 990, 'asks': 505})
         self.assertTrue(result['snapshot_only'])
+
+    def test_depth_sequence_reports_common_level_changes_and_sampling_gaps(self):
+        def snapshot(offset, bids, asks):
+            stamp = iso_seconds(START + offset)
+            return {'native_symbol':'TESTUSDT', 'venue':'BINANCE_USDM',
+                    'units':'PRICE_USDT_PER_BASE; QUANTITY_NATIVE_BASE',
+                    'coverage':'FIRST_100_DISPLAYED_LEVELS', 'source':'SYNTHETIC_DEPTH',
+                    'time':stamp, 'received':stamp, 'source_hash':'hash-'+str(offset),
+                    'levels':{'bids':bids, 'asks':asks}}
+        a = snapshot(0, [['99','10'],['98','2']], [['101','5']])
+        b = snapshot(1, [['99','7'],['97','4']], [['101','9']])
+        c = snapshot(4, [['99','8']], [['101','6']])
+        output = specialist_method('M25', snapshots=[a,b,c], expected_interval_seconds=1,
+                                   as_of=iso_seconds(START+4))
+        self.assertEqual(output['status'], 'INCOMPLETE_HISTORY')
+        result = output['value']
+        self.assertEqual(result['status'], 'GAP_UNOBSERVED')
+        first = result['comparisons'][0]['changes']
+        self.assertEqual(first['bids']['common_levels'][0]['net_displayed_change'], Decimal('-3'))
+        self.assertEqual(first['asks']['common_levels'][0]['net_displayed_change'], Decimal('4'))
+        self.assertEqual(first['bids']['only_before'], [Decimal('98')])
+        self.assertEqual(first['bids']['only_after'], [Decimal('97')])
+        self.assertEqual(result['gaps'][0]['seconds'], 3)
+        self.assertFalse(result['comparisons'][1]['sample_interval_complete'])
+        self.assertEqual(specialist_method('M25', snapshots=[a,b], expected_interval_seconds=1,
+                                          as_of=iso_seconds(START+1))['value']['status'], 'SAMPLED_CONTIGUOUS')
+        for bad in ({**b,'native_symbol':'OTHERUSDT'}, {**b,'source':'OTHER'},
+                    {**b,'time':a['time']}, {**b,'received':iso_seconds(START+2)}):
+            with self.assertRaises(ContractError):
+                specialist_method('M25', snapshots=[a,bad], expected_interval_seconds=1,
+                                  as_of=iso_seconds(START+1))
+        from researcher.specialists import SpecialistEnvelope
+        from researcher.method_engine import analyze_specialist_envelope
+        envelope = SpecialistEnvelope('TESTUSDT','BINANCE_USDM','LINEAR_USDT_PERPETUAL',
+            'DISPLAYED_NATIVE_BASE',iso_seconds(START),iso_seconds(START+1),
+            iso_seconds(START+1),iso_seconds(START+1),iso_seconds(START+1),'fixture',
+            'COMPLETE','SYNTHETIC',{'snapshots':[a,b],'expected_interval_seconds':1,
+                                    'as_of':iso_seconds(START+1)})
+        self.assertEqual(analyze_specialist_envelope('M25',envelope,as_of=iso_seconds(START+1))
+                         ['value']['status'], 'SAMPLED_CONTIGUOUS')
+        wrong = replace(envelope, payload={**envelope.payload, 'snapshots':[a,{**b,'native_symbol':'OTHERUSDT'}]})
+        with self.assertRaisesRegex(ContractError, 'SPECIALIST_ENVELOPE_SCOPE_OR_TIME'):
+            analyze_specialist_envelope('M25',wrong,as_of=iso_seconds(START+1))
 
     def test_economic_equal_instants_and_unknown_catalyst(self):
         start, end = iso_seconds(START), iso_seconds(START + 60)

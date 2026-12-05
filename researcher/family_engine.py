@@ -69,20 +69,25 @@ def boundary_family(family, ref, bars, *, as_of, balance=False, observation_time
     observed_by=utc(as_of)
     if utc(ref.available_at)>observed_by:return hypothesis(family,ref,state='SOURCE_UNKNOWN')
     timeframe = observation_timeframe or ref.timeframe
-    if any(b.native_symbol!=ref.native_symbol or b.timeframe!=timeframe for b in bars):
+    if any(b.native_symbol!=ref.native_symbol or b.timeframe!=timeframe for b in bars
+           if utc(b.end)<=observed_by and utc(b.received_at)<=observed_by):
         raise ContractError('REFERENCE_BAR_IDENTITY')
     direction=ref.direction if family in {'F2','F5'} else -ref.direction
     tl=[];touches=0;armed=True;excursion=None;reclaim=None;opposing=None;initiative=None;broken=None;holds=0;pressure_seen=False
-    previous=None;first_distance=None;last_touch=None;retreats=[]
-    reference_start=int(utc(ref.known_at).timestamp()*1000)
+    previous=None;first_distance=None;last_touch=None;retreats=[];unavailable=False
+    # A reference can be identified at a bar close but published later. Do
+    # not use its final bounds to classify an event whose bar began before
+    # those bounds were actually available, including fractional timestamps.
+    reference_start=max(utc(ref.known_at),utc(ref.available_at)).timestamp()*1000
     expiry_ms=utc(ref.valid_until).timestamp()*1000
     observation_ms=observed_by.timestamp()*1000
     for b in bars:
         if b.open_ms<reference_start:continue
-        if family=='F4':
-            if b.end_ms>observation_ms or max(utc(b.available_at or b.received_at),utc(b.received_at))>observed_by:
-                break
-            if previous and previous.end_ms!=b.open_ms:raise ContractError('MISSING_OR_MISALIGNED_BARS')
+        if b.end_ms>observation_ms:
+            break
+        if max(utc(b.available_at or b.received_at),utc(b.received_at))>observed_by:
+            unavailable=True;break
+        if previous and previous.end_ms!=b.open_ms:raise ContractError('MISSING_OR_MISALIGNED_BARS')
         if b.end_ms>expiry_ms:transition(tl,ref,b,'EXPIRED','INVALIDATED');break
         side=ref.direction;level=ref.hi if side==1 else ref.lo
         c=side*(b.close-level);ext=side*((b.high if side==1 else b.low)-level)
@@ -140,11 +145,16 @@ def boundary_family(family, ref, bars, *, as_of, balance=False, observation_time
                     transition(tl,ref,b,'ACCEPTANCE_FAILED','INVALIDATED');break
                 broken=None;holds=0
         previous=b
-    return hypothesis(family,ref,state='COMPUTED' if tl else 'NO_EVENT_IN_COMPLETE_WINDOW',
+    result=hypothesis(family,ref,state='INCOMPLETE_HISTORY' if unavailable else
+        'COMPUTED' if tl else 'NO_EVENT_IN_COMPLETE_WINDOW',
         direction=direction,timeline=tl,details={'touch_episodes':touches,'retreat_changes':retreats,
         'same_original_reference':True,'balance_established':balance,'observed_stops':False,
         'acceptance_verified':any(e['kind']=='LATER_OUTSIDE_ACCEPTANCE' for e in tl),
         'opposing_initiative_verified':initiative is not None})
+    if unavailable:
+        result['stage']='UNKNOWN';result['verdict']='UNKNOWN'
+        result['unknowns'].append('CLOSED_BAR_NOT_RECEIVED_AT_EVALUATION')
+    return result
 
 
 def continuation(bars,tick,*,latest=False):

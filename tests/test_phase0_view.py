@@ -38,6 +38,21 @@ def reply(stage, rows):
 
 
 class CompactViewTests(unittest.TestCase):
+    def test_response_objective_requires_v2_and_one_frozen_m05_reference(self):
+        research = AIResearch(model_view=ai_view.VIEW)
+        row = discovery_row('AAA','b'*64)
+        row['citations']['b'*64]['scope'] = 'FROZEN_REFERENCE'
+        request = research._request(DISCOVERY,[row],at=AT,mode='AUTHENTIC_REPLAY',
+            extra={'omitted_count':0},config=load_config())
+        candidate = hypothesis('R01','D01',objective='TEST_OPPOSING_RESPONSE_AFTER_RECLAIM')
+        for policy, expected in (('M05_RECLAIM_V1',0),('M05_SEQUENCE_V2',1)):
+            self.assertEqual(validate(reply(DISCOVERY,[candidate]),
+                {**request,'investigation_reply_policy':policy})['accepted'],expected)
+        wrong = hypothesis('R01','D01',family='F2',method='M05',
+                           objective='TEST_OPPOSING_RESPONSE_AFTER_RECLAIM')
+        self.assertEqual(validate(reply(DISCOVERY,[wrong]),
+            {**request,'investigation_reply_policy':'M05_SEQUENCE_V2'})['accepted'],0)
+
     def test_canonical_roundtrip_and_stage_scoped_aliases(self):
         research = AIResearch(model_view=ai_view.VIEW)
         request = research._request(DISCOVERY, [discovery_row('AAA', 'b' * 64),

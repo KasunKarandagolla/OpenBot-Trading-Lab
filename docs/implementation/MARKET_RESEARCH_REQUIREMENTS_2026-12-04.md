@@ -4,6 +4,17 @@ Baseline `8037411129310bc888ff44e8c25dd09ac7740362`. Software verification, hist
 
 ## Families and methods
 
+### December 5 partial continuation
+
+| Requirement | Added verified scope | Remaining scope |
+| --- | --- | --- |
+| R09/R34; F2/F4/F5/F6 | `family_engine.boundary_family` excludes bars begun before the frozen reference was available, including fractional boundaries. Controlled mirrored tests; original historical records unchanged. | Broader structural lifecycle, exact multi-timeframe source alignment and authentic point-in-time qualification. |
+| R10/R34; M12/M33 | `method_engine.select_crt_parent` freezes the latest completed, received 1H/4H parent at a declared selection time for supplied complete histories; M12 and the supplied M33 shadow adapter can use it. Synthetic time, identity and gap checks only. | No routine persistent preselection or new source acquisition; source provenance/venue, authentic parent-child histories and operational qualification remain unverified. |
+| R41/R42; M05/F4 | `ai_core._opposing_response_test` and file-mode `M05_SEQUENCE_V2` bind a later opposing-response-versus-acceptance question to the original reference and decisive event, preserving later observations. Controlled market-bar and negative/citation tests; no actual model evaluation. | General objectives, complete investigation windows, independent interpretation assessment and broader formation qualification. |
+| R35; M32 | `shadow_methods._range_effort` retains chronological comparisons independently per edge; `wyckoff_shadow` preserves later acceptance following a completed response. Controlled synthetic directional tests only. | Causal non-fixed range selection, stopping action, full range lifecycle, comparable volatility, authentic history and empirical promotion gates. |
+| R36; M33 | `crt_tbs_shadow` requires receipt by parent selection and permits later rebreak/acceptance after a reclaim. Controlled tests only. | Routine parent selection, fuller response/expiry handling, authentic 4H/5M history, source qualification and promotion gates. |
+| R24/R25; M25 | `method_engine.depth_sequence`, through the existing specialist adapter, compares common displayed levels and reports sampling gaps and unmatched levels. | No provider integration or historical depth qualification; snapshot differences cannot prove individual order events, executions or hidden liquidity. |
+
 The following rows preserve the implementation, verification and historical scope already recorded in the [December 2 acceptance matrix](SESSION_4_OFFLINE_RESEARCH_ACCEPTANCE_2026-12-02.md). The blueprint section 8 governs each family and section 9 governs M01-M31. Each remaining family gap requires qualified inputs and a blind positive/negative point-in-time comparison against the full applicable chronology. All 33 methods remain empirically unverified. For source-dependent gaps, the acceptance criterion is exact compatible identity, units, complete window and independently checked real observations. For partial price methods, the acceptance criterion is the complete causal lifecycle on independent point-in-time fixtures and authentic history. M14 and M15 require primary-source rules before full method acceptance. M32/M33 also require scoped promotion evidence under their amendment.
 
 | Family | Required concept | Implementation | Coverage and reviewer | Verification and open scope |

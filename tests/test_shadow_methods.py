@@ -10,7 +10,7 @@ from researcher.numerics import Bar
 from researcher.observations import iso_seconds
 from researcher.query_planner import ResearchSources
 from researcher.settings import load_config
-from researcher.shadow_methods import crt_tbs_shadow, wyckoff_shadow
+from researcher.shadow_methods import crt_tbs_shadow, supplied_crt_tbs_shadow, wyckoff_shadow
 from test_session6a import START, TICK, bars, mirror
 
 
@@ -54,6 +54,16 @@ class ShadowMethods(unittest.TestCase):
         self.assertFalse(result['rank_eligible']);self.assertFalse(result['production_enabled'])
         self.assertFalse(result['trade_authorization'])
 
+    def test_wyckoff_later_acceptance_does_not_erase_completed_response(self):
+        b=self.balance([(100,101,97,100),(100,105,99,104),(104,105,102,103),
+                        (103,105,102,104),(99,100,96,97),(97,99,95,96)])
+        for history in (b, mirror(b)):
+            result=self.wy(history)
+            kinds=[event['kind'] for event in result['events']]
+            self.assertEqual(result['state'], 'INVALIDATED_REVERSAL')
+            self.assertIn('LPS_CANDIDATE' if history is b else 'LPSY_CANDIDATE', kinds)
+            self.assertEqual(kinds[-1], 'OUTSIDE_ACCEPTANCE_CANDIDATE')
+
     def test_wyckoff_range_missing_volume_and_later_invalidation(self):
         b=self.balance([(100,101,97,100),(99,100,96,97),(97,99,95,96)])
         self.assertEqual(self.wy(b)['state'],'INVALIDATED_REVERSAL')
@@ -96,6 +106,27 @@ class ShadowMethods(unittest.TestCase):
             self.assertEqual(lower[field], comparisons['LOWER'][field])
         self.assertEqual(result['effort_result'], lower)
 
+    def test_wyckoff_retains_earlier_same_edge_comparisons_when_latest_is_missing(self):
+        for original in (self.balance(), mirror(self.balance())):
+            before = self.wy(original)
+            for edge in ('UPPER', 'LOWER'):
+                prior = before['effort_result_history_by_edge'][edge][-2]
+                self.assertEqual(prior['effort_ratio'], D(1))
+                self.assertEqual(prior['progress_ratio'], D(1))
+                last = before['effort_result_by_edge'][edge]['episode_roots'][-1]
+                changed = list(original)
+                index = next(i for i, bar in enumerate(changed) if bar.id == last)
+                changed[index] = replace(changed[index], base_volume=D(0), quote_volume=D(0),
+                                         buy_base=D(0), buy_quote=D(0))
+                after = self.wy(changed)
+                history = after['effort_result_history_by_edge'][edge]
+                for key in ('state', 'effort_ratio', 'progress_ratio', 'episode_roots', 'comparison_end'):
+                    self.assertEqual(history[-2][key], prior[key])
+                self.assertEqual(history[-2]['reference_id'], history[-1]['reference_id'])
+                self.assertEqual(history[-1]['state'], 'EFFORT_RESULT_UNKNOWN')
+                self.assertEqual(after['effort_result_by_edge'][edge]['state'], 'EFFORT_RESULT_UNKNOWN')
+                self.assertEqual(history[-1]['range_available_at'], after['range_available_at'])
+
     def test_wyckoff_append_future_keeps_the_old_cutoff(self):
         b=self.balance([(100,101,97,100),(100,105,99,104)])
         at=b[-1].end
@@ -113,6 +144,20 @@ class ShadowMethods(unittest.TestCase):
         self.assertEqual(self.tbs(down)['state'],'RECLAIMED')
         self.assertIn('F2_ACCEPTED_BREAKOUT',r['rivals'])
         self.assertFalse(r['source_qualified']);self.assertFalse(r['rank_eligible'])
+
+    def test_m33_reuses_causally_selected_parent_history(self):
+        parents=bars([(100,101,99,100)]*16,tf='4h')
+        start=parents[-1].end_ms//1000
+        children=self.five([(100,102,100,101.5),(101,102,99,100)],start=start)
+        data={'parent_bars':parents,'children':children,'selection_known_at':parents[-1].end,
+              'atr_ref':D(2),'source_complete':True}
+        result=supplied_crt_tbs_shadow(data,cutoff=children[-1].end,as_of=children[-1].end,tick=TICK)
+        self.assertEqual(result['state'],'RECLAIMED')
+        self.assertEqual(result['parent_bar_id'],parents[-1].id)
+        self.assertFalse(result['rank_eligible'])
+        invalid=supplied_crt_tbs_shadow({**data,'source_complete':False},cutoff=children[-1].end,
+                                        as_of=children[-1].end,tick=TICK)
+        self.assertEqual(invalid['state'],'SOURCE_GAP')
 
     def test_wick_only_same_bar_and_late_parent_never_reclaim(self):
         wick=self.five([(109,111,108,109.5)])
@@ -152,6 +197,17 @@ class ShadowMethods(unittest.TestCase):
         self.assertEqual(result['reason'], 'PARENT_NOT_RECEIVED_AT_EVALUATION')
         self.assertEqual(result['events'], [])
 
+    def test_parent_must_be_received_at_selection_not_merely_before_evaluation(self):
+        parent = self.parent()
+        children = self.five([(109, 111, 108, 110.5), (110.3, 110.4, 109, 109.5)])
+        late = (utc(parent.end) + timedelta(minutes=8)).isoformat()
+        parent = replace(parent, available_at=parent.end, received_at=late)
+        result = self.tbs(children, parent=parent, selection_known_at=parent.end)
+        self.assertEqual(result['reason'], 'PARENT_NOT_RECEIVED_AT_SELECTION')
+        self.assertEqual(result['events'], [])
+        timely = replace(parent, received_at=parent.end)
+        self.assertEqual(self.tbs(children, parent=timely)['state'], 'RECLAIMED')
+
     def test_close_beyond_opposite_parent_edge_is_not_a_reclaim(self):
         b=self.five([(109,111,108,110.5),(110,111,88,89)])
         self.assertEqual(self.tbs(b)['state'],'BODY_OUTSIDE')
@@ -160,6 +216,25 @@ class ShadowMethods(unittest.TestCase):
         b=self.five([(109,111,108,110.5),(110.3,110.4,109,109.5)])
         b[0]=replace(b[0],available_at=b[1].end,received_at=b[1].end)
         self.assertEqual(self.tbs(b)['reason'],'OUTSIDE_BAR_NOT_AVAILABLE_BEFORE_FOLLOWUP')
+        b[0]=replace(b[0],available_at=b[0].end,received_at=b[1].end)
+        self.assertEqual(self.tbs(b)['reason'],'OUTSIDE_BAR_NOT_AVAILABLE_BEFORE_FOLLOWUP')
+        held=self.five([(109,111,108,110.5),(110.5,111,110,110.6),(110.6,111,110,110.7)])
+        held[1]=replace(held[1],available_at=held[1].end,received_at=held[2].end)
+        self.assertEqual(self.tbs(held)['reason'],'OUTSIDE_HOLD_NOT_AVAILABLE_BEFORE_FOLLOWUP')
+
+    def test_later_rebreak_and_acceptance_preserve_reclaim_and_response(self):
+        rows = [(109,111,108,110.5),(110.3,110.4,109,109.5),
+                (109.5,110,106,107),(110,112,109,111),
+                (111,112,110,111),(111,112,110,111)]
+        for b in (self.five(rows), mirror(self.five(rows))):
+            # The mirror helper reflects around a different centre, so mirror
+            # the parent as well and preserve each original event root.
+            parent = self.parent() if b[0].close > D(100) else mirror([self.parent()])[0]
+            result = self.tbs(b, parent=parent)
+            self.assertEqual(result['state'], 'RECLAIM_FAILED')
+            self.assertEqual([e['kind'] for e in result['events']],
+                ['BODY_OUTSIDE', 'RECLAIMED', 'RESPONSE_CANDIDATE',
+                 'REBREAK_AFTER_RECLAIM', 'RECLAIM_FAILED_OUTSIDE_ACCEPTANCE'])
 
     def test_m33_append_future_and_shared_bar_root(self):
         b=self.five([(109,111,108,110.5),(110.3,110.4,109,109.5),(109.5,110,106,107)])

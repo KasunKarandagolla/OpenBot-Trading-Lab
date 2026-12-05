@@ -7,7 +7,7 @@ from dataclasses import dataclass, asdict
 from datetime import datetime, time, timezone
 from decimal import Decimal as D
 from zoneinfo import ZoneInfo
-from .contracts import ContractError, number, utc
+from .contracts import ContractError, number, symbol, utc
 from .numerics import (confirmed_swings, swing_ladder, wilder_atr, displacement,
     anchored_value, touch_episodes, efficiency)
 from .structures import (Reference, stable_id, event, swing_breaks, gap_lifecycle,
@@ -129,12 +129,12 @@ def crt(ref,bars,*,as_of):
     timeframe = bars[0].timeframe
     if ref.timeframe not in {'1h', '4h'} or WIDTHS[timeframe] >= WIDTHS[ref.timeframe]:
         raise ContractError('INVALID_CRT_TIMEFRAME_PAIR')
-    if any(bar.native_symbol != ref.native_symbol or bar.timeframe != timeframe for bar in bars):
+    visible = [bar for bar in bars if utc(bar.end) <= utc(as_of) and utc(bar.received_at) <= utc(as_of)]
+    if any(bar.native_symbol != ref.native_symbol or bar.timeframe != timeframe for bar in visible):
         raise ContractError('REFERENCE_BAR_IDENTITY')
     if utc(ref.known_at).timestamp() % WIDTHS[ref.timeframe]:
         raise ContractError('MISALIGNED_CRT_PARENT_CLOSE')
     available = utc(ref.available_at)
-    visible = [bar for bar in bars if utc(bar.received_at) <= utc(as_of)]
     children = [bar for bar in visible if bar.open_ms >= available.timestamp() * 1000]
     if (not children or children[0].open_ms - available.timestamp() * 1000 >= WIDTHS[timeframe] * 1000
             or any(left.end_ms != right.open_ms for left, right in zip(children, children[1:]))):
@@ -142,6 +142,52 @@ def crt(ref,bars,*,as_of):
     formation = boundary_family('F4', ref, children, as_of=as_of, observation_timeframe=timeframe)
     formation['details'].update(selection='SUPPLIED_PRESELECTED_HTF_CANDLE', observation_timeframe=timeframe)
     return formation
+
+
+def select_crt_parent(parent_bars, *, selection_known_at, cutoff, as_of, tick, native_symbol, source_complete):
+    """Freeze the latest completed, received parent at a predeclared time.
+
+    This selected-history policy does not establish the venue or qualify a
+    provider. The caller must supply complete, compatible source evidence.
+    """
+    from .numerics import Bar, validate_bars
+    from .observations import WIDTHS
+    if source_complete is not True:
+        raise ContractError('COMPLETE_CRT_PARENT_HISTORY_REQUIRED')
+    if (not isinstance(parent_bars,(list,tuple)) or not parent_bars or
+            not all(isinstance(bar,Bar) for bar in parent_bars)):
+        raise ContractError('CRT_PARENT_HISTORY_REQUIRED')
+    if not utc(selection_known_at)<=utc(cutoff)<=utc(as_of):
+        raise ContractError('CRT_SELECTION_TIME')
+    selection_known_at=utc(selection_known_at).isoformat()
+    tf=parent_bars[0].timeframe
+    if tf not in {'1h','4h'}:
+        raise ContractError('REFERENCE_BAR_IDENTITY')
+    # Exclude future bars before validation: their content must not influence
+    # which reference was selected at the original research time.
+    eligible=[bar for bar in parent_bars if utc(bar.end)<=utc(selection_known_at)
+              and utc(bar.received_at)<=utc(selection_known_at)]
+    if len(eligible)<15:raise ContractError('INCOMPLETE_CRT_PARENT_HISTORY')
+    if any(bar.timeframe!=tf or bar.native_symbol!=native_symbol for bar in eligible):
+        raise ContractError('REFERENCE_BAR_IDENTITY')
+    validate_bars(eligible)
+    last=eligible[-1]
+    expected_end=int(utc(selection_known_at).timestamp()//WIDTHS[tf])*WIDTHS[tf]
+    if last.end_ms != expected_end*1000:
+        raise ContractError('LATEST_CRT_PARENT_NOT_AVAILABLE')
+    if last.high<=last.low:
+        raise ContractError('CRT_PARENT_ZERO_RANGE')
+    selected=reference(eligible,len(eligible)-1,kind='CRT_CANDLE',lo=last.low,hi=last.high,
+        direction=1,tick=number(tick,positive=True),origin=stable_id('CRT_LATEST_COMPLETED_PARENT_V1',last.id,selection_known_at),
+        defining=tuple(eligible))
+    if utc(selection_known_at)>utc(selected.valid_until):raise ContractError('CRT_PARENT_EXPIRED')
+    selected=Reference(**{**asdict(selected),'available_at':selection_known_at})
+    return {'reference':selected,'selection':'LATEST_COMPLETED_RECEIVED_PARENT_V1',
+            'selection_known_at':selection_known_at,'parent_bar_id':last.id,
+            'parent_observed_at':last.end,'parent_known_at':last.end,
+            'parent_available_at':last.available_at or last.received_at,
+            'parent_received_at':last.received_at,'parent_source_id':last.source_hash,
+            'source_qualification':'CALLER_MUST_PROVE_EXACT_VENUE_CONTRACT_AND_COMPLETENESS'}
 
 
 def amd(bars,tick,*,session_start,balance_end,as_of):
@@ -217,6 +263,54 @@ def depth_walls(snapshot,*,bps=D(10),minimum_notional=D(1000)):
         'snapshot_only':True,'spoofing':None,'iceberg':None}
 
 
+def depth_sequence(snapshots, *, expected_interval_seconds, as_of):
+    """Compare displayed quantities at common prices in bounded snapshots.
+
+    A missing level can be outside the sampled depth, so it is never counted
+    as a removal. Gaps and between-snapshot activity remain unobserved.
+    """
+    if (not isinstance(snapshots, (list, tuple)) or not 2 <= len(snapshots) <= 900
+            or type(expected_interval_seconds) is not int or expected_interval_seconds <= 0):
+        raise ContractError('DEPTH_SEQUENCE_INPUT')
+    required = {'native_symbol','venue','units','coverage','source','source_hash','time','received','levels'}
+    if not all(isinstance(row,dict) and required <= row.keys() for row in snapshots):
+        raise ContractError('DEPTH_SEQUENCE_INPUT')
+    first = snapshots[0]
+    symbol(first['native_symbol'])
+    scope = ('native_symbol', 'venue', 'units', 'coverage', 'source')
+    if not all(first.get(key) for key in scope):
+        raise ContractError('DEPTH_SEQUENCE_SCOPE')
+    pairs = []; gaps = []
+    for i, row in enumerate(snapshots):
+        if (any(row.get(key) != first[key] for key in scope) or not row.get('source_hash')
+                or utc(row['received']) > utc(as_of)):
+            raise ContractError('DEPTH_SEQUENCE_SCOPE')
+        depth_walls(row)
+        if not i:continue
+        prev = snapshots[i-1]
+        elapsed = (utc(row['time']) - utc(prev['time'])).total_seconds()
+        if elapsed <= 0 or utc(row['received']) < utc(prev['received']):
+            raise ContractError('DEPTH_SEQUENCE_CHRONOLOGY')
+        complete = elapsed == expected_interval_seconds
+        if not complete:gaps.append({'from':prev['time'], 'to':row['time'], 'seconds':elapsed})
+        changes = {}
+        for side in ('bids', 'asks'):
+            a = {number(p,positive=True):number(q,positive=True) for p,q in prev['levels'][side]}
+            b = {number(p,positive=True):number(q,positive=True) for p,q in row['levels'][side]}
+            common = sorted(a.keys() & b.keys())
+            changes[side] = {'common_levels': [{'price':p,'before':a[p],'after':b[p],
+                                                'net_displayed_change':b[p]-a[p]} for p in common],
+                             'only_before':sorted(a.keys()-b.keys()), 'only_after':sorted(b.keys()-a.keys())}
+        pairs.append({'from':prev['time'], 'to':row['time'], 'sample_interval_complete':complete,
+                      'source_hashes':[prev['source_hash'],row['source_hash']], 'changes':changes})
+    return {'status':'SAMPLED_CONTIGUOUS' if not gaps else 'GAP_UNOBSERVED',
+            'native_symbol':first['native_symbol'], 'venue':first['venue'], 'units':first['units'],
+            'coverage':first['coverage'], 'expected_interval_seconds':expected_interval_seconds,
+            'gaps':gaps, 'comparisons':pairs,
+            'limitations':['DISPLAYED_SNAPSHOTS_ONLY','INTERVENING_ACTIVITY_UNKNOWN',
+                           'MISSING_LEVEL_IS_NOT_PROVEN_REMOVAL','NO_EXECUTION_OR_HIDDEN_ORDER_INFERENCE']}
+
+
 def specialist_method(method,**inputs):
     """Typed adapters are callable now; absent external inputs remain explicit."""
     if not inputs:return result(method)
@@ -224,7 +318,9 @@ def specialist_method(method,**inputs):
         'M23':aggression_attempts,'M24':aggression_attempts,'M25':depth_walls,
         'M26':oi_decomposition,'M27':funding_basis,'M28':liquidations,'M31':catalyst}
     if method not in reducers:raise ContractError('SPECIALIST_METHOD_ADAPTER_REQUIRED')
-    value = reducers[method](**inputs)
+    value = depth_sequence(**inputs) if method == 'M25' and 'snapshots' in inputs else reducers[method](**inputs)
+    if method == 'M25' and 'snapshots' in inputs and value['status'] == 'GAP_UNOBSERVED':
+        return result(method, value, status='INCOMPLETE_HISTORY', reason='DEPTH_SEQUENCE_GAP_UNOBSERVED')
     if method == 'M31' and value['status'] == 'SOURCE_UNKNOWN':
         return result(method, value, status='SOURCE_UNKNOWN', reason='DATED_EXACT_CONTRACT_CATALYST_REQUIRED')
     return result(method,value)
@@ -243,6 +339,14 @@ def analyze_specialist_envelope(method,envelope,*,as_of):
     if envelope.coverage!='COMPLETE' and method not in {'M28','M31'}:
         return result(method,reason='COMPLETE_REQUIRED_SOURCE_WINDOW_NOT_AVAILABLE')
     payload=envelope.payload
+    if method == 'M25' and 'snapshots' in payload:
+        rows = payload['snapshots']
+        if (not isinstance(rows,(list,tuple)) or any(
+                not isinstance(row,dict) or not {'time','received'} <= row.keys()
+                or row.get('native_symbol') != envelope.native_symbol or row.get('venue') != envelope.venue
+                or utc(row['time']) < utc(envelope.start) or utc(row['time']) > utc(envelope.end)
+                or utc(row['received']) > utc(envelope.received_at) for row in rows)):
+            raise ContractError('SPECIALIST_ENVELOPE_SCOPE_OR_TIME')
     for key in ('profile','snapshot','before','after','row'):
         row=payload.get(key)
         if isinstance(row,dict) and (row.get('native_symbol',envelope.native_symbol)!=envelope.native_symbol
@@ -307,10 +411,26 @@ def evaluate_methods(bars,tick,*,cutoff,as_of,benchmark=None,references=(),famil
             known_at=end['known_at'],at=cutoff,zones=zones))
     if 'M12' in inputs:
         try:
-            results['M12'] = result('M12', crt(inputs['M12'], bars, as_of=as_of))
+            supplied = inputs['M12']
+            if isinstance(supplied,dict):
+                if set(supplied)!={'parent_bars','selection_known_at','source_complete'}:
+                    raise ContractError('CRT_PARENT_INPUT_SCHEMA')
+                selected = select_crt_parent(**supplied,cutoff=cutoff,as_of=as_of,tick=tick,
+                                             native_symbol=bars[0].native_symbol)
+                parent = selected.pop('reference')
+                from .observations import WIDTHS
+                if bars[0].timeframe not in WIDTHS or WIDTHS[bars[0].timeframe]>=WIDTHS[parent.timeframe]:
+                    raise ContractError('INVALID_CRT_TIMEFRAME_PAIR')
+                selected.update(reference_id=parent.id,
+                    upper=crt(parent,bars,as_of=as_of),
+                    lower=crt(Reference(**{**asdict(parent),'direction':-1}),bars,as_of=as_of))
+                results['M12'] = result('M12',selected)
+            else:
+                results['M12'] = result('M12', crt(supplied, bars, as_of=as_of))
         except ContractError as error:
             reason = error.args[0]
-            status = 'INCOMPLETE_HISTORY' if reason == 'INCOMPLETE_CRT_CHILD_WINDOW' else 'INVALID_SOURCE_INPUT'
+            status = 'INCOMPLETE_HISTORY' if reason in {'INCOMPLETE_CRT_CHILD_WINDOW','INCOMPLETE_CRT_PARENT_HISTORY',
+                'LATEST_CRT_PARENT_NOT_AVAILABLE','COMPLETE_CRT_PARENT_HISTORY_REQUIRED'} else 'INVALID_SOURCE_INPUT'
             results['M12'] = result('M12', status=status, reason=reason)
     else:
         # Fixed UTC first completed source candle. Selection rule is declared

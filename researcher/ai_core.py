@@ -192,10 +192,12 @@ def _validate_view(reply, request):
                         _choice(rival_direction, DIRECTIONS | {'NULL'})
                         _need(raw['rival'] != 'NULL' or rival_direction == 'NULL', 'AGENT_REPLY_ADVICE')
                         objectives = ai_view.OBJECTIVES
-                        if request.get('investigation_reply_policy') == 'M05_RECLAIM_V1':
+                        if request.get('investigation_reply_policy') in {'M05_RECLAIM_V1','M05_SEQUENCE_V2'}:
                             objectives = objectives | {'TEST_SAME_REFERENCE_RECLAIM'}
+                        if request.get('investigation_reply_policy') == 'M05_SEQUENCE_V2':
+                            objectives = objectives | {'TEST_OPPOSING_RESPONSE_AFTER_RECLAIM'}
                         _choice(raw['objective'], objectives)
-                        if raw['objective'] == 'TEST_SAME_REFERENCE_RECLAIM':
+                        if raw['objective'] in {'TEST_SAME_REFERENCE_RECLAIM','TEST_OPPOSING_RESPONSE_AFTER_RECLAIM'}:
                             origin = supplied[row['row_id']]['citations']
                             _need(row['method'] == 'M05' and row['family'] == 'F4' and isinstance(raw['support'], list) and
                                   sum(origin.get(row_aliases.get(key), {}).get('scope') == 'FROZEN_REFERENCE'
@@ -218,7 +220,7 @@ def _validate_view(reply, request):
         return {'reply': {**reply, 'rows': accepted}, 'accepted': len(accepted),
                 'accepted_rows': accepted, 'rejected_rows': rejected}
     investigation_answers = None
-    if request.get('investigation_reply_policy') == 'M05_RECLAIM_V1':
+    if request.get('investigation_reply_policy') in {'M05_RECLAIM_V1','M05_SEQUENCE_V2'}:
         investigation_answers = _validate_investigation_answers(envelope.pop('investigation_answers', []),
                                                                 request, assessment)
     rows = []
@@ -272,7 +274,10 @@ def _validate_investigation_answers(rows, request, aliases):
         outcome = row['outcome']
         _choice(outcome, {'SUPPORTED', 'CONTRADICTED', 'UNRESOLVED'}, 'AGENT_REPLY_INVESTIGATION')
         evidence_id = item.get('evidence_id')
-        expected = item.get('reclaim_test', {}).get('observed_outcome')
+        response_objective = item.get('hypothesis', {}).get('objective') == 'TEST_OPPOSING_RESPONSE_AFTER_RECLAIM'
+        test_key = 'response_test' if response_objective else 'reclaim_test'
+        expected = (None if response_objective and request.get('investigation_reply_policy') != 'M05_SEQUENCE_V2'
+                    else item.get(test_key, {}).get('observed_outcome'))
         if outcome != 'UNRESOLVED':
             _need(expected == outcome and evidence_id in aliases and row['citation'] == aliases[evidence_id],
                   'AGENT_REPLY_INVESTIGATION')
@@ -448,16 +453,21 @@ def file_brief(request):
                      'observation does not itself resolve the analytical question.')
     if request.get('shortlist_layout'):
         guidance += '\n' + ai_view.SHORTLIST_LEGEND
-    if request.get('investigation_reply_policy') == 'M05_RECLAIM_V1':
+    if request.get('investigation_reply_policy') in {'M05_RECLAIM_V1','M05_SEQUENCE_V2'}:
         if request['stage'] == DISCOVERY:
             guidance += ('\nFor F4/M05 with exactly one supporting frozen reference, you may use '
                          'TEST_SAME_REFERENCE_RECLAIM to ask whether a reclaim was observed before '
                          'qualified outside acceptance in the selected sequence. Use another objective '
                          'for any different question.')
+            if request['investigation_reply_policy'] == 'M05_SEQUENCE_V2':
+                guidance += (' TEST_OPPOSING_RESPONSE_AFTER_RECLAIM asks whether later opposing initiative '
+                             'occurred after that reclaim before accepted rebreak at the same reference.')
         else:
+            field = ('reclaim_test' if request['investigation_reply_policy'] == 'M05_RECLAIM_V1'
+                     else 'question-specific test')
             guidance += ('\nOptionally add investigation_answers to your reply. Each entry has question_id, '
                          'outcome and citation. Use the Q alias shown as question_id. Use '
-                         'SUPPORTED or CONTRADICTED only if reclaim_test.observed_outcome matches, and '
+                         f'SUPPORTED or CONTRADICTED only if {field}.observed_outcome matches, and '
                          'cite that investigation\'s A alias. Otherwise use UNRESOLVED and null citation. '
                          'Missing answers remain UNRESOLVED. This verdict covers the typed question only.')
     brief = guidance + '\n<analytical-view>\n' + encode(ai_view.analytical_view(request), compact=True) + '\n</analytical-view>'
@@ -527,7 +537,7 @@ class AIResearch:
             body['guidance_sha256'] = digest(ai_view.GUIDANCE.read_bytes())
             body['reply_binding_policy'] = 'SERVER_BOUND_MATERIAL_V1'
             if self.transport == FILE_TRANSPORT:
-                body['investigation_reply_policy'] = 'M05_RECLAIM_V1'
+                body['investigation_reply_policy'] = 'M05_SEQUENCE_V2'
             if stage == FINAL and self.offline_frame_trial:
                 _need(mode in {'AUTHENTIC_REPLAY', 'SYNTHETIC'}, 'AGENT_INPUT_SIZE')
                 body.update(max_input_bytes=OFFLINE_TRIAL_BYTES, input_budget_policy=OFFLINE_TRIAL)
@@ -1258,6 +1268,51 @@ def _reclaim_test(entry, fact, complete_results=None):
     return {'observed_outcome': 'UNRESOLVED'}
 
 
+def _opposing_response_test(entry, fact, complete_results=None):
+    """Resolve the first opposing response vs later acceptance after one reclaim.
+
+    This verifies a question about an observed sequence, not a complete F4
+    formation or future reversal. Preserve later events after its resolution.
+    """
+    try:
+        return _opposing_response_test_checked(entry, fact, complete_results)
+    except (ContractError, KeyError, TypeError, ValueError):
+        return {'observed_outcome':'UNRESOLVED'}
+
+
+def _opposing_response_test_checked(entry, fact, complete_results=None):
+    unresolved = {'observed_outcome':'UNRESOLVED'}
+    if fact is None or entry.get('reference_correspondence') != 'SAME_REFERENCE':return unresolved
+    if complete_results is None:
+        if fact.value.get('scope') != 'COMPLETE_SELECTED_METHOD_VALUE':return unresolved
+        complete_results = fact.value['value']
+    if len(entry.get('original_reference_ids', ())) != 1:return unresolved
+    reference_id, = entry['original_reference_ids']
+    reference = entry['origin_citations'][reference_id]['reference']
+    start = fact.value.get('selected_window_start')
+    if (start is None or utc(start)>utc(reference['known_at'])
+            or utc(reference['available_at'])>utc(reference['known_at'])):return unresolved
+    results = [row for row in complete_results if row['reference_id'] == reference_id]
+    if len(results) != 1:return unresolved
+    timeline = results[0]['timeline']; previous = utc(reference['known_at'])
+    for event in timeline:
+        t = utc(event['occurred_to'])
+        if (event['reference_id'] != reference_id or t < previous or t <= utc(reference['known_at'])
+                or t > utc(fact.window_end) or not event.get('id')):return unresolved
+        previous = t
+    reclaimed = None
+    for index, event in enumerate(timeline):
+        if event['kind'] == 'RECLAIM' and reclaimed is None:reclaimed = utc(event['occurred_to'])
+        elif event['kind'] == 'LATER_OUTSIDE_ACCEPTANCE' and reclaimed is None:return unresolved
+        elif reclaimed is not None and utc(event['occurred_to']) > reclaimed and event['kind'] in {
+                'OPPOSING_INITIATIVE','LATER_OUTSIDE_ACCEPTANCE'}:
+            fields = ('id','kind','reference_id','occurred_to')
+            return {'observed_outcome':'SUPPORTED' if event['kind']=='OPPOSING_INITIATIVE' else 'CONTRADICTED',
+                    'event':{key:event[key] for key in fields},
+                    'subsequent_events':[{key:later[key] for key in fields} for later in timeline[index+1:]]}
+    return unresolved
+
+
 def reserve_opportunity_history(research, hypotheses, *, capacity, selected, fetch_selected):
     """Let verified model questions allocate existing history before reconstruction."""
     allocated, deferred, names = set(), set(), []
@@ -1421,6 +1476,8 @@ def investigate_opportunities(research, hypotheses, *, capacity, fetch_selected,
         entry.update(_investigation_link(hypothesis, entry['origin_citations'], fact, refs, entry['reason']))
         if hypothesis.get('objective') == 'TEST_SAME_REFERENCE_RECLAIM':
             entry['reclaim_test'] = _reclaim_test(entry, fact, reclaim_results.get(fact.id) if fact else None)
+        elif hypothesis.get('objective') == 'TEST_OPPOSING_RESPONSE_AFTER_RECLAIM':
+            entry['response_test'] = _opposing_response_test(entry, fact, reclaim_results.get(fact.id) if fact else None)
         entry['analytical_resolution'] = ('INTERPRETATION_PENDING' if fact and
             entry['reference_correspondence'] != 'DIFFERENT_REFERENCE' else 'UNRESOLVED')
         if fact:

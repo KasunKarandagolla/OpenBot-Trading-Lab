@@ -340,6 +340,45 @@ class FamilyChronologyOracles(unittest.TestCase):
         short=boundary_family('F4',ref(mirror(b),side=-1),mirror(b),as_of=b[-1].end)
         self.assertTrue(short['details']['opposing_initiative_verified']);self.assertEqual(short['direction'],1)
 
+    def test_boundary_events_cannot_precede_reference_availability(self):
+        from datetime import timedelta
+        b=self.boundary('F4')
+        for history, side in ((b,1),(mirror(b),-1)):
+            reference=ref(history,side=side)
+            delayed=replace(reference,available_at=history[-1].end)
+            for family in ('F2','F4','F5','F6'):
+                result=boundary_family(family,delayed,history,as_of=history[-1].end,balance=family=='F6')
+                self.assertEqual(result['timeline'],[])
+            immediate=boundary_family('F4',reference,history,as_of=history[-1].end)
+            self.assertTrue(any(e['kind']=='RECLAIM' for e in immediate['timeline']))
+            fractional=replace(reference,available_at=(utc(history[5].end)+timedelta(microseconds=1)).isoformat())
+            outcome=boundary_family('F4',fractional,history,as_of=history[-1].end)
+            self.assertFalse(any(e['kind']=='RECLAIM' for e in outcome['timeline']))
+
+    def test_boundary_families_ignore_future_and_reject_missing_intermediate_bars(self):
+        b=self.boundary('F5'); reference=ref(b)
+        for family in ('F2','F4','F5','F6'):
+            options={'as_of':b[6].end,'balance':family=='F6'}
+            self.assertEqual(boundary_family(family,reference,b,**options),
+                             boundary_family(family,reference,b[:7],**options))
+            unseen=replace(b[-1],native_symbol='OTHERUSDT')
+            self.assertEqual(boundary_family(family,reference,b[:7]+[unseen],**options),
+                             boundary_family(family,reference,b[:7],**options))
+            with self.assertRaisesRegex(ContractError,'REFERENCE_BAR_IDENTITY'):
+                boundary_family(family,reference,b[:-1]+[unseen],as_of=b[-1].end,balance=family=='F6')
+            with self.assertRaisesRegex(ContractError,'MISSING_OR_MISALIGNED_BARS'):
+                boundary_family(family,reference,b[:3]+b[4:],as_of=b[-1].end,balance=family=='F6')
+
+    def test_unreceived_closed_bar_is_incomplete_not_no_event(self):
+        from datetime import timedelta
+        b=self.boundary('F4');reference=ref(b)
+        b[5]=replace(b[5],received_at=(utc(b[-1].end)+timedelta(seconds=1)).isoformat())
+        for family in ('F2','F4','F5','F6'):
+            result=boundary_family(family,reference,b,as_of=b[-1].end,balance=family=='F6')
+            self.assertEqual(result['status'],'INCOMPLETE_HISTORY')
+            self.assertEqual(result['verdict'],'UNKNOWN')
+            self.assertIn('CLOSED_BAR_NOT_RECEIVED_AT_EVALUATION',result['unknowns'])
+
     def test_f5_same_reference_attempt_rebreak_hold_and_missing_reclaim_negative(self):
         b=self.boundary('F5');r=ref(b)
         x=boundary_family('F5',r,b,as_of=b[-1].end)
@@ -558,6 +597,8 @@ class NamedMethodOracles(unittest.TestCase):
         self.assertEqual(reclaim['reference_id'], parent.id)
         self.assertEqual(utc(reclaim['occurred_to']), utc(child[0].end))
         self.assertEqual(observed['details']['observation_timeframe'], '15m')
+        future=bars([(100,101,99,100)],name='OTHERUSDT',tf='15m',start=child[-1].end_ms//1000)
+        self.assertEqual(observed,crt(parent,child+future,as_of=at))
 
         delayed = replace(parent, available_at=child[0].end)
         self.assertFalse(any(e['kind'] == 'RECLAIM' for e in crt(delayed, child, as_of=at)['timeline']))
@@ -568,6 +609,71 @@ class NamedMethodOracles(unittest.TestCase):
         self.assertEqual(methods['M12']['status'], 'INCOMPLETE_HISTORY')
         self.assertIsNone(methods['M12']['value'])
         self.assertEqual(methods['M01']['status'], 'COMPUTED')
+
+    def test_m12_selects_latest_received_parent_without_child_hindsight(self):
+        from datetime import timedelta
+        from researcher.method_engine import select_crt_parent
+        parent_bars=bars([(100,101,99,100)]*16,tf='4h')
+        selected_at=parent_bars[-1].end
+        child=bars([(100,102,99,100),(100,101,98,99),(99,100,97,98)],
+                   tf='15m',start=parent_bars[-1].end_ms//1000)
+        options={'selection_known_at':selected_at,'source_complete':True}
+        selected=select_crt_parent(parent_bars,**options,cutoff=child[-1].end,as_of=child[-1].end,
+                                   tick=TICK,native_symbol='TESTUSDT')
+        self.assertEqual(selected['parent_bar_id'],parent_bars[-1].id)
+        self.assertEqual(selected['reference'].available_at,selected_at)
+        self.assertEqual(selected,select_crt_parent(parent_bars,**{**options,'selection_known_at':selected_at.replace('+00:00','Z')},
+                         cutoff=child[-1].end,as_of=child[-1].end,tick=TICK,native_symbol='TESTUSDT'))
+        methods={m['method_id']:m for m in evaluate_methods(child,TICK,cutoff=child[-1].end,
+                 as_of=child[-1].end,inputs={'M12':{'parent_bars':parent_bars,**options}})}
+        value=methods['M12']['value']
+        self.assertEqual(value['selection'],'LATEST_COMPLETED_RECEIVED_PARENT_V1')
+        self.assertEqual(value['parent_bar_id'],parent_bars[-1].id)
+        self.assertEqual(value['parent_known_at'],parent_bars[-1].end)
+        self.assertTrue(any(e['kind']=='RECLAIM' for e in value['upper']['timeline']))
+        missing={m['method_id']:m for m in evaluate_methods(child[1:],TICK,cutoff=child[-1].end,
+                 as_of=child[-1].end,inputs={'M12':{'parent_bars':parent_bars,**options}})}
+        self.assertEqual(missing['M12']['reason'],'INCOMPLETE_CRT_CHILD_WINDOW')
+        self.assertEqual(missing['M01']['status'],'COMPUTED')
+        future=bars([(100,103,99,102)],tf='4h',start=parent_bars[-1].end_ms//1000)
+        self.assertEqual(selected,select_crt_parent(parent_bars+future,**options,cutoff=child[-1].end,
+                         as_of=child[-1].end,tick=TICK,native_symbol='TESTUSDT'))
+        late=replace(parent_bars[-1],received_at=(utc(selected_at)+timedelta(seconds=1)).isoformat())
+        with self.assertRaisesRegex(ContractError,'LATEST_CRT_PARENT_NOT_AVAILABLE'):
+            select_crt_parent(parent_bars[:-1]+[late],**options,cutoff=child[-1].end,as_of=child[-1].end,
+                              tick=TICK,native_symbol='TESTUSDT')
+        for modified in ({**options,'source_complete':False}, {**options,'selection_known_at':child[-1].end}):
+            with self.assertRaises(ContractError):
+                select_crt_parent(parent_bars,**modified,cutoff=child[-2].end,as_of=child[-1].end,
+                                  tick=TICK,native_symbol='TESTUSDT')
+
+    def test_m12_parent_policy_supports_one_hour_and_rejects_wrong_symbol_or_gaps(self):
+        from researcher.method_engine import select_crt_parent
+        for parent in (bars([(100,102,99,101)]*16,tf='1h'),
+                       mirror(bars([(100,102,99,101)]*16,tf='1h'))):
+            when=parent[-1].end
+            args={'selection_known_at':when,'cutoff':when,'as_of':when,'tick':TICK,
+                  'native_symbol':'TESTUSDT','source_complete':True}
+            self.assertEqual(select_crt_parent(parent,**args)['parent_bar_id'],parent[-1].id)
+            with self.assertRaisesRegex(ContractError,'REFERENCE_BAR_IDENTITY'):
+                select_crt_parent(parent,**{**args,'native_symbol':'OTHERUSDT'})
+            with self.assertRaisesRegex(ContractError,'MISSING_OR_MISALIGNED_BARS'):
+                select_crt_parent(parent[:5]+parent[6:],**args)
+            zero=replace(parent[-1],open=D(100),high=D(100),low=D(100),close=D(100))
+            with self.assertRaisesRegex(ContractError,'CRT_PARENT_ZERO_RANGE'):
+                select_crt_parent(parent[:-1]+[zero],**args)
+            children=bars([(100,102,99,100),(100,101,98,99)],tf='15m',start=parent[-1].end_ms//1000)
+            if parent[0].close < D(100):children=mirror(children)
+            selected={m['method_id']:m for m in evaluate_methods(children,TICK,cutoff=children[-1].end,
+                      as_of=children[-1].end,inputs={'M12':{'parent_bars':parent,
+                      'selection_known_at':when,'source_complete':True}})}
+            self.assertEqual(selected['M12']['status'],'COMPUTED')
+            self.assertEqual(selected['M12']['value']['parent_bar_id'],parent[-1].id)
+            same_tf=bars([(100,101,99,100)]*3,tf='1h',start=parent[-1].end_ms//1000)
+            methods={m['method_id']:m for m in evaluate_methods(same_tf,TICK,cutoff=same_tf[-1].end,
+                     as_of=same_tf[-1].end,inputs={'M12':{'parent_bars':parent,'selection_known_at':when,
+                                                          'source_complete':True}})}
+            self.assertEqual(methods['M12']['reason'],'INVALID_CRT_TIMEFRAME_PAIR')
 
     def test_m14_timing_dst_only_does_not_qualify_silver_bullet_m15_pending(self):
         d=TimingDefinition('https://primary.example/SYNTHETIC_TEST','TEST_ONLY_WINDOW_NOT_CANONICAL',

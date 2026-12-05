@@ -60,17 +60,26 @@ def _effort(baseline, episodes):
 
 def _range_effort(baseline, low, high):
     lookup = {bar.id: index for index, bar in enumerate(baseline)}
-    comparisons = {}
+    comparisons = {}; history = {}
     for edge, ref in [('LOWER', low), ('UPPER', high)]:
         touches = touch_episodes(baseline, lo=ref.lo, hi=ref.hi, atr=ref.atr, buffer=ref.buffer)
         indices = [lookup[touch['bar_id']] for touch in touches if lookup[touch['bar_id']] > 0]
         comparisons[edge] = {**_effort(baseline, indices), 'reference_id': ref.id}
+        # Retain every successive comparison, including unknowns. The range is
+        # frozen only at its own availability; these are historical episode
+        # measurements, not claims that the range was known at each touch.
+        history[edge] = [
+            {**_effort(baseline, indices[:n]), 'reference_id': ref.id,
+             'comparison_end': baseline[indices[n-1]].end,
+             'range_available_at': max((ref.available_at, *(bar.received_at for bar in baseline)), key=utc)}
+            for n in range(2, len(indices)+1)
+        ]
     known = [value for value in comparisons.values() if 'episode_roots' in value]
     if known:
         latest = max(known, key=lambda value: lookup[value['episode_roots'][-1]])
     else:
         latest = {'state': 'EFFORT_RESULT_UNKNOWN', 'reason': 'NO_COMPARABLE_EDGE_EPISODES'}
-    return latest, comparisons
+    return latest, comparisons, history
 
 
 def wyckoff_shadow(bars,tick,*,cutoff,as_of):
@@ -90,12 +99,12 @@ def wyckoff_shadow(bars,tick,*,cutoff,as_of):
     if len(refs)!=2:
         return _result('M32','RANGE_CANDIDATE',reason='NO_ESTABLISHED_SEPARATED_TWO_SIDED_BALANCE',events=[])
     low,high=refs
-    known=max((low.available_at,high.available_at),key=utc)
+    known=max((low.available_at, high.available_at, *(bar.received_at for bar in baseline)),key=utc)
     lower,upper=low.lo,high.hi
     buffer=max(2*tick,D('.20')*low.atr)
     mid=(lower+upper)/2
     reference_ids=(low.id,high.id)
-    events=[];state='ESTABLISHED_BALANCE';attempt=None;attempt_bar=None;response=None;retest=None
+    events=[];state='ESTABLISHED_BALANCE';attempt=None;attempt_bar=None;response=None;retest=None;final_response=None
     holds_up=holds_down=0
     for bar in bars[32:]:
         if utc(known).timestamp()*1000>bar.open_ms:continue
@@ -119,26 +128,28 @@ def wyckoff_shadow(bars,tick,*,cutoff,as_of):
             if upthrust:
                 attempt='UTAD';attempt_bar=bar;state='UTAD_CANDIDATE';events.append(_event('UTAD_GEOMETRY',bar,reference_ids));continue
         elif response is None:
-            if utc(attempt_bar.available_at or attempt_bar.received_at).timestamp()*1000>bar.open_ms:continue
+            if utc(attempt_bar.received_at).timestamp()*1000>bar.open_ms:continue
             span=bar.high-bar.low
             strong=span>=D('1.2')*low.atr and span>0 and abs(bar.close-bar.open)/span>=D('.5')
             if strong and ((attempt=='SPRING' and bar.close>mid+buffer) or (attempt=='UTAD' and bar.close<mid-buffer)):
                 response=bar;state='SOS_CANDIDATE' if attempt=='SPRING' else 'SOW_CANDIDATE'
                 events.append(_event(state,bar,reference_ids));continue
         elif retest is None:
-            if utc(response.available_at or response.received_at).timestamp()*1000>bar.open_ms:continue
+            if utc(response.received_at).timestamp()*1000>bar.open_ms:continue
             if ((attempt=='SPRING' and bar.low<=mid+buffer and bar.close>=mid-buffer) or
                     (attempt=='UTAD' and bar.high>=mid-buffer and bar.close<=mid+buffer)):
                 retest=bar;state='RETEST_CANDIDATE';events.append(_event(state,bar,reference_ids));continue
-        elif (utc(retest.available_at or retest.received_at).timestamp()*1000<=bar.open_ms and
+        elif (final_response is None and utc(retest.received_at).timestamp()*1000<=bar.open_ms and
                 ((attempt=='SPRING' and bar.close>retest.close) or (attempt=='UTAD' and bar.close<retest.close))):
+            final_response=bar
             state='LPS_CANDIDATE' if attempt=='SPRING' else 'LPSY_CANDIDATE'
-            events.append(_event(state,bar,reference_ids));break
-    effort, by_edge = _range_effort(baseline, low, high)
+            events.append(_event(state,bar,reference_ids))
+    effort, by_edge, effort_history = _range_effort(baseline, low, high)
     return _result('M32',state,reference_ids=list(reference_ids),range_low=lower,range_high=upper,
         range_known_at=low.known_at,range_available_at=known,
         baseline_source_ids=[b.id for b in baseline],events=events,effort_result=effort,
         effort_result_by_edge=by_edge,
+        effort_result_history_by_edge=effort_history,
         rivals=['F2_BREAKOUT','F4_FAILED_BREAK','F6_ROTATION','NULL'],
         next_question='VERIFY_LATER_ACCEPTANCE_OR_RESPONSE',
         limitations=['FIXED_FIRST_32_BAR_BALANCE_TRIAL','NO_INSTITUTIONAL_INTENT','NO_ROOM_OR_FRICTION_GATE'])
@@ -156,6 +167,8 @@ def crt_tbs_shadow(parent,children,*,selection_known_at,cutoff,as_of,tick,atr_re
     if utc(cutoff)>utc(as_of):raise ContractError('CUTOFF_AFTER_EVALUATION')
     if utc(parent.received_at) > utc(as_of):
         return _result('M33','SOURCE_GAP',reason='PARENT_NOT_RECEIVED_AT_EVALUATION',events=[])
+    if utc(parent.received_at) > utc(selection_known_at):
+        return _result('M33','UNKNOWN',reason='PARENT_NOT_RECEIVED_AT_SELECTION',events=[])
     if not utc(parent.end)<=utc(parent.available_at or parent.received_at)<=utc(selection_known_at)<=utc(as_of):
         return _result('M33','UNKNOWN',reason='PARENT_NOT_COMPLETED_OR_PRESELECTED',events=[])
     admitted=[b for b in children if utc(b.end)<=utc(cutoff)]
@@ -178,6 +191,7 @@ def crt_tbs_shadow(parent,children,*,selection_known_at,cutoff,as_of,tick,atr_re
     if not eligible or eligible[0].open_ms!=first_open:
         return _result('M33','SOURCE_GAP',reason='MISSING_5M_HISTORY_SINCE_PARENT_SELECTION',events=[])
     events=[];state='PARENT_FROZEN';broken=None;reclaimed=None;side=0;holds=0;age=0
+    response=None; rebreak=None; rebreak_holds=0; last_hold=None
     for bar in eligible:
         if bar.open_ms >= parent.end_ms+24*3600*1000:
             if broken and not reclaimed:state='EXPIRED'
@@ -189,20 +203,40 @@ def crt_tbs_shadow(parent,children,*,selection_known_at,cutoff,as_of,tick,atr_re
         elif reclaimed is None:
             age+=1
             if age>max_reclaim_bars:state='EXPIRED';break
-            if utc(broken.available_at or broken.received_at).timestamp()*1000>bar.open_ms:
+            if utc(broken.received_at).timestamp()*1000>bar.open_ms:
                 return _result('M33','UNKNOWN',reason='OUTSIDE_BAR_NOT_AVAILABLE_BEFORE_FOLLOWUP',events=events)
+            if holds and utc(last_hold.received_at).timestamp()*1000>bar.open_ms:
+                return _result('M33','UNKNOWN',reason='OUTSIDE_HOLD_NOT_AVAILABLE_BEFORE_FOLLOWUP',events=events)
             outside=bar.close>parent.high+out if side==1 else bar.close<parent.low-out
             holds=holds+1 if outside else 0
+            last_hold=bar if outside else None
             if holds>=2:
                 state='ACCEPTED_OUTSIDE';events.append(_event(state,bar,[ref_id]));break
             inside_close=parent.low+inside<bar.close<parent.high-inside
             if inside_close:
                 reclaimed=bar;state='RECLAIMED';events.append(_event(state,bar,[ref_id]));continue
         else:
-            if utc(reclaimed.available_at or reclaimed.received_at).timestamp()*1000>bar.open_ms:continue
+            if utc(reclaimed.received_at).timestamp()*1000>bar.open_ms:continue
+            outside=bar.close>parent.high+out if side==1 else bar.close<parent.low-out
+            if outside and rebreak is None:
+                rebreak=bar; rebreak_holds=0
+                events.append(_event('REBREAK_AFTER_RECLAIM',bar,[ref_id]))
+                state='REBREAK_AFTER_RECLAIM'
+                continue
+            if rebreak is not None:
+                if utc(rebreak.received_at).timestamp()*1000>bar.open_ms:continue
+                if rebreak_holds and utc(last_hold.received_at).timestamp()*1000>bar.open_ms:
+                    return _result('M33','UNKNOWN',reason='OUTSIDE_HOLD_NOT_AVAILABLE_BEFORE_FOLLOWUP',events=events)
+                rebreak_holds = rebreak_holds+1 if outside else 0
+                last_hold=bar if outside else None
+                if rebreak_holds>=2:
+                    state='RECLAIM_FAILED'
+                    events.append(_event('RECLAIM_FAILED_OUTSIDE_ACCEPTANCE',bar,[ref_id]))
+                    break
+                if not outside:rebreak=None
             span=bar.high-bar.low
-            if span>=D('1.2')*atr_ref and span>0 and abs(bar.close-bar.open)/span>=D('.5') and side*(bar.close-bar.open)<0:
-                state='RESPONSE_CANDIDATE';events.append(_event(state,bar,[ref_id]));break
+            if response is None and span>=D('1.2')*atr_ref and span>0 and abs(bar.close-bar.open)/span>=D('.5') and side*(bar.close-bar.open)<0:
+                response=bar;state='RESPONSE_CANDIDATE';events.append(_event(state,bar,[ref_id]))
     return _result('M33',state,parent_reference_id=ref_id,parent_bar_id=parent.id,
         parent_known_at=selection_known_at,parent_available_at=parent.available_at or parent.received_at,
         parent_source_id=parent.source_hash,events=events,rivals=['F2_ACCEPTED_BREAKOUT','F4_FAILED_BREAK','F6_ROTATION','NULL'],
@@ -212,15 +246,29 @@ def crt_tbs_shadow(parent,children,*,selection_known_at,cutoff,as_of,tick,atr_re
 
 def supplied_crt_tbs_shadow(data, *, cutoff, as_of, tick):
     """Keep an invalid optional offline input from breaking baseline research."""
-    required={'parent','children','selection_known_at','atr_ref'}
-    optional={'source_complete','max_reclaim_bars'}
+    required={'children','selection_known_at','atr_ref'}
+    optional={'parent','parent_bars','source_complete','max_reclaim_bars'}
     if (not isinstance(data,dict) or not required <= data.keys() or
-            data.keys()-required-optional or not isinstance(data['parent'],Bar) or
+            data.keys()-required-optional or ('parent' in data)==('parent_bars' in data) or
+            ('parent' in data and not isinstance(data['parent'],Bar)) or
+            ('parent_bars' in data and (not isinstance(data['parent_bars'],(list,tuple)) or
+             not all(isinstance(bar,Bar) for bar in data['parent_bars']))) or
             not isinstance(data['children'],(list,tuple)) or
             not all(isinstance(bar,Bar) for bar in data['children']) or
             type(data.get('source_complete',False)) is not bool):
         return _result('M33','SOURCE_GAP',reason='INVALID_OPTIONAL_SHADOW_INPUT',events=[])
     try:
-        return crt_tbs_shadow(**data,cutoff=cutoff,as_of=as_of,tick=tick)
+        supplied=dict(data)
+        if 'parent_bars' in supplied:
+            from .method_engine import select_crt_parent
+            parents=supplied.pop('parent_bars')
+            if not supplied['children']:
+                return _result('M33','SOURCE_GAP',reason='COMPLETE_ALIGNED_4H_AND_5M_HISTORY_REQUIRED',events=[])
+            selected=select_crt_parent(parents,selection_known_at=supplied['selection_known_at'],
+                cutoff=cutoff,as_of=as_of,tick=tick,native_symbol=supplied['children'][0].native_symbol,
+                source_complete=supplied.get('source_complete',False))
+            supplied['selection_known_at']=selected['selection_known_at']
+            supplied['parent']=next(bar for bar in parents if bar.id==selected['parent_bar_id'])
+        return crt_tbs_shadow(**supplied,cutoff=cutoff,as_of=as_of,tick=tick)
     except ContractError as error:
         return _result('M33','SOURCE_GAP',reason=str(error),events=[])
