@@ -3433,3 +3433,72 @@ Starting commit: `a5fc19a0f927fefdc1d9a912a620b706ec1411e2`.
 - Push authentication in this environment needed the Windows Git credential
   manager through a small wrapper; the stored credential was used, never read
   into a log or committed.
+
+### Targeted functional corrections after the first genuine live run (2026-12-06)
+
+Owner overlay. The retained owner changes (six staged source files plus the
+untracked `researcher/revalidation.py`) were reconciled in an isolated
+checkout; the original working copy and `stash@{0}` remain untouched. The
+overlay's reconciliation raised `UnboundLocalError` when no verified decision
+set existed, because `reconciled` was referenced before assignment and only
+inside the decision branch; the helper now initialises it first and always
+gives every reviewed card an explicit disposition, so a missing or rejected
+reply can no longer fail the job with `RUNNER_DEPENDENCY_OR_STORAGE_UNAVAILABLE`.
+
+Timing. The Shortlist wait was `min(file_stage_seconds, remaining research
+deadline)`, and `_elapsed()` counted the interactive file wait as processing
+time, so Discovery's own reasoning consumed Shortlist's window; the retained
+run left 345 s of the nominal 900 s. The wait loop also mixed the caller's wall
+boundary with a monotonic end, which could end a stage before its submit-by
+time. Corrections: a file stage now receives its configured stage allowance
+independently of the shared processing deadline, interactive file seconds are
+excluded from `_elapsed()`, enforcement uses `time.monotonic()`, and
+`ready.json` records `published_at_unix` and `stage_window_seconds`. A wall
+step larger than the tolerated 1 s produces `FILE_STAGE_CLOCK_UNCERTAINTY`
+instead of an early timeout, a late acceptance or a silent reset, while genuine
+late drafts stay rejected by both draft mtime and the acceptance grace.
+
+Basis ceilings. Removed the fixed `max_screen_requests`, `max_http_requests`
+(40), `method_screen_requests` (14) and the hard-coded `PublicHTTP` maxima
+(80/45/40/16); `RequestBudget`, `PublicHTTP` and `plan_resources` accept an
+undeclared limit, and the causal phase is bounded by partition membership,
+bounded retries and any real transport limit. Retained: 25 s timeouts, the 8 MB
+response cap, 429/403/451/418 route stops, provider-busy cooldown, two bounded
+retries, pack time slices, deduplication and the read-only allowlists.
+
+Discovery and Shortlist. Discovery evidence now shares repeated records and
+literals (same rows, aliases only). On the retained discovery request the
+projected view fell from 171,560 to 155,539 bytes (-9.3%) with all 191 rows and
+163 symbols retained; the retained Shortlist view is 163,776 bytes against
+213,101 unshared. Discovery gained three closed-history objectives that request
+executed participation, relative performance or derivatives context only when
+they can separate rivals, and the method-family mapping lives in one table, not
+per-method rules. A complete qualified same-reference observation may now
+answer a typed question as a labelled model interpretation. The Shortlist
+carries `handoff_policy: STRICT_RESEARCH_READY_V1`: a handoff to a card flagged
+eligible must also be QUALIFIED, actually READY_FOR_DEEP/FAST_WITH_ROOM, have
+observed room and favourable research economics; a trial card's handoff can
+become conditional research only, never a deep handoff. A cutoff rollover now
+re-decides only rolled, non-formation cards against fresh closed bars through a
+bounded `REVALIDATION` stage, keeps the original Shortlist as a historical
+record, and marks unresolved cards instead of implying agreement.
+
+Verification. Full regression: 864 tests across all 47 modules, `OK`, in three
+bounded per-module batches (198 + 273 + 393 tests, about 13 minutes total); the
+single-test shortfall was `test_offline_query_contract` reported as "Ran 1
+test" (singular) by the counting wrapper, not a skip. `python3 -m researcher
+config validate` returns `status: VALID`. Final regression found and fixed two
+real defects: a coverage test still encoded the removed receipt-count ceiling,
+and the reconciliation `KeyError` above failed the two rejected-reply workflow
+tests. No test was weakened.
+
+Limits. No live Basis or model request was made for these corrections. Provider
+entitlement, routine historical windows beyond recent flow, derivatives and
+comparative depth, and the remaining A1 acceptance items stay open. The
+evidence-sharing figures are projections of the retained requests, not new live
+packet measurements, and the offline suite is not a live capability claim.
+
+Delivery. Commit `e4047a063dda4436a11ab29c3463d0fdee9f11e9` on
+`feature/external-first-market-researcher`; remote HEAD verified at that commit.
+No force push, no merge to `main`, `trade_authorization=false`, owner checkout
+and `stash@{0}` preserved.
