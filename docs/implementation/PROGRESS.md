@@ -3502,3 +3502,47 @@ Delivery. Commit `e4047a063dda4436a11ab29c3463d0fdee9f11e9` on
 `feature/external-first-market-researcher`; remote HEAD verified at that commit.
 No force push, no merge to `main`, `trade_authorization=false`, owner checkout
 and `stash@{0}` preserved.
+
+
+### Targeted third-run reliability corrections (2026-12-07)
+
+Evidence. The retained third-run Markdown report is available, but the referenced
+verification ZIP and local job directory/trace are not. The report places the
+failure about 57 seconds after `ai_structural_interpretation`, after accepted
+Discovery and Shortlist replies. It does not identify an exception, source line,
+or triggering value, so the original crash cause cannot be established from the
+retained evidence. No live cycle or model/Basis request was repeated.
+
+Corrections. A post-Shortlist failure now retains accepted Discovery and
+Shortlist replies, completed investigations, cards, and pre-failure reviews in
+the existing report path. Sanitized diagnostics record stage, exception type,
+safe contract code, and the internal source location where available. The job
+remains FAILED, its current handoffs are cleared, and trade authorization stays
+false. Optional top-of-book refresh failures (`ProviderError`/`OSError`) now
+remove stale point measurements, record source faults, and allow unaffected
+analysis to continue; malformed responses and programming errors still fail.
+A file job with source faults reports PARTIAL. Shortlist guidance now separates
+formation interpretation from admission, names a relevant supplied rival even
+when unresolved, and treats missing information as unknown rather than
+contradiction. The existing input-size cap and reply schema are unchanged.
+
+Qualification. The retained run reports 29/29 TRIAL, room UNKNOWN, and
+economics UNKNOWN; 28 cards lacked a price known before the sequence and one
+lacked a fresh or frozen decision price. The current post-Shortlist quote cannot
+retroactively satisfy a pre-known decision reference. The required qualified
+source/formation history and point evidence for first-obstacle room, depth,
+slippage and economics were absent; no requirement was weakened and no card was
+promoted. This is the explanation supported by the report, not a verified
+live-provider diagnosis.
+
+Verification. Focused recovery, AI, file-exchange, admission, revalidation,
+context, and guidance tests passed (172 tests). The final full offline suite
+passed 870 tests across all 47 modules in 679.8 seconds. Configuration
+validation returned `status: VALID`; `git diff --check` passed. Clock and
+file-exchange safeguards passed their focused tests. No live research, model
+call, Basis request, or trade authorization was used. Code commit
+`2b7fceb004a1d8add91e35baf5c123268fff6178` was pushed to
+`feature/external-first-market-researcher`; `main` remains
+`2343053ce68f6fff4525c5b67771ea445deb3779`. Its push and pull-request `contracts`
+checks were pending at note time; their final status is reported in the delivery
+summary. Original owner modifications and the preserved stash are unchanged.
