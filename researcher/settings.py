@@ -71,7 +71,8 @@ def validate_config(config):
         raise ContractError("UNPROVEN_OBSERVATION_SCOPE")
     if (discovery["scheduling_enabled"] is not False or discovery["concurrency"] != 1
             or not 1 <= discovery["partition_size"] <= 50
-            or not 1 <= discovery["max_screen_requests"] <= 40
+            or discovery["max_screen_requests"] is not None
+            or discovery["max_http_requests"] is not None
             or discovery["qualified_alternative_inventories"]):
         raise ContractError("DISCOVERY_CAPABILITY_BOUNDARY")
     for pack_id, tf in [("CORE_1H", "1h"), ("CORE_15M", "15m")]:
@@ -149,8 +150,8 @@ def validate_session5(spec):
             or spec.get('production_remote_family_detectors_enabled') is not False
             or spec.get('scheduling_enabled') is not False or spec.get('specialist_runtime_sources')!={}
             or spec.get('default_llm_calls')!=0 or spec.get('max_horizon_seconds')!=54000
-            or spec.get('max_screen_requests')!=26 or spec.get('max_targeted_alt_symbols')!=2
-            or spec.get('max_http_requests')!=40 or spec.get('cache_ttl_seconds')!=300
+            or spec.get('max_screen_requests') is not None or spec.get('max_targeted_alt_symbols')!=2
+            or spec.get('max_http_requests') is not None or spec.get('cache_ttl_seconds')!=300
             or spec.get('source_availability_delay_seconds')!=0
             or spec.get('qualification_evidence')!='evidence/external-first/session5/core-qualification.json'):
         raise ContractError('SESSION5_CAPABILITY_BOUNDARY')
@@ -169,7 +170,7 @@ def validate_session5(spec):
 
 def validate_session55(spec):
     from .remote_structure import manifest
-    if (spec.get('causal_timeframes')!=['1h'] or spec.get('method_screen_requests')!=14
+    if (spec.get('causal_timeframes')!=['1h'] or spec.get('method_screen_requests') is not None
             or spec.get('method_recovery_requests')!=2 or spec.get('qualified_bits')!=[2,4,8,16,32]
             or spec.get('full_core_enabled') is not False or spec.get('all_methods_enabled') is not False
             or spec.get('llm_status')!='LLM_DISABLED_NO_APPROVED_PROVIDER'

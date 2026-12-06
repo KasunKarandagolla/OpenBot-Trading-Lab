@@ -85,7 +85,7 @@ def _page_argv(directory, material, command_fingerprint, *, stage=None, batch_in
     argv = ['python3', '-m', 'researcher.openbot_runner', 'review-page',
             '--job-id', directory.parent.name]
     if stage is not None:
-        if stage not in {'DISCOVERY','SHORTLIST'} or type(batch_index) is not int or batch_index < 1:
+        if stage not in {'DISCOVERY','SHORTLIST','REVALIDATION'} or type(batch_index) is not int or batch_index < 1:
             raise ContractError('NATIVE_PAGE_BINDING_INVALID')
         argv.extend(['--stage',stage,'--batch-index',str(batch_index)])
     else:

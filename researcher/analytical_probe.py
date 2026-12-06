@@ -52,7 +52,7 @@ def qualify_selected(*,environment,native_symbol='BTCUSDT',timeframe='1h',api=No
         'reference_arithmetic':'INDEPENDENT_NUMERICS_NOT_COMPILED_DAG',
         'interpretation':'SELECTED_SOURCE_SEMANTICS_ONLY; NOT_PROSPECTIVE_SHORTLIST_OR_QUOTA_PROOF'}
     api=api or OfficialResearchAPI()
-    client=client or BasisMCP(PublicHTTP(max_requests=45),qualification=True,session6a=True)
+    client=client or BasisMCP(PublicHTTP(max_requests=None),qualification=True,session6a=True)
     try:
         inventory=api.inventory();members={i.native_symbol:i for i in inventory.instruments}
         report['inventory']={'content_sha256':inventory.content_sha256,'eligible_contracts':len(inventory.eligible_symbols),

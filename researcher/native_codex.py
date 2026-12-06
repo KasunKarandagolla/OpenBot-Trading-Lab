@@ -107,7 +107,7 @@ def review_brief(request):
                                   analytical_view, stage_guidance)
             if (request['model_view'] != VIEW or request['input_transport'] != COMPACT_PAGES
                     or request.get('reply_binding_policy') != 'SERVER_BOUND_MATERIAL_V1'
-                    or request['stage'] not in {'DISCOVERY', 'SHORTLIST'}):
+                    or request['stage'] not in {'DISCOVERY', 'SHORTLIST', 'REVALIDATION'}):
                 raise ContractError('NATIVE_REVIEW_REQUEST_HASH')
             maximum = MAX_BRIEF_BYTES
             if 'input_budget_policy' in request:

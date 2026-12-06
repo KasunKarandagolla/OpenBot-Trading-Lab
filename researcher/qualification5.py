@@ -12,7 +12,7 @@ from .transport import PublicHTTP, ProviderError
 
 def qualify_core(*,api=None,client=None):
     started=time.monotonic();at=now_utc();api=api or OfficialResearchAPI()
-    client=client or BasisMCP(PublicHTTP(max_requests=80),qualification=True,session4=True,session5=True)
+    client=client or BasisMCP(PublicHTTP(max_requests=None),qualification=True,session4=True,session5=True)
     result={'schema_version':'openbot.core-qualification.v5','mode':'LIVE','environment':'CODEX_LOCAL',
         'started_at':at,'checks':[],'screens':[],'failures':[],'formula_manifest':manifest(),
         'native_atr_status':'REJECTED_SEED_SEMANTICS','full_core_qualified':False,

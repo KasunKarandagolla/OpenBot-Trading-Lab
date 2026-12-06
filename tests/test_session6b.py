@@ -157,7 +157,7 @@ class IntegratedControl(unittest.TestCase):
 class ResourcePlans(unittest.TestCase):
     def test_exact_519_core_optional_conflict_and_partitions(self):
         names=tuple(f'C{i}USDT' for i in range(519))
-        plan=plan_resources(names,qualified_packs=['CORE_1H','CORE_15M','PARTICIPATION_1H','PARTICIPATION_15M','METHOD_STRUCTURE_1H','METHOD_STRUCTURE_15M'])
+        plan=plan_resources(names,cap=26,qualified_packs=['CORE_1H','CORE_15M','PARTICIPATION_1H','PARTICIPATION_15M','METHOD_STRUCTURE_1H','METHOD_STRUCTURE_15M'])
         self.assertEqual((plan['partitions'],plan['mandatory_core_calls'],plan['three_layers_calls']),(11,22,66))
         self.assertEqual(sum(r['logical_calls_planned'] for r in plan['packs']),26)
         self.assertTrue(plan['full_core_planned']);self.assertFalse(plan['coverage_certified'])
@@ -167,6 +167,18 @@ class ResourcePlans(unittest.TestCase):
         requested=[n for r in plan['packs'] if r['pack_id']=='CORE_1H' for p in r['selected_partitions'] for n in p]
         self.assertEqual(tuple(requested),names)
 
+    def test_no_arbitrary_cap_still_plans_every_finite_partition(self):
+        names=tuple(f'C{i}USDT' for i in range(519))
+        p=plan_resources(names, cap=None, basis_transport_limit=None,
+            qualified_packs=['CORE_1H','CORE_15M','PARTICIPATION_1H','PARTICIPATION_15M'])
+        self.assertEqual(sum(r['logical_calls_planned'] for r in p['packs']),44)
+        self.assertTrue(p['full_core_planned'])
+        self.assertIsNone(p['configured_cap'])
+        self.assertIsNone(p['operation_envelope']['basis_transport_ceiling_including_handshake'])
+        limited=plan_resources(names, cap=None, remaining_quota=19,
+            basis_transport_limit=None, qualified_packs=['CORE_1H','CORE_15M'])
+        self.assertFalse(limited['full_core_planned'])
+
     def test_insufficient_quota_cannot_certify_full_core(self):
         names=tuple(f'C{i}USDT' for i in range(519))
         for cap,quota in ((10,None),(26,19),(26,0)):
@@ -175,7 +187,7 @@ class ResourcePlans(unittest.TestCase):
             self.assertTrue(any(r['not_evaluated_budget'] for r in p['packs'] if r['required']))
 
     def test_disabled_new_packs_still_have_executable_degraded_plan(self):
-        names=tuple(f'C{i}USDT' for i in range(519));p=plan_resources(names,fallback_qualified=True)
+        names=tuple(f'C{i}USDT' for i in range(519));p=plan_resources(names,cap=26,fallback_qualified=True)
         self.assertEqual(sum(x['calls'] for x in p['effective_degraded_plan']),26)
         self.assertFalse(p['full_core_planned']);self.assertEqual(p['actual_fallback'],'QUALIFIED_LEGACY_PRICE_SCALARS')
         self.assertEqual(p['selected_reserves']['watch_exception_audit'],'PROTECTED_ROTATING_REVIEW_LANE')

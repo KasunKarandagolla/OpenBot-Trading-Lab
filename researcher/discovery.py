@@ -98,9 +98,9 @@ def scan_now(*, client=None, inventory=None, config=None, started_at=None, budge
             received_at=started_at, content_hash=digest(artifact.read_bytes()))
     inventory = inventory.at(started_at)
     registry = CapabilityRegistry(config)
-    budget = budget or RequestBudget(policy["max_screen_requests"], retry_calls=policy["retry_budget"],
+    budget = budget or RequestBudget(None, retry_calls=policy["retry_budget"],
                                      interval_seconds=policy["min_request_interval_seconds"])
-    client = client or BasisMCP(PublicHTTP(max_requests=policy["max_http_requests"]), qualification=True)
+    client = client or BasisMCP(PublicHTTP(max_requests=None), qualification=True)
     # Same client and MCP session for all packs; no duplicate transport.
     report = {
         "schema_version": "openbot.external-discovery.v2", "created_at_utc": started_at,
@@ -261,7 +261,7 @@ def scan_live(*, qualification=False, api=None, client=None, config=None, ledger
             'Earliest source publication unknown; historical reconstruction is not prospective nomination',
             'True profile/footprint, OI/liquidation history, sustainable Basis cadence unqualified',
             'Shortlist ranking, context interpretation and watch resumption remain later work packages']}
-    inventory=None;connected=False;client=client or BasisMCP(PublicHTTP(max_requests=80),qualification=True)
+    inventory=None;connected=False;client=client or BasisMCP(PublicHTTP(max_requests=None),qualification=True)
     try:
         inventory=api.inventory()
         report['inventory']=inventory.report()
@@ -287,7 +287,7 @@ def scan_live(*, qualification=False, api=None, client=None, config=None, ledger
         selected=replace(inventory,instruments=tuple(next(i for i in inventory.instruments if i.native_symbol==n) for n in names),
                          eligible_symbols=names,mode='PARTIAL_INVENTORY',complete_source_snapshot=False)
         registry=CapabilityRegistry(config)
-        budget=RequestBudget(8,retry_calls=2,interval_seconds=1)
+        budget=RequestBudget(None,retry_calls=2,interval_seconds=1)
         client.connect();connected=True
         engine=PartitionEngine(BasisScreenSource(client),budget)
         for pack in registry.packs.values():
@@ -423,8 +423,9 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
     history_limit=max(1,official_limit-(4+3+pending_point_reserve)) if recovery else 10
     api=api or OfficialResearchAPI(PublicHTTP(max_requests=official_limit),
         max_sample_symbols=max(5,history_limit//2),max_sample_calls=history_limit)
-    client=client or BasisMCP(PublicHTTP(max_requests=spec['max_http_requests'],live_specialists=live_scope),
+    client=client or BasisMCP(PublicHTTP(max_requests=None,live_specialists=live_scope),
         qualification=True,session5=True,session6a=True,live_specialists=live_scope)
+    basis_limit=getattr(client.http,'remaining',None)
     ledger=RunLedger(ledger_path or ROOT/'work/research-metadata.sqlite')
     report={'schema_version':'openbot.market-research.v5','environment':'CODEX_LOCAL' if mode=='LIVE' else 'OFFLINE_REPLAY_HOST','mode':mode,
         'created_at_utc':start,'frozen_cutoffs':cutoffs,'operation_status':'BLOCKED_OR_UNQUALIFIED',
@@ -605,7 +606,8 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                     qualified_packs={pid for pid,p in pack_contracts().items() if p.get('timeframe') and all(
                         pid in sources.qualified(n,p['timeframe'],cutoffs[p['timeframe']],field='packs',as_of=evaluation_time())
                         for n in members)}
-                    report['resource_plan']=plan_resources(screen_inventory.symbols,cap=spec['max_screen_requests'],
+                    report['resource_plan']=plan_resources(screen_inventory.symbols,cap=None,
+                        basis_transport_limit=basis_limit,
                         qualified_packs=qualified_packs,samples=getattr(sources,'retained_receipts',()),fallback_qualified=True,
                         selected_history_budget={'symbols':getattr(api,'max_sample_symbols',history_limit//2),
                             'calls':getattr(api,'max_sample_calls',history_limit),'bars_per_call':300} if recovery else None,
@@ -618,14 +620,16 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                         basis_unavailable=safe_error(e)
                         report['source_faults'].append({'phase':'basis_connect','code':basis_unavailable})
                     mark_stage('basis_handshake_and_resource_plan')
-                    budget=RequestBudget(spec['max_screen_requests'],retry_calls=2,
+                    budget=RequestBudget(None,retry_calls=2,
                         interval_seconds=0 if mode!='LIVE' else 1,max_elapsed_seconds=120 if recovery else None)
                     screen_source=sources.screen_source or BasisScreenSource(client)
                     def basis_transport_remaining():
-                        return spec['max_http_requests']-len(client.http.receipts)
+                        return client.http.remaining
+                    transport_remaining = (basis_transport_remaining if
+                        getattr(client.http, 'remaining', None) is not None else None)
                     engine=PartitionEngine(screen_source,budget,deferred_tool_recovery=True,transient_recovery=bool(recovery),
                         unavailable_reason=basis_unavailable,anchor_first_response=bool(recovery),
-                        max_pack_seconds=60 if recovery else None,transport_remaining=basis_transport_remaining,
+                        max_pack_seconds=60 if recovery else None,transport_remaining=transport_remaining,
                         minimum_anchor_cutoff=previous.get('frozen_cutoffs',{}).get('15m')
                             if previous and previous.get('selected_research') else None)
                     from .remote_structure import scan_registered,BITS,oracle_masks
@@ -636,23 +640,26 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                     route_stops={'HTTP_403','HTTP_451','HTTP_418','HTTP_429','ROUTE_DISABLED','PROVIDER_BUSY_COOLDOWN'}
                     report['basis_schedule']={'phases':['PRICE_15M','PRICE_1H','CAUSAL_1H',
                         'QUALIFIED_REGISTERED','OPTIONAL_PARTICIPATION'],
-                        'physical_http_limit':spec['max_http_requests']}
+                        'physical_http_limit':basis_limit}
                     def scan_causal():
                         if not causal_enabled:
                             report['causal_status']='SOURCE_SCHEMA_NOT_ATTESTED; NO_CAUSAL_PROMOTION'
                             return
-                        remaining=max(0,spec['max_http_requests']-len(client.http.receipts))
+                        remaining = basis_transport_remaining() if transport_remaining else None
                         # Both price intervals have consumed their protected pass.
-                        ceiling=min(completion['method_screen_requests'],remaining)
-                        method_budget=RequestBudget(max(1,ceiling),
-                            retry_calls=min(completion['method_recovery_requests'],ceiling),
+                        # Finite partition membership and bounded retries stop the
+                        # work; only an actual configured transport limit applies.
+                        ceiling = max(0, remaining) if remaining is not None else None
+                        method_budget=RequestBudget(max(1,ceiling) if ceiling is not None else None,
+                            retry_calls=min(completion['method_recovery_requests'],ceiling)
+                                if ceiling is not None else completion['method_recovery_requests'],
                             interval_seconds=budget.interval,max_elapsed_seconds=30 if recovery else None)
                         method_budget.last_started=budget.last_started
                         block=basis_unavailable or (budget.stopped_reason if budget.stopped_reason in route_stops else None)
                         method_engine=PartitionEngine(screen_source,method_budget,deferred_tool_recovery=True,
                             transient_recovery=bool(recovery),
-                            unavailable_reason=block or ('REQUEST_BUDGET_EXHAUSTED' if not ceiling else None),
-                            transport_remaining=basis_transport_remaining)
+                            unavailable_reason=block or ('REQUEST_BUDGET_EXHAUSTED' if ceiling == 0 else None),
+                            transport_remaining=transport_remaining)
                         for timeframe in completion['causal_timeframes']:
                             cp=scan_registered(method_engine,screen_inventory,timeframe,cutoffs[timeframe],
                                 completion['qualified_bits'])
@@ -731,7 +738,7 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                         registered_results.extend((pid,o) for o in registered.pop('observations'))
                         registered['qualification']='EXACT_REGISTERED_SOURCE_SCOPE; PRECURSOR_NOT_FULL_FORMATION'
                         report['optional_packs'].append(registered)
-                    # Spend the existing ceiling on mandatory price packs first.
+                    # Run mandatory price packs before optional participation.
                     # Optional participation faults and budget omissions cannot
                     # erase price rows or starve the second timeframe.
                     if 'quote_rvol32' in spec['qualified_price_columns']:
@@ -1351,6 +1358,9 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                         from .candidate_review import conditional_research
                         conditional,_=conditional_research(reviews,cards,facts,references,as_of=as_of,
                             max_count=len(cards),deduplicate=False)
+                        shortlist_reviews=list(reviews)
+                        shortlist_cards=list(cards)
+                        shortlist_conditional=list(conditional)
                         ai_decisions=ai_research.shortlist(cards,reviews,facts,at=as_of,mode=mode,
                             context=report['context'],config=config,conditional=conditional,
                             shadow_selected=report['selected_research'] if versioned_view or mode!='LIVE' else ())
@@ -1664,27 +1674,136 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                 report['invalidation_counts']['archived_expiry_records']=report['historical_case_disposition_counts'].get('REFERENCE_EXPIRED',0)
                 report['invalidation_counts']['archived_contradiction_records']=report['historical_case_disposition_counts'].get('PRIMARY_CAUSAL_CONTRADICTION',0)
             if ai_research is not None:
-                from .ai_core import reconcile
+                from copy import deepcopy
+                from .ai_core import (FILE_TRANSPORT, FINAL, REVALIDATION, _select_rows,
+                    reconcile)
                 from .candidate_review import conditional_research
-                eligible_conditional,_=conditional_research(reviews,cards,facts,references,
-                    as_of=report['completed_at_utc'],max_count=len(cards),deduplicate=False)
+                file_mode = ai_research.transport == FILE_TRANSPORT
+                final_as_of = report['completed_at_utc']
+                current_reviews=[review_card(c,facts,[r for r in references if r.native_symbol==c.native_symbol],
+                    as_of=final_as_of) for c in cards]
+                eligible_conditional,_=conditional_research(current_reviews,cards,facts,references,
+                    as_of=final_as_of,max_count=len(cards),deduplicate=False)
                 eligible_conditional=[r for r in eligible_conditional if r['reference']['timeframe'] not in {
                     p['timeframe'] for p in report['causal_packs'] if p['qualification']=='REVOKED_SELECTED_ORACLE_MISMATCH'}]
                 control=[r['card_id'] for r in [*report['shortlist'],*report.get('conditional_research_candidates',[])]]
-                reconcile(report,ai_research,ai_decisions,reviews,eligible_conditional,as_of=report['completed_at_utc'])
+                original_stage=ai_research.status['stages'].get(FINAL,{})
+                original_had_shortlist=ai_decisions is not None
+                original_selected,original_conditional,original_reconciled=(
+                    _select_rows(ai_decisions,shortlist_reviews,shortlist_conditional,original_stage,
+                        file_mode=file_mode) if original_had_shortlist else ([],[],[]))
+                rollover=False
+                final_decisions=ai_decisions
+                final_reviews=current_reviews
+                final_conditional=eligible_conditional
+                valid_ids=None
+                final_state=None
+                final_reason=None
+                revalidation=None
+                if original_had_shortlist and mode=='LIVE':
+                    from .revalidation import revalidate_shortlist
+                    def revalidation_fetch(n,tf,cutoff):
+                        bars,source=api.klines(members[n],timeframe=tf,cutoff=cutoff)
+                        validate_bars(bars,cutoff=cutoff,require_current=True)
+                        if (bars[0].native_symbol!=n or bars[0].timeframe!=tf
+                                or source.get('native_symbol')!=n or source.get('timeframe')!=tf
+                                or utc(source.get('cutoff'))!=utc(cutoff)):
+                            raise ContractError('REVALIDATION_BAR_IDENTITY')
+                        run_clock.observe(source['receipt']['received_at_utc'])
+                        return bars,source
+                    revalidation=revalidate_shortlist(ai_research,shortlist_cards,current_reviews,
+                        ai_decisions,facts,references,as_of=final_as_of,mode=mode,
+                        context=report['context'],config=config,fetch=revalidation_fetch,
+                        members=members,clock=evaluation_time)
+                    rollover=bool(revalidation['required'])
+                    if rollover:
+                        final_as_of=revalidation.get('as_of') or final_as_of
+                        report['reconciled_at_utc']=final_as_of
+                        if revalidation['status']=='INCOMPLETE':
+                            final_decisions=None
+                            final_state='AI_REVALIDATION_INCOMPLETE'
+                            final_reason=revalidation['reason']
+                            valid_ids=None
+                        else:
+                            final_decisions=revalidation['decisions']
+                            final_reviews=revalidation['reviews']
+                            final_conditional=[r for r in (revalidation['conditional'] or [])
+                                if r['reference']['timeframe'] not in {
+                                    p['timeframe'] for p in report['causal_packs']
+                                    if p['qualification']=='REVOKED_SELECTED_ORACLE_MISMATCH'}]
+                            valid_ids=revalidation['valid_card_ids']
+                            if revalidation['status']=='COMPLETE':
+                                final_state='AI_RESEARCH_COMPLETE'
+                            else:
+                                final_state='AI_REVALIDATION_PARTIAL'
+                                final_reason=revalidation['reason']
+                if rollover:
+                    from .screening import closed_cutoff
+                    stage=revalidation.get('stage') or {}
+                    summary={'required':True,'status':revalidation['status'],
+                        'reason':revalidation['reason'],
+                        'affected_card_ids':revalidation['affected_card_ids'],
+                        'records':revalidation['records'],
+                        'unresolved':[{'card_id':cid,'reason':reason}
+                            for cid,reason in sorted(revalidation['unresolved'].items())],
+                        'refreshed_cards':revalidation['refreshed'],
+                        'original_cutoffs':dict(report['frozen_cutoffs']),
+                        'current_cutoffs':{tf:closed_cutoff(final_as_of,tf)
+                            for tf in ('15m','1h','4h')},
+                        'request_evidence_as_of_utc':stage.get('request_evidence_as_of_utc'),
+                        'accepted_at_utc':stage.get('revalidation_completed_at_utc'),
+                        'decisions':deepcopy(revalidation['revalidation_decisions']),
+                        'provider_model':ai_research.status.get('provider_model'),
+                        'trade_authorization':False}
+                else:
+                    summary={'required':False,'status':'NOT_REQUIRED','reason':None,
+                        'affected_card_ids':[],'records':[],'unresolved':[],
+                        'refreshed_cards':{},'original_cutoffs':dict(report['frozen_cutoffs']),
+                        'current_cutoffs':dict(report['frozen_cutoffs']),
+                        'provider_model':ai_research.status.get('provider_model'),
+                        'trade_authorization':False}
+                report['ai_revalidation']=summary
+                ai_research.status['revalidation']={k:v for k,v in summary.items()
+                    if k!='decisions'}
+                report['ai_shortlist_original']={'stage':FINAL,
+                    'status':original_stage.get('status'),
+                    'request_evidence_as_of_utc':original_stage.get('request_evidence_as_of_utc'),
+                    'accepted_at_utc':original_stage.get('completed_at_utc') or report['completed_at_utc'],
+                    'frozen_cutoffs':dict(report['frozen_cutoffs']),
+                    'decisions':deepcopy(ai_decisions),
+                    'reconciliation':deepcopy(original_reconciled),
+                    'shortlist':deepcopy(original_selected),
+                    'conditional_research_candidates':deepcopy(original_conditional),
+                    'current':not rollover,
+                    'preservation':('HISTORICAL_ACCEPTED_SHORTLIST' if rollover
+                        else 'CURRENT_ACCEPTED_SHORTLIST'),
+                    'trade_authorization':False}
+                reconcile(report,ai_research,final_decisions,final_reviews,final_conditional,
+                    as_of=final_as_of,valid_card_ids=valid_ids,final_state=final_state,
+                    final_reason=final_reason,
+                    revalidated_from=(revalidation['refreshed'] if rollover else None),
+                    unresolved=(revalidation['unresolved'] if rollover else None))
                 reconciled=ai_research.status['state']=='AI_RESEARCH_COMPLETE'
+                report['ai_shortlist_final_decisions']=deepcopy(final_decisions)
+                receipts=[*api.http.receipts,*client.http.receipts]
+                durations=sorted(r['elapsed_ms'] for r in receipts)
+                report['request_receipts']=receipts
                 final_rows=[*report['shortlist'],*report['conditional_research_candidates']]
                 final_ids=[r['card_id'] for r in sorted(final_rows,key=lambda r:r['rank'])]
                 report['native_control_comparison']={'scope':'AI_COMPARISON_OF_SOURCE_GATED_CANDIDATES',
                     'deterministic_control_card_ids':control,'ai_shortlist_card_ids':final_ids,
                     'ranking_or_membership_changed':control!=final_ids if reconciled else None,
                     'hard_gates_changed':False}
-                final_detail=ai_research.status['stages'].get('SHORTLIST',{})
-                report['native_review_coverage']={'supplied_final_card_ids':final_detail.get('supplied_ids',[]),
-                    'validated_card_ids':[r['id'] for r in final_detail.get('reply',{}).get('rows',[])],
-                    'omitted_count':final_detail.get('omitted_count'),
+                final_stages=[original_stage]
+                if rollover:final_stages.append(ai_research.status['stages'].get(REVALIDATION,{}))
+                report['native_review_coverage']={
+                    'supplied_final_card_ids':[i for stage in final_stages for i in stage.get('supplied_ids',[])],
+                    'validated_card_ids':[r['id'] for stage in final_stages
+                        for r in stage.get('reply',{}).get('rows',[])],
+                    'omitted_count':sum(stage.get('omitted_count',0) for stage in final_stages),
                     'complete_for_final_candidates':reconciled}
                 ai_dispositions={r['card_id']:r for r in ai_research.status['reconciliation']}
+                final_rank={cid:index+1 for index,cid in enumerate(final_ids)}
                 for candidate in report.get('candidate_consideration',[]):
                     row=ai_dispositions[candidate['card_id']]
                     historical=row['disposition']=='HISTORICAL_REVIEW_ONLY'
@@ -1692,8 +1811,11 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                         reviewed=historical or 'reasoning' in row, native_review_status=(
                             'HISTORICAL_REVIEW_ONLY' if historical else
                             'AI_COMPARED' if 'reasoning' in row else 'NOT_REVIEWED'))
-                    candidate['rank']=final_ids.index(row['card_id'])+1 if row['card_id'] in final_ids else None
-                    candidate['ranking_status']='AI_SELECTED' if candidate['rank'] else 'UNRANKED_ALTERNATIVE'
+                    rank=final_rank.get(row['card_id'])
+                    if rank is None and row.get('selected_card_id'):
+                        rank=final_rank.get(row['selected_card_id'])
+                    candidate['rank']=rank
+                    candidate['ranking_status']='AI_SELECTED' if rank else 'UNRANKED_ALTERNATIVE'
                 failed=next((stage for stage in ai_research.status['stages'].values() if stage.get('reason')),None)
                 report['consultant']['status']=ai_research.status['state']
                 if failed:
@@ -1815,6 +1937,7 @@ def research_summary(report):
         lines.append(f"AI research {ai['state']}; stages " + ', '.join(
             f"{name} {stage['status']}" for name,stage in ai['stages'].items()))
         discovery=ai['stages'].get('DISCOVERY',{}); final=ai['stages'].get('SHORTLIST',{})
+        revalidation=ai['stages'].get('REVALIDATION',{})
         lines.append(f"AI evidence: {len(discovery.get('supplied_ids',()))} discovery observations; "
             f"{discovery.get('accepted',0)} hypotheses; {len(ai.get('investigations',()))} investigations; "
             f"{final.get('dossier_count',0)} dossiers and {final.get('accepted',0)}/{len(final.get('supplied_ids',()))} validated shortlist cards.")
@@ -1864,6 +1987,10 @@ def research_summary(report):
                         if original!=subsequent:
                             lines.append(f"  {timeframe} closed cutoff advanced from {original} to {subsequent}.")
             lines.append("Subsequent applicability unknown. No later observations were evaluated for these findings.")
+        if revalidation:
+            lines.append(f"Cutoff revalidation: {revalidation.get('status')}; "
+                f"{revalidation.get('revalidated',0)} refreshed cards; "
+                f"{len(ai.get('revalidation',{}).get('unresolved',()))} unresolved.")
     if report.get('basis_authentication'):
         lines.append('Basis authentication: '+report['basis_authentication']['mode']+'; account quota not independently verified.')
     fault=report.get('consultant',{}).get('first_error')

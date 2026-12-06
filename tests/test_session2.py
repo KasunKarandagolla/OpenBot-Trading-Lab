@@ -84,6 +84,30 @@ def response(names=("BTCUSDT", "ETHUSDT"), tf="1h", extra=()):
             "values": [{"ruleId": "width", "left": .01, "right": 0, "matched": True}]} for n in names]}
 
 
+class UncappedBasisBudget(unittest.TestCase):
+    def test_finite_partition_engine_processes_more_than_forty_requests(self):
+        names = tuple('C'+str(i)+'USDT' for i in range(45))
+        source = Source()
+        spec = replace(pack(), supported_symbols=names)
+        engine = PartitionEngine(source, RequestBudget(None, retry_calls=2, interval_seconds=0),
+                                 partition_size=1)
+        result = engine.run(provisional(names), spec, CUTOFF)
+        self.assertEqual(len(source.calls),45)
+        self.assertEqual(set(result['evaluated_symbols']), set(names))
+        self.assertEqual(result['deferred_symbols'], {})
+
+    def test_finite_partition_work_is_not_stopped_by_a_request_count(self):
+        b = RequestBudget(None, retry_calls=2, interval_seconds=0)
+        for _ in range(45):
+            b.acquire()
+        self.assertEqual(b.report()['screen_requests_attempted'], 45)
+        self.assertIsNone(b.report()['screen_request_limit'])
+        b.acquire(recovery=True)
+        b.acquire(recovery=True)
+        with self.assertRaisesRegex(ProviderError, 'REQUEST_BUDGET_EXHAUSTED'):
+            b.acquire(recovery=True)
+
+
 class Source:
     def __init__(self, fn=None):
         self.calls = []

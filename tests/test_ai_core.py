@@ -102,9 +102,35 @@ class AICore(unittest.TestCase):
         file_research = AIResearch(gateway=lambda request, budget: None, transport=FILE_TRANSPORT,
             model_view=ai_view.VIEW, limits=Limits(deadline_seconds=1200, file_stage_seconds=900))
         self.assertEqual(file_research._request_wait(1200), 900)
-        self.assertEqual(file_research._request_wait(300), 300)
+        self.assertEqual(file_research._request_wait(300), 900)
         native = AIResearch(gateway=lambda request, budget: None)
         self.assertEqual(native._request_wait(1200), 600)
+
+    def test_file_reasoning_time_does_not_starve_second_stage(self):
+        from researcher import ai_view
+        from researcher.ai_core import FILE_TRANSPORT
+        now = [100.0]
+        budgets = []
+        def gateway(request, budget):
+            budgets.append(budget)
+            now[0] += 780
+            raise ContractError('FILE_STAGE_TIMEOUT')
+        research = AIResearch(gateway=gateway, transport=FILE_TRANSPORT,
+            model_view=ai_view.VIEW, limits=Limits(deadline_seconds=1200, file_stage_seconds=900))
+        def request(stage, chosen, **kwargs):
+            return {'stage': stage, 'material_sha256': 'a'*64, 'omitted_count': 0,
+                    'evidence': [], 'view_coverage': {}, 'as_of_utc': '2026-01-20T12:00:00Z'}
+        with patch('researcher.ai_core.monotonic', side_effect=lambda: now[0]), \
+             patch.object(research, '_request', side_effect=request), \
+             patch('researcher.ai_core.file_brief', return_value='evidence'):
+            research._run(DISCOVERY, [], at='2026-01-20T12:00:00Z',
+                          mode='SYNTHETIC', extra={}, config={})
+            now[0] += 400  # Investigation, counted against the processing limit.
+            research._run(FINAL, [], at='2026-01-20T12:00:00Z',
+                          mode='SYNTHETIC', extra={}, config={})
+            self.assertEqual(budgets, [900, 900])
+            self.assertEqual(research._elapsed(), 400)
+            self.assertEqual(research.status['file_interactive_seconds'], 1560)
 
     def test_server_bound_native_reply_drops_hash_echo_but_legacy_reply_keeps_it(self):
         request={'stage':DISCOVERY,'evidence':[],'question_limit':0,
@@ -303,6 +329,49 @@ class AICore(unittest.TestCase):
                     self.assertEqual(freshness['subsequent_observations'], 'NOT_EVALUATED')
                     self.assertEqual(freshness['subsequent_applicability'], 'UNKNOWN')
 
+    def test_revalidation_retains_original_snapshot_time(self):
+        from researcher.ai_core import REVALIDATION
+        research = AIResearch()
+        original_time = '2026-12-02T01:10:00+00:00'
+        research.status['stages'][FINAL] = {'request_evidence_as_of_utc': original_time,
+                                             'supplied_ids': [], 'primary_families': {}}
+        research.status['stages'][REVALIDATION] = {'supplied_ids': [], 'primary_families': {}}
+        report = {'mode':'SYNTHETIC', 'operation_status':'PARTIAL', 'frozen_cutoffs':{}}
+        reconcile(report, research, [], [], [], as_of=original_time)
+        self.assertEqual(report['ai_research']['snapshot_research']['evidence_as_of_utc'],
+                         original_time)
+
+    def test_revalidation_cannot_override_clock_anomaly(self):
+        research = AIResearch()
+        research.status['stages'][FINAL] = {'request_evidence_as_of_utc': '2026-12-02T01:10:00+00:00'}
+        report = {'mode': 'LIVE', 'operation_status': 'PARTIAL',
+                  'frozen_cutoffs': {'15m': '2026-12-02T01:00:00+00:00'},
+                  'clock_anomalies': [{}]}
+        decision = {'id': 'A', 'decision': 'WATCH'}
+        reconcile(report, research, [decision], [], [],
+                  as_of='2026-12-02T01:14:00+00:00',
+                  valid_card_ids={'A'}, final_state='AI_RESEARCH_COMPLETE')
+        self.assertEqual(report['ai_research']['state'], 'AI_EVIDENCE_STALE')
+        self.assertEqual(report['shortlist'], [])
+        self.assertFalse(report['ai_research']['current_market_interpretation'])
+
+    def test_unavailable_revalidation_preserves_incomplete_status(self):
+        research = AIResearch()
+        research.status['state'] = 'AI_RESEARCH_COMPLETE'
+        report = {'mode': 'LIVE', 'operation_status': 'PARTIAL',
+                  'trade_authorization': False}
+        reconcile(report, research, None, [], [], as_of='2026-12-02T01:15:00+00:00',
+                  final_state='AI_REVALIDATION_INCOMPLETE',
+                  final_reason='REVALIDATION_EVIDENCE_UNAVAILABLE',
+                  unresolved={'A': 'SOURCE_UNAVAILABLE'})
+        self.assertEqual(report['ai_research']['state'], 'AI_REVALIDATION_INCOMPLETE')
+        self.assertEqual(report['partial_reason'], 'REVALIDATION_EVIDENCE_UNAVAILABLE')
+        self.assertFalse(report['ai_research']['current_market_interpretation'])
+        self.assertEqual(report['shortlist'], [])
+        self.assertEqual(report['ai_research']['reconciliation'], [
+            {'card_id': 'A', 'disposition': 'UNRESOLVED_REVALIDATION',
+             'reason': 'SOURCE_UNAVAILABLE'}])
+
     def test_wrong_provider_attestation_cannot_be_reused_after_model_switch(self):
         trustworthy_fixture = FixtureGateway(lambda _: [])
         def wrong_model(request, remaining):
@@ -314,6 +383,40 @@ class AICore(unittest.TestCase):
                                  mode='AUTHENTIC_REPLAY',extra={},config=load_config())
         self.assertIsNone(decision)
         self.assertEqual(research.status['state'],'AI_RECEIPT_UNVERIFIED')
+
+    def test_trial_missing_economics_cannot_be_ready_even_if_flagged_eligible(self):
+        card = {'id':'ALLO', 'native_symbol':'ALLOUSDT', 'timeframe':'1h',
+            'reference':{'id':'REF'}, 'primary_family':'F9', 'families':['F9','F8'],
+            'eligible':True, 'qualification':'TRIAL', 'stage':'DEVELOPING',
+            'room':{'status':'ROOM_UNKNOWN'}, 'economics':{'status':'ECONOMICS_UNKNOWN'},
+            'citations':{'fact':{}}, 'formation_citations':['fact']}
+        request = {'stage':FINAL,'material_sha256':'m','card_limit':1,'evidence':[card],
+                   'assessment_evidence':{'fact2':{}}, 'handoff_policy':'STRICT_RESEARCH_READY_V1'}
+        decision = {'id':'ALLO','interpretation':'F9','rival':'F8','stage':'READY_FOR_DEEP',
+                    'decision':'HANDOFF','support':['fact'],'contradiction':[],
+                    'next_question':'SAME_REFERENCE_RIVAL','deciding_factor':'ORDERED_CONFIRMATION'}
+        with self.assertRaises(ContractError):
+            validate(envelope(request,[decision],finding='RESEARCH_HANDOFFS'),request)
+        watch = {**decision, 'decision':'WATCH', 'stage':'DEVELOPING'}
+        self.assertEqual(validate(envelope(request,[watch],finding='WATCH_ONLY'),request)['accepted'],1)
+        qualified = {**card, 'qualification':'QUALIFIED', 'stage':'READY_FOR_DEEP',
+                     'room':{'status':'ROOM_OBSERVED'},
+                     'economics':{'status':'ECONOMICS_FAVORABLE_FOR_RESEARCH'}}
+        self.assertEqual(validate(envelope(request,[decision],finding='RESEARCH_HANDOFFS'),
+                                  {**request,'evidence':[qualified]})['accepted'],1)
+
+        research = AIResearch()
+        research.status['stages'][FINAL] = {'primary_families':{'ALLO':'F9'},
+            'supplied_ids':['ALLO'], 'handoff_policy':'STRICT_RESEARCH_READY_V1'}
+        report = {'mode':'SYNTHETIC','operation_status':'PARTIAL'}
+        conditional = [{'card_id':'ALLO','instrument':'ALLOUSDT','stage':'CONDITIONAL_FOR_DEEP'}]
+        reconcile(report,research,[decision],[],conditional,as_of='2026-01-20T12:00:00Z')
+        # The reply may not promote the trial card, and Python keeps it out of the
+        # deep shortlist; the deterministic gate lands it in conditional research.
+        self.assertEqual(report['shortlist'],[])
+        self.assertEqual([r['card_id'] for r in report['conditional_research_candidates']],['ALLO'])
+        self.assertEqual(report['ai_research']['reconciliation'][0]['disposition'],'SELECTED')
+        self.assertEqual(report['ai_research']['reconciliation'][0]['selected_card_id'],'ALLO')
 
     def test_rival_handoff_requires_independently_qualified_same_reference_card(self):
         original={'id':'A','native_symbol':'TESTUSDT','timeframe':'1h','reference':{'id':'REF'},

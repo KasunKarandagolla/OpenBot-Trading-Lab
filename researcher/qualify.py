@@ -19,7 +19,7 @@ def run(profile, directory):
         raise ContractError("PROBE_OUTPUT_UNDER_WORK_REQUIRED")
     directory.mkdir(parents=True, exist_ok=False)
     config = load_config()
-    client = BasisMCP(PublicHTTP(max_requests=40), qualification=True)
+    client = BasisMCP(PublicHTTP(max_requests=None), qualification=True)
     outcomes = []
 
     def save(label, tool, args):

@@ -14,7 +14,7 @@ from .contracts import ContractError, digest, encode
 from .agent_review import parse_reply
 from .native_identity import under_work
 
-STAGES = ('DISCOVERY', 'SHORTLIST')
+STAGES = ('DISCOVERY', 'SHORTLIST', 'REVALIDATION')
 MAX_REPLY = 32768
 # The analysis deadline is authoritative.  A complete draft written before it
 # may still be accepted for a short, bounded period while its submit command
@@ -131,8 +131,11 @@ def _accept_locked(folder, stage, ready, request, raw, draft_mtime, *, accepted_
         raise ContractError('AGENT_REPLY_JSON') from None
     if stage == 'DISCOVERY' and checked['rejected_rows'] and not checked['accepted_rows']:
         raise ContractError('NO_VALID_DISCOVERY_HYPOTHESES')
+    accepted_unix = time.time()
+    if accepted_unix > _accept_until(ready) or draft_mtime > ready['deadline_unix']:
+        raise ContractError('FILE_STAGE_TIMEOUT')
     accepted_record = {'stage': stage, 'material_sha256': request['material_sha256'],
-        'reply': text, 'reply_sha256': digest(raw), 'accepted_unix': time.time(),
+        'reply': text, 'reply_sha256': digest(raw), 'accepted_unix': accepted_unix,
         'draft_mtime_unix': draft_mtime, 'deadline_unix': ready['deadline_unix'],
         'accepted_by': accepted_by}
     _publish(folder / 'accepted.json', (encode(accepted_record, compact=True) + '\n').encode())
@@ -149,12 +152,16 @@ def publish(directory, request, evidence, wait_seconds):
     with _guard(folder):
         if stage == 'SHORTLIST' and not (_folder(directory, 'DISCOVERY') / 'accepted.json').is_file():
             raise ContractError('FILE_STAGE_ORDER')
+        if stage == 'REVALIDATION' and not (_folder(directory, 'SHORTLIST') / 'accepted.json').is_file():
+            raise ContractError('FILE_STAGE_ORDER')
         request_bytes = (encode(request, compact=True) + '\n').encode()
         evidence_bytes = evidence.encode('utf-8')
-        deadline = time.time() + wait_seconds
+        published_at = time.time()
+        deadline = published_at + wait_seconds
         ready = {'schema_version': 'openbot.file-exchange.v1', 'stage': stage,
                  'material_sha256': request['material_sha256'],
                  'request_sha256': digest(request_bytes), 'evidence_sha256': digest(evidence_bytes),
+                 'published_at_unix': published_at, 'stage_window_seconds': wait_seconds,
                  'deadline_unix': deadline,
                  'submit_before_utc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(deadline)),
                  'accept_until_unix': deadline + ACCEPTANCE_GRACE_SECONDS,
@@ -185,6 +192,14 @@ def submit(directory, stage):
             if prior.get('reply') != raw.decode('utf-8') or prior.get('reply_sha256') != digest(raw):
                 raise ContractError('FILE_SUBMISSION_CONFLICT')
             return {'stage': stage, 'status': 'ALREADY_ACCEPTED', 'sha256': digest(raw)}
+        submission_path = folder / SUBMISSION
+        if submission_path.exists():
+            try:
+                submission = json.loads(_read(submission_path, 16384))
+            except (ValueError, UnicodeDecodeError):
+                submission = {}
+            if submission.get('reason') == 'FILE_STAGE_CLOCK_UNCERTAINTY':
+                raise ContractError('FILE_STAGE_CLOCK_UNCERTAINTY')
         draft_mtime = (folder / 'draft.json').stat().st_mtime
         _submission(folder, stage, 'SUBMITTED')
         try:
@@ -245,9 +260,18 @@ def wait(directory, stage, wait_seconds, *, request, evidence, notify=None):
     if not isinstance(deadline, (int, float)):
         raise ContractError('FILE_STAGE_INTEGRITY')
     accept_until = _accept_until(ready)
+    published_at = ready.get('published_at_unix')
+    if isinstance(published_at, (int, float)) and started < published_at:
+        with _guard(folder):
+            _submission(folder, stage, 'REJECTED', reason='FILE_STAGE_CLOCK_UNCERTAINTY')
+        raise ContractError('FILE_STAGE_CLOCK_UNCERTAINTY')
+    window = ready.get('stage_window_seconds')
+    full_window = isinstance(window, (int, float)) and wait_seconds >= window
     expected_end = started + max(0, wait_seconds)
-    wait_end = accept_until if expected_end >= deadline else expected_end
-    monotonic_end = time.monotonic() + max(0, wait_end - started) + 1
+    wait_end = accept_until if full_window or expected_end >= deadline else expected_end
+    monotonic_start = time.monotonic()
+    monotonic_end = monotonic_start + max(0, min(wait_end - started,
+        wait_seconds + ACCEPTANCE_GRACE_SECONDS)) + 1
     last = None
 
     def signal(state, **fields):
@@ -260,6 +284,13 @@ def wait(directory, stage, wait_seconds, *, request, evidence, notify=None):
     signal('WAITING')
     while True:
         now = time.time()
+        # A wall-clock step makes file modification times unreliable.  Do not
+        # turn that into an early timeout or accept a possibly late draft.
+        if abs((now - started) - (time.monotonic() - monotonic_start)) > 1:
+            with _guard(folder):
+                _submission(folder, stage, 'REJECTED', reason='FILE_STAGE_CLOCK_UNCERTAINTY')
+            signal('REJECTED', reason='FILE_STAGE_CLOCK_UNCERTAINTY')
+            raise ContractError('FILE_STAGE_CLOCK_UNCERTAINTY')
         with _guard(folder):
             if (folder / 'accepted.json').exists():
                 return _verify_accepted(folder, stage, ready, request, evidence_bytes,
@@ -296,6 +327,10 @@ def wait(directory, stage, wait_seconds, *, request, evidence, notify=None):
                 signal('TIMED_OUT', reason='FILE_STAGE_TIMEOUT')
                 raise ContractError('FILE_STAGE_TIMEOUT')
             if time.monotonic() >= monotonic_end:
+                if now < wait_end:
+                    _submission(folder, stage, 'REJECTED', reason='FILE_STAGE_CLOCK_UNCERTAINTY')
+                    signal('REJECTED', reason='FILE_STAGE_CLOCK_UNCERTAINTY')
+                    raise ContractError('FILE_STAGE_CLOCK_UNCERTAINTY')
                 _submission(folder, stage, 'TIMED_OUT', reason='FILE_STAGE_TIMEOUT')
                 signal('TIMED_OUT', reason='FILE_STAGE_TIMEOUT')
                 raise ContractError('FILE_STAGE_TIMEOUT')

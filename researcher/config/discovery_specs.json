@@ -1409,8 +1409,8 @@
     "release": "R0_ON_DEMAND_OBSERVATION",
     "partition_size": 50,
     "concurrency": 1,
-    "max_screen_requests": 8,
-    "max_http_requests": 16,
+    "max_screen_requests": null,
+    "max_http_requests": null,
     "min_request_interval_seconds": 1,
     "retry_budget": 2,
     "inventory_max_age_seconds": 86400,
@@ -1585,9 +1585,9 @@
     "remote_quote_rvol": "QUALIFIED_SAMPLED_QUOTE_VOLUME; ZERO_BASELINE_UNKNOWN",
     "production_remote_family_detectors_enabled": false,
     "targeted_causal_scope": "SELECTED_ONLY; CURRENT_HISTORICAL_RECONSTRUCTION",
-    "max_screen_requests": 26,
+    "max_screen_requests": null,
     "max_targeted_alt_symbols": 2,
-    "max_http_requests": 40,
+    "max_http_requests": null,
     "cache_ttl_seconds": 300,
     "max_horizon_seconds": 54000,
     "scheduling_enabled": false,
@@ -1606,7 +1606,7 @@
     "causal_timeframes": [
       "1h"
     ],
-    "method_screen_requests": 14,
+    "method_screen_requests": null,
     "method_recovery_requests": 2,
     "qualified_bits": [
       2,

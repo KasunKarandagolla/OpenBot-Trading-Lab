@@ -223,6 +223,19 @@ class TransportAndBoundary(unittest.TestCase):
         with self.assertRaises(ProviderError):
             http.request("basis", payload={"jsonrpc": "2.0", "method": "tools/call", "params": {"name": "chart_link"}})
 
+    def test_basis_transport_can_count_without_a_fixed_ceiling(self):
+        opener = FakeOpener([FakeResponse(b'{}') for _ in range(45)])
+        http = PublicHTTP(max_requests=None, opener=opener)
+        payload = {'jsonrpc': '2.0', 'method': 'tools/call',
+                   'params': {'name': 'market_candles'}}
+        for _ in range(45):
+            http.request('basis', payload=payload)
+        self.assertEqual(len(http.receipts), 45)
+        with self.assertRaisesRegex(ProviderError, 'BOUNDED_HTTP_REQUIRED'):
+            http.request('binance_inventory')
+        with self.assertRaisesRegex(ProviderError, 'MCP_TOOL_NOT_ALLOWED'):
+            http.request('basis', payload={**payload, 'params': {'name': 'place_order'}})
+
     def test_http_denial_stops_route_without_retry(self):
         for status in [403, 451, 429]:
             opener = FakeOpener([FakeResponse(b"denied", status, {"Retry-After": "60"})])

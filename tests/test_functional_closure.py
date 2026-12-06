@@ -217,6 +217,27 @@ class EvidenceLinks(unittest.TestCase):
             with self.assertRaisesRegex(ContractError, 'AGENT_REPLY_INVESTIGATION'):
                 validate({**reply, 'investigation_answers': [outcome]}, request)
 
+    def test_generic_question_interpretation_is_cited_and_not_certified(self):
+        from researcher.ai_core import _validate_investigation_answers
+        item = {'question_id':'q', 'evidence_id':'reading', 'status':'VERIFIED_SOURCE_OBSERVATION',
+                'reference_correspondence':'SAME_REFERENCE',
+                'hypothesis':{'objective':'DISTINGUISH_RIVAL'},
+                'observation':{'complete':True, 'qualification':'QUALIFIED',
+                               'value':{'scope':'COMPLETE_SELECTED_METHOD_VALUE'}}}
+        request = {'investigations':[item], 'investigation_reply_policy':'AI_INTERPRETATION_V3'}
+        answer = {'question_id':'Q01', 'outcome':'SUPPORTED', 'citation':'A01',
+                  'explanation':'The observed response supports the cited rival comparison'}
+        result = _validate_investigation_answers([answer], request, {'reading':'A01'})
+        self.assertEqual(result[0]['outcome'],'AI_INTERPRETED_SUPPORTED')
+        self.assertEqual(result[0]['evidence_id'],'reading')
+        item['reference_correspondence'] = 'DIFFERENT_REFERENCE'
+        with self.assertRaisesRegex(ContractError,'AGENT_REPLY_INVESTIGATION'):
+            _validate_investigation_answers([answer], request, {'reading':'A01'})
+        item['reference_correspondence'] = 'SAME_REFERENCE'
+        item['observation']['value']['scope'] = 'RECENT_METHOD_EXCERPT'
+        with self.assertRaisesRegex(ContractError,'AGENT_REPLY_INVESTIGATION'):
+            _validate_investigation_answers([answer], request, {'reading':'A01'})
+
     def test_reference_correspondence_never_certifies_an_interpretation(self):
         from researcher.ai_core import _investigation_link, _observation_reference_ids
 

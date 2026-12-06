@@ -119,11 +119,12 @@ class RequestBudget:
     No guessed provider credits. A 429 ends this run, preserving Retry-After
     in the transport receipt; the engine does not sleep and retry the denial.
     """
-    def __init__(self, max_calls=8, *, retry_calls=2, interval_seconds=1,
+    def __init__(self, max_calls=None, *, retry_calls=2, interval_seconds=1,
                  max_response_bytes=8 * 1024 * 1024, clock=time.monotonic, sleeper=time.sleep,
                  max_elapsed_seconds=None):
-        if (type(max_calls) is not int or not 1 <= max_calls <= 40 or type(retry_calls) is not int
-                or not 0 <= retry_calls <= max_calls or not 0 <= interval_seconds <= 10
+        if (max_calls is not None and (type(max_calls) is not int or max_calls < 1)
+                or type(retry_calls) is not int or not 0 <= retry_calls <= 40
+                or max_calls is not None and retry_calls > max_calls or not 0 <= interval_seconds <= 10
                 or type(max_response_bytes) is not int or max_response_bytes <= 0):
             raise ContractError("SCREEN_BUDGET_REQUIRED")
         self.max_calls, self.retry_limit = max_calls, retry_calls
@@ -135,12 +136,15 @@ class RequestBudget:
         self.started=self.clock() if max_elapsed_seconds is not None else None
         self.max_elapsed_seconds=max_elapsed_seconds
 
+    def capacity_for(self, count=1):
+        return self.max_calls is None or self.calls + count <= self.max_calls
+
     def acquire(self, recovery=False):
         if self.max_elapsed_seconds is not None and self.clock()-self.started>=self.max_elapsed_seconds:
             self.stopped_reason='SCREEN_WALL_BUDGET_EXHAUSTED'
         if self.stopped_reason:
             raise ProviderError(self.stopped_reason)
-        if self.calls >= self.max_calls or (recovery and self.retries >= self.retry_limit):
+        if not self.capacity_for() or (recovery and self.retries >= self.retry_limit):
             raise ProviderError("REQUEST_BUDGET_EXHAUSTED")
         if self.bytes >= self.byte_limit:
             self.stopped_reason = "RESPONSE_BYTE_BUDGET_EXHAUSTED"
@@ -466,7 +470,7 @@ class PartitionEngine:
                 "recovery":recovery})
             if (self.transient_recovery and not recovery and receipt.provider_error in
                     {'PROVIDER_BUSY_COOLDOWN','PROVIDER_PENDING_EMPTY_202','NETWORK_OR_TLS_FAILURE','HTTP_502','HTTP_503','HTTP_504'}
-                    and self.budget.retries<self.budget.retry_limit and self.budget.calls<self.budget.max_calls):
+                    and self.budget.retries<self.budget.retry_limit and self.budget.capacity_for()):
                 if receipt.provider_error!='PROVIDER_BUSY_COOLDOWN':
                     resumed=True
                 elif isinstance(self.source,BasisScreenSource):
@@ -502,7 +506,7 @@ class PartitionEngine:
             retryable = receipt.truncated or receipt.provider_error == "MCP_TOOL_ERROR"
             if (retryable and len(names) > 1 and not self.budget.stopped_reason
                     and self.budget.retries + 2 <= self.budget.retry_limit
-                    and self.budget.calls + 2 <= self.budget.max_calls):
+                    and self.budget.capacity_for(2)):
                 split = len(names) // 2
                 execute(names[:split], True)
                 execute(names[split:], True)
@@ -517,7 +521,7 @@ class PartitionEngine:
         # Truncation still needs finite bisection. Never retry denials or clocks.
         for names,receipt in pending:
             if (not self.budget.stopped_reason and self.budget.retries<self.budget.retry_limit
-                    and self.budget.calls<self.budget.max_calls):execute(names,True)
+                    and self.budget.capacity_for()):execute(names,True)
             else:effective.append(receipt)
         self.anchor_first_response=False
         evaluated = tuple(n for r in effective for n in r.evaluated_symbols)
@@ -570,6 +574,7 @@ def safe_error(error):
     # exception's text unless it is one of those fixed codes.
     code = str(error)
     allowed = {
+        'REVALIDATION_CLOCK_REGRESSION', 'REVALIDATION_CUTOFF_CHANGED_DURING_FETCH',
         'OBSTACLE_IDENTITY_MISMATCH',
         'SCREEN_WALL_BUDGET_EXHAUSTED',
         'PACK_TIME_SLICE_DEFERRED',

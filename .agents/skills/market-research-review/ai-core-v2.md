@@ -30,8 +30,15 @@ independent hypotheses in investigative order or return zero rows. Stages:
 EARLY, DEVELOPING, APPROACHING_DECISION, LATE, INVALIDATED, UNKNOWN. Directions:
 BULLISH, BEARISH, NEUTRAL. Rival family may be F1 through F9, NULL or UNKNOWN.
 Rival direction is a direction or NULL. Objectives: TEST_FORMATION,
-DISTINGUISH_RIVAL, CHECK_SOURCE_SCOPE, CHECK_CURRENT_POINT. The last objective
-is only for M25/M26/M27/M29. Expiry: NEXT_CLOSED_RESPONSE, WITHIN_RESEARCH_HORIZON,
+DISTINGUISH_RIVAL, CHECK_SOURCE_SCOPE, CHECK_CURRENT_POINT,
+COMPARE_EXECUTED_PARTICIPATION, COMPARE_RELATIVE_PERFORMANCE,
+COMPARE_DERIVATIVES_CONTEXT. CHECK_CURRENT_POINT is only for M25/M26/M27/M29.
+The other three are for closed-history questions: participation for F2/F4/F5,
+relative context for F8/F9, derivatives context for F2/F4/F5/F9. Choose one
+only when it can distinguish material rivals and supplied evidence is
+insufficient. Aggression alone never proves continuation or absorption;
+a current OI point does not establish OI change or position direction;
+correlation does not establish causality. Expiry: NEXT_CLOSED_RESPONSE, WITHIN_RESEARCH_HORIZON,
 UNRESOLVED. Give a brief rationale and falsifier (each under 200 characters)
 without numeric claims. Exact citation aliases listed on that same row may
 appear in either text; no other numbers may. Use the string NULL for a missing
@@ -54,8 +61,14 @@ qualified alternatives, contradictions, room to the first opposing obstacle,
 horizon, economics, source gaps and exposure. Rank by research priority and
 return one disposition per card or zero rows if none are supplied. Use 1 to 4
 support and 0 to 4 contradiction aliases exposed on that card with no duplicates
-or overlap. Handoffs require eligible, supporting formation evidence and an
-independently qualified alternative if changing family. Choose at most five.
+or overlap. Handoffs require an eligible, QUALIFIED card with an actual READY_FOR_DEEP or
+FAST_WITH_ROOM review, observed room, favorable research economics and
+supporting formation evidence; a trial or unknown essential input is WATCH or
+UNKNOWN, even when conditional research is possible. Reconcile opposing
+directions for the same instrument and horizon or leave them unresolved.
+An unresolved investigation blocks a handoff only when its question is
+material to that handoff. An alternative family must independently qualify.
+Choose at most five.
 Stages: EARLY, DEVELOPING, APPROACHING_DECISION, READY_FOR_DEEP, FAST_WITH_ROOM,
 LATE, INVALIDATED, UNKNOWN. The only handoff stages are READY_FOR_DEEP and
 FAST_WITH_ROOM. Interpretation and rival: supplied family, NULL or UNKNOWN.

@@ -23,6 +23,8 @@ NATIVE_SHORTLIST_MAX_BYTES = 50000
 NATIVE_SHORTLIST_BUDGET = 'NATIVE_SHORTLIST_INPUT_V1'
 DISCOVERY = 'DISCOVERY'
 FINAL = 'SHORTLIST'
+REVALIDATION = 'REVALIDATION'
+FINAL_STAGES = frozenset({FINAL, REVALIDATION})
 FILE_TRANSPORT = 'FILE_EXCHANGE_V1'
 FILE_SHORTLIST_BUDGET = 'FILE_SHORTLIST_INPUT_V1'
 GUIDANCE = ROOT / '.agents/skills/market-research-review/ai-core.md'
@@ -195,9 +197,9 @@ def _validate_view(reply, request):
                         _choice(rival_direction, DIRECTIONS | {'NULL'})
                         _need(raw['rival'] != 'NULL' or rival_direction == 'NULL', 'AGENT_REPLY_ADVICE')
                         objectives = ai_view.OBJECTIVES
-                        if request.get('investigation_reply_policy') in {'M05_RECLAIM_V1','M05_SEQUENCE_V2'}:
+                        if request.get('investigation_reply_policy') in {'M05_RECLAIM_V1','M05_SEQUENCE_V2','AI_INTERPRETATION_V3'}:
                             objectives = objectives | {'TEST_SAME_REFERENCE_RECLAIM'}
-                        if request.get('investigation_reply_policy') == 'M05_SEQUENCE_V2':
+                        if request.get('investigation_reply_policy') in {'M05_SEQUENCE_V2','AI_INTERPRETATION_V3'}:
                             objectives = objectives | {'TEST_OPPOSING_RESPONSE_AFTER_RECLAIM'}
                         _choice(raw['objective'], objectives)
                         if raw['objective'] in {'TEST_SAME_REFERENCE_RECLAIM','TEST_OPPOSING_RESPONSE_AFTER_RECLAIM'}:
@@ -206,6 +208,14 @@ def _validate_view(reply, request):
                                   sum(origin.get(row_aliases.get(key), {}).get('scope') == 'FROZEN_REFERENCE'
                                       for key in raw['support'] if isinstance(key, str)) == 1,
                                   'AGENT_REPLY_ADVICE')
+                        optional_context = {
+                            'COMPARE_EXECUTED_PARTICIPATION': {'F2', 'F4', 'F5'},
+                            'COMPARE_RELATIVE_PERFORMANCE': {'F8', 'F9'},
+                            'COMPARE_DERIVATIVES_CONTEXT': {'F2', 'F4', 'F5', 'F9'},
+                        }
+                        if raw['objective'] in optional_context:
+                            _need(raw['method'] in CLOSED_METHODS
+                                  and raw['family'] in optional_context[raw['objective']], 'AGENT_REPLY_ADVICE')
                         _need(raw['objective'] != 'CHECK_CURRENT_POINT'
                               or raw['method'] in ('M25', 'M26', 'M27', 'M29'),
                               'AGENT_REPLY_ADVICE')
@@ -230,7 +240,7 @@ def _validate_view(reply, request):
         return {'reply': {**reply, 'rows': accepted}, 'accepted': len(accepted),
                 'accepted_rows': accepted, 'rejected_rows': rejected}
     investigation_answers = None
-    if request.get('investigation_reply_policy') in {'M05_RECLAIM_V1','M05_SEQUENCE_V2'}:
+    if request.get('investigation_reply_policy') in {'M05_RECLAIM_V1','M05_SEQUENCE_V2','AI_INTERPRETATION_V3'}:
         investigation_answers = _validate_investigation_answers(envelope.pop('investigation_answers', []),
                                                                 request, assessment)
     rows = []
@@ -275,7 +285,10 @@ def _validate_investigation_answers(rows, request, aliases):
     _need(isinstance(rows, list) and len(rows) <= len(investigations), 'AGENT_REPLY_INVESTIGATION')
     answers = {}
     for row in rows:
-        _need(isinstance(row, dict) and set(row) == {'question_id', 'outcome', 'citation'},
+        fields = {'question_id', 'outcome', 'citation'}
+        allowed_fields = (fields | {'explanation'} if request.get('investigation_reply_policy') == 'AI_INTERPRETATION_V3'
+                          else fields)
+        _need(isinstance(row, dict) and fields <= set(row) <= allowed_fields,
               'AGENT_REPLY_INVESTIGATION')
         question = row['question_id']
         _choice(question, investigations, 'AGENT_REPLY_INVESTIGATION')
@@ -286,15 +299,32 @@ def _validate_investigation_answers(rows, request, aliases):
         evidence_id = item.get('evidence_id')
         response_objective = item.get('hypothesis', {}).get('objective') == 'TEST_OPPOSING_RESPONSE_AFTER_RECLAIM'
         test_key = 'response_test' if response_objective else 'reclaim_test'
-        expected = (None if response_objective and request.get('investigation_reply_policy') != 'M05_SEQUENCE_V2'
+        expected = (None if response_objective and request.get('investigation_reply_policy') not in {'M05_SEQUENCE_V2','AI_INTERPRETATION_V3'}
                     else item.get(test_key, {}).get('observed_outcome'))
+        result = {'question_id': item['question_id'], 'outcome': outcome,
+                  'evidence_id': evidence_id if outcome != 'UNRESOLVED' else None}
         if outcome != 'UNRESOLVED':
-            _need(expected == outcome and evidence_id in aliases and row['citation'] == aliases[evidence_id],
+            _need(evidence_id in aliases and row['citation'] == aliases[evidence_id],
                   'AGENT_REPLY_INVESTIGATION')
+            if expected != outcome:
+                observation = item.get('observation')
+                observation = observation if isinstance(observation, dict) else {}
+                value = observation.get('value') or {}
+                _need(request.get('investigation_reply_policy') == 'AI_INTERPRETATION_V3'
+                      and expected is None and item.get('status') == 'VERIFIED_SOURCE_OBSERVATION'
+                      and item.get('hypothesis', {}).get('objective') not in
+                          {'TEST_SAME_REFERENCE_RECLAIM', 'TEST_OPPOSING_RESPONSE_AFTER_RECLAIM'}
+                      and item.get('reference_correspondence') == 'SAME_REFERENCE'
+                      and observation.get('complete') is True and observation.get('qualification') == 'QUALIFIED'
+                      and isinstance(value, dict) and value.get('scope') == 'COMPLETE_SELECTED_METHOD_VALUE'
+                      and _advice_text(row.get('explanation'), set(aliases.values())),
+                      'AGENT_REPLY_INVESTIGATION')
+                result.update(outcome='AI_INTERPRETED_' + outcome,
+                              interpretation_kind='MODEL_INTERPRETATION_NOT_DETERMINISTIC_CERTIFICATION',
+                              explanation=row['explanation'])
         else:
             _need(row['citation'] is None, 'AGENT_REPLY_INVESTIGATION')
-        answers[question] = {'question_id': item['question_id'], 'outcome': outcome,
-                             'evidence_id': evidence_id if outcome != 'UNRESOLVED' else None}
+        answers[question] = result
     return [answers.get(question, {'question_id': item['question_id'], 'outcome': 'UNRESOLVED', 'evidence_id': None})
             for question, item in investigations.items()]
 
@@ -310,7 +340,7 @@ def _validate_legacy(reply, request):
     keys = {'schema_version', 'stage', 'rows', 'trade_authorization'}
     if request.get('reply_binding_policy') != 'SERVER_BOUND_MATERIAL_V1':
         keys.add('material_sha256')
-    if request['stage'] == FINAL:
+    if request['stage'] in FINAL_STAGES:
         keys.add('assessment')
     _need(isinstance(reply, dict) and set(reply) == keys
         and reply['schema_version'] == REPLY and reply['stage'] == request['stage']
@@ -365,8 +395,19 @@ def _validate_legacy(reply, request):
                     _need(any(c in row['support'] and c in card['citations'] and
                         card['citations'][c]==target['citations'].get(c) for c in target['formation_citations']),
                         'AGENT_REPLY_CITATION')
-                _need(row['stage'] in {'READY_FOR_DEEP', 'FAST_WITH_ROOM'} and target['eligible'],
+                _need(row['stage'] in {'READY_FOR_DEEP', 'FAST_WITH_ROOM'} and
+                      (target['eligible'] or target.get('conditional_research_eligible')),
                       'AGENT_REPLY_ADVICE')
+                # A card flagged eligible must meet every strict ready condition.
+                # A conditionally eligible card may be handed off in the reply, but
+                # the deterministic gate downgrades it to conditional research.
+                if (request.get('handoff_policy') == 'STRICT_RESEARCH_READY_V1'
+                        and target['eligible']):
+                    _need(target.get('stage') in {'READY_FOR_DEEP', 'FAST_WITH_ROOM'}
+                          and target.get('qualification') == 'QUALIFIED'
+                          and target.get('room', {}).get('status') == 'ROOM_OBSERVED'
+                          and target.get('economics', {}).get('status') == 'ECONOMICS_FAVORABLE_FOR_RESEARCH',
+                          'AGENT_REPLY_ADVICE')
                 _need(bool(set(row['support']).intersection(target['formation_citations'])),
                       'AGENT_REPLY_CITATION')
                 selected += 1
@@ -461,9 +502,10 @@ def file_brief(request):
                      'registered method-sequence query. M25/M26/M27 may use qualified current points; '
                      'a current point does not establish a historical sequence. An executed '
                      'observation does not itself resolve the analytical question.')
-    if request.get('shortlist_layout'):
+    if (request.get('shortlist_layout') or
+            request.get('stage') == DISCOVERY and request.get('input_budget_policy') == 'FILE_ANALYTICAL_INPUT_V2'):
         guidance += '\n' + ai_view.SHORTLIST_LEGEND
-    if request.get('investigation_reply_policy') in {'M05_RECLAIM_V1','M05_SEQUENCE_V2'}:
+    if request.get('investigation_reply_policy') in {'M05_RECLAIM_V1','M05_SEQUENCE_V2','AI_INTERPRETATION_V3'}:
         if request['stage'] == DISCOVERY:
             guidance += ('\nFor F4/M05 with exactly one supporting frozen reference, you may use '
                          'TEST_SAME_REFERENCE_RECLAIM to ask whether a reclaim was observed before '
@@ -475,11 +517,26 @@ def file_brief(request):
         else:
             field = ('reclaim_test' if request['investigation_reply_policy'] == 'M05_RECLAIM_V1'
                      else 'question-specific test')
-            guidance += ('\nOptionally add investigation_answers to your reply. Each entry has question_id, '
-                         'outcome and citation. Use the Q alias shown as question_id. Use '
-                         f'SUPPORTED or CONTRADICTED only if {field}.observed_outcome matches, and '
-                         'cite that investigation\'s A alias. Otherwise use UNRESOLVED and null citation. '
-                         'Missing answers remain UNRESOLVED. This verdict covers the typed question only.')
+            if request['investigation_reply_policy'] == 'AI_INTERPRETATION_V3':
+                guidance += ('\nOptionally add investigation_answers. Each entry has question_id, outcome '
+                    'and citation. Use the Q alias and the investigation\'s A alias. For a typed test, '
+                    'SUPPORTED or CONTRADICTED must match its observed_outcome. For another question, use '
+                    'those outcomes only with a complete qualified observation linked to SAME_REFERENCE; '
+                    'add a brief explanation field without invented numbers. This is a model interpretation, '
+                    'not deterministic certification. If reference, observation or sequence is incomplete, '
+                    'use UNRESOLVED and null citation. Missing answers remain UNRESOLVED. '
+                    'Never change admission gates.')
+            else:
+                guidance += ('\nOptionally add investigation_answers to your reply. Each entry has question_id, '
+                             'outcome and citation. Use the Q alias shown as question_id. Use '
+                             f'SUPPORTED or CONTRADICTED only if {field}.observed_outcome matches, and '
+                             'cite that investigation\'s A alias. Otherwise use UNRESOLVED and null citation. '
+                             'Missing answers remain UNRESOLVED. This verdict covers the typed question only.')
+    if request['stage'] == REVALIDATION:
+        guidance += ('\nThis is a bounded final revalidation after a closed-bar cutoff rollover. '
+                     'The original Shortlist and its decisions remain historical records. Re-decide only '
+                     'the supplied refreshed candidates against the supplied current-cutoff evidence. '
+                     'Do not infer that an unrefreshed candidate is current; do not create orders.')
     brief = guidance + '\n<analytical-view>\n' + encode(ai_view.analytical_view(request), compact=True) + '\n</analytical-view>'
     if len(brief.encode()) > request['max_input_bytes']:
         raise ContractError('AGENT_INPUT_SIZE')
@@ -509,9 +566,12 @@ class AIResearch:
         # Scanning and evidence preparation happen before AI work and must not
         # consume the two-stage operational allowance.
         self.started = None
+        self.revalidation_started = None
+        self.file_interactive_seconds = 0.0
         self.status = {'state': 'AI_DISCOVERY_NOT_STARTED', 'stages': {}, 'investigations': [],
             'limits': asdict(self.limits), 'current_market_interpretation': False,
-            'trade_authorization': False, 'model_tasks': 0, 'provider_attempts': 0}
+            'trade_authorization': False, 'model_tasks': 0, 'provider_attempts': 0,
+            'revalidation_attempts': 0, 'revalidation': None}
 
     def _request(self, stage, evidence, *, at, mode, extra, config):
         from .agent_review import _bounded_context
@@ -535,6 +595,7 @@ class AIResearch:
             'dispatch_reservation_policy': COMPACT_SUBMISSION_POLICY,
             'page_command_policy': STAGE_BOUND_PAGE_COMMANDS,
             'method_family_policy':'REGISTRY_FAMILY_ALLOWLIST_V1',
+            'handoff_policy':'STRICT_RESEARCH_READY_V1',
             'review_batch_index': 1,
             'question_limit': self.question_limit, 'card_limit': self.card_limit,
             'horizon_hours': 15, 'closed_history_methods': sorted(CLOSED_METHODS), 'registry': registry,
@@ -547,11 +608,11 @@ class AIResearch:
             body['guidance_sha256'] = digest(ai_view.GUIDANCE.read_bytes())
             body['reply_binding_policy'] = 'SERVER_BOUND_MATERIAL_V1'
             if self.transport == FILE_TRANSPORT:
-                body['investigation_reply_policy'] = 'M05_SEQUENCE_V2'
-            if stage == FINAL and self.offline_frame_trial:
+                body['investigation_reply_policy'] = 'AI_INTERPRETATION_V3'
+            if stage in FINAL_STAGES and self.offline_frame_trial:
                 _need(mode in {'AUTHENTIC_REPLAY', 'SYNTHETIC'}, 'AGENT_INPUT_SIZE')
                 body.update(max_input_bytes=OFFLINE_TRIAL_BYTES, input_budget_policy=OFFLINE_TRIAL)
-            if stage == FINAL:
+            if stage in FINAL_STAGES:
                 from .native_identity import compact_adapter_supported
                 shortlist_limit = self.limits.max_native_shortlist_input_bytes
                 if shortlist_limit is not None and self.transport == FILE_TRANSPORT:
@@ -584,23 +645,47 @@ class AIResearch:
             self.started = monotonic()
         return self.started
 
+    def _start_revalidation_clock(self):
+        if self.revalidation_started is None:
+            self.revalidation_started = monotonic()
+        return self.revalidation_started
+
+    def _revalidation_elapsed(self):
+        return max(0, monotonic() - self._start_revalidation_clock())
+
+    def _revalidation_remaining(self):
+        return max(0, int(self.limits.file_stage_seconds - self._revalidation_elapsed()))
+
     def _elapsed(self):
-        return max(0, monotonic() - self._start_clock())
+        elapsed = monotonic() - self._start_clock()
+        if self.transport == FILE_TRANSPORT:
+            elapsed -= self.file_interactive_seconds
+        return max(0, elapsed)
 
     def _request_wait(self, remaining):
-        # File stages use the configured per-stage review window, not the
-        # market-data freshness window.  The total research deadline remains
-        # authoritative, so a long first stage still leaves its bounded share.
-        cap = self.limits.file_stage_seconds if self.transport == FILE_TRANSPORT else self.limits.freshness_seconds
-        return max(1, min(cap, remaining))
+        # File reasoning has a separate stage allowance; its wait does not
+        # spend the processing deadline shared with targeted investigation.
+        if self.transport == FILE_TRANSPORT:
+            return self.limits.file_stage_seconds
+        return max(1, min(self.limits.freshness_seconds, remaining))
 
     def _run(self, stage, evidence, *, at, mode, extra, config):
         self._start_clock()
         if self.model_view and stage in self.status['stages']:
+            prior = self.status['stages'][stage]
+            if (stage == REVALIDATION and prior.get('status') in
+                    {'AI_REVALIDATION_FILE_VALIDATED', 'AI_REVALIDATION_VERIFIED'}):
+                return prior.get('reply', {}).get('rows')
             return None
-        pending = 'AI_DISCOVERY_PENDING' if stage == DISCOVERY else 'AI_SHORTLIST_PENDING'
+        revalidation = stage == REVALIDATION
+        if revalidation:
+            self._start_revalidation_clock()
+        pending = {'DISCOVERY': 'AI_DISCOVERY_PENDING', FINAL: 'AI_SHORTLIST_PENDING',
+                   REVALIDATION: 'AI_REVALIDATION_PENDING'}[stage]
         detail = {'status': pending}
-        if stage == FINAL and self.model_view and 'candidate_ids' in extra:
+        if revalidation:
+            detail['revalidation'] = True
+        if stage in FINAL_STAGES and self.model_view and 'candidate_ids' in extra:
             # The existing stage audit retains the full ordered ledger. The request
             # binds it by count and hash without copying it into each candidate packet.
             detail['candidate_ids'] = list(extra['candidate_ids'])
@@ -608,7 +693,10 @@ class AIResearch:
         self.status['stages'][stage] = detail
         if self.gateway is None:
             detail.update(status='AI_PROVIDER_UNAVAILABLE', reason='NO_NATIVE_GATEWAY')
-        elif (self.status['model_tasks'] >= self.limits.max_native_tasks
+        elif revalidation and (self.status.get('revalidation_attempts', 0) >= 1
+                or self._revalidation_remaining() <= 0):
+            detail.update(status='AI_REVALIDATION_INCOMPLETE', reason='REVALIDATION_STAGE_DEADLINE_EXHAUSTED')
+        elif not revalidation and (self.status['model_tasks'] >= self.limits.max_native_tasks
                 or self.status['provider_attempts'] >= self.limits.max_provider_attempts
                 or self._elapsed() >= self.limits.deadline_seconds):
             detail.update(status='AI_PROVIDER_UNAVAILABLE', reason='NATIVE_TASK_OR_TIME_BUDGET_EXHAUSTED')
@@ -641,7 +729,7 @@ class AIResearch:
                             raise
                         binding = 'PACKET_OR_NATIVE_FRAME_BYTE_LIMIT'
                         last = chosen.pop()
-                        if self.model_view and stage == FINAL:
+                        if self.model_view and stage in FINAL_STAGES:
                             key = _dossier_key(last)
                             chosen = [row for row in chosen if _dossier_key(row) != key]
                             kept = {row['id'] for row in chosen}
@@ -666,14 +754,34 @@ class AIResearch:
                         detail['dossier_count'] = len({_dossier_key(row) for row in chosen})
                         detail['omitted_ids'] = sorted(set(extra.get('candidate_ids', ())) -
                                                        set(detail['supplied_ids']))
-                if stage==FINAL:
+                if stage in FINAL_STAGES:
+                    detail['handoff_policy'] = request.get('handoff_policy')
                     detail['primary_families']={e['id']:e['primary_family'] for e in request['evidence']}
                     detail['qualified_alternatives']={e['id']:e.get('qualified_alternatives',{})
                         for e in request['evidence'] if e.get('qualified_alternatives')}
-                self.status['model_tasks'] += 1
-                remaining = max(0, int(self.limits.deadline_seconds - self._elapsed()))
+                if revalidation:
+                    self.status['revalidation_attempts'] = self.status.get('revalidation_attempts', 0) + 1
+                    remaining = self._revalidation_remaining()
+                else:
+                    self.status['model_tasks'] += 1
+                    remaining = max(0, int(self.limits.deadline_seconds - self._elapsed()))
+                detail['stage_budget_seconds'] = remaining
+                if remaining <= 0:
+                    raise ContractError('REVALIDATION_STAGE_DEADLINE_EXHAUSTED' if revalidation
+                                        else 'NATIVE_TASK_OR_TIME_BUDGET_EXHAUSTED')
                 per_request_wait = self._request_wait(remaining)
-                collected = self.gateway(request, per_request_wait)
+                if revalidation:
+                    per_request_wait = min(per_request_wait, remaining)
+                detail['reasoning_allowance_seconds'] = per_request_wait
+                if self.transport == FILE_TRANSPORT and not revalidation:
+                    wait_started = monotonic()
+                    try:
+                        collected = self.gateway(request, per_request_wait)
+                    finally:
+                        self.file_interactive_seconds += max(0, monotonic() - wait_started)
+                        self.status['file_interactive_seconds'] = self.file_interactive_seconds
+                else:
+                    collected = self.gateway(request, per_request_wait)
                 collector = collected.get('collector', {})
                 if self.transport == FILE_TRANSPORT:
                     raw = collected['raw']
@@ -685,7 +793,8 @@ class AIResearch:
                 self.status['provider_attempts'] += collector.get('observed_model_attempts', 0)
                 if self.transport != FILE_TRANSPORT and receipt is None:
                     reason = (collector.get('terminal_error') or {}).get('code', collector['status'])
-                    detail.update(status=_failed_state(reason), reason=reason)
+                    detail.update(status=('AI_REVALIDATION_INCOMPLETE' if revalidation
+                        else _failed_state(reason)), reason=reason)
                 else:
                     if self.transport != FILE_TRANSPORT:
                         raw = collected['raw']
@@ -722,7 +831,11 @@ class AIResearch:
                             return None
                         self.status['state']=verified
                         return accepted_rows
-                    verified='AI_SHORTLIST_FILE_VALIDATED' if self.transport == FILE_TRANSPORT else 'AI_SHORTLIST_VERIFIED'
+                    verified = ('AI_SHORTLIST_FILE_VALIDATED' if self.transport == FILE_TRANSPORT
+                                else 'AI_SHORTLIST_VERIFIED')
+                    if revalidation:
+                        verified = ('AI_REVALIDATION_FILE_VALIDATED' if self.transport == FILE_TRANSPORT
+                                    else 'AI_REVALIDATION_VERIFIED')
                     detail.update(status=verified,reply=checked['reply'],accepted=checked['accepted'])
                     if checked.get('contradiction_attributions'):
                         detail['contradiction_attributions'] = checked['contradiction_attributions']
@@ -730,13 +843,20 @@ class AIResearch:
                         detail['investigation_answers'] = checked['investigation_answers']
                         answers = {row['question_id']: row for row in checked['investigation_answers']}
                         self.status['investigations'] = [
-                            {**item, 'analytical_resolution': answers[item['question_id']]['outcome']}
+                            {**item, 'analytical_resolution': answers[item['question_id']]['outcome'],
+                             **({'analytical_interpretation': answers[item['question_id']]}
+                                if answers[item['question_id']].get('interpretation_kind') else {})}
                             if item['question_id'] in answers else item
                             for item in self.status['investigations']]
+                    detail['completed_at_utc'] = self.clock() if self.clock else at
                     self.status['state']=verified
+                    if revalidation:
+                        detail['revalidated'] = len(checked['reply']['rows'])
+                        detail['revalidation_completed_at_utc'] = detail['completed_at_utc']
                     return checked['reply']['rows']
             except ContractError as error:
-                detail.update(status=_failed_state(str(error)), reason=str(error))
+                detail.update(status=('AI_REVALIDATION_INCOMPLETE' if revalidation
+                    else _failed_state(str(error))), reason=str(error))
         self.status['state'] = detail['status']
         return None
 
@@ -809,6 +929,38 @@ class AIResearch:
         return result
 
     def shortlist(self, cards, reviews, facts, *, at, mode, context, config, conditional, shadow_selected=()):
+        candidate_ids = [card.id for card in cards]
+        evidence = self._shortlist_evidence(cards, reviews, facts, at=at, mode=mode,
+            conditional=conditional, candidate_ids=candidate_ids, shadow_selected=shadow_selected)
+        return self._run(FINAL, evidence, at=at, mode=mode, extra={
+            'context': context, 'assessment_evidence': self._assessment_evidence(),
+            'omitted_count': len(cards) - len(evidence),
+            'discovery_material_sha256': self.status['stages'][DISCOVERY]['material_sha256'],
+            'investigations': self.status['investigations'],
+            'live_specialist_acquisition': live_specialist_acquisition(self.status),
+            **({'candidate_ids': candidate_ids, 'investigation_scope': self.status.get('investigation_scope')}
+               if self.model_view else {})}, config=config)
+
+    def revalidate(self, cards, reviews, facts, *, at, mode, context, config, conditional,
+                   candidate_ids=None, shadow_selected=()):
+        """Ask the same configured provider to re-decide refreshed candidates only."""
+        candidate_ids = list(candidate_ids or [card.id for card in cards])
+        evidence = self._shortlist_evidence(cards, reviews, facts, at=at, mode=mode,
+            conditional=conditional, candidate_ids=candidate_ids, shadow_selected=shadow_selected)
+        return self._run(REVALIDATION, evidence, at=at, mode=mode, extra={
+            'context': context, 'assessment_evidence': self._assessment_evidence(),
+            'omitted_count': 0,
+            'discovery_material_sha256': self.status['stages'][DISCOVERY]['material_sha256'],
+            'investigations': self.status['investigations'],
+            **({'candidate_ids': candidate_ids, 'investigation_scope': self.status.get('investigation_scope')}
+               if self.model_view else {})}, config=config)
+
+    def _assessment_evidence(self):
+        return shortlist_assessment_evidence(self.discovery_rows,
+            self.status['stages'][DISCOVERY]['supplied_ids'], self.status['investigations'])
+
+    def _shortlist_evidence(self, cards, reviews, facts, *, at, mode, conditional,
+                            candidate_ids, shadow_selected=()):
         by_review = {r['card_id']: r for r in reviews}
         admissible = {row['card_id'] for row in conditional}
         evidence = []
@@ -880,7 +1032,9 @@ class AIResearch:
                 'timeframe': card.timeframe, 'reference': {'id':card.reference.id,**ref},
                 'side': primary.direction,
                 'families': card.family_ids, 'primary_family': card.primary_family, 'methods': card.method_ids,
-                'stage': review['stage'], 'eligible': review['stage'] in DEEP or card.id in admissible,
+                'stage': review['stage'],
+                'eligible': review['stage'] in {'READY_FOR_DEEP', 'FAST_WITH_ROOM'} and card.qualification == 'QUALIFIED',
+                'conditional_research_eligible': card.id in admissible,
                 'citations': values, 'formation_citations': formation_ids,
                 'event_order': list(events), 'omitted_facts': len(catalog) - len(salient),
                 **({'omitted_fact_measurements': sorted(set(f.measurement for i, f in catalog.items() if i not in salient)),
@@ -949,16 +1103,7 @@ class AIResearch:
                     if citation in other['citations']:
                         current['citations'].setdefault(citation,other['citations'][citation])
             if alternatives:current['qualified_alternatives']=alternatives
-        # Give a zero-card comparison a source-cited observation to interpret.
-        assessment_evidence = shortlist_assessment_evidence(self.discovery_rows,
-            self.status['stages'][DISCOVERY]['supplied_ids'], self.status['investigations'])
-        return self._run(FINAL, evidence, at=at, mode=mode, extra={
-            'context': context, 'assessment_evidence': assessment_evidence, 'omitted_count': len(cards) - len(evidence),
-            'discovery_material_sha256': self.status['stages'][DISCOVERY]['material_sha256'],
-            'investigations': self.status['investigations'],
-            'live_specialist_acquisition': live_specialist_acquisition(self.status),
-            **({'candidate_ids': candidate_ids, 'investigation_scope': self.status.get('investigation_scope')}
-               if self.model_view else {})}, config=config)
+        return evidence
 
 
 def _card_measurements(card, selected, at):
@@ -1012,7 +1157,7 @@ def _failed_state(reason):
     return 'AI_RECEIPT_UNVERIFIED'
 
 
-def research_with_files(directory, *, clock, progress=None):
+def research_with_files(directory, *, clock, progress=None, provider_model=None):
     """Use the existing worker and scanner with a bounded local exchange."""
     from .file_transport import publish, wait
     from .settings import load_config
@@ -1036,6 +1181,8 @@ def research_with_files(directory, *, clock, progress=None):
                           model_view=ai_view.VIEW, transport=FILE_TRANSPORT)
     research.status.update(transport=FILE_TRANSPORT, model_execution_observed=False,
                            provenance='FILE_SUBMISSION; MODEL_AUTHORSHIP_NOT_INDEPENDENTLY_VERIFIED')
+    if provider_model is not None:
+        research.status['provider_model'] = provider_model
     return research
 
 
@@ -1080,16 +1227,79 @@ def research_with_native(directory, *, audit_config, identity, clock, progress=N
                       limits=Limits(**load_config().get('ai_core',{})), model_view=model_view, packet_directory=directory)
 
 
-def reconcile(report, research, decisions, reviews, conditional, *, as_of):
-    """Record snapshot completion and apply the existing admission gates."""
-    strict = {r['card_id']: r for r in reviews if r['stage'] in DEEP}
+def _select_rows(decisions, reviews, conditional, stage, *, file_mode):
+    """Apply ordered AI decisions to the current admission gates.
+
+    This helper is deliberately free of any cutoff/clock policy so the same
+    deterministic selection can be replayed for the historical Shortlist and
+    for the final revalidated decision set.
+    """
+    strict_policy = stage.get('handoff_policy') == 'STRICT_RESEARCH_READY_V1'
+    strict = {r['card_id']: r for r in reviews if r['stage'] in
+              ({'READY_FOR_DEEP', 'FAST_WITH_ROOM'} if strict_policy else DEEP)}
     qualified_conditional = {r['card_id']: r for r in conditional}
     selected = []
     conditional_selected = []
     seen = set()
     reconciled = []
+    for decision in decisions:
+        cid = decision['id']
+        reason = decision['decision']
+        selected_target = None
+        if reason == 'HANDOFF':
+            primary=stage.get('primary_families',{}).get(cid)
+            target=(cid if decision['interpretation']==primary else
+                stage.get('qualified_alternatives',{}).get(cid,{}).get(decision['interpretation']))
+            if target not in stage.get('supplied_ids',[]):
+                target=None
+            row = strict.get(target) or qualified_conditional.get(target)
+            if row is None:
+                reason = 'CURRENT_ADMISSION_GATE'
+            elif row['instrument'] in seen:
+                reason = 'SHARED_NATIVE_CONTRACT'
+            else:
+                seen.add(row['instrument'])
+                chosen = {**row, 'rank': len(seen), 'ai_reasoning': decision,
+                          'reasoning_status': ('FILE_VALIDATED_SHORTLIST' if file_mode
+                                               else 'VERIFIED_AI_SHORTLIST')}
+                if target in strict:
+                    chosen['next_deep_analyst_question'] = decision['next_question']
+                    selected.append(chosen)
+                else:
+                    chosen['analyst_question'] = decision['next_question']
+                    conditional_selected.append(chosen)
+                selected_target = target
+                reason = 'SELECTED'
+        reconciled.append({'card_id': cid, 'disposition': reason, 'reasoning': decision,
+            **({'selected_card_id':selected_target} if selected_target else {})})
+    return selected, conditional_selected, reconciled
+
+
+def reconcile(report, research, decisions, reviews, conditional, *, as_of,
+              valid_card_ids=None, final_state=None, final_reason=None,
+              revalidated_from=None, unresolved=None):
+    """Intersect the model's ordered decisions with the current admission gates.
+
+    Legacy calls keep the original whole-review cutoff guard.  A revalidated
+    call supplies ``valid_card_ids`` so only decisions whose cards still have
+    current evidence survive; unaffected cards are not invalidated by an
+    unrelated timeframe rollover.  Accepted rows are never silently dropped:
+    every stale or unresolved decision is retained with an explicit disposition.
+    """
     status = research.status
+    file_mode = research.transport == FILE_TRANSPORT
+    stale_reconciled = []
+    reconciled = []
     final = status['stages'].get(FINAL, {})
+    revalidation_stage = status['stages'].get(REVALIDATION, {})
+    if revalidation_stage:
+        final = {**final,
+            'supplied_ids': sorted(set(final.get('supplied_ids', ()))
+                | set(revalidation_stage.get('supplied_ids', ()))),
+            'primary_families': {**final.get('primary_families', {}),
+                **revalidation_stage.get('primary_families', {})},
+            'qualified_alternatives': {**final.get('qualified_alternatives', {}),
+                **revalidation_stage.get('qualified_alternatives', {})}}
     investigation_complete = status.get('closed_investigation_complete', status.get('investigation_complete', True))
     status['current_market_interpretation'] = False
     status.pop('snapshot_research', None)
@@ -1100,15 +1310,14 @@ def reconcile(report, research, decisions, reviews, conditional, *, as_of):
             'frozen_cutoffs': report.get('frozen_cutoffs', {}),
         }
     if decisions is not None and report.get('mode') == 'LIVE':
-        lag = (utc(as_of) - utc(final['request_evidence_as_of_utc'])).total_seconds()
         from .screening import closed_cutoff
         closed_cutoffs = {tf: closed_cutoff(as_of, tf) for tf in report['frozen_cutoffs']}
         advanced = closed_cutoffs != report['frozen_cutoffs']
-        if report.get('clock_anomalies') or advanced or not 0 <= lag <= research.limits.freshness_seconds:
+        if report.get('clock_anomalies'):
             status['state'] = 'AI_EVIDENCE_STALE'
+            status['stale_reason'] = 'CLOCK_ANOMALY'
             status['snapshot_research']['current_market_freshness'] = {
-                'reason': ('CLOCK_UNCERTAINTY' if report.get('clock_anomalies') or lag < 0 else
-                           'CLOSED_CUTOFF_CHANGED' if advanced else 'FRESHNESS_WINDOW_EXCEEDED'),
+                'reason': 'CLOCK_UNCERTAINTY',
                 'checked_at_utc': as_of,
                 'closed_cutoffs': closed_cutoffs,
                 'subsequent_observations': 'NOT_EVALUATED',
@@ -1119,45 +1328,86 @@ def reconcile(report, research, decisions, reviews, conditional, *, as_of):
             reconciled.extend({'card_id': row['id'], 'disposition': 'HISTORICAL_REVIEW_ONLY'}
                               for row in decisions)
             decisions = None
+        elif valid_card_ids is None:
+            evidence_at = final.get('request_evidence_as_of_utc',
+                status['stages'].get(FINAL, {}).get('request_evidence_as_of_utc'))
+            lag = (utc(as_of) - utc(evidence_at)).total_seconds()
+            if advanced or not 0 <= lag <= research.limits.freshness_seconds:
+                status['state'] = 'AI_EVIDENCE_STALE'
+                status['stale_reason'] = ('CLOSED_CUTOFF_ADVANCED' if advanced
+                    else 'AI_DECISION_OUTSIDE_FRESHNESS_WINDOW')
+                status['snapshot_research']['current_market_freshness'] = {
+                    'reason': ('CLOCK_UNCERTAINTY' if lag < 0 else
+                               'CLOSED_CUTOFF_CHANGED' if advanced else 'FRESHNESS_WINDOW_EXCEEDED'),
+                    'checked_at_utc': as_of,
+                    'closed_cutoffs': closed_cutoffs,
+                    'subsequent_observations': 'NOT_EVALUATED',
+                    'subsequent_applicability': 'UNKNOWN',
+                }
+                # The validated decisions and citations are already stored in the
+                # Shortlist stage. Mark their scope without copying or admitting them.
+                reconciled.extend({'card_id': row['id'], 'disposition': 'HISTORICAL_REVIEW_ONLY'}
+                                  for row in decisions)
+                decisions = None
+        else:
+            kept = []
+            for decision in decisions:
+                if decision['id'] in valid_card_ids:
+                    kept.append(decision)
+                else:
+                    stale_reconciled.append({'card_id': decision['id'],
+                        'disposition': 'STALE_EVIDENCE',
+                        'reason': 'CUTOFF_ADVANCED_WITHOUT_CURRENT_REVALIDATION',
+                        'reasoning': decision})
+            decisions = kept
+            if stale_reconciled:
+                status['stale_decisions'] = stale_reconciled
+            if not decisions and stale_reconciled:
+                status['state'] = 'AI_EVIDENCE_STALE'
+                status['stale_reason'] = 'ALL_DECISIONS_REQUIRE_CURRENT_REVALIDATION'
+                decisions = None
     if decisions is not None and not investigation_complete:
         status['state'] = 'AI_INVESTIGATION_INCOMPLETE'
         decisions = None
     if decisions is not None:
-        status['state'] = 'AI_RESEARCH_COMPLETE'
-        status['current_market_interpretation'] = report['mode'] == 'LIVE'
-        for decision in decisions:
-            cid = decision['id']
-            reason = decision['decision']
-            selected_target = None
-            if reason == 'HANDOFF':
-                primary=final.get('primary_families',{}).get(cid)
-                target=(cid if decision['interpretation']==primary else
-                    final.get('qualified_alternatives',{}).get(cid,{}).get(decision['interpretation']))
-                if target not in final.get('supplied_ids',[]):
-                    target=None
-                row = strict.get(target) or qualified_conditional.get(target)
-                if row is None:
-                    reason = 'CURRENT_ADMISSION_GATE'
-                elif row['instrument'] in seen:
-                    reason = 'SHARED_NATIVE_CONTRACT'
-                else:
-                    seen.add(row['instrument'])
-                    chosen = {**row, 'rank': len(seen), 'ai_reasoning': decision,
-                              'reasoning_status': ('FILE_VALIDATED_SHORTLIST' if research.transport == FILE_TRANSPORT
-                                                   else 'VERIFIED_AI_SHORTLIST')}
-                    if target in strict:
-                        chosen['next_deep_analyst_question'] = decision['next_question']
-                        selected.append(chosen)
-                    else:
-                        chosen['analyst_question'] = decision['next_question']
-                        conditional_selected.append(chosen)
-                    selected_target = target
-                    reason = 'SELECTED'
-            reconciled.append({'card_id': cid, 'disposition': reason, 'reasoning': decision,
-                **({'selected_card_id':selected_target} if selected_target else {})})
-    reviewed = {r['card_id'] for r in reconciled} | {r['selected_card_id'] for r in reconciled if 'selected_card_id' in r}
+        status['state'] = final_state or 'AI_RESEARCH_COMPLETE'
+        status['current_market_interpretation'] = (report['mode'] == 'LIVE'
+            and status['state'] == 'AI_RESEARCH_COMPLETE')
+        if final_reason:
+            status['reason'] = final_reason
+        selected, conditional_selected, reconciled = _select_rows(
+            decisions, reviews, conditional, final, file_mode=file_mode)
+        reconciled.extend(stale_reconciled)
+        for cid, reason in (unresolved or {}).items():
+            reconciled.append({'card_id': cid, 'disposition': 'UNRESOLVED_REVALIDATION',
+                'reason': reason})
+        inverse = {new: old for old, new in (revalidated_from or {}).items()}
+        for row in list(reconciled):
+            if row['card_id'] in inverse:
+                marker = {'card_id': inverse[row['card_id']],
+                    'disposition': 'REVALIDATED_CURRENT_EVIDENCE',
+                    'reasoning': row['reasoning'],
+                    'revalidated_card_id': row['card_id']}
+                if 'selected_card_id' in row:
+                    marker['selected_card_id'] = row['selected_card_id']
+                reconciled.append(marker)
+    else:
+        selected = []
+        conditional_selected = []
+        if final_state == 'AI_REVALIDATION_INCOMPLETE' and status['state'] != 'AI_EVIDENCE_STALE':
+            status['state'] = final_state
+            if final_reason:
+                status['reason'] = final_reason
+        reconciled.extend(stale_reconciled)
+        reconciled.extend({'card_id': cid, 'disposition': 'UNRESOLVED_REVALIDATION',
+            'reason': reason} for cid, reason in (unresolved or {}).items())
+    # Every reviewed card needs a disposition even when no verified AI decision
+    # set was available, so downstream consideration records never miss one.
+    reviewed = ({r['card_id'] for r in reconciled}
+        | {r['selected_card_id'] for r in reconciled if 'selected_card_id' in r})
     omitted = set(r['card_id'] for r in reviews) - reviewed
-    reconciled.extend({'card_id': cid, 'disposition': 'NOT_REVIEWED_BY_VERIFIED_AI'} for cid in sorted(omitted))
+    reconciled.extend({'card_id': cid, 'disposition': 'NOT_REVIEWED_BY_VERIFIED_AI'}
+        for cid in sorted(omitted))
     status['reconciliation'] = reconciled
     review_by_id={r['card_id']:r for r in reviews}
     status['watches'] = [{'card_id':row['card_id'], 'native_symbol':review_by_id[row['card_id']]['instrument'],
@@ -1166,18 +1416,22 @@ def reconcile(report, research, decisions, reviews, conditional, *, as_of):
         and review_by_id[row['card_id']]['stage'] not in {'LATE','INVALIDATED'}]
     report['shortlist'] = selected
     report['conditional_research_candidates'] = conditional_selected
-    if research.transport == FILE_TRANSPORT:
+    if file_mode:
         status['provider_attempts'] = None
         if isinstance(report.get('consultant'), dict):
             report['consultant']['observed_model_attempts'] = None
-    report['llm_calls'] = None if research.transport == FILE_TRANSPORT else status['provider_attempts']
+    report['llm_calls'] = None if file_mode else status['provider_attempts']
     report['llm_status'] = status['state']
     report['empty_shortlist_reason'] = (None if selected or conditional_selected else
         'AI_NO_QUALIFIED_HANDOFF_IN_REVIEWED_EVIDENCE' if status['state'] == 'AI_RESEARCH_COMPLETE'
-        else status['state'])
+        else (status.get('reason') or status['state']))
+    if status['state'] in {'AI_REVALIDATION_PARTIAL','AI_REVALIDATION_INCOMPLETE'}:
+        report['partial_reason'] = status.get('reason') or status['state']
     report['ai_research'] = status
     if status['state'] != 'AI_RESEARCH_COMPLETE' and report['operation_status'] != 'BLOCKED_OR_UNQUALIFIED':
-        report['operation_status'] = 'AI_REQUIRED_INCOMPLETE'
+        report['operation_status'] = ('PARTIAL' if status['state'] in
+            {'AI_REVALIDATION_PARTIAL','AI_REVALIDATION_INCOMPLETE'}
+            else 'AI_REQUIRED_INCOMPLETE')
 
 
 def _method_projection(value):
@@ -1273,10 +1527,13 @@ def shortlist_assessment_evidence(discovery_rows, supplied_ids, investigations):
                 'hypothesis': investigation['hypothesis'], 'status': investigation['status']}
         context_id = investigation.get('context_evidence_id')
         if context_id:
+            observation = investigation.get('context_observation') or {}
+            qualified = observation.get('complete') is True and observation.get('qualification') == 'QUALIFIED'
             assessment_evidence[context_id] = {
                 'hypothesis': investigation['hypothesis'],
-                'status': 'CONTEXT_ONLY_PARTIAL_OR_UNQUALIFIED_OBSERVATION',
-                'observation': investigation.get('context_observation')}
+                'status': ('CONTEXT_ONLY_QUALIFIED_OBSERVATION' if qualified
+                           else 'CONTEXT_ONLY_PARTIAL_OR_UNQUALIFIED_OBSERVATION'),
+                'observation': observation}
     return assessment_evidence
 
 
@@ -1456,8 +1713,21 @@ def live_specialist_observations(hypotheses, rows, members, *, client, as_of, mo
     from .transport import ProviderError
 
     specialist, points, context, partials, evidence, faults = {}, {}, {}, [], [], []
-    existing_points = existing_points or {}
-    existing_specialist = existing_specialist or {}
+    # Reuse only source-qualified facts that still match this run's scope and
+    # cutoff. A remembered key alone does not establish a current observation.
+    cutoffs = {(row.get('native_symbol'), row.get('timeframe')): row.get('cutoff')
+               for row in rows.values() if isinstance(row, dict)}
+    existing_points = {key: value for key, value in
+        (existing_points.items() if isinstance(existing_points, dict) else ())
+        if isinstance(key, tuple) and len(key) == 2 and isinstance(value, Fact)
+        and value.mode == mode and value.timeframe == 'CURRENT'
+        and value.usable(as_of=as_of, native_symbol=key[0], qualified=True)}
+    existing_specialist = {key: value for key, value in
+        (existing_specialist.items() if isinstance(existing_specialist, dict) else ())
+        if isinstance(key, tuple) and len(key) == 4 and isinstance(value, Fact)
+        and value.mode == mode and cutoffs.get(key[:2]) is not None
+        and value.usable(as_of=as_of, native_symbol=key[0], qualified=True,
+                         cutoff=cutoffs[key[:2]])}
     answered_flow = {key[:3] for key in existing_specialist}
     unavailable = set()
     cache = getattr(client, '_live_raw_cache', None)
@@ -1469,7 +1739,8 @@ def live_specialist_observations(hypotheses, rows, members, *, client, as_of, mo
             pass
 
     def available():
-        return getattr(getattr(client, 'http', None), 'remaining', 1) >= 1
+        remaining = getattr(getattr(client, 'http', None), 'remaining', 1)
+        return remaining is None or remaining >= 1
 
     def acquire(key, tool, arguments):
         if key in cache:
@@ -1509,7 +1780,22 @@ def live_specialist_observations(hypotheses, rows, members, *, client, as_of, mo
             'native_symbol': symbol, 'timeframe': timeframe,
             'status': 'UNAVAILABLE_SOURCE', 'reason': reason})
 
-    for hypothesis in hypotheses or ():
+    requested = list(hypotheses or ())
+    # A validated price-structure question may explicitly identify executed
+    # participation as its discriminator without naming a specialist method.
+    context_methods = {
+        'COMPARE_EXECUTED_PARTICIPATION': ('M22', {'F2', 'F4', 'F5'}),
+        'COMPARE_RELATIVE_PERFORMANCE': ('M29', {'F8', 'F9'}),
+        'COMPARE_DERIVATIVES_CONTEXT': ('M26', {'F2', 'F4', 'F5', 'F9'}),
+    }
+    for item in hypotheses or ():
+        if not isinstance(item, dict) or item.get('objective') not in context_methods:
+            continue
+        method, families = context_methods[item['objective']]
+        if item.get('method') in CLOSED_METHODS and item.get('family') in families:
+            requested.append({**item, 'method': method, 'objective': 'CHECK_CURRENT_POINT'
+                              if method == 'M29' else item['objective']})
+    for hypothesis in requested:
         if not isinstance(hypothesis, dict):
             continue
         origin = rows.get(hypothesis.get('row_id'))
@@ -1683,6 +1969,24 @@ def live_specialist_observations(hypotheses, rows, members, *, client, as_of, mo
                 'symbols': symbols, 'benchmark': benchmark, 'timeframe': tf,
                 'bars': 120, 'rollingWindow': 20}, receipt, [current.id])
 
+    for item in hypotheses or ():
+        if not isinstance(item, dict) or item.get('objective') not in context_methods:
+            continue
+        method, families = context_methods[item['objective']]
+        if item.get('method') not in CLOSED_METHODS or item.get('family') not in families:
+            continue
+        origin = rows.get(item.get('row_id'), {})
+        symbol, tf, family = origin.get('native_symbol'), origin.get('timeframe'), item['family']
+        if method == 'M22':
+            key = (symbol, tf, method, family)
+            observed = (specialist.get(key) or
+                        (existing_specialist.get(key) if isinstance(existing_specialist, dict) else None)
+                        or context.get(key))
+        else:
+            key = (symbol, method)
+            observed = points.get(key) or (existing_points.get(key) if isinstance(existing_points, dict) else None)
+        if observed is not None:
+            context[(symbol, tf, item['method'], family)] = observed
     return specialist, points, context, partials, evidence, faults
 
 
@@ -1705,10 +2009,10 @@ def investigate_opportunities(research, hypotheses, *, capacity, fetch_selected,
             live_specialist_observations(hypotheses, research.discovery_rows, members,
                 client=client, as_of=as_of or clock(), mode=mode, existing_points=points,
                 existing_specialist=specialist)
-        for key in observed_specialists:
-            specialist.setdefault(key, observed_specialists[key])
-        for key in observed_points:
-            points.setdefault(key, observed_points[key])
+        # A newly acquired qualified observation replaces an expired one;
+        # valid existing facts were already reused without a new request.
+        specialist.update(observed_specialists)
+        points.update(observed_points)
         context.update(observed_context)
         research.status.setdefault('live_specialist_evidence', []).extend(live_evidence)
         research.status.setdefault('live_specialist_faults', []).extend(live_faults)
@@ -1805,12 +2109,11 @@ def investigate_opportunities(research, hypotheses, *, capacity, fetch_selected,
             facts[fact.id] = fact
             entry.update(evidence_id=fact.id, observation=_projection(fact, full=bool(research.model_view)),
                          cache_reused=answer['cache_reused'])
-        else:
-            partial = context.get((name, tf, hypothesis['method'], hypothesis['family']))
-            if isinstance(partial, Fact):
-                facts[partial.id] = partial
-                entry['context_evidence_id'] = partial.id
-                entry['context_observation'] = _projection(partial, full=bool(research.model_view))
+        partial = context.get((name, tf, hypothesis['method'], hypothesis['family']))
+        if isinstance(partial, Fact):
+            facts[partial.id] = partial
+            entry['context_evidence_id'] = partial.id
+            entry['context_observation'] = _projection(partial, full=bool(research.model_view))
         if key in selected and name not in selected_names and name not in {'BTCUSDT', 'ETHUSDT'}:
             selected_names.append(name)
         research.status['investigations'].append(entry)

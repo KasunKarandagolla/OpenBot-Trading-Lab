@@ -1,6 +1,7 @@
 """Offline scanner and provider failure scenarios with exact coverage denominators."""
 from dataclasses import replace
 from datetime import timedelta
+from types import SimpleNamespace
 import json
 import tempfile
 import unittest
@@ -18,6 +19,18 @@ from workflow_fixtures import AT, FakeClient, ScenarioAPI, ScenarioScreen
 
 
 NAMES=('BTCUSDT','ETHUSDT','AUDITUSDT','BEARUSDT','QUIETUSDT')
+
+
+class DeclaredLimitHTTP(SimpleNamespace):
+    """Mirror the real transport contract: a declared finite remaining count."""
+
+    def __init__(self, limit, receipts):
+        super().__init__(receipts=receipts)
+        self.limit = limit
+
+    @property
+    def remaining(self):
+        return max(0, self.limit - len(self.receipts))
 
 
 class CoverageScreen(ScenarioScreen):
@@ -149,7 +162,8 @@ class OfflineCoverage(unittest.TestCase):
         self.assertEqual(report['packs'][1]['evaluated'],5)
         self.assertEqual(report['causal_packs'][0]['evaluated'],5)
         client=FakeClient()
-        client.http.receipts=[{'received_at_utc':AT,'elapsed_ms':1,'response_bytes':1} for _ in range(39)]
+        client.http=DeclaredLimitHTTP(40,[{'received_at_utc':AT,'elapsed_ms':1,'response_bytes':1}
+                                          for _ in range(39)])
         report,screen=self.scan(client=client,ledger='exhausted',api=api)
         self.assertEqual(len(screen.calls),1)
         self.assertEqual(len(client.http.receipts),40)

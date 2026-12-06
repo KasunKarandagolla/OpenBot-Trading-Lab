@@ -89,7 +89,7 @@ class BasisMCP:
         self.live_specialists = frozenset(live_specialists or ())
         if not self.live_specialists <= MCP_SPECIALIST_PROBES:
             raise ContractError('PRODUCTION_SPECIALIST_SCOPE')
-        self.http = http or PublicHTTP(specialist_qualification=self.specialist_qualification,
+        self.http = http or PublicHTTP(max_requests=None, specialist_qualification=self.specialist_qualification,
                                        live_specialists=self.live_specialists)
         self.session = None
         self.counter = 0

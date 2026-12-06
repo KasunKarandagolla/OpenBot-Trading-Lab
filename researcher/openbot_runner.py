@@ -268,7 +268,7 @@ def file_status(key):
         'authorization','provider_model','report_path') if k in data}
     if data['state'] in {'FILE_REVIEW_READY','INTERRUPTED'} and 'ai_stage' in data:
         stage = data['ai_stage']
-        if stage not in {'DISCOVERY', 'SHORTLIST'}:
+        if stage not in {'DISCOVERY', 'SHORTLIST', 'REVALIDATION'}:
             raise ContractError('FILE_STAGE_INVALID')
         stage_dir = under_work(folder/'review'/stage.lower())
         ready = {}
@@ -364,7 +364,8 @@ def run_file_job(key):
             _transition(folder, None, stage=stage, stage_seconds=seconds)
         def file_progress(state, **fields):
             _transition(folder, state, **fields)
-        research = research_with_files(folder/'review', clock=now_utc, progress=file_progress)
+        research = research_with_files(folder/'review', clock=now_utc, progress=file_progress,
+            provider_model=state.get('provider_model'))
         report = scan_market_research(ledger_path=BASE/'research.sqlite', progress=progress,
                                       job_id=key, clock=now_utc, ai_research=research,
                                       live_specialists=live_specialist_scope())
@@ -940,7 +941,7 @@ def review_page(key,material,fingerprint,page,*,stage=None,batch_index=1):
     with _file_guard(folder/'state.lock'):
         state=_read(folder/'state.json')
         if stage is not None:
-            if stage not in {'DISCOVERY','SHORTLIST'} or type(batch_index) is not int or batch_index<1:
+            if stage not in {'DISCOVERY','SHORTLIST','REVALIDATION'} or type(batch_index) is not int or batch_index<1:
                 raise ContractError('NATIVE_PAGE_BINDING_INVALID')
             material=state.get('material_sha256')
             if not isinstance(material,str) or not re.fullmatch(SHA256,material):
@@ -1198,7 +1199,7 @@ def main():
         'file-start','file-status','file-submit','_file_worker'])
     parser.add_argument('--request-id');parser.add_argument('--job-id');parser.add_argument('--include-review',action='store_true')
     parser.add_argument('--material');parser.add_argument('--packet-sha256');parser.add_argument('--page',type=int)
-    parser.add_argument('--stage',choices=['DISCOVERY','SHORTLIST']);parser.add_argument('--batch-index',type=int,default=1)
+    parser.add_argument('--stage',choices=['DISCOVERY','SHORTLIST','REVALIDATION']);parser.add_argument('--batch-index',type=int,default=1)
     parser.add_argument('--confirm');parser.add_argument('--end-frame')
     parser.add_argument('--configured-provider');parser.add_argument('--configured-model')
     args=parser.parse_args()

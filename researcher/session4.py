@@ -95,7 +95,7 @@ def probe_precursors(client=None):
     from .transport import PublicHTTP, ProviderError
     from .screening import BasisScreenSource,RemotePack,normalize_screen,closed_cutoff,safe_error
     report,_=authentic_session3()
-    client=client or BasisMCP(PublicHTTP(max_requests=45),qualification=True,session4=True)
+    client=client or BasisMCP(PublicHTTP(max_requests=None),qualification=True,session4=True)
     created=now_utc();outcomes=[];scans=[];seed_checks=[]
     try:
         client.connect()

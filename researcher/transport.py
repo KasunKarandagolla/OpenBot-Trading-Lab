@@ -66,7 +66,7 @@ def safe_retry_after(value):
 class PublicHTTP:
     def __init__(self, *, max_requests=8, timeout=25, opener=None, specialist_qualification=False,
                  live_specialists=None):
-        if not 1 <= max_requests <= 80 or not 1 <= timeout <= 35:
+        if (max_requests is not None and (type(max_requests) is not int or not 1 <= max_requests <= 80)) or not 1 <= timeout <= 35:
             raise ContractError("BOUNDED_HTTP_REQUIRED")
         self.remaining = max_requests
         self.timeout = timeout
@@ -81,7 +81,9 @@ class PublicHTTP:
     def request(self, endpoint, *, payload=None, headers=None, query=None):
         if endpoint not in ENDPOINTS or endpoint in self.stopped:
             raise ProviderError("ROUTE_DISABLED")
-        if self.remaining <= 0:
+        if self.remaining is None and endpoint != "basis":
+            raise ProviderError("BOUNDED_HTTP_REQUIRED")
+        if self.remaining is not None and self.remaining <= 0:
             raise ProviderError("REQUEST_BUDGET_EXHAUSTED")
         if (endpoint == "basis") != (payload is not None):
             raise ProviderError("PUBLIC_METHOD_REJECTED")
@@ -119,7 +121,8 @@ class PublicHTTP:
                 elif (name not in MCP_READ_TOOLS
                         and not (self.specialist_qualification and name in MCP_SPECIALIST_PROBES)):
                     raise ProviderError("MCP_TOOL_NOT_ALLOWED")
-        self.remaining -= 1
+        if self.remaining is not None:
+            self.remaining -= 1
         allowed_headers = {"Accept", "Content-Type", "MCP-Protocol-Version", "Mcp-Session-Id"}
         if set(headers or {}) - allowed_headers:
             raise ProviderError("AUTH_OR_HEADER_REJECTED")

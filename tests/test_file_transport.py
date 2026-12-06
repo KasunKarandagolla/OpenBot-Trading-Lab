@@ -66,6 +66,29 @@ class FileTransport(unittest.TestCase):
         with self.assertRaises(ContractError):
             transport.publish(ROOT.parent, self.request, 'evidence', 20)
 
+    def test_clock_regression_before_wait_fails_as_clock_uncertainty(self):
+        ready = transport.publish(self.root, self.request, 'evidence', 30)
+        with patch('researcher.file_transport.time.time',
+                   return_value=ready['deadline_unix'] - 40):
+            with self.assertRaisesRegex(ContractError, 'FILE_STAGE_CLOCK_UNCERTAINTY'):
+                transport.wait(self.root, 'DISCOVERY', 0,
+                               request=self.request, evidence='evidence')
+        self.assertFalse((self.root/'discovery'/'accepted.json').exists())
+        submission = json.loads((self.root/'discovery'/'submission.json').read_text())
+        self.assertEqual(submission['reason'], 'FILE_STAGE_CLOCK_UNCERTAINTY')
+
+    def test_clock_regression_during_wait_cannot_be_accepted(self):
+        ready = transport.publish(self.root, self.request, 'evidence', 30)
+        self.draft(self.reply)
+        t = ready['published_at_unix']
+        with patch('researcher.file_transport.time.time', side_effect=[t+1, t-1, t-1]):
+            with self.assertRaisesRegex(ContractError, 'FILE_STAGE_CLOCK_UNCERTAINTY'):
+                transport.wait(self.root, 'DISCOVERY', 30,
+                               request=self.request, evidence='evidence')
+        with self.assertRaisesRegex(ContractError, 'FILE_STAGE_CLOCK_UNCERTAINTY'):
+            transport.submit(self.root, 'DISCOVERY')
+        self.assertFalse((self.root/'discovery'/'accepted.json').exists())
+
     def test_valid_in_time_submission_binds_deadline_and_draft_time(self):
         ready = transport.publish(self.root, self.request, 'evidence', 30)
         self.assertTrue(ready['submit_before_utc'].endswith('Z'))
@@ -149,6 +172,18 @@ class FileTransport(unittest.TestCase):
         accepted = json.loads((self.root/'discovery'/'accepted.json').read_text(encoding='utf-8'))
         self.assertEqual(accepted['accepted_by'], 'worker_deadline')
         self.assertLessEqual(accepted['accepted_unix'], ready['accept_until_unix'])
+
+    def test_worker_rejects_predeadline_draft_after_acceptance_grace(self):
+        ready = transport.publish(self.root, self.request, 'evidence', 30)
+        self.draft(self.reply)
+        stamp = ready['deadline_unix'] - 1
+        os.utime(self.root/'discovery'/'draft.json', (stamp, stamp))
+        with patch('researcher.file_transport.time.time',
+                   return_value=ready['accept_until_unix'] + 1):
+            with self.assertRaisesRegex(ContractError, 'FILE_STAGE_TIMEOUT'):
+                transport.wait(self.root, 'DISCOVERY', 30,
+                               request=self.request, evidence='evidence')
+        self.assertFalse((self.root/'discovery'/'accepted.json').exists())
 
     def test_invalid_then_corrected_draft_is_explicitly_rejected_then_accepted(self):
         transport.publish(self.root, self.request, 'evidence', 30)
@@ -371,7 +406,7 @@ class FileTransport(unittest.TestCase):
         thread.join(3)
         self.assertFalse(thread.is_alive())
         self.assertEqual(faults, [])
-        self.assertEqual(report['ai_research']['state'], 'AI_RESEARCH_COMPLETE')
+        self.assertEqual(report['ai_research']['state'], 'AI_RESEARCH_COMPLETE', report['ai_research'].get('stages'))
         shortlist_request = json.loads((directory/'shortlist'/'request.json').read_text(encoding='utf-8'))
         self.assertEqual(shortlist_request['max_input_bytes'], 180000)
         self.assertEqual(shortlist_request['input_budget_policy'], 'FILE_ANALYTICAL_INPUT_V2')

@@ -147,7 +147,7 @@ class SimulatedApp:
                     selected=set()
                     for card in sorted(request['evidence'],key=lambda c:c['native_symbol']!='BEARUSDT'):
                         symbol=card['native_symbol']
-                        admit=card['eligible'] and card['formation_citations'] and len(selected)<4 and symbol not in selected
+                        admit=(card['eligible'] or card.get('conditional_research_eligible')) and card['formation_citations'] and len(selected)<4 and symbol not in selected
                         support=card['formation_citations'][0] if admit else next(iter(card['citations']))
                         reply['rows'].append({'id':labels[card['id']],'interpretation':card['primary_family'] if admit else 'NULL',
                             'rival':'NULL','stage':'READY_FOR_DEEP' if admit else 'UNKNOWN',

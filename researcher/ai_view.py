@@ -10,15 +10,19 @@ VIEW = 'openbot.ai-research.view.v2'
 REPLY = 'openbot.ai-research.reply.v2'
 SHARED_SHORTLIST = 'SHARED_SHORTLIST_LITERALS_V1'
 SHORTLIST_LEGEND = (
-    'The Shortlist shares byte-identical records (~B aliases in shared_records) and repeated text '
+    'This packet shares byte-identical records (~B aliases in shared_records) and repeated text '
     '(~V aliases in shared_values). Read an alias as its exact literal entry, including any numbers '
     'and evidence links inside a shared record. The entries in the two legends are literal. '
     'These aliases are never citations. Card and evidence IDs, ownership and chronology are unchanged.'
 )
 _SHORTLIST_SECTIONS = ('dossiers', 'facts', 'provenance', 'method_definitions', 'method_availability',
     'investigations', 'assessment_evidence')
+_DISCOVERY_SECTIONS = ('observations', 'price_precursors', 'facts', 'provenance',
+                       'method_definitions', 'context', 'families')
 GUIDANCE = ROOT / '.agents/skills/market-research-review/ai-core-v2.md'
-OBJECTIVES = {'TEST_FORMATION', 'DISTINGUISH_RIVAL', 'CHECK_SOURCE_SCOPE', 'CHECK_CURRENT_POINT'}
+OBJECTIVES = {'TEST_FORMATION', 'DISTINGUISH_RIVAL', 'CHECK_SOURCE_SCOPE', 'CHECK_CURRENT_POINT',
+              'COMPARE_EXECUTED_PARTICIPATION', 'COMPARE_RELATIVE_PERFORMANCE',
+              'COMPARE_DERIVATIVES_CONTEXT'}
 _HASH = re.compile(r'[a-f0-9]{64}')
 _UTC = re.compile(r'\d{4}-\d{2}-\d{2}T[0-9:.]+(?:Z|[+]00:00)')
 
@@ -74,9 +78,9 @@ def alias_map(request):
     return _labels(rows, prefix), citations, assessment, scopes
 
 
-def _share_shortlist_literals(view):
+def _share_literals(view, section_names):
     """Keep the same evidence in context, using references only for exact repeats."""
-    sections = {key: view[key] for key in _SHORTLIST_SECTIONS}
+    sections = {key: view[key] for key in section_names}
     records = {}
     counts = Counter()
     literal_text = set()
@@ -136,10 +140,14 @@ def _share_shortlist_literals(view):
         return value
 
     shared_sections = share(sections, collect=True)
-    text_aliases = aliases(text_counts, 'V', 24, 24)
+    text_aliases = aliases(text_counts, 'V', None, 60)
     return {**view, **share(shared_sections, collect=False),
             'shared_records': {alias: records[key] for key, alias in record_aliases.items()},
             'shared_values': {alias: literal for literal, alias in text_aliases.items()}}
+
+
+def _share_shortlist_literals(view):
+    return _share_literals(view, _SHORTLIST_SECTIONS)
 
 
 def analytical_view(request):
@@ -231,7 +239,7 @@ def analytical_view(request):
         observations_by_citation = set()
         for index, item in enumerate(request.get('investigations', ()), 1):
             entry = deepcopy(item)
-            if request.get('investigation_reply_policy') in {'M05_RECLAIM_V1','M05_SEQUENCE_V2'}:
+            if request.get('investigation_reply_policy') in {'M05_RECLAIM_V1','M05_SEQUENCE_V2','AI_INTERPRETATION_V3'}:
                 entry['question_id'] = f'Q{index:02}'
             key = entry.pop('evidence_id', None)
             if key in assessment:
@@ -252,7 +260,9 @@ def analytical_view(request):
     if 'shortlist_layout' in request:
         if discoveries or request['shortlist_layout'] != SHARED_SHORTLIST:
             raise ContractError('NATIVE_REVIEW_REQUEST_HASH')
-        return _share_shortlist_literals(view)
+        return _share_literals(view, _SHORTLIST_SECTIONS)
+    if discoveries and request.get('input_budget_policy') == 'FILE_ANALYTICAL_INPUT_V2':
+        return _share_literals(view, _DISCOVERY_SECTIONS)
     return view
 
 

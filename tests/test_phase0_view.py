@@ -38,6 +38,54 @@ def reply(stage, rows):
 
 
 class CompactViewTests(unittest.TestCase):
+    def test_participation_objective_requires_relevant_structure_and_family(self):
+        research = AIResearch(model_view=ai_view.VIEW)
+        request = research._request(DISCOVERY,[discovery_row('AAA','b'*64)],at=AT,
+            mode='AUTHENTIC_REPLAY',extra={'omitted_count':0},config=load_config())
+        useful = hypothesis('R01','D01',method='M02',family='F4',
+                            objective='COMPARE_EXECUTED_PARTICIPATION')
+        accepted = validate(reply(DISCOVERY,[useful]), request)
+        self.assertEqual(accepted['accepted'],1)
+        self.assertEqual(accepted['accepted_rows'][0]['question'],'VERIFY_METHOD_SEQUENCE')
+        wrong = hypothesis('R01','D01',method='M29',family='F8',
+                           objective='COMPARE_EXECUTED_PARTICIPATION')
+        self.assertEqual(validate(reply(DISCOVERY,[wrong]), request)['accepted'],0)
+        for method, family, objective in (
+                ('M01','F8','COMPARE_RELATIVE_PERFORMANCE'),
+                ('M03','F2','COMPARE_DERIVATIVES_CONTEXT')):
+            candidate = hypothesis('R01','D01',method=method,family=family,objective=objective)
+            self.assertEqual(validate(reply(DISCOVERY,[candidate]), request)['accepted'],1)
+        wrong = hypothesis('R01','D01',method='M03',family='F2',
+                           objective='COMPARE_RELATIVE_PERFORMANCE')
+        self.assertEqual(validate(reply(DISCOVERY,[wrong]), request)['accepted'],0)
+
+    def test_discovery_shared_literals_preserve_every_observation_and_citation(self):
+        from researcher.ai_core import FILE_TRANSPORT
+        research = AIResearch(model_view=ai_view.VIEW, transport=FILE_TRANSPORT)
+        rows = [discovery_row('SYM'+str(i), hex(i+1)[2:].zfill(64)) for i in range(20)]
+        for row in rows:
+            row['routes'] = ['A_FIXED_WINDOW_PRESSURE_PRECURSOR']
+        request = research._request(DISCOVERY, rows, at=AT, mode='AUTHENTIC_REPLAY',
+            extra={'omitted_count':0}, config=load_config())
+        compressed = ai_view.analytical_view(request)
+        original = ai_view.analytical_view({**request, 'input_budget_policy':'UNSHARED_TEST'})
+        records, values = compressed.pop('shared_records'), compressed.pop('shared_values')
+        def expand(value):
+            if isinstance(value, dict):
+                return {key:expand(item) for key,item in value.items()}
+            if isinstance(value, list):
+                return [expand(item) for item in value]
+            if isinstance(value, tuple):
+                return [expand(item) for item in value]
+            if isinstance(value, str) and value in records:
+                return expand(records[value])
+            if isinstance(value, str) and value in values:
+                return values[value]
+            return value
+        self.assertEqual(encode(expand(compressed),compact=True), encode(original,compact=True))
+        self.assertLess(len(encode(ai_view.analytical_view(request),compact=True)),
+                        len(encode(original,compact=True)))
+
     def test_response_objective_requires_v2_and_one_frozen_m05_reference(self):
         research = AIResearch(model_view=ai_view.VIEW)
         row = discovery_row('AAA','b'*64)

@@ -166,19 +166,106 @@ class MethodRequiredTriggeringTests(unittest.TestCase):
         self.assertIn(('ETHUSDT', 'M27'), points)
         self.assertFalse(faults)
 
+    def test_structure_question_can_request_participation_without_method_id(self):
+        from researcher.ai_core import live_specialist_observations
+        client = FakeLiveClient({'orderflow_read': orderflow()})
+        hypothesis = {**hypotheses()[0], 'method': 'M02', 'family': 'F4',
+                      'objective': 'COMPARE_EXECUTED_PARTICIPATION'}
+        _, _, context, _, evidence, faults = live_specialist_observations(
+            [hypothesis], rows(), members(), client=client, as_of=AS_OF, mode='LIVE')
+        self.assertEqual([name for name, _ in client.calls], ['orderflow_read'])
+        self.assertIn(('ETHUSDT', '15m', 'M02', 'F4'), context)
+        self.assertTrue(evidence)
+        self.assertFalse(faults)
+
+    def test_structure_question_reuses_existing_qualified_flow(self):
+        from researcher.ai_core import live_specialist_observations
+        original = hypotheses()[0]
+        first = FakeLiveClient({'orderflow_read': orderflow()})
+        specialist, _, context, _, _, _ = live_specialist_observations(
+            [original], rows(), members(), client=first, as_of=AS_OF, mode='LIVE')
+        self.assertTrue(specialist)
+        second = FakeLiveClient({})
+        candidate = {**original, 'method': 'M02', 'family': 'F4',
+                     'objective': 'COMPARE_EXECUTED_PARTICIPATION'}
+        _, _, linked, _, _, faults = live_specialist_observations(
+            [candidate], rows(), members(), client=second, as_of=AS_OF, mode='LIVE',
+            existing_specialist=specialist)
+        self.assertEqual(second.calls, [])
+        self.assertEqual(linked[('ETHUSDT','15m','M02','F4')], next(iter(specialist.values())))
+        self.assertFalse(faults)
+
+    def test_structure_questions_can_request_relative_or_derivatives_context(self):
+        from researcher.ai_core import live_specialist_observations
+        source = hypotheses()
+        relative = {**source[3], 'method':'M01', 'family':'F8',
+                    'objective':'COMPARE_RELATIVE_PERFORMANCE'}
+        derivatives_question = {**source[1], 'method':'M03', 'family':'F2',
+                                'objective':'COMPARE_DERIVATIVES_CONTEXT'}
+        client = FakeLiveClient({'market_relationships':relationships(),
+                                 'market_derivatives':derivatives()})
+        _, _, context, _, _, faults = live_specialist_observations(
+            [relative, derivatives_question], rows(), members(), client=client, as_of=AS_OF, mode='LIVE')
+        self.assertEqual({name for name, _ in client.calls},
+                         {'market_relationships','market_derivatives'})
+        self.assertIn(('ETHUSDT','1h','M01','F8'),context)
+        self.assertIn(('ETHUSDT','1h','M03','F2'),context)
+        self.assertFalse(faults)
+
+    def test_structure_question_without_participation_need_makes_no_flow_call(self):
+        from researcher.ai_core import live_specialist_observations
+        client = FakeLiveClient({'orderflow_read': orderflow()})
+        hypothesis = {**hypotheses()[0], 'method': 'M02', 'family': 'F4',
+                      'objective': 'DISTINGUISH_RIVAL'}
+        live_specialist_observations([hypothesis], rows(), members(),
+                                    client=client, as_of=AS_OF, mode='LIVE')
+        self.assertEqual(client.calls, [])
+
+    def test_uncapped_basis_transport_can_acquire_specialist_evidence(self):
+        from researcher.ai_core import live_specialist_observations
+        class UncappedClient(FakeLiveClient):
+            def call(self, name, arguments):
+                self.http.remaining = 10
+                try:
+                    return super().call(name, arguments)
+                finally:
+                    self.http.remaining = None
+        client = UncappedClient({'market_derivatives': derivatives()}, budget=None)
+        selected = [h for h in hypotheses() if h['method'] == 'M26']
+        _, points, _, _, _, faults = live_specialist_observations(
+            selected, rows(), members(), client=client, as_of=AS_OF, mode='LIVE')
+        self.assertIn(('ETHUSDT', 'M26'), points)
+        self.assertFalse(faults)
+
     def test_answered_measurements_are_reused_instead_of_refetched(self):
         from researcher.ai_core import live_specialist_observations
-        client = FakeLiveClient({'orderflow_read': orderflow(),
-            'market_derivatives': derivatives(),
-            'market_relationships': relationships()})
-        answered_points = {('ETHUSDT', 'M26'), ('ETHUSDT', 'M27'),
-                           ('ETHUSDT', 'M29')}
-        answered_flow = {('ETHUSDT', '15m', 'M22', 'F4')}
+        first = FakeLiveClient({'orderflow_read': orderflow(),
+            'market_derivatives': derivatives(), 'market_relationships': relationships()})
+        answered_flow, answered_points, _, _, _, _ = live_specialist_observations(
+            hypotheses(), rows(), members(), client=first, as_of=AS_OF, mode='LIVE')
+        client = FakeLiveClient({})
         specialist, points, _, _, _, faults = live_specialist_observations(
             hypotheses(), rows(), members(), client=client, as_of=AS_OF, mode='LIVE',
             existing_points=answered_points, existing_specialist=answered_flow)
         self.assertEqual(client.calls, [])
         self.assertEqual((specialist, points, faults), ({}, {}, []))
+
+    def test_stale_existing_point_is_not_treated_as_answered(self):
+        from dataclasses import replace
+        from researcher.ai_core import live_specialist_observations
+        selected = [h for h in hypotheses() if h['method'] == 'M26']
+        first = FakeLiveClient({'market_derivatives': derivatives()})
+        _, points, _, _, _, _ = live_specialist_observations(
+            selected, rows(), members(), client=first, as_of=AS_OF, mode='LIVE')
+        stale = replace(points[('ETHUSDT','M26')], max_age_seconds=1)
+        self.assertFalse(stale.usable(as_of=AS_OF, native_symbol='ETHUSDT', qualified=True))
+        second = FakeLiveClient({'market_derivatives': derivatives()})
+        _, renewed, _, _, _, faults = live_specialist_observations(
+            selected, rows(), members(), client=second, as_of=AS_OF, mode='LIVE',
+            existing_points={('ETHUSDT','M26'):stale})
+        self.assertEqual(len(second.calls),1)
+        self.assertIn(('ETHUSDT','M26'),renewed)
+        self.assertFalse(faults)
 
     def test_a_failed_source_is_asked_once_for_the_same_window(self):
         from researcher.ai_core import live_specialist_observations
