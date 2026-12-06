@@ -274,6 +274,60 @@ class FileTransport(unittest.TestCase):
             with self.assertRaisesRegex(ContractError, 'FILE_STAGE_INVALID'):
                 runner.file_status(other)
 
+    def test_optional_point_source_failure_keeps_file_report_partial(self):
+        from researcher import openbot_runner as runner
+        job='20261201T000000Z-'+'e'*32
+        state={'job_id':job,'state':'STARTING','review_transport':runner.FILE_TRANSPORT,
+            'commit':'a'*40,'authorization':'OWNER_REQUEST_REQUIRED; NOT_INDEPENDENTLY_ATTESTED',
+            'provider_model':{'provider':None,'model':None},'created_at_utc':'2026-12-01T00:00:00Z',
+            'trade_authorization':False}
+        report={'ai_research':{'state':'AI_RESEARCH_COMPLETE'},
+            'point_reconciliation':{'source_faults':[{'code':'CURRENT_BOOK_REFRESH_FAILED'}]},
+            'shortlist':[{'card_id':'C01','reasoning_status':'FILE_VALIDATED_SHORTLIST'}],
+            'trade_authorization':False}
+        with patch.object(runner,'BASE',self.root):
+            folder=runner._job(job);runner._write(folder/'state.json',state)
+            with patch('researcher.discovery.scan_market_research',return_value=report):
+                result=runner.run_file_job(job)
+        saved=json.loads((folder/'report.json').read_text(encoding='utf-8'))
+        self.assertEqual(result['state'],'PARTIAL')
+        self.assertEqual(saved['shortlist'],report['shortlist'])
+        self.assertEqual(saved['point_reconciliation'],report['point_reconciliation'])
+        self.assertFalse(saved['trade_authorization'])
+
+    def test_failed_file_scan_preserves_accepted_replies_and_never_exposes_stale_handoffs(self):
+        from researcher import openbot_runner as runner
+        from researcher.contracts import ResearchExecutionFailure
+        job='20261201T000000Z-'+'c'*32
+        discovery={'rows':[{'row_id':'R01'}]}
+        shortlist={'rows':[{'id':'C01','decision':'WATCH'}]}
+        report={'schema_version':'openbot.market-research.v5','job_id':job,
+            'ai_research':{'state':'AI_RESEARCH_COMPLETE','stages':{'DISCOVERY':{'reply':discovery},
+                'SHORTLIST':{'reply':shortlist}}},'shortlist':[{'card_id':'C01'}],
+            'conditional_research_candidates':[{'card_id':'C02'}],'trade_authorization':False,
+            'partial_research_preserved':{'accepted_discovery_reply':discovery,
+                'accepted_shortlist_reply':shortlist}}
+        failure=ResearchExecutionFailure(report,{'processing_stage':'ai_structural_interpretation',
+            'exception_type':'KeyError','location':'researcher/discovery.py:1'})
+        state={'job_id':job,'state':'STARTING','review_transport':runner.FILE_TRANSPORT,
+            'commit':'a'*40,'authorization':'OWNER_REQUEST_REQUIRED; NOT_INDEPENDENTLY_ATTESTED',
+            'provider_model':{'provider':None,'model':None},'created_at_utc':'2026-12-01T00:00:00Z',
+            'trade_authorization':False}
+        with patch.object(runner,'BASE',self.root):
+            folder=runner._job(job);runner._write(folder/'state.json',state)
+            with patch('researcher.discovery.scan_market_research',side_effect=failure),                  patch('researcher.diagnostic_export.export_job',return_value={'verification':'FIXTURE_ONLY'}):
+                result=runner.run_file_job(job)
+        preserved=json.loads((folder/'report.json').read_text(encoding='utf-8'))
+        self.assertEqual(result['state'],'FAILED')
+        self.assertEqual(preserved['state'],'FAILED')
+        self.assertEqual(preserved['partial_research_preserved']['accepted_discovery_reply'],discovery)
+        self.assertEqual(preserved['partial_research_preserved']['accepted_shortlist_reply'],shortlist)
+        self.assertEqual(preserved['pre_failure_admission']['shortlist'],[{'card_id':'C01'}])
+        self.assertEqual(preserved['shortlist'],[])
+        self.assertEqual(preserved['conditional_research_candidates'],[])
+        self.assertEqual(preserved['failure_diagnostic']['exception_type'],'KeyError')
+        self.assertFalse(preserved['trade_authorization'])
+
     def test_file_reconciliation_admits_only_current_qualified_card(self):
         from researcher import ai_view
         from researcher.ai_core import AIResearch, FILE_TRANSPORT, FINAL, reconcile
@@ -373,12 +427,27 @@ class FileTransport(unittest.TestCase):
                     else:
                         self.assertTrue(request['investigations'])
                         for card in request['evidence']:
-                            reply['rows'].append({'id':labels[card['id']], 'interpretation':'NULL','rival':'NULL',
-                                'stage':'UNKNOWN','decision':'DECLINE',
+                            primary=card.get('primary_family')
+                            supplied=card.get('rivals',[])
+                            material=[h for h in supplied if isinstance(h,dict)
+                                and h.get('family') not in {primary,'NULL'}
+                                and bool((set(h.get('supporting_ids',()))|set(h.get('contradicting_ids',())))
+                                    & set(card['citations']))]
+                            known=[h for h in supplied if isinstance(h,dict)
+                                and h.get('family') not in {primary,'NULL'}]
+                            rival=(material or known)[0]['family'] if material or known else 'NULL'
+                            card_stage=card.get('stage','UNKNOWN')
+                            if card_stage not in {'EARLY','DEVELOPING','APPROACHING_DECISION',
+                                'READY_FOR_DEEP','FAST_WITH_ROOM','LATE','INVALIDATED','UNKNOWN'}:
+                                card_stage='UNKNOWN'
+                            reply['rows'].append({'id':labels[card['id']],
+                                'interpretation':primary if primary in card['families'] else 'UNKNOWN',
+                                'rival':rival,'stage':card_stage,'decision':'WATCH',
                                 'support':[citations[next(iter(card['citations']))]], 'contradiction':[],
-                                'next_question':'SOURCE_GAP','deciding_factor':'NO_SUPPORTED_FORMATION'})
+                                'next_question':'SAME_REFERENCE_RIVAL' if rival!='NULL' else 'SOURCE_GAP',
+                                'deciding_factor':'SOURCE_GAP'})
                         refs = list(assessment.values()) or list(citations.values())
-                        reply['assessment'] = {'finding':'NO_SUPPORTED_OPPORTUNITY','citations':[refs[0]]}
+                        reply['assessment'] = {'finding':'WATCH_ONLY','citations':[refs[0]]}
                     (folder/'draft.json').write_text(encode(reply),encoding='utf-8')
                     transport.submit(directory,stage)
             except BaseException as error:

@@ -14,6 +14,14 @@ class ContractError(ValueError):
     pass
 
 
+class ResearchExecutionFailure(RuntimeError):
+    """A failed scan with an accepted AI stage and its in-memory evidence."""
+    def __init__(self, report, diagnostic):
+        super().__init__("RESEARCH_EXECUTION_FAILED")
+        self.report = report
+        self.diagnostic = diagnostic
+
+
 class Fidelity(StrEnum):
     EXACT_REPORTED = "EXACT_REPORTED"
     SYNCHRONIZED_REMOTE_RECONSTRUCTION = "SYNCHRONIZED_REMOTE_RECONSTRUCTION"

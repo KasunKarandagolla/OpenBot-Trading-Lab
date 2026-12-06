@@ -384,6 +384,43 @@ class AICore(unittest.TestCase):
         self.assertIsNone(decision)
         self.assertEqual(research.status['state'],'AI_RECEIPT_UNVERIFIED')
 
+    def test_29_watch_cards_keep_evidenced_rivals_without_forcing_contradictions(self):
+        counts=(('F1',10),('F2',2),('F3',1),('F4',2),('F5',1),('F7',8),('F8',1),('F9',4))
+        cards=[];rows=[]
+        index=0
+        for primary,count in counts:
+            for _ in range(count):
+                index+=1;cid=f'C{index:02d}';support=f'S{index:02d}';rival_id=f'R{index:02d}'
+                rival='F4' if primary=='F2' else 'F2'
+                cards.append({'id':cid,'native_symbol':f'COIN{index}USDT','timeframe':'1h',
+                    'primary_family':primary,'families':[primary,rival],'qualified_alternatives':{},
+                    'qualification':'TRIAL','eligible':False,'stage':'DEVELOPING',
+                    'room':{'status':'ROOM_UNKNOWN'},'economics':{'status':'ECONOMICS_UNKNOWN'},
+                    'formation_citations':[support],'citations':{support:{'measurement':'FORMATION'},
+                        rival_id:{'measurement':'RIVAL_OBSERVATION'}},
+                    'rivals':[{'family':primary,'supporting_ids':[support],'contradicting_ids':[]},
+                        {'family':rival,'supporting_ids':[rival_id],'contradicting_ids':[]},
+                        {'family':'NULL','supporting_ids':[],'contradicting_ids':[]}]})
+                rows.append({'id':cid,'interpretation':primary,'rival':rival,
+                    'stage':'DEVELOPING','decision':'WATCH','support':[support],
+                    'contradiction':[],'next_question':'SAME_REFERENCE_RIVAL',
+                    'deciding_factor':'SOURCE_GAP'})
+        self.assertEqual(index,29)
+        request={'stage':FINAL,'material_sha256':'material','card_limit':29,
+            'evidence':cards,'assessment_evidence':{'summary':{}},
+            'handoff_policy':'STRICT_RESEARCH_READY_V1'}
+        reply={'schema_version':REPLY,'stage':FINAL,'material_sha256':'material',
+            'trade_authorization':False,'rows':rows,
+            'assessment':{'finding':'WATCH_ONLY','citations':['summary']}}
+        checked=validate(reply,request)
+        self.assertEqual(checked['accepted'],29)
+        self.assertTrue(all(not row['contradiction'] and row['decision']=='WATCH'
+                            for row in checked['reply']['rows']))
+        falsely_null=deepcopy(reply)
+        falsely_null['rows']=[{**row,'rival':'NULL'} for row in rows]
+        with self.assertRaisesRegex(ContractError,'AGENT_REPLY_RIVAL'):
+            validate(falsely_null,request)
+
     def test_trial_missing_economics_cannot_be_ready_even_if_flagged_eligible(self):
         card = {'id':'ALLO', 'native_symbol':'ALLOUSDT', 'timeframe':'1h',
             'reference':{'id':'REF'}, 'primary_family':'F9', 'families':['F9','F8'],

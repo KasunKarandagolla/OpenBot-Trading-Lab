@@ -1,7 +1,7 @@
 """On-demand external observations and coverage. No detector or trading path."""
 from dataclasses import asdict
 from .basis import BasisMCP
-from .contracts import Coverage, ContractError, ResearchReport, digest, encode, now_utc, utc
+from .contracts import Coverage, ContractError, ResearchExecutionFailure, ResearchReport, digest, encode, now_utc, utc
 from .observations import candle_observation
 from .settings import MANIFEST, load_config, provider_status
 from .transport import ProviderError
@@ -458,9 +458,10 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
     report['job_id']=job_id
     report['planning_cutoffs']=dict(cutoffs)
     report['implementation_sha256']=implementation
-    stage_started=wall;stage_times={}
+    stage_started=wall;stage_times={};active_phase='scan_setup'
     def mark_stage(name):
-        nonlocal stage_started
+        nonlocal stage_started,active_phase
+        active_phase=name
         current=time.monotonic();stage_times[name]=round(current-stage_started,6);stage_started=current
         if progress:progress(name,stage_times[name])
     bundles=[];verified=[];terminals=[];facts={};cards=[];references=[];reviews=[];cached=False;history_status={}
@@ -1908,6 +1909,52 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
         report['persistence']['total_wall_seconds']=round(time.monotonic()-wall,6)
         report['output_payload_sha256']=digest(encode({k:v for k,v in report.items() if k not in {'persistence','output_payload_sha256'}}).encode())
         return report
+    except Exception as error:
+        stages=(getattr(ai_research,'status',{}) or {}).get('stages',{}) if ai_research is not None else {}
+        has_accepted_file_stage=(getattr(ai_research,'transport',None)=='FILE_EXCHANGE_V1'
+            and any(isinstance(stage,dict) and bool(stage.get('accepted')) and isinstance(stage.get('reply'),dict)
+                    for stage in stages.values()))
+        if not has_accepted_file_stage:
+            raise
+        import re
+        import traceback
+        from pathlib import Path
+        phase=active_phase if re.fullmatch(r'[A-Za-z0-9_.-]{1,80}',active_phase or '') else 'UNKNOWN'
+        diagnostic={'processing_stage':phase,'exception_type':type(error).__name__}
+        if isinstance(error,ContractError):
+            code=str(error)
+            if re.fullmatch(r'[A-Z0-9_; ]{1,160}',code):diagnostic['contract_code']=code
+        project_root=Path(__file__).resolve().parents[1]
+        for frame in reversed(traceback.extract_tb(error.__traceback__)):
+            try:
+                relative=Path(frame.filename).resolve().relative_to(project_root)
+            except (OSError,ValueError):
+                continue
+            if relative.parts and relative.parts[0]=='researcher':
+                diagnostic['location']=f'{relative.as_posix()}:{frame.lineno}'
+                break
+        report['ai_research']=ai_research.status
+        shortlist_stage=stages.get('SHORTLIST',{})
+        discovery_stage=stages.get('DISCOVERY',{})
+        report['partial_research_preserved']={
+            'status':'FAILED_AFTER_ACCEPTED_AI_STAGE; CURRENT_ADMISSION_NOT_RECONCILED',
+            'processing_stage':phase,
+            'accepted_discovery_reply':discovery_stage.get('reply'),
+            'completed_investigations':ai_research.status.get('investigations',[]),
+            'accepted_shortlist_reply':shortlist_stage.get('reply'),
+            'accepted_shortlist_rows':shortlist_stage.get('accepted_rows',
+                shortlist_stage.get('reply',{}).get('rows',[]) if isinstance(shortlist_stage.get('reply'),dict) else []),
+            'cards':[asdict(card) for card in cards],
+            'reviews_before_failure':reviews,
+            'review_snapshot_scope':'PRE_FAILURE; NOT_FINAL_CURRENT_ADMISSION',
+            'current_handoff_admission':'NOT_ESTABLISHED',
+            'trade_authorization':False}
+        report['state']='FAILED'
+        report['execution_status']='FAILED'
+        report['failure_reason']='RUNNER_DEPENDENCY_OR_STORAGE_UNAVAILABLE'
+        report['failure_diagnostic']=diagnostic
+        report['trade_authorization']=False
+        raise ResearchExecutionFailure(report,diagnostic) from error
     finally:ledger.close()
 
 

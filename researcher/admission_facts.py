@@ -157,9 +157,37 @@ def refresh_selected(cards,facts,references,api,inventory,assumptions,*,clock,ma
     from .candidate_review import remaining_room
     from .contracts import ContractError
     from .screening import safe_error
-    pulse=api.pulse(inventory,partial=True,kinds=('book',))
-    books={o['native_symbol']:o for p in pulse for o in p['observations']}
-    members={i.native_symbol:i for i in inventory.instruments};depths={};faults=[]
+    from .transport import ProviderError
+    faults=[]
+
+    def book_pulse(phase):
+        try:
+            pulse=api.pulse(inventory,partial=True,kinds=('book',))
+        except (ProviderError,OSError) as error:
+            faults.append({'phase':phase,'source':'OFFICIAL_BINANCE_BOOK',
+                'code':'CURRENT_BOOK_REFRESH_FAILED','exception_type':type(error).__name__})
+            return []
+        if not isinstance(pulse,(list,tuple)) or any(not isinstance(p,dict) for p in pulse):
+            raise TypeError('CURRENT_BOOK_PULSE_CONTRACT')
+        packs=[p for p in pulse if p.get('kind')=='book']
+        if len(packs)!=1 or not isinstance(packs[0].get('observations'),list):
+            raise ContractError('CURRENT_BOOK_PULSE_CONTRACT')
+        selected={c.native_symbol for c in cards}
+        books=[]
+        for pack in packs:
+            observations=pack['observations']
+            books.extend(observations)
+            if pack.get('status')=='SOURCE_FAILURE':
+                faults.append({'phase':phase,'source':'OFFICIAL_BINANCE_BOOK',
+                    'code':'CURRENT_BOOK_SOURCE_FAILURE'})
+            unavailable=(set(pack.get('missing_symbols',()))|set(pack.get('failed_symbols',{})))&selected
+            if unavailable:
+                faults.append({'phase':phase,'source':'OFFICIAL_BINANCE_BOOK',
+                    'code':'CURRENT_BOOK_SYMBOL_UNAVAILABLE','symbols':sorted(unavailable)})
+        return books
+
+    books={o['native_symbol']:o for o in book_pulse('current_candidate_book')}
+    members={i.native_symbol:i for i in inventory.instruments};depths={}
     ranking={}
     for c in cards:
         if c.native_symbol in {'BTCUSDT','ETHUSDT'} or c.native_symbol not in books:continue
@@ -189,8 +217,8 @@ def refresh_selected(cards,facts,references,api,inventory,assumptions,*,clock,ma
     # AFTER them; never let optional book latency erase every valid structure.
     checked_at=clock()
     if books and any((utc(checked_at)-utc(b['source_time_utc'])).total_seconds()>15 for b in books.values()):
-        fresh=api.pulse(inventory,partial=True,kinds=('book',))
-        books.update({o['native_symbol']:o for p in fresh for o in p['observations']})
+        fresh=book_pulse('current_candidate_book_reprice')
+        books.update({o['native_symbol']:o for o in fresh})
     # Books can age during depth retrieval. The consumer rechecks every point's
     # own timestamp against the actual completion time; no freshness stamping.
     at=clock();updated=[]

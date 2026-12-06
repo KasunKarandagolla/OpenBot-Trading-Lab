@@ -375,7 +375,24 @@ def _validate_legacy(reply, request):
             alternatives=card.get('qualified_alternatives',{})
             _need(isinstance(alternatives,dict), 'AGENT_REPLY_CONTRACT')
             _choice(row['interpretation'], set(card['families']) | set(alternatives) | {'NULL', 'UNKNOWN'})
-            _choice(row['rival'], set(card['families']) | {'NULL', 'UNKNOWN'})
+            supplied_rivals=card.get('rivals')
+            rival_choices=set(card['families']) | {'NULL', 'UNKNOWN'}
+            if isinstance(supplied_rivals,list):
+                rival_choices.update(h['family'] for h in supplied_rivals if isinstance(h,dict)
+                    and isinstance(h.get('family'),str))
+            _choice(row['rival'],rival_choices)
+            if isinstance(supplied_rivals,list):
+                known_rivals={h.get('family') for h in supplied_rivals if isinstance(h,dict)
+                    and isinstance(h.get('family'),str) and h.get('family') not in {
+                        card.get('primary_family'),'NULL'}}
+                material_rivals={h['family'] for h in supplied_rivals if isinstance(h,dict)
+                    and h.get('family') in known_rivals
+                    and bool((set(h.get('supporting_ids',()))|set(h.get('contradicting_ids',())))
+                        & set(card.get('citations',{})))}
+                if material_rivals:
+                    _need(row['rival'] in material_rivals,'AGENT_REPLY_RIVAL')
+                elif row['rival'] not in {'NULL','UNKNOWN'}:
+                    _need(row['rival'] in known_rivals,'AGENT_REPLY_RIVAL')
             _choice(row['stage'], STAGES)
             _choice(row['decision'], {'HANDOFF', 'WATCH', 'DECLINE', 'UNKNOWN'})
             _choice(row['next_question'], ALLOWED_QUESTIONS)

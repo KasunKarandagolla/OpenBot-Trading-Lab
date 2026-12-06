@@ -353,10 +353,22 @@ class CompactViewTests(unittest.TestCase):
                     else:
                         self.assertEqual([item['status'] for item in request['investigations']],
                                          [] if empty else ['VERIFIED_SOURCE_OBSERVATION'])
-                        rows = [{'id': label, 'interpretation': 'NULL', 'rival': 'NULL', 'stage': 'UNKNOWN',
-                            'decision': 'DECLINE', 'support': [next(iter(scopes[cid]))], 'contradiction': [],
-                            'next_question': 'SOURCE_GAP', 'deciding_factor': 'NO_SUPPORTED_FORMATION'}
-                            for cid, label in labels.items()]
+                        rows = []
+                        for card in request['evidence']:
+                            primary = card.get('primary_family')
+                            supplied = card.get('rivals', [])
+                            material = [h for h in supplied if isinstance(h, dict)
+                                and h.get('family') not in {primary, 'NULL'}
+                                and bool((set(h.get('supporting_ids', ())) | set(h.get('contradicting_ids', ())))
+                                    & set(card['citations']))]
+                            known = [h for h in supplied if isinstance(h, dict)
+                                and h.get('family') not in {primary, 'NULL'}]
+                            rival = (material or known)[0]['family'] if material or known else 'NULL'
+                            rows.append({'id': labels[card['id']], 'interpretation': 'NULL', 'rival': rival,
+                                'stage': 'UNKNOWN', 'decision': 'DECLINE',
+                                'support': [next(iter(scopes[card['id']]))], 'contradiction': [],
+                                'next_question': 'SAME_REFERENCE_RIVAL' if rival != 'NULL' else 'SOURCE_GAP',
+                                'deciding_factor': 'NO_SUPPORTED_FORMATION'})
                         response = {**reply(stage, rows), 'assessment': {'finding': 'SOURCE_OR_COVERAGE_GAP',
                             'citations': [next(iter(assessment.values()))]}}
                     raw = encode(response)

@@ -18,7 +18,7 @@ import uuid
 import zipfile
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from .contracts import ContractError, digest, encode, now_utc, utc
+from .contracts import ContractError, ResearchExecutionFailure, digest, encode, now_utc, utc
 from .settings import ROOT
 from .native_identity import active_identity, assert_current, assert_parent, load_private, read_db, ref, under_work
 from .native_handoff import COMPACT_PAGES, COMPACT_SUBMISSION_POLICY, CONFIRMED_PAGES, CONFIRMED_PUBLICATION_SECONDS, CONFIRMED_SUBMISSION_POLICY, FRESH_SECONDS, JOB_ID, SHA256, SUBMISSION_SECONDS
@@ -376,18 +376,55 @@ def run_file_job(key):
         target = folder/'report.json'
         write_report(target, sanitize(report))
         complete = report.get('ai_research', {}).get('state') == 'AI_RESEARCH_COMPLETE'
+        complete = complete and not bool(report.get('point_reconciliation',{}).get('source_faults'))
         _transition(folder, 'COMPLETED' if complete else 'PARTIAL', report_path=str(target))
+    except ResearchExecutionFailure as error:
+        diagnostic=error.diagnostic
+        code=diagnostic.get('contract_code') if isinstance(diagnostic,dict) else None
+        if not isinstance(code,str) or not re.fullmatch('[A-Z0-9_; ]{1,160}',code):
+            code='RUNNER_DEPENDENCY_OR_STORAGE_UNAVAILABLE'
+        target=folder/'report.json';written=False;artifact=None
+        try:
+            from .__main__ import write_report
+            from .diagnostic_export import export_job, sanitize
+            from .settings import load_config
+            partial=dict(error.report)
+            partial['state']='FAILED'
+            partial['execution_status']='FAILED'
+            partial['failure_reason']=code
+            partial['failure_diagnostic']=diagnostic
+            partial['trade_authorization']=False
+            partial['pre_failure_admission']={
+                'status':'UNRECONCILED; NOT A CURRENT HANDOFF',
+                'shortlist':partial.get('shortlist',[]),
+                'conditional_research_candidates':partial.get('conditional_research_candidates',[])}
+            partial['shortlist']=[]
+            partial['conditional_research_candidates']=[]
+            partial=sanitize(partial)
+            write_report(target,partial);written=True
+            artifact=export_job(folder,partial,load_config())
+        except (ContractError,OSError,ValueError,TypeError,KeyError,sqlite3.Error):
+            pass
+        fields={'reason':code,'failure_diagnostic':diagnostic}
+        if written:fields['report_path']=str(target)
+        if artifact:fields['artifact']=artifact
+        _transition(folder,'FAILED',**fields)
     except (ContractError, OSError, ValueError, TypeError, KeyError, sqlite3.Error) as error:
         code = str(error) if isinstance(error, ContractError) else 'RUNNER_DEPENDENCY_OR_STORAGE_UNAVAILABLE'
+        name=type(error).__name__
+        diagnostic={'processing_stage':state.get('stage') or 'file_orchestration',
+            'exception_type':name if re.fullmatch('[A-Za-z_][A-Za-z0-9_]{0,63}',name) else 'Exception'}
         target = folder/'report.json'
         try:
             from .__main__ import write_report
-            write_report(target, {'schema_version':'openbot.file-failure-report.v1', 'job_id':key,
-                'state':'FAILED', 'reason':code, 'trade_authorization':False, 'shortlist':[],
-                'coverage':'INCOMPLETE', 'model_execution_observed':False})
-            _transition(folder, 'FAILED', reason=code, report_path=str(target))
+            from .diagnostic_export import sanitize
+            write_report(target, sanitize({'schema_version':'openbot.file-failure-report.v1', 'job_id':key,
+                'state':'FAILED', 'reason':code, 'failure_diagnostic':diagnostic,
+                'trade_authorization':False, 'shortlist':[],
+                'coverage':'INCOMPLETE', 'model_execution_observed':False}))
+            _transition(folder, 'FAILED', reason=code, report_path=str(target),failure_diagnostic=diagnostic)
         except (ContractError, OSError, ValueError, TypeError):
-            _transition(folder, 'FAILED', reason=code)
+            _transition(folder, 'FAILED', reason=code,failure_diagnostic=diagnostic)
     return file_status(key)
 
 

@@ -43,10 +43,15 @@ source. Use the supplied ordered events, scalar facts, gaps and review instead.
 
 Interpretation is a hypothesis label from that card's supplied families, NULL or
 UNKNOWN, never a declaration of verified formation or permission to trade.
-Strongest rival comes from the supplied rival families, NULL or UNKNOWN. Preserve
-simultaneous rivals; select NULL when there is no supported opportunity. Priorities
-are INVESTIGATE, WATCH, DECLINE or UNKNOWN; they cannot promote deterministic
-admission or missing sources. State uncertainties with the supplied trap codes.
+Separate formation interpretation from admission eligibility: a source or room
+gap can require WATCH without erasing an independently supported structure.
+Choose the strongest relevant supplied non-primary rival even when unresolved;
+select NULL only when no relevant non-primary rival is supplied or supported.
+Missing evidence is not contradictory evidence. Preserve simultaneous rivals
+in the source record, and use the next question to identify what would
+distinguish them. Priorities are INVESTIGATE, WATCH, DECLINE or UNKNOWN; they
+cannot promote deterministic admission or missing sources. State uncertainties
+with the supplied trap codes.
 The next question must be from the request's four-item menu. No invented tools.
 
 Cite exact fact/event IDs from that same card. If numeric claims are useful, each

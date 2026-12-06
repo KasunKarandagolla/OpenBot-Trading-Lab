@@ -224,6 +224,47 @@ class RecoveryContracts(unittest.TestCase):
                 load_config()['session55']['economics'],clock=lambda:later,existing_depths=depths)
             self.assertEqual(fetch.call_count,2)
 
+    def test_optional_book_refresh_failure_is_reported_and_removes_stale_points(self):
+        from researcher.admission_facts import refresh_selected
+        card,facts,refs,bars=case(current=100)
+        instrument=next(iter(facts.values())).instrument
+        def unavailable(*args,**kwargs):
+            raise ProviderError('NETWORK_OR_TLS_FAILURE')
+        updated,depths,faults,at=refresh_selected([card],facts,refs,
+            SimpleNamespace(pulse=unavailable),SimpleNamespace(instruments=[instrument]),{},
+            clock=lambda:bars[-1].end,max_depth=1)
+        self.assertEqual(len(updated),1)
+        self.assertEqual(depths,[])
+        self.assertEqual(faults,[{'phase':'current_candidate_book','source':'OFFICIAL_BINANCE_BOOK',
+            'code':'CURRENT_BOOK_REFRESH_FAILED','exception_type':'ProviderError'}])
+        self.assertFalse(any(facts[i].measurement in {
+            'RESEARCH_PRICE','SPREAD_BPS','DEPTH_USDT_WITHIN_ROOM','SLIPPAGE_BOUND_BPS'}
+            for i in updated[0].evidence_ids))
+        review=review_card(updated[0],facts,refs,as_of=at)
+        self.assertEqual(review['room']['status'],'ROOM_UNKNOWN')
+        self.assertNotIn(review['stage'],{'READY_FOR_DEEP','FAST_WITH_ROOM','CONDITIONAL_FOR_DEEP'})
+
+    def test_partial_book_response_records_only_selected_missing_symbols(self):
+        from researcher.admission_facts import refresh_selected
+        card,facts,refs,bars=case(current=100)
+        instrument=next(iter(facts.values())).instrument
+        api=SimpleNamespace(pulse=lambda *args,**kwargs:[{'kind':'book','observations':[],
+            'missing_symbols':[card.native_symbol,'UNRELATEDUSDT'],'failed_symbols':{}}])
+        updated,depths,faults,at=refresh_selected([card],facts,refs,api,
+            SimpleNamespace(instruments=[instrument]),{},clock=lambda:bars[-1].end,max_depth=1)
+        self.assertEqual(faults,[{'phase':'current_candidate_book','source':'OFFICIAL_BINANCE_BOOK',
+            'code':'CURRENT_BOOK_SYMBOL_UNAVAILABLE','symbols':[card.native_symbol]}])
+
+    def test_programming_error_from_book_pulse_remains_visible(self):
+        from researcher.admission_facts import refresh_selected
+        card,facts,refs,bars=case(current=100)
+        instrument=next(iter(facts.values())).instrument
+        def defect(*args,**kwargs):
+            raise KeyError('private detail excluded')
+        with self.assertRaises(KeyError):
+            refresh_selected([card],facts,refs,SimpleNamespace(pulse=defect),
+                SimpleNamespace(instruments=[instrument]),{},clock=lambda:bars[-1].end,max_depth=1)
+
     def test_ordinary_recovery_call_graph_investigates_more_than_two_and_is_portable(self):
         from test_session5 import FakeAPI,FakeClient,fake_pack,AT
         from researcher.discovery import scan_market_research

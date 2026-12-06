@@ -47,16 +47,16 @@ Return JSON only:
 {"schema_version":"openbot.ai-research.reply.v2","stage":"DISCOVERY","rows":[{"row_id":"R01","family":"F4","method":"M05","direction":"BEARISH","stage":"EARLY","support":["D01"],"contradiction":[],"rival":"F2","rival_direction":"BULLISH","objective":"DISTINGUISH_RIVAL","expiry":"NEXT_CLOSED_RESPONSE","rationale":"Compare the excursion with the later close","falsifier":"A later hold outside the same reference"}],"trade_authorization":false}
 @@
 ## Shortlist
-Compare every supplied C card, including same-reference rivals within each
-V dossier. Combine the relevant methodologies into one reading of price
-structure together with executed participation, value and derivatives or
-comparative context. Separate supporting from contradictory evidence and say
-which of them decided, and evaluate the rival explanation rather than
-restating the card. Measurements from one source or one response are one line
-of evidence, not independent confirmations, and each keeps its stated scope
-and limitations. Say what remains unresolved; missing evidence is UNKNOWN,
-never zero. Do not force a shortlist: zero rows is a valid answer when the
-supplied evidence does not support one. Read investigations even without a card. Examine ordered events,
+Compare each supplied C card, including same-reference rivals in its V dossier.
+Interpret formation from observations independently of admission: room or
+economics gaps can require WATCH while stage still reflects the formation.
+Combine methods into one reading of price, participation, value, derivatives
+and relative context. Weigh cited support and actual contradictions against the strongest
+relevant supplied non-primary rival; name it when unresolved, and use NULL only
+when none is relevant. missing evidence is UNKNOWN, never zero, and is not
+contradictory. Use next_question for information that could change the
+interpretation. Same-source measurements are not independent confirmations. Do not force a shortlist or varied dispositions. Read investigations even without a
+card. Examine ordered events,
 qualified alternatives, contradictions, room to the first opposing obstacle,
 horizon, economics, source gaps and exposure. Rank by research priority and
 return one disposition per card or zero rows if none are supplied. Use 1 to 4
