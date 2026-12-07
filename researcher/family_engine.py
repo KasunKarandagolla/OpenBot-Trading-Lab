@@ -81,12 +81,14 @@ def boundary_family(family, ref, bars, *, as_of, balance=False, observation_time
     reference_start=max(utc(ref.known_at),utc(ref.available_at)).timestamp()*1000
     expiry_ms=utc(ref.valid_until).timestamp()*1000
     observation_ms=observed_by.timestamp()*1000
+    eligible_bars=0
     for b in bars:
         if b.open_ms<reference_start:continue
         if b.end_ms>observation_ms:
             break
         if max(utc(b.available_at or b.received_at),utc(b.received_at))>observed_by:
             unavailable=True;break
+        eligible_bars+=1
         if previous and previous.end_ms!=b.open_ms:raise ContractError('MISSING_OR_MISALIGNED_BARS')
         if b.end_ms>expiry_ms:transition(tl,ref,b,'EXPIRED','INVALIDATED');break
         side=ref.direction;level=ref.hi if side==1 else ref.lo
@@ -145,7 +147,8 @@ def boundary_family(family, ref, bars, *, as_of, balance=False, observation_time
                     transition(tl,ref,b,'ACCEPTANCE_FAILED','INVALIDATED');break
                 broken=None;holds=0
         previous=b
-    result=hypothesis(family,ref,state='INCOMPLETE_HISTORY' if unavailable else
+    unobserved_start=not tl and eligible_bars==0
+    result=hypothesis(family,ref,state='INCOMPLETE_HISTORY' if unavailable or unobserved_start else
         'COMPUTED' if tl else 'NO_EVENT_IN_COMPLETE_WINDOW',
         direction=direction,timeline=tl,details={'touch_episodes':touches,'retreat_changes':retreats,
         'same_original_reference':True,'balance_established':balance,'observed_stops':False,
@@ -154,6 +157,14 @@ def boundary_family(family, ref, bars, *, as_of, balance=False, observation_time
     if unavailable:
         result['stage']='UNKNOWN';result['verdict']='UNKNOWN'
         result['unknowns'].append('CLOSED_BAR_NOT_RECEIVED_AT_EVALUATION')
+    elif unobserved_start:
+        # No closed bar began at or after actual availability. Treating the
+        # empty post-availability window as a completed no-event trial would
+        # misreport unavailable prospective history; keep the reason distinct.
+        result['stage']='UNKNOWN';result['verdict']='UNKNOWN'
+        result['details']['reason']='NO_CLOSED_BAR_AFTER_REFERENCE_AVAILABILITY'
+        result['details']['observation_start']=ref.available_at
+        result['unknowns'].append('REFERENCE_AVAILABLE_AFTER_OBSERVED_EVENT_BARS')
     return result
 
 

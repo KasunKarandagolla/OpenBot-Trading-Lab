@@ -19,9 +19,12 @@ from researcher.discovery import scan_market_research
 from researcher.replay import synthetic_6b, retained_session5, decode_bars
 from researcher.resource_planner import plan_resources
 from researcher.query_planner import ResearchSources, QueryPlanner, Query, Question
-from researcher.candidate_review import formation_cards, review_card, shortlist, union_cards
+from researcher.candidate_review import (boundary_card, conditional_research, formation_cards,
+    review_card, shortlist, union_cards)
+from researcher.admission_facts import attach, refresh_selected
+from researcher.family_engine import boundary_family
 from researcher.engine_capabilities import analyze_selected
-from researcher.structures import swing_references
+from researcher.structures import boundary_events, swing_references
 from researcher.research import Fact, fact_id
 from researcher.handoff import replay_export
 from researcher.persistence import read_latest_report, RunLedger
@@ -60,6 +63,55 @@ class IntegratedControl(unittest.TestCase):
             self.assertTrue(c['economics']['assumption_evidence_ids'])
             self.assertTrue(c['next_deep_analyst_question'])
         self.assertEqual(r['evidence_mode'],'SYNTHETIC_TEST');self.assertEqual(r['costs']['http_requests'],0)
+
+    def test_late_retrieved_history_remains_retrospective_through_review(self):
+        api,_,_,received,_=synthetic_6b()
+        bars,source=api.samples[('CONTROLUSDT','1h')]
+        # Model one historical klines response: the complete past is received
+        # together, after its events, while keeping each original bar close.
+        bars=[replace(b,available_at=None,received_at=received) for b in bars]
+        refs=swing_references(bars,D('.01'),as_of=received)
+        instrument=next(i for i in api.instruments if i.native_symbol=='CONTROLUSDT')
+        ref=next(r for r in refs if any(h['family']=='F4' and
+            h['current_formation_verdict']=='SUPPORTED'
+            for h in boundary_events(r,bars,as_of=received)['hypotheses']))
+        replay=boundary_events(ref,bars,as_of=received)
+        self.assertEqual(replay['reconstruction'],'RETROSPECTIVE_SELECTED_SAMPLE; NOT_PROSPECTIVE_NOMINATION')
+        self.assertLess(utc(replay['events'][0]['occurred_from']),utc(ref.available_at))
+        self.assertEqual(replay['events'][0]['available_at'],received)
+
+        # The prospective engine cannot turn a late-received history into a
+        # complete no-event trial; the separately labeled reconstruction can.
+        prospective=boundary_family('F4',ref,bars,as_of=received)
+        self.assertEqual(prospective['status'],'INCOMPLETE_HISTORY')
+        self.assertEqual(prospective['details']['reason'],'NO_CLOSED_BAR_AFTER_REFERENCE_AVAILABILITY')
+        facts={b.id:Fact(b.id,instrument,'SELECTED_CLOSED_BAR',{'close':b.close},'USDT_PER_BASE',
+            b.timeframe,b.end,b.end,b.received_at,b.received_at,'OFFICIAL_BINANCE_SELECTED',b.source_hash,
+            'EXACT_REPORTED',True,'QUALIFIED','SYNTHETIC',300*WIDTHS[b.timeframe]) for b in bars}
+        causal_id=fact_id(ref.id,source['cutoff'],'CAUSAL')
+        facts[causal_id]=Fact(causal_id,instrument,'CAUSAL_SEQUENCE',True,'BOOLEAN','1h',source['cutoff'],
+            received,received,received,'TARGETED_CAUSAL_RECONSTRUCTION',source['source_response_sha256'],
+            'SYNCHRONIZED_REMOTE_RECONSTRUCTION',True,'TRIAL','SYNTHETIC',2*WIDTHS['1h'])
+        card=boundary_card(ref,replay,cutoff=source['cutoff'],evidence_ids=(causal_id,),
+            primary_family='F4',qualification='TRIAL',mode='SYNTHETIC')
+        assumptions=load_config()['session55']['economics']
+        evidence_ids,_=attach(card,facts,refs,bars,instrument,source,None,assumptions,as_of=received)
+        card=replace(card,evidence_ids=evidence_ids)
+        refreshed,_,faults,_=refresh_selected([card],facts,refs,api,api.inventory(),assumptions,
+            clock=lambda:received,max_depth=0)
+        self.assertEqual(faults,[])
+        review=review_card(refreshed[0],facts,refs,as_of=received)
+        decision=next(facts[i] for i in refreshed[0].evidence_ids if facts[i].measurement=='DECISION_PRICE')
+        self.assertEqual(decision.window_end,ref.known_at)
+        self.assertEqual(decision.available_at,received)
+        self.assertEqual(review['room']['reason'],'DECISION_PRICE_NOT_PREKNOWN')
+        self.assertNotIn(review['stage'],{'READY_FOR_DEEP','FAST_WITH_ROOM'})
+        candidates,_=conditional_research([review],refreshed,facts,refs,as_of=received)
+        self.assertEqual(len(candidates),1)
+        self.assertEqual(candidates[0]['stage'],'CONDITIONAL_RESEARCH_ONLY')
+        self.assertFalse(candidates[0]['prospective_historical_discovery'])
+        self.assertEqual(candidates[0]['first_knowing_time'],received)
+        self.assertEqual(candidates[0]['current_price']['received_at'],received)
 
     def test_source_chain_and_export_replay_resolve(self):
         packet=json.loads(encode(self.result['handoff_export']))

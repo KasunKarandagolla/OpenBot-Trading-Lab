@@ -158,9 +158,8 @@ def review_brief(request):
         binding_instruction = ('For this request, omit material_sha256 from the reply; the host binds your reply '
             'to the exact immutable task, stage and evidence packet. Do not copy or calculate hashes.\n') \
             if request.get('reply_binding_policy') == 'SERVER_BOUND_MATERIAL_V1' else ''
-        family_instruction=('METHOD/FAMILY COMPATIBILITY: In each registry method object, only its families array '
-            'lists allowed method-family combinations. The top-level families registry supplies each ID name. '
-            'Do not infer extra pairings from roles, competing_explanations or family names.\n') \
+        family_instruction=("Each method: only its families array lists allowed method-family combinations. "
+            "Top-level families supplies names. Do not infer pairs from roles, rival explanations or family names.\n") \
             if family_policy=='REGISTRY_FAMILY_ALLOWLIST_V1' else ''
         brief = (f"OPENBOT-RESEARCH-{request['material_sha256']}\n"
             + guidance.decode('utf-8') + '\n' + binding_instruction + family_instruction + '<canonical-request>\n'

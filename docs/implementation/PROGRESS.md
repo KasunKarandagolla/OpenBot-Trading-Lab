@@ -3546,3 +3546,147 @@ call, Basis request, or trade authorization was used. Code commit
 `2343053ce68f6fff4525c5b67771ea445deb3779`. Its push and pull-request `contracts`
 checks were pending at note time; their final status is reported in the delivery
 summary. Original owner modifications and the preserved stash are unchanged.
+
+## 2026-12-07 Session 1 continuation — context acceptance receipt
+
+- **Authorization and scope:** the owner explicitly authorized Session 1 of
+  D01–D11 and the attached implementation specification. Session 2, model or
+  market calls, live cycles, Basis requests, order access, and trading remain
+  out of scope. `trade_authorization=false`.
+- **Repository state:** isolated checkout
+  `work/s1-analytical-foundations`, local branch
+  `codex/s1-analytical-foundations`, HEAD
+  `3ab37d689c7a102d38ec925e6b012b62dfd2c47b`; GitHub confirms the feature
+  branch is at the same SHA and `main` at
+  `2343053ce68f6fff4525c5b67771ea445deb3779`. Two pre-existing, unstaged
+  edits are present in `researcher/family_engine.py` and
+  `tests/test_session6a.py`; no staged or untracked files. The separate owner
+  worktree `work/rollover-revalidation` remains untouched with nine unstaged
+  edits. The shared repository's stash listing is empty; no stash operation
+  was run. The shared audit worktree is clean.
+- **Context read:** this continuation rechecked `AGENTS.md`,
+  `docs/implementation/README.md`, the full 7 December owner amendment and
+  implementation specification, the latest `PROGRESS.md` entry, the affected
+  source, tests, requirements register and installed Market Research skill.
+  The same Session 1 pass had already read the immutable external-first
+  blueprint, AI Core decision, Design 1+ amendment, M32/M33 specification and
+  consultation, file-exchange decision, December 5 acquisition amendment,
+  one-session engineering brief, prior progress, and the two December 7
+  consultations and retained research reports. The original blueprint remains
+  authoritative and byte-preserved. D01–D11 govern only the scope expressly
+  approved by the owner; existing admission policy and source limits still
+  govern. No unresolved policy conflict is being changed by this increment.
+- **Verified module map:** `numerics` constructs and validates received bars;
+  `structures` preserves reference/event causal and availability times;
+  `family_engine` evaluates selected closed-bar chronology;
+  `method_engine` and the registry map approved methods; `admission_facts`
+  attaches source-backed facts; `candidate_review` computes first-obstacle
+  room, economics, and strict/conditional outcomes; `discovery` connects those
+  components to the existing read-only run. Transport, source adapters, and
+  resource planning remain separate, bounded acquisition seams.
+- **Capabilities and limits:** retained Track B evidence supports only the
+  recorded scopes: one complete 1-minute ETH order-flow window, one partial
+  5-minute BTC flow window, a current derivatives point without a dated OI
+  series, and one latest aligned 1-hour relationship window. It does not prove
+  routine history, provider entitlement/quota, broad source accuracy or full
+  method qualification. No new source probe is authorized or planned.
+- **Invariants:** keep F1–F9 and M01–M33; M32/M33 remain shadow; M14/M15
+  definition gates remain; no production flags are raised. Preserve actual
+  source receipt/availability and historical replay; do not backdate a
+  reference, skip its nearest obstacle, infer unseen participation or future
+  outcomes, switch model/provider, widen API scope, or change strict admission.
+  Keep independent alt research free of BTC/ETH vetoes and preserve the
+  read-only/no-orders boundary.
+- **Reuse/change matrix:** retain the delivered reliability correction and its
+  870-test evidence; make no S1.1 rewrite absent a reproduced defect. Validate
+  the existing two-file `family_engine` chronology-label correction against
+  the causal matrix and integrated fact/card/review path; use `test_session6a`,
+  `test_session6b`, `test_session55`, and `test_acceptance_final`. Audit
+  `admission_facts` and `candidate_review` without weakening strict gates;
+  audit `method_registry`/configuration and update existing requirements
+  traceability; inspect `transport`, Binance acquisition and resource planning
+  without inventing or removing a provider bound. Record evidence and the S1
+  decision in this file. Targeted verification and the mandatory final suite
+  remain pending at receipt time.
+- **Gates:** the isolated checkout is the sole writer. Finish S1.2–S1.5 and
+  record source/host qualification gaps. Any proposal that changes prospective
+  pre-known semantics, first-obstacle rules, economics, admission, or authorized
+  operations stays an owner decision. No automatic S2 start.
+
+### Session 1 analytical foundations handoff (2026-12-07)
+
+- **S1.2 chronology:** the previously unstaged `family_engine` change now
+  counts eligible closed bars after the reference's actual availability. If
+  none exists, it returns `INCOMPLETE_HISTORY` / `UNKNOWN`, with
+  `NO_CLOSED_BAR_AFTER_REFERENCE_AVAILABILITY`, and emits no event timeline.
+  The 6A boundary matrix covers immediate availability, a one-microsecond late
+  boundary, and delayed references across F2/F4/F5/F6. The 6B integrated
+  synthetic case retrieves historical bars together at `10:00:10Z`, after a
+  reference known at `04:00Z` and events at `07:00Z`–`10:00Z`; source receipt
+  remains at retrieval. It follows the actual causal-fact, card, admission and
+  review path. Strict room remains `DECISION_PRICE_NOT_PREKNOWN`; the
+  retrospective result is separately `CONDITIONAL_RESEARCH_ONLY`, with first
+  knowing time at receipt. This is synthetic software evidence, not provider
+  qualification.
+- **S1.3 producer/reachability audit:** frozen-reference midpoint produces
+  `DECISION_PRICE`; fresh public top-of-book produces current `RESEARCH_PRICE`
+  and `SPREAD_BPS`. The economic depth producer sees at most the first 100
+  displayed levels and uses a declared research probe. Fee, extra slippage and
+  funding-bound inputs are declared scenarios; current funding points do not
+  produce a future bound. The strict favorable-economics outcome cannot be
+  reached from current qualified producers. `review_card` leaves missing
+  measurements unknown; scenario-only results remain conditional. No gate,
+  enum or producer was weakened or invented.
+- **S1.4 inventory:** runtime/config audit retains all nine families as
+  `IMPLEMENTED_TRIAL`, with source support, formation verification, empirical
+  usefulness and production enablement all false. M01–M31 counts are 11
+  `PARTIAL_IMPLEMENTED`, 8 `BLOCKED_DATA`, 6 `NOT_IMPLEMENTED`, 4
+  `IMPLEMENTED_TRIAL`, 1 M14 `BLOCKED_DEFINITION`, and 1 M15
+  `DEFINITION_PENDING`; M32/M33 remain shadow. F9 stays price-only unless
+  actual qualified forced-flow evidence is separately supplied; M28 source
+  remains unsupported. The existing requirements register now carries this
+  dated inventory and preserves its open acceptance criteria.
+- **S1.5 resource/source audit:** current Basis screening has no arbitrary
+  cumulative call ceiling: `RequestBudget(None)`, `PublicHTTP(max_requests=None)`
+  for Basis, and `plan_resources(cap=None)` coexist with finite partition
+  membership, bounded retries, time/pack limits where configured, the response
+  byte cap, provider-stop handling and the read-only tool allowlist. Retained
+  2026-11-14 run summaries record an older 26-call local screen budget: the
+  cold run ended at 26 with `REQUEST_BUDGET_EXHAUSTED`; the warm run ended at 18
+  with `PROVIDER_BUSY_COOLDOWN`. These are historical records, not current
+  entitlement or quota evidence. No Basis request was made. Binance keeps a
+  per-run physical-call limit and records `X-MBX-USED-WEIGHT-1M`, but does not
+  sum endpoint weights against a verified current IP allowance. The physical
+  cap is not a weighted-quota guarantee. Binance documentation lists weight 2
+  for 300-row klines and weight 5 for 100-level depth; `exchangeInfo` exposes
+  configured limits and the response header exposes used weight. No current
+  `exchangeInfo` request was made. See [market-data endpoints](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/rest-api/market-data)
+  and [general information](https://developers.binance.com/en/docs/products/derivatives-trading-usds-futures/general-info).
+  S2 source seams are selected Binance
+  klines, current ticker/book/premium-index points, sampled OI history and
+  100-level displayed depth, plus Basis selected candles/formulas/screens and
+  the configured read-only specialist scopes. Existing retained evidence is
+  one complete ETH 1m flow window, partial BTC 5m flow, derivative points
+  without a dated OI series, and one latest aligned 1h relationship window.
+  Routine history, provider entitlement/quota and full semantic coverage remain
+  unverified.
+- **S1.6 handoff decision:** `PASS_WITH_EXPLICIT_NONBLOCKING_LIMITS` for S1
+  only. Strict and conditional AI eligibility remain separate; a model response
+  cannot promote conditional research into strict readiness. M14/M15 definitions,
+  M32/M33 shadow status, F9/M28 evidence, source rights, host acceptance and
+  sustained quotas remain gates. S2 needs separate owner approval. No model,
+  market-data, Basis, live-cycle, order or trade operation was used.
+- **Regression follow-up:** the first full run executed 871 tests in
+  1608.589 seconds and found one failure in the archived AI-core smoke. The
+  final single-card brief was 42,080 bytes against its 42,000-byte limit, so
+  the existing fail-closed packet handling rejected it. The fixed
+  method/family allowlist sentence was shortened while preserving the same
+  rules and its required literal clause; no evidence, eligibility or admission
+  check was relaxed. Both the exact-wording contract and the failing archived
+  smoke now pass in isolation.
+- **Targeted verification:** `test_session6b` passed 38 tests;
+  `test_session6a`, `test_session55` and `test_acceptance_final` passed 107;
+  the archived AI-core smoke and method/family wording targets passed 2 more.
+  The final ext4 full-suite rerun passed all 871 tests in 754.328 seconds.
+  Configuration validation is `VALID`; `git diff --check` is clean. Commit,
+  feature-branch push and remote CI verification remain the delivery steps.

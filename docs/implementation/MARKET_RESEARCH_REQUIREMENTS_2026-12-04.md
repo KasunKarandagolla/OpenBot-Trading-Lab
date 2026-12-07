@@ -27,7 +27,7 @@ The following rows preserve the implementation, verification and historical scop
 | F6 Range rotation / auction and true-profile value interaction | Defensible balance or qualified value area, edge response vs migration, room | balance_references/boundary_family/profile_rotation separate price balance from exact executed profile. F2 acceptance rival. | Quiet/pressure cues only; selected cards can expose price edges. | 6A price versus profile fixtures. Five computed, three no-event, 40 source unknown. Historical price component; true profile unsupported in run. |
 | F7 VWAP / value-based mean reversion | Pre-known complete anchor, compatible balance, failed extension then recovery with room | value_reversion models conditional extension and response vs repricing. F1/F3 and new value are alternatives. | No dedicated broad path; selected M19 projections can expose anchored location. | 6A UTC/event anchor and negative regimes. Four no-event and 40 source unknown; no computed sequence in December. Offline-tested trial, not historically demonstrated here. |
 | F8 Relative strength / weakness with local structural consequence | Aligned BTC/ETH and peer baseline, persistent lag-trained residual, local decision and room | relative_family links residual to reference and later structural consequence. Opposing residual invalidates. Sector/market repricing rivals. | BTC relative scalar cue, selected residual/structure for reviewer. | 6A lag/variance. 42 computed, two no-event, three final watches. Historical benchmark trial; dated peer/multi-benchmark confirmation open. |
-| F9 Post-shock / post-liquidation stabilization or second-leg opportunity | Unusual shock, stabilization or second leg, actual qualified forced flows if labeled | shock_family measures smaller ranges, midpoint and renewed extreme. Recovery vs continuation. | Shock scalar and selected native OI questions; reviewer sees selected prices. | 6A witnessed-vs-price scope. 41 computed, three no-event, one final watch. Historical post-shock price geometry; liquidation subclass source unsupported in archive. |
+| F9 Post-shock / post-liquidation stabilization or second-leg opportunity | Unusual shock, stabilization or second leg, actual qualified forced flows if labeled | shock_family measures smaller ranges, midpoint and renewed extreme. Recovery vs continuation. | Shock scalar and selected native OI questions; reviewer sees selected prices. | 6A witnessed-vs-price scope. 41 computed, three no-event, one final watch. Price-only geometry is supported within the recorded trial; observed liquidation is not. M28 source remains unsupported. |
 
 | Method | Definition and input | Implementation | Existing verification and historical scope |
 | --- | --- | --- | --- |
@@ -276,3 +276,72 @@ sample has an unresolved reported bucket-versus-row-spacing difference and is
 rejected for adjacency-dependent footprint calculations. Bounded
 qualification-only access exists for three Basis operations; it is not
 production enablement. R26/R27/R30 and AI investigation integration remain open.
+
+## Session 1 continuation snapshot (2026-12-07)
+
+This snapshot records the S1.2–S1.5 implementation and producer/resource audit;
+it does not qualify an external provider or promote any family or method.
+
+- **F1–F9 / M01–M33 inventory:** all nine families report
+  `IMPLEMENTED_TRIAL`; none is source-supported, method-formation-verified,
+  empirically useful, or production-enabled. M01–M31 counts are 11
+  `PARTIAL_IMPLEMENTED`, 8 `BLOCKED_DATA`, 6 `NOT_IMPLEMENTED`, 4
+  `IMPLEMENTED_TRIAL`, 1 `BLOCKED_DEFINITION` (M14), and 1
+  `DEFINITION_PENDING` (M15). M32/M33 remain `SHADOW`, unqualified and not
+  production-enabled. F9's shock/stabilization evidence is price geometry only;
+  it cannot be described as observed liquidation. M28 still lacks a qualified
+  forced-execution source.
+- **Chronology correction (R09/R34; F2/F4/F5/F6):** a reference with no closed
+  bar starting at or after actual receipt is `INCOMPLETE_HISTORY`, with stage
+  and verdict `UNKNOWN`, reason `NO_CLOSED_BAR_AFTER_REFERENCE_AVAILABILITY`,
+  and no fabricated event timeline. The fractional-boundary and late-receipt
+  integration tests are in `test_session6a.py` and `test_session6b.py`. A
+  synthetic selected-history replay reaches the real card/review path while
+  retaining receipt time: strict room says `DECISION_PRICE_NOT_PREKNOWN`, and
+  the separate result is `CONDITIONAL_RESEARCH_ONLY`, never prospective.
+- **Economics (R47):** `DECISION_PRICE` is the frozen reference midpoint;
+  current `RESEARCH_PRICE` and `SPREAD_BPS` come from the selected public
+  top-of-book response. `DEPTH_USDT_WITHIN_ROOM` and the book-walk component of
+  `SLIPPAGE_BOUND_BPS` use only the first 100 displayed depth levels and a
+  declared research probe. Round-trip fees, extra slippage and funding bounds
+  are declared scenario inputs, not account-tier fees, a future slippage bound
+  or a measured funding bound. Strict favorable economics is therefore
+  unreachable from today's qualified producers; missing measurements remain
+  unknown and declared scenarios remain conditional. The synthetic test
+  verifies this separation without a market request.
+- **Basis resource envelope:** the current ordinary and live paths use an
+  uncapped `RequestBudget` and `PublicHTTP` Basis transport; retries, elapsed
+  time, response bytes, provider cooldown/denial stops and explicit read
+  allowlists remain bounded. `plan_resources(cap=None)` is an estimate, not a
+  cumulative request ceiling. Retained November artifacts show an older local
+  26-call screening limit: the cold run stopped at 26 with
+  `REQUEST_BUDGET_EXHAUSTED`; the warm run stopped at 18 with
+  `PROVIDER_BUSY_COOLDOWN`. The warm stop is a provider response; neither
+  artifact establishes current entitlement or quota. No new Basis probe was
+  made.
+- **Binance and S2 route map:** current discovery policy bounds official HTTP
+  calls and wall time, samples selected closed klines, and limits targeted
+  depth work. Binance's used-weight response header is retained, but the local
+  scheduler does not accumulate route weights against a live IP quota. Thus
+  the physical-call cap is not a verified weighted-quota ceiling. Official
+  documentation lists weight 2 for a 300-row kline request and weight 5 for a
+  100-level depth request; `exchangeInfo` exposes configured limits and
+  response headers expose used weight. No current `exchangeInfo` request was
+  made. See [USDⓈ-M market-data endpoints](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/rest-api/market-data)
+  and [USDⓈ-M general information](https://developers.binance.com/en/docs/products/derivatives-trading-usds-futures/general-info).
+  Route scope is public inventory/current ticker, book and premium-index points, selected
+  klines, 100-level displayed depth and sampled open-interest history; candle
+  bars do not establish a true tape, depth snapshots do not establish
+  executions/absorption, and point premium data do not establish a funding
+  bound. Basis scope remains selected candles/formulas/screens and the three
+  configured read-only specialists (`orderflow_read`, `market_derivatives`,
+  `market_relationships`). Retained evidence covers one complete 1m ETH flow
+  window, partial 5m BTC flow, derivative points without dated OI series, and
+  one latest aligned 1h relationship window. Provider entitlement, routine
+  historical depth, sustained quota and exact host limits remain unverified.
+- **Handoff:** preserve the separate strict and conditional eligibility fields
+  through S2; a model `READY`/`FAST` response cannot promote a conditional card.
+  F9/M28, M14/M15, M32/M33 and every source/host gate retain their existing
+  dispositions. S1 can hand off with explicit nonblocking qualification limits;
+  S2 still requires its own approval. No model, Basis or market-data request,
+  live cycle, order operation or trade authorization was used for this snapshot.

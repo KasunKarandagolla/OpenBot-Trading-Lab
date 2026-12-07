@@ -349,6 +349,9 @@ class FamilyChronologyOracles(unittest.TestCase):
             for family in ('F2','F4','F5','F6'):
                 result=boundary_family(family,delayed,history,as_of=history[-1].end,balance=family=='F6')
                 self.assertEqual(result['timeline'],[])
+                self.assertEqual(result['status'],'INCOMPLETE_HISTORY')
+                self.assertEqual(result['details']['reason'],'NO_CLOSED_BAR_AFTER_REFERENCE_AVAILABILITY')
+                self.assertIn('REFERENCE_AVAILABLE_AFTER_OBSERVED_EVENT_BARS',result['unknowns'])
             immediate=boundary_family('F4',reference,history,as_of=history[-1].end)
             self.assertTrue(any(e['kind']=='RECLAIM' for e in immediate['timeline']))
             fractional=replace(reference,available_at=(utc(history[5].end)+timedelta(microseconds=1)).isoformat())
