@@ -3690,3 +3690,183 @@ summary. Original owner modifications and the preserved stash are unchanged.
   The final ext4 full-suite rerun passed all 871 tests in 754.328 seconds.
   Configuration validation is `VALID`; `git diff --check` is clean. Commit,
   feature-branch push and remote CI verification remain the delivery steps.
+
+## 2026-12-07 Session 2 — context acceptance receipt
+
+- **Authorization and scope:** the owner's current assignment authorizes
+  Session 2 (S2.1–S2.6) of the approved Final Analytical Improvement Amendment
+  revision 1.0 and Consolidated Implementation Specification. Implementation,
+  offline verification, feature-branch commits and pushes are authorized.
+  Live Basis/market requests, live research cycles, paid use, model/provider
+  switching, trading, installation and `main` changes remain unauthorized.
+  `trade_authorization=false`.
+- **Repository state:** isolated worktree `work/s2-core`, new local branch
+  `codex/s2-core-analytics`, starting HEAD and
+  `origin/feature/external-first-market-researcher`
+  `7ffa29724f7ee6d9d762d82acd348032c7c74c53` (Session 1 handoff).
+  `main` and `origin/main` remain
+  `2343053ce68f6fff4525c5b67771ea445deb3779`. The new worktree is clean. The
+  owner worktrees `work/rollover-revalidation` (nine unstaged edits) and
+  `work/a1-final` (two unstaged edits) remain untouched; the shared repository
+  stash listing is empty. Original blueprint SHA-256 remains
+  `cf7a58fd9ed5f5d1010673406c26a405c8112b907216a47f88a9ebee1bd3d45c`.
+- **Context read:** this session re-read `AGENTS.md`, the December 7 amendment
+  and implementation specification, both December 7 consultations (consultation
+  1 sections C–H; consultation 2 sections F–H), the Session 1 handoff and
+  requirements-register snapshot, current `PROGRESS.md`, the installed Market
+  Research skill guidance, and the affected `ai_core`, `ai_view`,
+  `query_planner`, `discovery`, `candidate_review`, `admission_facts`,
+  `tests/session6b`, `test_phase0_view`, `test_live_specialist_activation` and
+  `test_file_transport` code. The Session 1 receipt's full-document reading is
+  reused; no original blueprint byte changed.
+- **Precedence and conflict resolution:** the immutable blueprint, AI Core
+  decision, Design 1+ and December 5 amendment remain governing. The owner's
+  assignment resolves the consultations: use typed evidence needs (not an
+  open-ended free-text tool contract), keep methods/families as provenance and
+  lenses, remove only artificial evidence-need gates, retain real source,
+  semantic, identity, chronology, qualification and authorization constraints,
+  and add the smallest individual-interpretation and conditional-intent
+  representation rather than a third AI stage. M14/M15, M32/M33, M28 and
+  production qualification dispositions are unchanged.
+- **Verified module map and reuse/change:** `ai_core.py` validates the two AI
+  replies, builds packets, routes typed evidence needs to the existing Basis
+  adapters, and reconciles AI decisions with deterministic gates;
+  `query_planner.py` owns bounded query planning/audit; `candidate_review.py`
+  owns room/economics/conditional research; `discovery.py` owns the integrated
+  cycle/report. Reuse those and the existing `ResearchSources`, `Fact`,
+  `SpecialistEnvelope`, `ai_view` aliases and report writer. Change only:
+  family-restricted evidence-need validation and acquisition; per-card
+  investigation context in the Shortlist packet; a bounded cited Shortlist
+  summary/rival verdict and richer question outcomes; explicit conditional
+  research intent; and a report outcome section. No new agent, database,
+  planner, engine or admission gate.
+- **Unknown capabilities preserved:** routine provider history, account quota,
+  entitlement, broad source accuracy, authentic prospective pre-known
+  admission, M14/M15 definitions, M28 forced-execution evidence, M32/M33
+  promotion, and actual model reasoning quality remain unverified. Controlled
+  fixtures and scripted AI replies will be labelled as such.
+- **S2 entry:** `PASS_WITH_EXPLICIT_NONBLOCKING_LIMITS` from the Session 1
+  receipt; no safety-critical dependency blocks the planned offline integration.
+  No model, Basis, market-data, live-cycle, order or trade operation is used.
+
+## 2026-12-07 S2 — current-task context acceptance receipt
+
+This receipt corrects the authorization and context-read details in the earlier
+Session 2 entry. The current owner-supplied task, attached as
+`C:/Users/User/OpenBot/Shared/Transfers/94fe57d7-664d-4777-b84e-87165b23ac0e/pasted-text.txt`,
+is the operative scope.
+
+- **Authorization and boundary:** the current task says to begin implementation
+  and authorizes the integrated S2 work, offline verification, and commits/pushes
+  to the existing feature branch. It supersedes the earlier separate-S2-approval
+  prerequisite and narrower proposed S2 gate. Live Basis/market/model requests,
+  paid services, live cycles, provider/model changes, trades, merges, and edits
+  to `main` remain outside the authorization. `trade_authorization=false`.
+- **Verified repository state:** this worktree is `work/s2-core` on
+  `codex/s2-core-analytics`, at `7ffa29724f7ee6d9d762d82acd348032c7c74c53`;
+  after `git fetch origin`, the feature branch and `origin/main` still point to
+  `7ffa29724f7ee6d9d762d82acd348032c7c74c53` and
+  `2343053ce68f6fff4525c5b67771ea445deb3779` respectively. The worktree was
+  already modified in `docs/implementation/PROGRESS.md`, `researcher/ai_core.py`,
+  and `researcher/discovery.py`; these existing edits are preserved for review
+  and continuation. The shared stash list is empty. Original blueprint SHA-256
+  remains `cf7a58fd9ed5f5d1010673406c26a405c8112b907216a47f88a9ebee1bd3d45c`.
+- **Context reviewed:** current user task and attached text; repository
+  `AGENTS.md`; the original blueprint; current requirements register; AI Core
+  decision; Design 1+; December 5 selective-acquisition amendment; M32/M33
+  shadow specification and its referenced proposal; file-exchange decision;
+  consolidated implementation specification and December 7 amendment; Session
+  1 handoff/progress; and installed Market Research skill. Existing source
+  context was reviewed earlier in this worktree by the preceding S2 author and
+  is reused as a starting map, not as independent verification of uninspected
+  local diffs. The two consultation files cited by the amendment were not found
+  in the repository or shared transfer area, so their contents are not claimed
+  as read.
+- **Resolution and preserved gates:** follow the current task where it amends
+  the proposal: remove artificial method-family restrictions on valid existing
+  evidence needs, but retain actual source scope, semantic, identity, time,
+  qualification, rights and authorization limits. Preserve both existing AI
+  stages, all nine families and 33 methods, strict admission and economics,
+  M14/M15 gates, and M32/M33 shadow status. Do not add engines, agents, a third
+  review stage, data stores or orchestration. Remove no provider protections;
+  allow no arbitrary cumulative Basis-call ceiling while retaining real
+  provider limits, backoff, response/time bounds and stop conditions.
+- **Implementation entry:** proceed with offline review of the preserved S2
+  changes before extending them. Synthetic or scripted cases establish software
+  behavior only; they do not qualify live sources, provider access, prospective
+  discovery, or model reasoning. No external research/model/data operation has
+  been used for this receipt.
+
+## 2026-12-08 Session 2 — analytical-intelligence completion
+
+**Outcome:** S2 analytical-intelligence implementation delivered and
+offline-verified. Starting HEAD
+`7ffa29724f7ee6d9d762d82acd348032c7c74c53`; worktree branch
+`codex/s2-core-analytics`; authorized delivery branch
+`feature/external-first-market-researcher`. `main` remains
+`2343053ce68f6fff4525c5b67771ea445deb3779`. No live Basis/market/model
+request, live cycle, paid service, model/provider change, trade, merge or
+force push was used. `trade_authorization=false` throughout.
+
+### Functional gates
+
+| Gate | Result | Implementation and verification | Remaining limitation |
+| --- | --- | --- | --- |
+| F1 Question-led acquisition | PASS | `EVIDENCE_NEEDS` maps typed questions to the existing M22 `orderflow_read`, M29 `market_relationships` and M26 `market_derivatives` routes; the initiating family is provenance, not a gate. `test_evidence_need_is_not_limited_by_initiating_family`; the integrated workflow acquired one complete `orderflow_read` window. | Only these three existing needs; live provider/host qualification unchanged. |
+| F2 Methodology cooperation | PASS | Discovery returns a cited `market_view`; Shortlist rows carry family, rival, rival verdict, next question and deciding factor. `test_discovery_market_view_*`, `test_shortlist_interpretation_is_individual_cited_and_canonical`; the controlled report combines F1/F2/F4/F8 observations. | Scripted replies prove the contract, not model reasoning quality. |
+| F3 Investigation effectiveness | PASS | V4 answers bind the exact question and record supported, contradicted, partial, unresolved and source/future outcomes with a cited explanation; context is attached only to the matching original reference. The controlled observation produced a justified `UNRESOLVED` answer. | No resolved controlled answer; live model interpretation remains unverified. |
+| F4 Individual analytical interpretation | PASS | Shortlist summaries and rival verdicts are individual, cited and canonicalized to durable evidence IDs; uncited or numeric prose fails closed. The report contains five representative cited findings from 34 reviewed cards. | Controlled prose is scripted; no claim of model reasoning quality. |
+| F5 Useful research under uncertainty | PASS | A missing BBB 15m history produced one retained source fault while the workflow continued to 34 findings and two conditional candidates. `test_v4_question_aliases_and_partial_source_outcomes_reach_report`; integrated report. | Authentic live missing-source behaviour not qualified. |
+| F6 Practical research-stage outputs | PASS | `attach_research_outcomes` distinguishes market findings, developing opportunities, conditional research, strict handoffs, watches, rejected interpretations and investigation outcomes without promoting any. Controlled report: 34 findings, 34 developing, 2 conditional, 0 strict. Existing positive-admission tests (`test_A_only...`, `test_B_only...`, `test_native_selection...`) exercise the strict pathway. | The controlled report has no strict handoff because qualified room/economics are absent; authentic prospective strict admission remains unestablished. |
+| F7 Honest structural room | PASS | Conditional candidates expose first-obstacle level, known/available times, evidence IDs, room bps and `ROOM_OBSERVED`/`ROOM_UNKNOWN`; an expired obstacle stays unknown and no farther obstacle is substituted. `test_missing_nearest_obstacle_history...`; report. | Cross-timeframe lifecycle and authentic obstacle source qualification remain open. |
+| F8 Economic transparency | PASS | Observed facts and declared scenarios remain distinct; conditional candidates carry `ECONOMICS_UNKNOWN`, and missing execution-grade economics does not suppress preliminary findings. `test_trial_missing_economics_cannot_be_ready_even_if_flagged_eligible`; report. | Strict favourable economics is unreachable with current qualified producers; no observed execution-cost producer changes that. |
+| F9 Model independence | PASS | No model/provider constant or artificial model restriction was added; the existing dynamic provider attestation and two AI stages are unchanged. The full suite retains `test_wrong_provider_attestation_cannot_be_reused_after_model_switch`; configuration remains model-agnostic. | Only fixture replies were exercised; live model quality is not established. |
+| F10 Reliable integrated delivery | PASS | The ordinary two-stage workflow reached `COMPLETED`/`AI_RESEARCH_COMPLETE`, preserved valid work through a recoverable source fault, and produced a hash-verified read-only zip. `test_owner_command_real_scanner_both_passes_and_verified_zip`; full regression. | Controlled offline fixture, not a live operational run. |
+| F11 Original requirements preserved | PASS | Configuration reports nine families and 31 production methods; M32/M33 remain separately registered shadow methods (33 total). No method, M14/M15 gate, M32/M33 promotion or source qualification changed. `test_all_nine_and_31_methods_remain_independently_accounted`; config validation. | Individual method qualification and empirical usefulness remain as recorded. |
+| F12 Research-only operation | PASS | `trade_authorization=false`, zero new orders, no trading connection or credential use in the report, tests and diff. The end-to-end test asserts the saved export safety fields. | None in the authorized scope. |
+
+### Controlled demonstration
+
+`evidence/external-first/session2/s2-controlled-integrated-report.json` is a
+14,663-byte projection of `tests/test_workflow_e2e.py::CompleteWorkflow`
+(SHA-256
+`f0ab07aa9ea66bde446b6895e92606a1dec3b7dc02a84eedb54714edfbe9b1d8`). It is
+`SCRIPTED_SYNTHETIC_END_TO_END_WORKFLOW` (`synthetic: true`; `SimulatedApp`
+fixture, no model called, zero external market/Basis requests). The report
+contains the cited Discovery market view, one accepted F4/M05 hypothesis with
+an F2 rival, one complete `orderflow_read` observation, five representative
+Shortlist findings with rival verdicts, one justified unresolved investigation
+answer, 34 reviewed cards/34 developing watches/34 market findings, two
+conditional candidates and zero strict handoffs. One candidate has
+`ROOM_OBSERVED`; the other is `ROOM_UNKNOWN` because its nearest obstacle
+expired. Both carry `ECONOMICS_UNKNOWN`. The report's own owner-shaped `mode`
+is retained as `underlying_report_mode: LIVE`; `run.mode` is
+`LIVE_SHAPED_SYNTHETIC_SIMULATION`. This is software-flow evidence, not live
+qualification or model-quality evidence.
+
+### Verification
+
+- Final full regression: `python -m unittest discover -s tests -v` on the
+  SHA-256-identical ext4 mirror: `Ran 877 tests in 807.644s`, `OK`. The seven
+  added contract tests and the integrated workflow test passed; no failures or
+  errors. The only removed test is the superseded
+  `test_participation_objective_requires_relevant_structure_and_family`,
+  replaced by `test_evidence_need_is_not_limited_by_initiating_family`; it
+  encoded the explicitly superseded family restriction.
+- Configuration: `python -m researcher config validate` returned `VALID`;
+  nine families, 31 methods, zero enabled full-CORE packs/detectors, and the
+  three existing read-only specialist scopes.
+- Repository checks: `git diff --check` clean; the evidence artifact validates
+  all synthetic/safety/count invariants; no live request was made.
+- Historical compatibility: the full suite includes the unchanged archive,
+  file-transport, functional-closure and replay tests; all passed.
+- Delivery: commit and fast-forward push follow this entry; remote HEAD and
+  CI are recorded in the final handoff. `main` and the owner worktrees/stash
+  remain untouched.
+
+### Preserved limits
+
+Live provider/source qualification, authentic prospective pre-known
+admission, strict favourable economics, model reasoning quality, M14/M15
+definitions, M28 forced-flow evidence and M32/M33 promotion remain unresolved.
+The controlled artifact does not establish any of them.

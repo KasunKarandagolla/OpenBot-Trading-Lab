@@ -6,7 +6,7 @@ exporter is mocked. Provider replies below are fixtures, never live LLM calls.
 import io,json,os,sqlite3,threading,time,unittest,zipfile
 import shlex
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -18,6 +18,46 @@ from researcher.native_handoff import COMPACT_PAGES, CONFIRMED_PAGES, PARENT_OUT
 from researcher.settings import ROOT
 import test_native_runtime as native
 from workflow_fixtures import ScenarioAPI,ScenarioScreen,FakeClient,AT
+
+
+class IntegratedScenarioClient(FakeClient):
+    """One synthetic, complete order-flow reply for the ordinary workflow."""
+    def __init__(self, clock):
+        super().__init__()
+        self.clock = clock
+        self.http.remaining = None
+        self.calls = []
+        self.observations = []
+
+    def call(self, name, arguments):
+        self.calls.append((name, dict(arguments)))
+        if name != 'orderflow_read':
+            raise AssertionError(f'unexpected fixture operation: {name}')
+        from researcher.specialists import ORDERFLOW_TIMEFRAMES
+        duration = ORDERFLOW_TIMEFRAMES[arguments['timeframe']]
+        start = datetime.fromtimestamp(arguments['candleTime'], timezone.utc)
+        end = start + timedelta(seconds=duration)
+        stamp = lambda value: value.isoformat(timespec='seconds').replace('+00:00', 'Z')
+        data = {'symbol': arguments['symbol'], 'exchange': 'binance', 'market': 'futures',
+            'evidenceType': 'executed_trades', 'units': {'volume': 'base asset'},
+            'candle': {'open': stamp(start), 'close': stamp(end), 'complete': True,
+                       'timeframe': arguments['timeframe']},
+            'from': stamp(start + timedelta(seconds=1)), 'to': stamp(end),
+            'dataAvailable': True, 'coverageComplete': True, 'capped': False,
+            'levelsShown': 3, 'levelsTotal': 3, 'bucketSize': 1,
+            'buyVolume': 6, 'sellVolume': 3, 'delta': 3,
+            'footprint': [{'price': 1, 'buy': 1, 'sell': 0, 'delta': 1},
+                          {'price': 2, 'buy': 2, 'sell': 1, 'delta': 1},
+                          {'price': 3, 'buy': 3, 'sell': 2, 'delta': 1}]}
+        raw = encode(data).encode()
+        receipt = {'http_status': 200, 'elapsed_ms': 1, 'response_bytes': len(raw),
+                   'response_sha256': digest(raw), 'received_at_utc': self.clock()}
+        self.http.receipts.append(receipt)
+        self.observations.append({'source_operation': name, 'native_symbol': data['symbol'],
+            'timeframe': data['candle']['timeframe'], 'complete_window': True,
+            'response_sha256': receipt['response_sha256'],
+            'received_at_utc': receipt['received_at_utc']})
+        return data
 
 
 class SimulatedApp:
@@ -137,25 +177,107 @@ class SimulatedApp:
                             'direction': 'BEARISH', 'stage': 'EARLY', 'support': [citations[evidence_id]],
                             'contradiction': [], 'rival': 'F2', 'expiry': 'NEXT_CLOSED_RESPONSE'}
                         if versioned:
-                            hypothesis.update(objective='DISTINGUISH_RIVAL', rival_direction='BULLISH',
-                                rationale='Compare the reclaim with the next closed response',
-                                falsifier='An outside hold against the frozen reference')
+                            hypothesis.update(objective='COMPARE_EXECUTED_PARTICIPATION',
+                                rival_direction='BULLISH',
+                                rationale='Compare same-window executed participation with the rejection and continuation explanations',
+                                falsifier='A later closed response supports rejection rather than continuation')
                         else:
                             hypothesis['question'] = 'VERIFY_METHOD_SEQUENCE'
                         reply['rows'] = [hypothesis]
+                    if versioned and request['stage'] == 'DISCOVERY':
+                        market_source = control or evidence[0]
+                        market_citation = citations[next(iter(market_source['citations']))]
+                        reply['market_view'] = {
+                            'reading': f'The cited evidence {market_citation} shows mixed conditions; a developing structural case needs a same-window participation check before choosing between rejection and continuation.',
+                            'citations': [market_citation]}
                 else:
                     selected=set()
                     for card in sorted(request['evidence'],key=lambda c:c['native_symbol']!='BEARUSDT'):
                         symbol=card['native_symbol']
-                        admit=(card['eligible'] or card.get('conditional_research_eligible')) and card['formation_citations'] and len(selected)<4 and symbol not in selected
+                        strict=bool(card['eligible'])
+                        conditional=bool(card.get('conditional_research_eligible'))
+                        admit=(strict or conditional) and card['formation_citations'] and len(selected)<4 and symbol not in selected
                         support=card['formation_citations'][0] if admit else next(iter(card['citations']))
-                        reply['rows'].append({'id':labels[card['id']],'interpretation':card['primary_family'] if admit else 'NULL',
-                            'rival':'NULL','stage':'READY_FOR_DEEP' if admit else 'UNKNOWN',
-                            'decision':'HANDOFF' if admit else 'DECLINE','support':[citations[support]],'contradiction':[],
-                            'next_question':'FIRST_OBSTACLE','deciding_factor':'ORDERED_CONFIRMATION' if admit else 'NO_SUPPORTED_FORMATION'})
+                        rival_row=next((item for item in card.get('rivals',())
+                            if isinstance(item,dict) and item.get('family') not in {None,card['primary_family'],'NULL'}),None)
+                        rival=rival_row['family'] if rival_row else 'NULL'
+                        context_id=next((item.get('id') for item in card.get('investigation_context',())
+                            if isinstance(item,dict) and item.get('id') in card['citations']),None)
+                        context_id=context_id or next((key for key,value in card['citations'].items()
+                            if isinstance(value,dict) and value.get('measurement')=='AI_METHOD_M22'),None)
+                        context_alias=citations.get(context_id)
+                        support_alias=citations[support]
+                        strict_decision=strict and admit
+                        conditional_decision=conditional and admit and not strict_decision
+                        decision=('HANDOFF' if strict_decision else 'CONDITIONAL_RESEARCH'
+                            if conditional_decision else 'WATCH' if card['formation_citations'] else 'DECLINE')
+                        stage=('READY_FOR_DEEP' if strict_decision else 'CONDITIONAL_FOR_DEEP'
+                            if conditional_decision else card.get('stage') or 'UNKNOWN')
+                        same_reference = any(item.get('evidence_id') == context_id and
+                            item.get('reference_correspondence') == 'SAME_REFERENCE' and
+                            item.get('status') == 'VERIFIED_SOURCE_OBSERVATION'
+                            for item in request.get('investigations', ()))
+                        if context_alias and same_reference:
+                            summary=(f'The cited formation {support_alias} supports the leading structural case, '
+                                f'while same-reference executed participation {context_alias} leans toward continuation. '
+                                'That is a contrary clue to rejection; a later closed response is still needed.')
+                            contradiction=[context_alias]
+                            verdict='RIVAL_STRONGER' if rival!='NULL' else 'UNRESOLVED'
+                        elif context_alias:
+                            summary=(f'The cited formation {support_alias} keeps the developing case relevant; '
+                                f'executed participation {context_alias} was observed, but its link to the original '
+                                'reference is unspecified, so the competing explanation remains unresolved.')
+                            contradiction=[]
+                            verdict='UNRESOLVED'
+                        elif rival!='NULL':
+                            summary=(f'The cited formation {support_alias} keeps the developing case relevant, '
+                                'but the supplied observations do not resolve the strongest alternative; '
+                                'the next same-reference response remains the discriminator.')
+                            contradiction=[]
+                            verdict='UNRESOLVED'
+                        else:
+                            summary=(f'The cited observation {support_alias} does not establish a supported formation; '
+                                'no material rival is available in this dossier, so retain the source gap.')
+                            contradiction=[]
+                            verdict='NO_MATERIAL_RIVAL'
+                        reply_row={'id':labels[card['id']],
+                            'interpretation':card['primary_family'] if card['formation_citations'] else 'NULL',
+                            'rival':rival,'stage':stage,'decision':decision,
+                            'support':[support_alias], 'contradiction':contradiction,
+                            'next_question':'SAME_REFERENCE_RIVAL' if rival!='NULL' else 'SOURCE_GAP',
+                            'deciding_factor':'RIVAL_STRONGER' if context_alias and same_reference and rival!='NULL'
+                                else 'ORDERED_CONFIRMATION' if strict_decision
+                                else 'SOURCE_GAP' if conditional_decision
+                                else 'EARLY_SEQUENCE' if card['formation_citations']
+                                else 'NO_SUPPORTED_FORMATION'}
+                        if versioned:
+                            reply_row.update(summary=summary,rival_verdict=verdict)
+                        reply['rows'].append(reply_row)
                         if admit:selected.add(symbol)
                     reply['assessment']={'finding':'RESEARCH_HANDOFFS' if selected else 'NO_SUPPORTED_OPPORTUNITY',
                         'citations':[next(iter(assessment.values()))]}
+                    if versioned and request.get('investigation_reply_policy') == 'AI_INTERPRETATION_V4':
+                        answers=[]
+                        for index,item in enumerate(request.get('investigations',()),1):
+                            evidence_id=item.get('evidence_id')
+                            citation=assessment.get(evidence_id)
+                            if (citation and item.get('status')=='VERIFIED_SOURCE_OBSERVATION'
+                                    and item.get('reference_correspondence')=='SAME_REFERENCE'):
+                                outcome='CONTRADICTED'
+                                explanation=(f'The cited same-window participation {citation} is a contrary clue to rejection '
+                                    'and supports the continuation rival; a later closed response is still needed.')
+                            elif item.get('evidence_id'):
+                                outcome='UNRESOLVED'
+                                citation=None
+                                explanation=('A participation observation was acquired, but the request does not link it '
+                                    'to the original reference, so the question remains unresolved.')
+                            else:
+                                outcome='UNRESOLVED_SOURCE'
+                                citation=None
+                                explanation='The requested compatible observation is unavailable, so the interpretation stays unresolved.'
+                            answers.append({'question_id':f'Q{index:02}','outcome':outcome,
+                                'citation':citation,'explanation':explanation})
+                        reply['investigation_answers']=answers
             else:
                 reply={'schema_version':'openbot.research-review.reply.v1','material_sha256':request['material_sha256'],
                     'trade_authorization':False,'interpretations':[]}
@@ -200,7 +322,7 @@ class CompleteWorkflow(unittest.TestCase):
             db.execute('UPDATE projection_turns SET started_at=?',(AT,))
         self.app=SimulatedApp(self.f,self.clock);self.app.write('PARENT',self.f.parent)
         self.api=ScenarioAPI(names=('BTCUSDT','ETHUSDT','AAAUSDT','BBBUSDT','CCCUSDT','DDDUSDT','BEARUSDT'))
-        self.client=FakeClient();self.screen=ScenarioScreen(self.api,self.client)
+        self.client=IntegratedScenarioClient(self.clock);self.screen=ScenarioScreen(self.api,self.client)
         original_pulse=self.api.pulse
         def pulse(*args,**kwargs):self.api.at=self.clock();return original_pulse(*args,**kwargs)
         self.api.pulse=pulse
@@ -278,6 +400,19 @@ class CompleteWorkflow(unittest.TestCase):
         ai=r['ai_research']
         finalists=ai['stages']['SHORTLIST']['supplied_ids']
         self.assertEqual(ai['state'],'AI_RESEARCH_COMPLETE')
+        self.assertEqual([name for name,_ in self.client.calls],['orderflow_read'])
+        self.assertTrue(self.client.observations[0]['complete_window'])
+        self.assertTrue(ai['investigations'])
+        answer = ai['stages']['SHORTLIST']['investigation_answers'][0]
+        self.assertEqual(answer['outcome'], 'UNRESOLVED')
+        self.assertIsNone(answer['evidence_id'])
+        self.assertIn('original reference', answer['explanation'])
+        market_view = r['ai_market_view']
+        self.assertTrue(market_view['citations'])
+        self.assertTrue(all(len(item) == 64 and set(item) <= set('0123456789abcdef')
+                            for item in market_view['citations']))
+        self.assertIn('[' + market_view['citations'][0] + ']', market_view['reading'])
+        self.assertNotIn('D01', market_view['reading'])
         self.assertEqual(len(self.app.submitted),2)
         self.assertEqual(r['llm_calls'],self.app.provider_attempts)
         self.assertGreater(r['llm_calls'],2)

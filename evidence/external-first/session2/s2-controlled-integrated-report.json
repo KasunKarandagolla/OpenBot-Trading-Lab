@@ -1,0 +1,352 @@
+{
+  "discovery": {
+    "accepted_hypotheses": [
+      {
+        "contradiction": [],
+        "direction": "BEARISH",
+        "expiry": "NEXT_CLOSED_RESPONSE",
+        "falsifier": "A later closed response supports rejection rather than continuation",
+        "family": "F4",
+        "method": "M05",
+        "objective": "COMPARE_EXECUTED_PARTICIPATION",
+        "rationale": "Compare same-window executed participation with the rejection and continuation explanations",
+        "rival": "F2",
+        "rival_direction": "BULLISH",
+        "row_id": "86697b4993424e2e17b92cf0d10433cda2ab35c8148e7b621846b053155c36d5",
+        "stage": "EARLY",
+        "support": [
+          "9d13f20272f9e48c13a7363432a258b44a5809713e7137c28f007413864543f8"
+        ]
+      }
+    ],
+    "status": "AI_DISCOVERY_VERIFIED"
+  },
+  "dispositions": {
+    "conditional_research_candidates": [
+      {
+        "card_id": "e2de76e7fe0bf1c4110120f49bbcdfd1c79c05173464fb766a083b754dc90e0c",
+        "instrument": "BEARUSDT",
+        "missing_necessary_inputs": [
+          "QUALIFIED_CURRENT_SEQUENCE",
+          "PREKNOWN_FIRST_OBSTACLE_AND_FRESH_PRICE",
+          "ECONOMICS_UNKNOWN"
+        ],
+        "primary_family": "F8",
+        "reasoning_status": "VERIFIED_AI_SHORTLIST",
+        "research_room": {
+          "evidence_ids": [
+            "5bb89c944caa51a24409b5eac564835ebfc05b0cce26cd5e968c52aaa8ba68a2",
+            "b464fb2f55dd95745d8a93f342c534433fb96e139e988d3be5a3be274ebf59be",
+            "84d09d0237192e7d4bf6123dc7bcf856591138726419d13230332adc1e119b74"
+          ],
+          "first_obstacle_id": "4879d092897e2e5571b362524aadb74826c8055393c418d1f874023720fb86e0",
+          "level": "95",
+          "obstacle_available_at": "2026-01-20T12:07:00.498035+00:00",
+          "obstacle_known_at": "2026-01-20T11:00:00+00:00",
+          "reason": "NEAREST_OBSTACLE_EXPIRED_OR_CROSS_TIMEFRAME_LIFECYCLE_UNVERIFIED",
+          "room_bps": "41.92872117400419287211740042",
+          "scope": "CURRENT_RESEARCH_RECONSTRUCTION; ORIGINAL_RECEIPT_AVAILABILITY_RETAINED",
+          "status": "ROOM_UNKNOWN"
+        },
+        "stage": "CONDITIONAL_RESEARCH_ONLY"
+      },
+      {
+        "card_id": "001914c82759a8916b9ab9acc190e56566b22e1ecce877a5261bb8a58cdbd4ae",
+        "instrument": "BBBUSDT",
+        "missing_necessary_inputs": [
+          "COMPLETE_FAMILY_SEQUENCE",
+          "QUALIFIED_CURRENT_SEQUENCE",
+          "PREKNOWN_FIRST_OBSTACLE_AND_FRESH_PRICE",
+          "ECONOMICS_UNKNOWN"
+        ],
+        "primary_family": "F2",
+        "reasoning_status": "VERIFIED_AI_SHORTLIST",
+        "research_room": {
+          "evidence_ids": [
+            "60c2ddf1b4a432a577504d07ff44e7b5525c00d06c794e29296eff2f8854c824",
+            "297558644f830e4f852cb66511f29834cd6b8c55a8fd2ae17a69f895856fd6a9",
+            "064835175b8ddcb67f4912715bdc7bd8b0fc7207382087868ceca6dea8d2f248"
+          ],
+          "first_obstacle_id": "1da7576819d6e5b7c988876a16f0b831bec6891a268e1b9cd9ef0cdd2450de32",
+          "level": "115",
+          "obstacle_available_at": "2026-01-20T12:07:00.498035+00:00",
+          "obstacle_known_at": "2026-01-19T21:00:00+00:00",
+          "reason": null,
+          "room_bps": "994.2638623326959847036328872",
+          "scope": "CURRENT_RESEARCH_RECONSTRUCTION; ORIGINAL_RECEIPT_AVAILABILITY_RETAINED",
+          "status": "ROOM_OBSERVED"
+        },
+        "stage": "CONDITIONAL_RESEARCH_ONLY"
+      }
+    ],
+    "strict_handoffs": []
+  },
+  "investigations": [
+    {
+      "analytical_resolution": "UNRESOLVED",
+      "context_observation": {
+        "available_at": "2026-01-20T12:07:10.928920+00:00",
+        "cluster": "SPECIALIST_ENVELOPE",
+        "complete": true,
+        "fidelity": "SYNCHRONIZED_REMOTE_RECONSTRUCTION",
+        "known_at": "2026-01-20T12:00:00+00:00",
+        "measurement": "AI_METHOD_M22",
+        "qualification": "QUALIFIED",
+        "reason": null,
+        "received_at": "2026-01-20T12:07:10.928920+00:00",
+        "response_hash": "7eac4e9f04ea5de71663c782c4da2958304f4ca120820febc773c59d84a38bcc",
+        "source_id": "BASIS_ORDERFLOW_READ",
+        "timeframe": "15m",
+        "units": "METHOD_OBSERVATIONS",
+        "value": {
+          "method_version": "method-engine-6a.1",
+          "observation": {
+            "aggregate_bin_id": "021eccf6205adcc4c41b7cc31c1481217cf8452e459e5d8d60328ebd44050134",
+            "buy_volume": "6",
+            "chronology": "NOT_AVAILABLE_FROM_AGGREGATE_BINS",
+            "coverage": "PROVIDER_REPORTED_COMPLETE_TAPE_AND_DISPLAYED_BINS",
+            "coverage_from": "2026-01-20T11:45:01Z",
+            "coverage_to": "2026-01-20T12:00:00Z",
+            "delta": "3",
+            "diagonal": "BUY_AT_P_VS_SELL_P_MINUS_BIN; SELL_AT_P_VS_BUY_P_PLUS_BIN",
+            "grid_origin": "0",
+            "grid_width": "1",
+            "price_convention": "CENTER_GRID_CALLER_DECLARED",
+            "provider_bucket_size": "1",
+            "qualification": "LIVE_PROVIDER_REPORTED_BINS; NOT_METHOD_OR_SOURCE_CERTIFICATION",
+            "reported_total_bins": 3,
+            "returned_bins": 3,
+            "rounding": "UNKNOWN",
+            "rows": [
+              {
+                "qualifying_bins": [
+                  2,
+                  3
+                ],
+                "side": "BUY",
+                "stacks": []
+              },
+              {
+                "qualifying_bins": [],
+                "side": "SELL",
+                "stacks": []
+              }
+            ],
+            "sell_volume": "3",
+            "source_hash": "7eac4e9f04ea5de71663c782c4da2958304f4ca120820febc773c59d84a38bcc",
+            "source_operation": "orderflow_read",
+            "tape_id": null,
+            "timeframe": "15m",
+            "units": "EXECUTED_BASE",
+            "zero_denominator": "ABSOLUTE_MINIMUM_REQUIRED_NO_INFINITY"
+          },
+          "scope": "LIVE_COMPLETE_AGGREGATE_BINS; CARD_WINDOW; PROVIDER_REPORTED_COMPLETE_TAPE_AND_DISPLAYED_BINS; NOT_TRADE_CHRONOLOGY_OR_ABSORPTION_PROOF"
+        },
+        "verdict": "SUPPORTED",
+        "window_end": "2026-01-20T12:00:00+00:00"
+      },
+      "hypothesis": {
+        "contradiction": [],
+        "direction": "BEARISH",
+        "expiry": "NEXT_CLOSED_RESPONSE",
+        "falsifier": "A later closed response supports rejection rather than continuation",
+        "family": "F4",
+        "method": "M05",
+        "objective": "COMPARE_EXECUTED_PARTICIPATION",
+        "question": "VERIFY_METHOD_SEQUENCE",
+        "rationale": "Compare same-window executed participation with the rejection and continuation explanations",
+        "rival": "F2",
+        "rival_direction": "BULLISH",
+        "row_id": "86697b4993424e2e17b92cf0d10433cda2ab35c8148e7b621846b053155c36d5",
+        "stage": "EARLY",
+        "support": [
+          "9d13f20272f9e48c13a7363432a258b44a5809713e7137c28f007413864543f8"
+        ]
+      },
+      "native_symbol": "BEARUSDT",
+      "question_id": "1f31017507270cbfa5fb024123cbd627baed2e2a252fa8fba7064a4fd2005513",
+      "reason": null,
+      "reference_correspondence": "ORIGINAL_REFERENCE_UNSPECIFIED",
+      "status": "VERIFIED_SOURCE_OBSERVATION",
+      "timeframe": "15m"
+    }
+  ],
+  "limitations": [
+    "Synthetic source adapters and scripted AI replies prove software flow only.",
+    "No live market data, Basis access, model reasoning, prospective qualification, or production admission is established."
+  ],
+  "market_interpretation": {
+    "citations": [
+      "9d13f20272f9e48c13a7363432a258b44a5809713e7137c28f007413864543f8"
+    ],
+    "reading": "The cited evidence [9d13f20272f9e48c13a7363432a258b44a5809713e7137c28f007413864543f8] shows mixed conditions; a developing structural case needs a same-window participation check before choosing between rejection and continuation."
+  },
+  "provenance": {
+    "ai_responses": "SimulatedApp fixture; no model was called",
+    "external_market_or_basis_requests": 0,
+    "kind": "SCRIPTED_SYNTHETIC_END_TO_END_WORKFLOW",
+    "mode_note": "The report follows the LIVE-shaped owner workflow, but every source and AI response was replaced by local fixtures.",
+    "provider_attempts_in_fixture": 10,
+    "source_fixture": "tests/test_workflow_e2e.py::CompleteWorkflow",
+    "synthetic": true,
+    "trade_authorization": false,
+    "underlying_report_mode": "LIVE"
+  },
+  "report_summary": {
+    "coverage_scope": {
+      "all_market_structurally_covered": false,
+      "eligible_contracts": 7,
+      "full_core_evaluated": 0,
+      "observed_symbols": [
+        "AAAUSDT",
+        "BBBUSDT",
+        "BEARUSDT",
+        "BTCUSDT",
+        "CCCUSDT",
+        "DDDUSDT",
+        "ETHUSDT"
+      ]
+    },
+    "outcome_counts": {
+      "conditional_research_candidates": 2,
+      "developing_opportunities": 34,
+      "market_findings": 34,
+      "partially_answered_questions": 0,
+      "qualified_research_candidates": 0,
+      "rejected_interpretations": 0,
+      "resolved_questions": 0,
+      "reviewed_cards": 34,
+      "unresolved_questions": 1,
+      "watch_situations": 34
+    },
+    "release_status": "PARTIAL",
+    "source_fault_codes": [
+      "PROVIDER_OR_CONTRACT_FAILURE"
+    ]
+  },
+  "run": {
+    "conditional_candidate_count": 2,
+    "mode": "LIVE_SHAPED_SYNTHETIC_SIMULATION",
+    "research_state": "AI_RESEARCH_COMPLETE",
+    "stage_task_count": 2,
+    "strict_handoff_count": 0,
+    "underlying_report_mode": "LIVE",
+    "workflow_state": "COMPLETED"
+  },
+  "safety": {
+    "new_orders_created": 0,
+    "trade_authorization": false
+  },
+  "schema_version": "openbot.s2.controlled_integrated_demo.v1",
+  "shortlist_interpretations": {
+    "assessment": {
+      "citations": [
+        "039a8fa106c9fab12f62227137b2d6bce1bac75b225ca9729872e9187d76bfe3"
+      ],
+      "finding": "RESEARCH_HANDOFFS"
+    },
+    "decision_semantics": "Model decisions are advisory; final deterministic reconciliation decides strict versus conditional disposition.",
+    "findings": [
+      {
+        "contradiction": [],
+        "deciding_factor": "EARLY_SEQUENCE",
+        "decision": "WATCH",
+        "id": "3b4d86dffff147b924e01761677f4977bc1cfcebcb2b8491b3295a0485466812",
+        "interpretation": "F2",
+        "next_question": "SAME_REFERENCE_RIVAL",
+        "rival": "F4",
+        "rival_verdict": "UNRESOLVED",
+        "stage": "DEVELOPING",
+        "summary": "The cited formation [0264d8611e113eae2372e70a904b134b0850ac7abc457b2fb936f47234d498d8] keeps the developing case relevant, but the supplied observations do not resolve the strongest alternative; the next same-reference response remains the discriminator.",
+        "support": [
+          "0264d8611e113eae2372e70a904b134b0850ac7abc457b2fb936f47234d498d8"
+        ]
+      },
+      {
+        "contradiction": [],
+        "deciding_factor": "SOURCE_GAP",
+        "decision": "CONDITIONAL_RESEARCH",
+        "id": "e2de76e7fe0bf1c4110120f49bbcdfd1c79c05173464fb766a083b754dc90e0c",
+        "interpretation": "F8",
+        "next_question": "SAME_REFERENCE_RIVAL",
+        "rival": "COMMON_BETA",
+        "rival_verdict": "UNRESOLVED",
+        "stage": "CONDITIONAL_FOR_DEEP",
+        "summary": "The cited formation [4a2624f134cd245777b5b044f5c1d0f72b27a967a22220ee1331eb6805a1dae9] keeps the developing case relevant, but the supplied observations do not resolve the strongest alternative; the next same-reference response remains the discriminator.",
+        "support": [
+          "4a2624f134cd245777b5b044f5c1d0f72b27a967a22220ee1331eb6805a1dae9"
+        ]
+      },
+      {
+        "contradiction": [],
+        "deciding_factor": "EARLY_SEQUENCE",
+        "decision": "WATCH",
+        "id": "14090a470f4e9adc78d8d14c5caaaaa521b7a6adeeb45d416159bddd02a64ff6",
+        "interpretation": "F1",
+        "next_question": "SAME_REFERENCE_RIVAL",
+        "rival": "F7",
+        "rival_verdict": "UNRESOLVED",
+        "stage": "EARLY",
+        "summary": "The cited formation [13898d303415b0fdc1248c78afed7cc2117147072ce52c0dbf6ae9f7184d0990] keeps the developing case relevant, but the supplied observations do not resolve the strongest alternative; the next same-reference response remains the discriminator.",
+        "support": [
+          "13898d303415b0fdc1248c78afed7cc2117147072ce52c0dbf6ae9f7184d0990"
+        ]
+      },
+      {
+        "contradiction": [],
+        "deciding_factor": "SOURCE_GAP",
+        "decision": "CONDITIONAL_RESEARCH",
+        "id": "001914c82759a8916b9ab9acc190e56566b22e1ecce877a5261bb8a58cdbd4ae",
+        "interpretation": "F2",
+        "next_question": "SAME_REFERENCE_RIVAL",
+        "rival": "F4",
+        "rival_verdict": "UNRESOLVED",
+        "stage": "CONDITIONAL_FOR_DEEP",
+        "summary": "The cited formation [2f567deac2dadc7dc6d768f3e718bc11d2710d9f98177c0588d136b9879a9382] keeps the developing case relevant, but the supplied observations do not resolve the strongest alternative; the next same-reference response remains the discriminator.",
+        "support": [
+          "2f567deac2dadc7dc6d768f3e718bc11d2710d9f98177c0588d136b9879a9382"
+        ]
+      },
+      {
+        "contradiction": [],
+        "deciding_factor": "EARLY_SEQUENCE",
+        "decision": "WATCH",
+        "id": "599f55edff06d9dc19c747a1826f79e054c34fea199767791c811fab16d0a2f7",
+        "interpretation": "F8",
+        "next_question": "SAME_REFERENCE_RIVAL",
+        "rival": "COMMON_BETA",
+        "rival_verdict": "UNRESOLVED",
+        "stage": "DEVELOPING",
+        "summary": "The cited formation [0771c39862d83580bb11fe7e44ffd72ba4fb5a211ed63cefe773ce61d026d332] keeps the developing case relevant, but the supplied observations do not resolve the strongest alternative; the next same-reference response remains the discriminator.",
+        "support": [
+          "0771c39862d83580bb11fe7e44ffd72ba4fb5a211ed63cefe773ce61d026d332"
+        ]
+      }
+    ],
+    "investigation_answers": [
+      {
+        "evidence_id": null,
+        "explanation": "A participation observation was acquired, but the request does not link it to the original reference, so the question remains unresolved.",
+        "outcome": "UNRESOLVED",
+        "question_id": "1f31017507270cbfa5fb024123cbd627baed2e2a252fa8fba7064a4fd2005513"
+      }
+    ],
+    "status": "AI_SHORTLIST_VERIFIED"
+  },
+  "specialist_acquisition": {
+    "observations": [
+      {
+        "complete_window": true,
+        "native_symbol": "BEARUSDT",
+        "received_at_utc": "2026-01-20T12:07:10.928920+00:00",
+        "response_sha256": "7eac4e9f04ea5de71663c782c4da2958304f4ca120820febc773c59d84a38bcc",
+        "source_operation": "orderflow_read",
+        "timeframe": "15m"
+      }
+    ],
+    "operations": [
+      "orderflow_read"
+    ],
+    "transport": "LOCAL_SYNTHETIC_FIXTURE"
+  }
+}

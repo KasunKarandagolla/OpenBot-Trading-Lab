@@ -424,6 +424,10 @@ class FileTransport(unittest.TestCase):
                             'falsifier':'A later accepted opposing response'}
                         reply['rows'] = [base, {**base,'direction':'BEARISH','rival_direction':'BULLISH'},
                             {**base,'method':'M22','family':'F4','rival':'F2','objective':'CHECK_SOURCE_SCOPE'}]
+                        market_citation = citations[next(iter(row['citations']))]
+                        reply['market_view'] = {
+                            'reading': f'The cited evidence {market_citation} shows mixed conditions; keep the competing structures under review.',
+                            'citations': [market_citation]}
                     else:
                         self.assertTrue(request['investigations'])
                         for card in request['evidence']:
@@ -445,7 +449,9 @@ class FileTransport(unittest.TestCase):
                                 'rival':rival,'stage':card_stage,'decision':'WATCH',
                                 'support':[citations[next(iter(card['citations']))]], 'contradiction':[],
                                 'next_question':'SAME_REFERENCE_RIVAL' if rival!='NULL' else 'SOURCE_GAP',
-                                'deciding_factor':'SOURCE_GAP'})
+                                'deciding_factor':'SOURCE_GAP',
+                                'summary': f"The cited evidence {citations[next(iter(card['citations']))]} supports continued review while the strongest supplied rival remains unresolved.",
+                                'rival_verdict':'UNRESOLVED'})
                         refs = list(assessment.values()) or list(citations.values())
                         reply['assessment'] = {'finding':'WATCH_ONLY','citations':[refs[0]]}
                     (folder/'draft.json').write_text(encode(reply),encoding='utf-8')

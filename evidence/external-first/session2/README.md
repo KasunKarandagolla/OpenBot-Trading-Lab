@@ -88,3 +88,37 @@ or endurance qualification.
 See [the runbook](../../../docs/implementation/SESSION_02_RUNBOOK.md) for the exact
 owner snapshot and bounded independent-sample requirements. No API key or secret
 value is requested. Session 3 implementation has not begun.
+
+## 2026-12-08 S2 analytical-intelligence controlled demonstration
+
+This continuation adds one controlled artifact. It does not replace or
+reinterpret the historical Session 2 run above.
+
+- `s2-controlled-integrated-report.json` (14,663 bytes, SHA-256
+  `f0ab07aa9ea66bde446b6895e92606a1dec3b7dc02a84eedb54714edfbe9b1d8`) is a
+  compact projection of the ordinary two-stage workflow exercised by
+  `tests/test_workflow_e2e.py::CompleteWorkflow`. It is
+  `SCRIPTED_SYNTHETIC_END_TO_END_WORKFLOW`: source adapters and AI replies are
+  local fixtures (`SimulatedApp`; no model was called), and there were zero
+  external market or Basis requests. The report's owner-shaped `mode` is
+  retained as `underlying_report_mode: LIVE` only to show the shape under test;
+  `run.mode` is `LIVE_SHAPED_SYNTHETIC_SIMULATION`, `synthetic` is true, and
+  `trade_authorization` is false.
+- Workflow and research states were `COMPLETED` and `AI_RESEARCH_COMPLETE`;
+  two native stages were dispatched. The report contains 34 reviewed cards,
+  34 developing watches, 34 market findings, two conditional-research
+  candidates, zero strict handoffs, one investigation with one `orderflow_read`
+  specialist observation, and a cited Discovery market view. One recoverable
+  source fault (`PROVIDER_OR_CONTRACT_FAILURE`) was retained while valid work
+  continued. One conditional candidate has `ROOM_OBSERVED`; the other is
+  `ROOM_UNKNOWN` because its nearest obstacle expired. Both carry
+  `ECONOMICS_UNKNOWN`; no strict candidate is claimed.
+- The investigation answer is `UNRESOLVED` with an explicit reason: the
+  acquired participation observation is not linked to the original reference.
+  This is a justified unresolved outcome, not a resolved live-model result.
+- Reproduce the underlying workflow offline with
+  `python -m unittest discover -s tests -p "test_workflow_e2e.py" -v`.
+  The JSON is a small curation of the generated report, not another live run.
+  See `docs/implementation/PROGRESS.md` for gate-by-gate acceptance.
+- `SHA256SUMS.json` binds this artifact and the delivered implementation files.
+  Synthetic evidence does not establish authentic production qualification.

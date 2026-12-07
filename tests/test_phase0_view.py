@@ -33,12 +33,24 @@ def hypothesis(label, citation, *, family='F4', method='M05', objective='DISTING
         'rationale': 'Compare the reclaim and ensuing response', 'falsifier': 'An outside hold'}
 
 
-def reply(stage, rows):
-    return {'schema_version': ai_view.REPLY, 'stage': stage, 'rows': rows, 'trade_authorization': False}
+def reply(stage, rows, *, individual=False):
+    result = {'schema_version': ai_view.REPLY, 'stage': stage, 'rows': rows,
+              'trade_authorization': False}
+    if stage == DISCOVERY:
+        result['market_view'] = {'reading': 'The cited evidence D01 shows mixed conditions; keep independent structures in review.',
+                                 'citations': ['D01']}
+    if individual:
+        result['rows'] = [{**row,
+            'summary': row.get('summary') or
+                f"The cited observation {row['support'][0]} supports continued review while the rival remains unresolved.",
+            'rival_verdict': row.get('rival_verdict') or
+                ('NO_MATERIAL_RIVAL' if row['rival'] in {'NULL', 'UNKNOWN'} else 'UNRESOLVED')}
+            for row in rows]
+    return result
 
 
 class CompactViewTests(unittest.TestCase):
-    def test_participation_objective_requires_relevant_structure_and_family(self):
+    def test_evidence_need_is_not_limited_by_initiating_family(self):
         research = AIResearch(model_view=ai_view.VIEW)
         request = research._request(DISCOVERY,[discovery_row('AAA','b'*64)],at=AT,
             mode='AUTHENTIC_REPLAY',extra={'omitted_count':0},config=load_config())
@@ -49,7 +61,7 @@ class CompactViewTests(unittest.TestCase):
         self.assertEqual(accepted['accepted_rows'][0]['question'],'VERIFY_METHOD_SEQUENCE')
         wrong = hypothesis('R01','D01',method='M29',family='F8',
                            objective='COMPARE_EXECUTED_PARTICIPATION')
-        self.assertEqual(validate(reply(DISCOVERY,[wrong]), request)['accepted'],0)
+        self.assertEqual(validate(reply(DISCOVERY,[wrong]), request)['accepted'],1)
         for method, family, objective in (
                 ('M01','F8','COMPARE_RELATIVE_PERFORMANCE'),
                 ('M03','F2','COMPARE_DERIVATIVES_CONTEXT')):
@@ -57,7 +69,7 @@ class CompactViewTests(unittest.TestCase):
             self.assertEqual(validate(reply(DISCOVERY,[candidate]), request)['accepted'],1)
         wrong = hypothesis('R01','D01',method='M03',family='F2',
                            objective='COMPARE_RELATIVE_PERFORMANCE')
-        self.assertEqual(validate(reply(DISCOVERY,[wrong]), request)['accepted'],0)
+        self.assertEqual(validate(reply(DISCOVERY,[wrong]), request)['accepted'],1)
 
     def test_discovery_shared_literals_preserve_every_observation_and_citation(self):
         from researcher.ai_core import FILE_TRANSPORT
@@ -369,7 +381,7 @@ class CompactViewTests(unittest.TestCase):
                                 'support': [next(iter(scopes[card['id']]))], 'contradiction': [],
                                 'next_question': 'SAME_REFERENCE_RIVAL' if rival != 'NULL' else 'SOURCE_GAP',
                                 'deciding_factor': 'NO_SUPPORTED_FORMATION'})
-                        response = {**reply(stage, rows), 'assessment': {'finding': 'SOURCE_OR_COVERAGE_GAP',
+                        response = {**reply(stage, rows, individual=True), 'assessment': {'finding': 'SOURCE_OR_COVERAGE_GAP',
                             'citations': [next(iter(assessment.values()))]}}
                     raw = encode(response)
                     return {'raw': raw, 'collector': {'status': 'SYNTHETIC_RECEIPT', 'observed_model_attempts': 1},
@@ -393,3 +405,151 @@ class CompactViewTests(unittest.TestCase):
                 self.assertNotIn('candidate_ids', requests[-1])
                 self.assertEqual(report['shortlist'], [])
                 self.assertIs(report['trade_authorization'], False)
+
+    def test_discovery_market_view_keeps_canonical_cited_evidence(self):
+        research = AIResearch(model_view=ai_view.VIEW)
+        request = research._request(DISCOVERY, [discovery_row('AAA', 'b' * 64),
+            discovery_row('BBB', 'c' * 64)], at=AT, mode='AUTHENTIC_REPLAY',
+            extra={'omitted_count': 0}, config=load_config())
+        checked = validate(reply(DISCOVERY, []), request)
+        view = checked['reply']['market_view']
+        self.assertEqual(view['citations'], ['b' * 64])
+        self.assertIn('[' + 'b' * 64 + ']', view['reading'])
+        self.assertNotIn('D01', view['reading'])
+        bad = reply(DISCOVERY, [])
+        bad['market_view'] = {**bad['market_view'], 'citations': ['D99']}
+        with self.assertRaisesRegex(ContractError, 'AGENT_REPLY_CITATION'):
+            validate(bad, request)
+
+    def test_discovery_market_view_canonicalizes_with_an_accepted_hypothesis(self):
+        evidence_id = 'd' * 64
+        research = AIResearch(model_view=ai_view.VIEW)
+        request = research._request(DISCOVERY, [discovery_row('AAA', evidence_id)],
+            at=AT, mode='AUTHENTIC_REPLAY', extra={'omitted_count': 0}, config=load_config())
+        checked = validate(reply(DISCOVERY, [hypothesis('R01', 'D01')]), request)
+        self.assertEqual(checked['accepted'], 1)
+        view = checked['reply']['market_view']
+        self.assertEqual(view['citations'], [evidence_id])
+        self.assertIn('[' + evidence_id + ']', view['reading'])
+        self.assertNotIn('D01', view['reading'])
+
+    def test_shortlist_interpretation_is_individual_cited_and_canonical(self):
+        evidence_id = 'f' * 64
+        evidence = {evidence_id: {'kind': 'RECLAIM'}}
+        card = {'id': 'card', 'primary_family': 'F4', 'families': ['F4', 'F2'],
+                'methods': ['M05'], 'reference': {'id': 'ref-1', 'timeframe': '1h'},
+                'formation_citations': [], 'event_order': [], 'rivals': [],
+                'qualified_alternatives': {}, 'citations': evidence,
+                'eligible': False, 'conditional_research_eligible': False,
+                'stage': 'DEVELOPING', 'qualification': 'TRIAL',
+                'room': {'status': 'UNKNOWN'}, 'economics': {'status': 'UNKNOWN'},
+                'exposure_cluster': 'UNKNOWN'}
+        request = {'stage': FINAL, 'model_view': ai_view.VIEW,
+                   'individual_interpretation_policy': 'CITED_ANALYTICAL_SUMMARY_V1',
+                   'card_limit': 1, 'evidence': [card], 'assessment_evidence': {'baseline': {}}}
+        row = {'id': 'C01', 'interpretation': 'F4', 'rival': 'UNKNOWN', 'stage': 'DEVELOPING',
+               'decision': 'WATCH', 'support': ['E01'], 'contradiction': [],
+               'next_question': 'SAME_REFERENCE_RIVAL', 'deciding_factor': 'EARLY_SEQUENCE',
+               'summary': 'The cited observation E01 supports continued review while the rival remains unresolved.',
+               'rival_verdict': 'UNRESOLVED'}
+        candidate = {**reply(FINAL, [row]),
+            'assessment': {'finding': 'WATCH_ONLY', 'citations': ['A01']}}
+        checked = validate(candidate, request)
+        self.assertEqual(checked['reply']['rows'][0]['support'], [evidence_id])
+        self.assertIn('[' + evidence_id + ']', checked['reply']['rows'][0]['summary'])
+        invalid = {**candidate, 'rows': [{**row, 'summary':
+            'The observation supports continued review while the rival remains unresolved.'}]}
+        with self.assertRaisesRegex(ContractError, 'AGENT_REPLY_CITATION'):
+            validate(invalid, request)
+
+    def test_v4_question_aliases_and_partial_source_outcomes_reach_report(self):
+        from researcher.ai_core import FILE_TRANSPORT
+        from researcher.discovery import attach_research_outcomes, research_summary
+        investigation = {'question_id': 'source-question', 'evidence_id': 'obs',
+            'native_symbol': 'AAAUSDT', 'timeframe': '1h', 'status': 'VERIFIED_SOURCE_OBSERVATION',
+            'reference_correspondence': 'SAME_REFERENCE',
+            'hypothesis': {'row_id': 'R01', 'method': 'M26', 'family': 'F4',
+                           'objective': 'COMPARE_DERIVATIVES_CONTEXT'},
+            'observation': {'complete': False, 'qualification': 'TRIAL',
+                            'value': {'scope': 'PARTIAL_SELECTED_METHOD_VALUE'}}}
+        research = AIResearch(model_view=ai_view.VIEW, transport=FILE_TRANSPORT)
+        request = research._request(FINAL, [], at=AT, mode='AUTHENTIC_REPLAY',
+            extra={'omitted_count': 0, 'context': {}, 'assessment_evidence': {
+                'obs': {'observation': investigation['observation']}},
+                'investigations': [investigation]}, config=load_config())
+        self.assertEqual(request['investigation_reply_policy'], 'AI_INTERPRETATION_V4')
+        self.assertEqual(ai_view.analytical_view(request)['investigations'][0]['question_id'], 'Q01')
+        answer = {'question_id': 'Q01', 'outcome': 'PARTIALLY_ANSWERED', 'citation': 'A01',
+                  'explanation': 'The partial observation A01 narrows the question but leaves the response unresolved'}
+        response = {**reply(FINAL, []), 'assessment': {'finding': 'WATCH_ONLY', 'citations': ['A01']},
+                    'investigation_answers': [answer]}
+        checked = validate(response, request)
+        self.assertEqual(checked['investigation_answers'][0]['outcome'], 'AI_INTERPRETED_PARTIALLY_ANSWERED')
+        report = {'mode': 'AUTHENTIC_REPLAY', 'release_status': 'PARTIAL', 'completed_at_utc': AT,
+                  'coverage': {'eligible_contracts': 1}, 'shortlist': [], 'watches': [],
+                  'near_misses': [], 'invalidations': [], 'late': [], 'not_reviewed_budget': [],
+                  'time_gaps': [], 'costs': {'http_requests': 0, 'response_bytes': 0, 'wall_ms': 0},
+                  'packs': [], 'conditional_research_candidates': [], 'source_faults': [],
+                  'ai_market_view': {'reading': 'Mixed supplied conditions',
+                    'citations': ['observation']},
+                  'ai_research': {'state': 'AI_RESEARCH_COMPLETE', 'stages': {
+                    FINAL: {'status': 'AI_SHORTLIST_FILE_VALIDATED',
+                            'investigation_answers': checked['investigation_answers']}},
+                    'investigations': [{**investigation,
+                    'analytical_resolution': checked['investigation_answers'][0]['outcome']}]}}
+        outcomes = attach_research_outcomes(report)
+        self.assertEqual(outcomes['counts']['partially_answered_questions'], 1)
+        self.assertEqual(outcomes['partially_answered_questions'][0]['question_id'], 'source-question')
+        self.assertIn('Shortlist investigation answers: 1 partly answered.', research_summary(report))
+
+    def test_native_model_view_requests_v4_investigation_contract(self):
+        research = AIResearch(model_view=ai_view.VIEW)
+        discovery = research._request(DISCOVERY, [discovery_row('AAA', 'e' * 64)],
+            at=AT, mode='AUTHENTIC_REPLAY', extra={'omitted_count': 0}, config=load_config())
+        self.assertEqual(discovery['investigation_reply_policy'], 'AI_INTERPRETATION_V4')
+        investigation = {'question_id': 'q-1', 'evidence_id': 'f' * 64,
+                         'hypothesis': {'method': 'M05'}}
+        shortlist = research._request(FINAL, [], at=AT, mode='AUTHENTIC_REPLAY',
+            extra={'investigations': [investigation]}, config=load_config())
+        self.assertEqual(shortlist['investigation_reply_policy'], 'AI_INTERPRETATION_V4')
+
+    def test_context_observation_is_attached_only_to_its_exact_reference(self):
+        from types import SimpleNamespace
+        from test_session6a import flat, ref
+        from researcher.ai_core import AIResearch
+
+        first_ref = ref(flat(4))
+        other_ref = ref(flat(4), known=2)
+        def card(card_id, reference, base_id):
+            return SimpleNamespace(id=card_id, native_symbol='TESTUSDT', timeframe='1h',
+                reference=reference, cutoff=AT, primary_family='F4', family_ids=('F4',),
+                method_ids=('M05',), qualification='TRIAL', exposure_cluster='UNKNOWN',
+                evidence_ids=(base_id,), events=(), hypotheses=(SimpleNamespace(family='F4',
+                    direction='BULLISH', verdict='SUPPORTED', supporting_ids=(), contradicting_ids=()),))
+        def fact(fact_id, measurement, value):
+            return SimpleNamespace(id=fact_id, measurement=measurement, value=value, units='FIXTURE',
+                timeframe='1h', window_end=AT, known_at=AT, available_at=AT, received_at=AT,
+                response_hash='a' * 64, source_id='OFFLINE_FIXTURE', qualification='TRIAL',
+                fidelity='EXACT_REPORTED', cluster='CONTEXT', complete=True, verdict='SUPPORTED', reason=None)
+        cards = [card('card-1', first_ref, 'base-1'), card('card-2', other_ref, 'base-2')]
+        facts = {'base-1': fact('base-1', 'CAUSAL_SEQUENCE', {'scope': 'fixture'}),
+                 'base-2': fact('base-2', 'CAUSAL_SEQUENCE', {'scope': 'fixture'}),
+                 'context-1': fact('context-1', 'AI_METHOD_CONTEXT', {'scope': 'partial-context'})}
+        review = lambda cid: {'card_id': cid, 'stage': 'DEVELOPING', 'room': {},
+            'research_room': {}, 'economics': {}, 'missing_necessary_inputs': [],
+            'exposure_cluster': 'UNKNOWN'}
+        investigation = {'native_symbol': 'TESTUSDT', 'timeframe': '1h',
+            'context_evidence_id': 'context-1', 'context_observation': {'complete': False,
+                'qualification': 'TRIAL'}, 'hypothesis': {'method': 'M26', 'family': 'F4',
+                'objective': 'COMPARE_DERIVATIVES_CONTEXT'},
+            'original_reference_ids': [first_ref.id],
+            'origin_citations': {first_ref.id: {'reference': {'id': first_ref.id}}}}
+        research = AIResearch(model_view=ai_view.VIEW)
+        research.status['investigations'] = [investigation]
+        evidence = research._shortlist_evidence(cards, [review('card-1'), review('card-2')], facts,
+            at=AT, mode='AUTHENTIC_REPLAY', conditional=[], candidate_ids=['card-1', 'card-2'])
+        by_id = {row['id']: row for row in evidence}
+        self.assertIn('context-1', by_id['card-1']['citations'])
+        self.assertNotIn('context-1', by_id['card-2']['citations'])
+        self.assertEqual(by_id['card-1']['investigation_context'][0]['id'], 'context-1')
+        self.assertNotIn('investigation_context', by_id['card-2'])

@@ -33,18 +33,23 @@ Rival direction is a direction or NULL. Objectives: TEST_FORMATION,
 DISTINGUISH_RIVAL, CHECK_SOURCE_SCOPE, CHECK_CURRENT_POINT,
 COMPARE_EXECUTED_PARTICIPATION, COMPARE_RELATIVE_PERFORMANCE,
 COMPARE_DERIVATIVES_CONTEXT. CHECK_CURRENT_POINT is only for M25/M26/M27/M29.
-The other three are for closed-history questions: participation for F2/F4/F5,
-relative context for F8/F9, derivatives context for F2/F4/F5/F9. Choose one
-only when it can distinguish material rivals and supplied evidence is
-insufficient. Aggression alone never proves continuation or absorption;
+The other three are for closed-history questions and may be raised by any
+otherwise valid closed-history method/family pairing. The initiating method
+and family remain provenance; the server routes the typed need to its existing
+compatible source. Choose one only when it can distinguish material rivals
+and supplied evidence is insufficient. Aggression alone never proves continuation or absorption;
 a current OI point does not establish OI change or position direction;
 correlation does not establish causality. Expiry: NEXT_CLOSED_RESPONSE, WITHIN_RESEARCH_HORIZON,
 UNRESOLVED. Give a brief rationale and falsifier (each under 200 characters)
 without numeric claims. Exact citation aliases listed on that same row may
 appear in either text; no other numbers may. Use the string NULL for a missing
 rival direction, not JSON null.
+Also return a market_view with a 30-800 character reading and 1-4 exact D
+aliases from supplied evidence. Mention broad context only when supplied; it may
+change research questions, not candidate eligibility. Cite a D alias in the
+reading, state uncertainty, and do not add numerical claims.
 Return JSON only:
-{"schema_version":"openbot.ai-research.reply.v2","stage":"DISCOVERY","rows":[{"row_id":"R01","family":"F4","method":"M05","direction":"BEARISH","stage":"EARLY","support":["D01"],"contradiction":[],"rival":"F2","rival_direction":"BULLISH","objective":"DISTINGUISH_RIVAL","expiry":"NEXT_CLOSED_RESPONSE","rationale":"Compare the excursion with the later close","falsifier":"A later hold outside the same reference"}],"trade_authorization":false}
+{"schema_version":"openbot.ai-research.reply.v2","stage":"DISCOVERY","rows":[{"row_id":"R01","family":"F4","method":"M05","direction":"BEARISH","stage":"EARLY","support":["D01"],"contradiction":[],"rival":"F2","rival_direction":"BULLISH","objective":"DISTINGUISH_RIVAL","expiry":"NEXT_CLOSED_RESPONSE","rationale":"Compare the excursion with the later close","falsifier":"A later hold outside the same reference"}],"market_view":{"reading":"The supplied market context is mixed, so keep the competing structures under review.","citations":["D01"]},"trade_authorization":false}
 @@
 ## Shortlist
 Compare each supplied C card, including same-reference rivals in its V dossier.
@@ -55,31 +60,35 @@ and relative context. Weigh cited support and actual contradictions against the 
 relevant supplied non-primary rival; name it when unresolved, and use NULL only
 when none is relevant. missing evidence is UNKNOWN, never zero, and is not
 contradictory. Use next_question for information that could change the
-interpretation. Same-source measurements are not independent confirmations. Do not force a shortlist or varied dispositions. Read investigations even without a
-card. Examine ordered events,
-qualified alternatives, contradictions, room to the first opposing obstacle,
-horizon, economics, source gaps and exposure. Rank by research priority and
-return one disposition per card or zero rows if none are supplied. Use 1 to 4
+interpretation. Same-source measurements are not independent confirmations.
+Do not force a shortlist or varied dispositions. Review investigations,
+including without cards: ordered events, qualified alternatives,
+contradictions, first-obstacle room, horizon, economics, source gaps and
+exposure. Rank by priority; return one disposition per card, or zero rows when
+none qualify. Use 1 to 4
 support and 0 to 4 contradiction aliases exposed on that card with no duplicates
-or overlap. Handoffs require an eligible, QUALIFIED card with an actual READY_FOR_DEEP or
-FAST_WITH_ROOM review, observed room, favorable research economics and
-supporting formation evidence; a trial or unknown essential input is WATCH or
-UNKNOWN, even when conditional research is possible. Reconcile opposing
-directions for the same instrument and horizon or leave them unresolved.
-An unresolved investigation blocks a handoff only when its question is
-material to that handoff. An alternative family must independently qualify.
-Choose at most five.
+or overlap. Strict HANDOFF requires an eligible QUALIFIED READY/FAST card,
+observed room, favorable economics and formation evidence; an unknown essential
+gate blocks it. Keep opposing directions unresolved when evidence conflicts,
+and let an unresolved investigation block only when material. Alternatives
+must qualify independently. Choose at most five.
+CONDITIONAL_RESEARCH stays separate: use only a card marked
+conditional_research_eligible, keep its formation stage below READY/FAST, and
+name the missing evidence. The host cannot promote it. Each row includes a
+40-420 character cited summary (cite its support/contradiction alias; add no
+numbers) and rival_verdict: LEADING_SUPPORTED, RIVAL_STRONGER, UNRESOLVED or
+NO_MATERIAL_RIVAL. The last requires rival NULL or UNKNOWN.
 Stages: EARLY, DEVELOPING, APPROACHING_DECISION, READY_FOR_DEEP, FAST_WITH_ROOM,
-LATE, INVALIDATED, UNKNOWN. The only handoff stages are READY_FOR_DEEP and
+CONDITIONAL_FOR_DEEP, LATE, INVALIDATED, UNKNOWN. The only handoff stages are READY_FOR_DEEP and
 FAST_WITH_ROOM. Interpretation and rival: supplied family, NULL or UNKNOWN.
-Decisions: HANDOFF, WATCH, DECLINE, UNKNOWN. Next questions: SAME_REFERENCE_RIVAL,
+Decisions: HANDOFF, CONDITIONAL_RESEARCH, WATCH, DECLINE, UNKNOWN. Next questions: SAME_REFERENCE_RIVAL,
 FIRST_OBSTACLE, SOURCE_GAP, NEXT_CLOSED_RESPONSE. Deciding factors:
 ORDERED_CONFIRMATION, EARLY_SEQUENCE, RIVAL_STRONGER, CONTRADICTION, SOURCE_GAP,
 EXPIRED_OR_NO_ROOM, FRICTION, SHARED_EXPOSURE, NO_SUPPORTED_FORMATION.
 Assessment cites at least one visible E or A alias. Finding: RESEARCH_HANDOFFS
 if any HANDOFF, else NO_SUPPORTED_OPPORTUNITY, WATCH_ONLY, SOURCE_OR_COVERAGE_GAP.
 Return JSON only:
-{"schema_version":"openbot.ai-research.reply.v2","stage":"SHORTLIST","rows":[{"id":"C01","interpretation":"F4","rival":"NULL","stage":"DEVELOPING","decision":"WATCH","support":["E01"],"contradiction":[],"next_question":"SAME_REFERENCE_RIVAL","deciding_factor":"EARLY_SEQUENCE"}],"assessment":{"finding":"WATCH_ONLY","citations":["E01"]},"trade_authorization":false}
+{"schema_version":"openbot.ai-research.reply.v2","stage":"SHORTLIST","rows":[{"id":"C01","interpretation":"F4","rival":"NULL","stage":"DEVELOPING","decision":"WATCH","support":["E01"],"contradiction":[],"next_question":"SAME_REFERENCE_RIVAL","deciding_factor":"EARLY_SEQUENCE","summary":"The cited observation E01 supports continued review while the rival remains unresolved.","rival_verdict":"UNRESOLVED"}],"assessment":{"finding":"WATCH_ONLY","citations":["E01"]},"trade_authorization":false}
 @@
 ## Method guides
 

@@ -345,3 +345,55 @@ it does not qualify an external provider or promote any family or method.
   dispositions. S1 can hand off with explicit nonblocking qualification limits;
   S2 still requires its own approval. No model, Basis or market-data request,
   live cycle, order operation or trade authorization was used for this snapshot.
+
+## Session 2 analytical-intelligence continuation (2026-12-08)
+
+The 2026-12-07 owner assignment added the S2 analytical-intelligence
+integration on the existing feature branch. Controlled synthetic evidence
+verifies software behaviour only; it does not qualify live sources, model
+reasoning or production admission.
+
+- **F1/R40–R42 evidence needs:** Discovery may request the existing typed
+  `COMPARE_EXECUTED_PARTICIPATION` (M22/orderflow), `COMPARE_RELATIVE_PERFORMANCE`
+  (M29/relationships) and `COMPARE_DERIVATIVES_CONTEXT` (M26/derivatives)
+  needs from any closed-history method; the initiating family remains
+  provenance. Existing scope, unit, identity and qualification validation is
+  unchanged. The controlled ordinary workflow acquired one complete
+  `orderflow_read` window; live source qualification remains open.
+- **F2/F4 interpretation:** Discovery has a cited `market_view`; Shortlist has
+  per-card cited summaries, explicit rival family and verdict, an individual
+  next question and determining factor. Canonicalization replaces aliases with
+  durable evidence IDs and fails closed on uncited or numeric claims. Scripted
+  replies cannot establish model reasoning quality.
+- **F3/R41 investigation closure:** the V4 answer contract records supported,
+  contradicted, partially answered, unresolved and source/future outcomes,
+  with exact question binding and a cited explanation. Investigation context is
+  attached only to the card with the matching original reference. The
+  controlled fixture acquired a complete observation but correctly left the
+  answer unresolved because it did not link to the original reference.
+- **F5/F6/F8 stage-appropriate outcomes:** report outcomes now distinguish
+  market findings, developing opportunities, conditional research, strict
+  handoffs, watches and rejected interpretations. The controlled report
+  retained 34 findings and two conditional candidates despite a source fault;
+  both candidates expose `ECONOMICS_UNKNOWN` and no strict handoff is claimed.
+  Strict admission remains reachable through existing producers and tests, not
+  through model promotion.
+- **F7/R09/R34 geometry:** `research_room` records the first obstacle's level,
+  known/available times, evidence IDs and room in basis points, with
+  `ROOM_OBSERVED`, `ROOM_UNKNOWN` or invalid chronology. The controlled report
+  has one observed room and one expired-obstacle unknown; no farther obstacle
+  is substituted.
+- **F9/F11 preservation:** no provider/model-specific dependency was added; the
+  dynamic provider attestation and two existing AI stages are unchanged.
+  Configuration still reports nine families and 31 production methods, with
+  M32/M33 separately registered shadow methods (33 total); no method, M14/M15
+  gate, M32/M33 promotion or source qualification changed.
+- **F12 safety:** `trade_authorization=false`, zero new orders, and no trading
+  connection or credential use in the controlled run or implementation.
+
+The controlled artifact is
+`evidence/external-first/session2/s2-controlled-integrated-report.json`
+(SHA-256 `f0ab07aa9ea66bde446b6895e92606a1dec3b7dc02a84eedb54714edfbe9b1d8`).
+Full verification, gate results and the delivery commit are recorded in the
+latest `PROGRESS.md` entry. No live market, Basis or model request was made for
+this continuation.

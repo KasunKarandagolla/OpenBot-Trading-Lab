@@ -1823,6 +1823,7 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                     report['consultant']['first_error']={'stage':'AI_REASONING','code':failed['reason']}
                 report['conditional_research_export']=make_export(
                     {**report,'shortlist':report['conditional_research_candidates']},cards,facts,references)
+            attach_research_outcomes(report)
             if not cached or cards:report['handoff_export']=make_export(report,cards,facts,references)
             elif not report['shortlist']:
                 report['handoff_export']=make_export(report,(),{},())
@@ -1896,7 +1897,8 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                     'not_reviewed_budget','context','research_coverage','route_coverage','resource_plan',
                     'source_faults','clock_anomalies','time_gaps','question_audit','consumed_obstacles','costs')},
                 **{k:report.get(k) for k in ('conditional_research_candidates','conditional_research_policy',
-                    'active_coin_watchlist','watch_counts','investigation_funnel','nominee_dispositions','invalidation_counts','ai_research')},
+                    'active_coin_watchlist','watch_counts','investigation_funnel','nominee_dispositions','invalidation_counts','ai_research',
+                    'research_outcomes','admission_reachability','ai_market_view')},
                 'research_advice':report['consultant'],
                 'watches':[{k:v for k,v in w.items() if k!='review'} for w in report['watches']],
                 'trade_authorization':False,'new_orders_created':0}
@@ -1958,12 +1960,178 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
     finally:ledger.close()
 
 
+def attach_research_outcomes(report):
+    """Present the four stage-appropriate research outcomes without promoting any.
+
+    This is a reporting projection over existing deterministic reviews and the
+    accepted model interpretation. It does not create a gate, rank, or handoff.
+    """
+    reviewed = {}
+    for field in ('shortlist', 'near_misses', 'watches', 'invalidations', 'late'):
+        for row in report.get(field, ()):
+            if isinstance(row, dict) and isinstance(row.get('review'), dict):
+                reviewed.setdefault(row['review'].get('card_id'), row['review'])
+            elif isinstance(row, dict) and row.get('card_id'):
+                reviewed.setdefault(row['card_id'], row)
+    for row in report.get('conditional_research_candidates', ()):
+        if isinstance(row, dict) and row.get('card_id'):
+            reviewed.setdefault(row['card_id'], row)
+
+    def finding(row):
+        reasoning = row.get('ai_reasoning') if isinstance(row.get('ai_reasoning'), dict) else {}
+        room = row.get('research_room', row.get('room', {}))
+        primary = row.get('primary_family')
+        rival = reasoning.get('rival') or (
+            (row.get('strongest_rival') or {}).get('family')
+            if isinstance(row.get('strongest_rival'), dict) else None)
+        references = row.get('reference') or {}
+        return {
+            'card_id': row.get('card_id'),
+            'instrument': row.get('instrument'),
+            'timeframe': references.get('timeframe') or row.get('timeframe'),
+            'reference_id': references.get('id'),
+            'primary_family': primary,
+            'direction': row.get('side_hypothesis'),
+            'stage': row.get('stage'),
+            'reading': reasoning.get('summary') or row.get('reason_code') or 'INTERPRETATION_NOT_AVAILABLE',
+            'rival': rival,
+            'rival_verdict': reasoning.get('rival_verdict') or 'UNRESOLVED',
+            'supporting_evidence_ids': list(row.get('supporting_evidence_ids', ()))[:4],
+            'contradicting_event_ids': list(row.get('invalidating_event_ids', ()))[:4],
+            'room_status': room.get('status'),
+            'room_reason': room.get('reason'),
+            'economics_status': (row.get('economics') or {}).get('status'),
+            'qualification': row.get('qualification'),
+            'interpretation_status': ('MODEL_INTERPRETATION' if reasoning
+                                      else 'DETERMINISTIC_REVIEW_ONLY'),
+            'trade_authorization': False,
+        }
+
+    findings = [finding(row) for row in reviewed.values()]
+    developing_stages = {'EARLY', 'DEVELOPING', 'APPROACHING_DECISION'}
+    developing = [item for item in findings if item['stage'] in developing_stages]
+    qualified = [item for item in findings if item['card_id'] in {
+        row.get('card_id') for row in report.get('shortlist', ())
+        if row.get('stage') in {'READY_FOR_DEEP', 'FAST_WITH_ROOM'}}]
+    conditional = [item for item in findings if item['card_id'] in {
+        row.get('card_id') for row in report.get('conditional_research_candidates', ())}]
+    watches = [item for item in findings if item['stage'] in
+               {'PREMATURE', 'EARLY', 'DEVELOPING', 'APPROACHING_DECISION', 'UNKNOWN'}]
+    rejected = [item for item in findings if item['stage'] in {'LATE', 'INVALIDATED'}]
+    investigations = report.get('ai_research', {}).get('investigations', ())
+    answered = {'SUPPORTED', 'CONTRADICTED', 'AI_INTERPRETED_SUPPORTED',
+                'AI_INTERPRETED_CONTRADICTED'}
+    resolved = []
+    partially_answered = []
+    unresolved = []
+    for item in investigations:
+        outcome = item.get('analytical_resolution') or 'UNRESOLVED'
+        if outcome in answered:
+            continue
+        hypothesis = item.get('hypothesis', {})
+        question = {
+            'question_id': item.get('question_id'),
+            'card_id': hypothesis.get('row_id'),
+            'instrument': item.get('native_symbol'),
+            'timeframe': item.get('timeframe'),
+            'need': hypothesis.get('objective'),
+            'question': hypothesis.get('question'),
+            'outcome': outcome,
+            'source_status': item.get('status'),
+            'reason': item.get('reason') or item.get('remaining_uncertainty'),
+            'future_requirement': hypothesis.get('expiry'),
+            'trade_authorization': False,
+        }
+        if outcome == 'AI_INTERPRETED_PARTIALLY_ANSWERED':
+            partially_answered.append(question)
+        elif outcome == 'NO_LONGER_MATERIAL':
+            resolved.append(question)
+        else:
+            unresolved.append(question)
+    limitations = list(report.get('source_faults', ()))
+    for row in reviewed.values():
+        for missing in (*(row.get('missing_necessary_inputs') or ()),
+                        *(row.get('missing_evidence') or ())):
+            limitations.append({'phase': 'review', 'card_id': row.get('card_id'),
+                                'code': missing})
+    strict_economics = {
+        'reachable': False,
+        'reason': 'STRICT_ECONOMICS_UNREACHABLE_WITH_CURRENT_QUALIFIED_INPUTS',
+        'detail': ('Fee, extra-slippage and funding-bound facts are declared '
+                   'research scenarios, and a favorable result is therefore '
+                   'downgraded to ECONOMICS_CONDITIONAL_RESEARCH_SCENARIO. '
+                   'No observed execution-cost producer currently changes that.'),
+        'declared_scenarios_remain_labelled': True,
+    }
+    report['admission_reachability'] = {'strict_economics': strict_economics,
+        'strict_ready_requires_observed_favorable_economics': True,
+        'conditional_research_available': True,
+        'trade_authorization': False}
+    report['research_outcomes'] = {
+        'market_findings': findings,
+        'developing_opportunities': developing,
+        'conditional_research_candidates': conditional,
+        'qualified_research_candidates': qualified,
+        'watch_situations': watches,
+        'rejected_interpretations': rejected,
+        'resolved_questions': resolved,
+        'partially_answered_questions': partially_answered,
+        'unresolved_questions': unresolved,
+        'evidence_limitations': limitations,
+        'source_failures': list(report.get('source_faults', ())),
+        'counts': {
+            'reviewed_cards': len(findings),
+            'market_findings': len(findings),
+            'developing_opportunities': len(developing),
+            'conditional_research_candidates': len(conditional),
+            'qualified_research_candidates': len(qualified),
+            'watch_situations': len(watches),
+            'rejected_interpretations': len(rejected),
+            'resolved_questions': len(resolved),
+            'partially_answered_questions': len(partially_answered),
+            'unresolved_questions': len(unresolved),
+        },
+        'scope': ('REPORTING_PROJECTION_OVER_DETERMINISTIC_REVIEWS; '
+                  'MODEL_SUMMARIES_ARE_INTERPRETATION_NOT_CERTIFICATION'),
+        'trade_authorization': False,
+    }
+    return report['research_outcomes']
+
+
 def research_summary(report):
     """Small operator view; full source citations remain in JSON/SQLite."""
     from .contracts import number
     lines=[f"OpenBot Market Researcher — {report['release_status']} ({report['mode']})",
         f"Eligible contracts: {report['coverage']['eligible_contracts']}; strict handoffs: {len(report['shortlist'])}; conditional research candidates: {len(report.get('conditional_research_candidates',()))}"]
     if report.get('completed_at_utc'):lines[0]+=' | As of '+report['completed_at_utc']
+    view = report.get('ai_market_view')
+    if isinstance(view, dict) and view.get('reading'):
+        lines.append('Market view: '+str(view['reading'])+
+            f" ({len(view.get('citations', ()))} cited evidence item(s))")
+    outcomes = report.get('research_outcomes') or {}
+    counts = outcomes.get('counts') or {}
+    if counts:
+        lines.append('Research outcomes: '
+            f"{counts.get('qualified_research_candidates', 0)} strict qualified, "
+            f"{counts.get('conditional_research_candidates', 0)} conditional, "
+            f"{counts.get('developing_opportunities', 0)} developing/watch findings, "
+            f"{counts.get('partially_answered_questions', 0)} partly answered, "
+            f"{counts.get('unresolved_questions', 0)} unresolved questions.")
+        for label, key in (('Qualified', 'qualified_research_candidates'),
+                           ('Conditional research', 'conditional_research_candidates'),
+                           ('Developing', 'developing_opportunities')):
+            for item in (outcomes.get(key) or ())[:4]:
+                lines.append(f"  {label}: {item.get('instrument')} {item.get('timeframe') or ''} "
+                    f"{item.get('primary_family') or ''} | {item.get('reading')} "
+                    f"(rival {item.get('rival') or 'UNKNOWN'}: {item.get('rival_verdict')})")
+        unresolved = outcomes.get('unresolved_questions') or ()
+        if unresolved:
+            lines.append('  Unresolved questions: '+', '.join(
+                f"{row.get('question_id')} {row.get('outcome')}" for row in unresolved[:5]))
+    strict = ((report.get('admission_reachability') or {}).get('strict_economics') or {})
+    if strict and not strict.get('reachable'):
+        lines.append('Strict economics: '+strict.get('reason', 'UNREACHABLE')
+            +'; conditional research remains available and labelled.')
     for p in report['packs']:
         lines.append(f"{p['timeframe']}: {len(p['column_ids'])} remote precursors; requested {p['requested']}, price evaluated {p['evaluated']}, returned {p['returned']}, missing {p['missing']}, failed {p['failed']}")
         if 'quote_rvol32' in p['per_formula']:
@@ -2010,10 +2178,22 @@ def research_summary(report):
                 lines.append(f"Investigations still unresolved after a different-reference observation: {mismatches}.")
             if 'investigation_answers' in final:
                 answers = final['investigation_answers']
-                counts = {outcome: sum(row['outcome'] == outcome for row in answers)
-                          for outcome in ('SUPPORTED', 'CONTRADICTED', 'UNRESOLVED')}
-                lines.append(f"Shortlist investigation answers: {counts['SUPPORTED']} supported, "
-                             f"{counts['CONTRADICTED']} contradicted, {counts['UNRESOLVED']} unresolved.")
+                groups = (
+                    (('SUPPORTED',), 'supported'),
+                    (('AI_INTERPRETED_SUPPORTED',), 'model-interpreted as supported'),
+                    (('CONTRADICTED',), 'contradicted'),
+                    (('AI_INTERPRETED_CONTRADICTED',), 'model-interpreted as contradicted'),
+                    (('PARTIALLY_ANSWERED', 'AI_INTERPRETED_PARTIALLY_ANSWERED'), 'partly answered'),
+                    (('UNRESOLVED_SOURCE',), 'source unavailable'),
+                    (('UNRESOLVED_FUTURE',), 'future observation needed'),
+                    (('NO_LONGER_MATERIAL',), 'no longer material'),
+                    (('UNRESOLVED',), 'unresolved'),
+                )
+                counts = [f"{sum(row.get('outcome') in values for row in answers)} {label}"
+                          for values, label in groups
+                          if any(row.get('outcome') in values for row in answers)]
+                if counts:
+                    lines.append('Shortlist investigation answers: ' + ', '.join(counts) + '.')
         attributions = final.get('contradiction_attributions', ())
         if attributions:
             other = sum(bool(row['contradicted_families']) and

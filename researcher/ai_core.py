@@ -2,6 +2,7 @@
 from dataclasses import asdict, dataclass
 from collections import Counter, defaultdict, deque
 from decimal import Decimal
+import re
 from time import monotonic
 
 from .agent_review import AGENT, _material, parse_reply
@@ -41,10 +42,30 @@ METHOD_FAMILIES = {
 }
 CLOSED_METHODS = frozenset(f'M{i:02d}' for i in (*range(1, 14), 16, 19, 20, 21, 29, 30))
 STAGES = frozenset({'EARLY', 'DEVELOPING', 'APPROACHING_DECISION', 'READY_FOR_DEEP',
-    'FAST_WITH_ROOM', 'LATE', 'INVALIDATED', 'UNKNOWN'})
+    'FAST_WITH_ROOM', 'CONDITIONAL_FOR_DEEP', 'LATE', 'INVALIDATED', 'UNKNOWN'})
 DIRECTIONS = frozenset({'BULLISH', 'BEARISH', 'NEUTRAL'})
 EXPIRY = frozenset({'NEXT_CLOSED_RESPONSE', 'WITHIN_RESEARCH_HORIZON', 'UNRESOLVED'})
 DEEP = frozenset({'READY_FOR_DEEP', 'FAST_WITH_ROOM', 'CONDITIONAL_FOR_DEEP'})
+# A typed evidence need names an analytical requirement, not a tool or URL.
+# The initiating method/family stays provenance; Python chooses the compatible
+# qualified route. These are the needs already implemented by existing sources.
+EVIDENCE_NEEDS = {
+    'COMPARE_EXECUTED_PARTICIPATION': {'method': 'M22', 'operation': 'orderflow_read',
+        'perspective': 'EXECUTED_PARTICIPATION'},
+    'COMPARE_RELATIVE_PERFORMANCE': {'method': 'M29', 'operation': 'market_relationships',
+        'perspective': 'RELATIVE_BEHAVIOUR'},
+    'COMPARE_DERIVATIVES_CONTEXT': {'method': 'M26', 'operation': 'market_derivatives',
+        'perspective': 'POSITIONING'},
+}
+POINT_METHODS = frozenset({'M25', 'M26', 'M27', 'M29'})
+INDIVIDUAL_INTERPRETATION_POLICY = 'CITED_ANALYTICAL_SUMMARY_V1'
+RIVAL_VERDICTS = frozenset({'LEADING_SUPPORTED', 'RIVAL_STRONGER', 'UNRESOLVED',
+                            'NO_MATERIAL_RIVAL'})
+INVESTIGATION_POLICIES_V3 = frozenset({'AI_INTERPRETATION_V3'})
+INVESTIGATION_POLICIES_V4 = frozenset({'AI_INTERPRETATION_V4'})
+INVESTIGATION_POLICIES = frozenset({'M05_RECLAIM_V1', 'M05_SEQUENCE_V2',
+                                    *INVESTIGATION_POLICIES_V3, *INVESTIGATION_POLICIES_V4})
+RICH_INVESTIGATION_POLICIES = INVESTIGATION_POLICIES_V3 | INVESTIGATION_POLICIES_V4
 
 
 @dataclass(frozen=True)
@@ -125,6 +146,41 @@ def _advice_text(value, aliases):
     return not any(char.isnumeric() for char in remaining) and any(char.isalpha() for char in remaining)
 
 
+def _analytical_text(value, aliases, *, minimum=40, maximum=420):
+    """Bound free-text interpretation to supplied aliases and no new numbers."""
+    if (not isinstance(value, str) or not minimum <= len(value.strip()) <= maximum
+            or not value.isprintable()):
+        return False
+    remaining = value
+    for alias in sorted(aliases, key=len, reverse=True):
+        remaining = remaining.replace(alias, '')
+    return not any(char.isnumeric() for char in remaining) and any(char.isalpha() for char in remaining)
+
+
+def _validate_market_view(value, citations):
+    """Validate the optional Discovery-wide reading against all supplied facts."""
+    aliases = set(citations.values())
+    _need(isinstance(value, dict) and set(value) == {'reading', 'citations'},
+          'AGENT_REPLY_CONTRACT')
+    _need(_analytical_text(value['reading'], aliases, minimum=30, maximum=800),
+          'AGENT_REPLY_ADVICE')
+    _citations(value['citations'], [], aliases)
+
+
+def _expand_cited_text(value, alias_to_id):
+    """Replace compact model aliases with durable evidence IDs in saved text."""
+    for alias in sorted(alias_to_id, key=len, reverse=True):
+        value = re.sub(r'(?<![A-Za-z0-9_])' + re.escape(alias) + r'(?![A-Za-z0-9_])',
+                       '[' + alias_to_id[alias] + ']', value)
+    return value
+
+
+def _canonical_market_view(value, citations):
+    alias_to_id = {alias: evidence_id for evidence_id, alias in citations.items()}
+    return {'reading': _expand_cited_text(value['reading'], alias_to_id),
+            'citations': [alias_to_id[alias] for alias in value['citations']]}
+
+
 def _discovery_row_rejection(row, supplied, previous):
     """Return a stable row-level rejection without changing the response row."""
     fields=set(Opportunity.__dataclass_fields__)
@@ -171,6 +227,9 @@ def _validate_view(reply, request):
     ids = {label: canonical for canonical, label in labels.items()}
     legacy = {**request, 'reply_binding_policy': 'SERVER_BOUND_MATERIAL_V1'}
     envelope = {**reply, 'schema_version': REPLY}
+    policy = request.get('individual_interpretation_policy')
+    if policy == INDIVIDUAL_INTERPRETATION_POLICY and request['stage'] == DISCOVERY:
+        _validate_market_view(reply.get('market_view'), citations)
     if request['stage'] == DISCOVERY:
         fields = (set(Opportunity.__dataclass_fields__) - {'question'}) | {
             'objective', 'rival_direction', 'rationale', 'falsifier'}
@@ -197,9 +256,10 @@ def _validate_view(reply, request):
                         _choice(rival_direction, DIRECTIONS | {'NULL'})
                         _need(raw['rival'] != 'NULL' or rival_direction == 'NULL', 'AGENT_REPLY_ADVICE')
                         objectives = ai_view.OBJECTIVES
-                        if request.get('investigation_reply_policy') in {'M05_RECLAIM_V1','M05_SEQUENCE_V2','AI_INTERPRETATION_V3'}:
+                        investigation_policy = request.get('investigation_reply_policy')
+                        if investigation_policy in INVESTIGATION_POLICIES:
                             objectives = objectives | {'TEST_SAME_REFERENCE_RECLAIM'}
-                        if request.get('investigation_reply_policy') in {'M05_SEQUENCE_V2','AI_INTERPRETATION_V3'}:
+                        if investigation_policy in {'M05_SEQUENCE_V2', *RICH_INVESTIGATION_POLICIES}:
                             objectives = objectives | {'TEST_OPPOSING_RESPONSE_AFTER_RECLAIM'}
                         _choice(raw['objective'], objectives)
                         if raw['objective'] in {'TEST_SAME_REFERENCE_RECLAIM','TEST_OPPOSING_RESPONSE_AFTER_RECLAIM'}:
@@ -208,16 +268,14 @@ def _validate_view(reply, request):
                                   sum(origin.get(row_aliases.get(key), {}).get('scope') == 'FROZEN_REFERENCE'
                                       for key in raw['support'] if isinstance(key, str)) == 1,
                                   'AGENT_REPLY_ADVICE')
-                        optional_context = {
-                            'COMPARE_EXECUTED_PARTICIPATION': {'F2', 'F4', 'F5'},
-                            'COMPARE_RELATIVE_PERFORMANCE': {'F8', 'F9'},
-                            'COMPARE_DERIVATIVES_CONTEXT': {'F2', 'F4', 'F5', 'F9'},
-                        }
-                        if raw['objective'] in optional_context:
-                            _need(raw['method'] in CLOSED_METHODS
-                                  and raw['family'] in optional_context[raw['objective']], 'AGENT_REPLY_ADVICE')
+                        # The initiating family is provenance, not a gate on
+                        # compatible evidence. A closed-history question may
+                        # request any existing typed evidence need; Python still
+                        # chooses the qualified operation and validates scope.
+                        if raw['objective'] in EVIDENCE_NEEDS:
+                            _need(raw['method'] in CLOSED_METHODS, 'AGENT_REPLY_ADVICE')
                         _need(raw['objective'] != 'CHECK_CURRENT_POINT'
-                              or raw['method'] in ('M25', 'M26', 'M27', 'M29'),
+                              or raw['method'] in POINT_METHODS,
                               'AGENT_REPLY_ADVICE')
                         ai_view.normalize_citations(row, row_aliases)
                         # A validated current-point question is a scoped point
@@ -237,10 +295,21 @@ def _validate_view(reply, request):
                 rejected.append({'row_index': index, 'row_id': label, **error})
             else:
                 accepted.append(row)
-        return {'reply': {**reply, 'rows': accepted}, 'accepted': len(accepted),
+        accepted_reply = {**reply, 'rows': accepted}
+        if policy == INDIVIDUAL_INTERPRETATION_POLICY:
+            accepted_reply['market_view'] = _canonical_market_view(reply['market_view'], citations)
+        return {'reply': accepted_reply, 'accepted': len(accepted),
                 'accepted_rows': accepted, 'rejected_rows': rejected}
+    if policy == INDIVIDUAL_INTERPRETATION_POLICY:
+        for raw in reply['rows']:
+            _need(isinstance(raw, dict) and isinstance(raw.get('id'), str)
+                  and raw['id'] in ids, 'AGENT_REPLY_CARD')
+            canonical = ids[raw['id']]
+            _need(_analytical_text(raw.get('summary'), set(scopes[canonical])),
+                  'AGENT_REPLY_ADVICE')
+            _choice(raw.get('rival_verdict'), RIVAL_VERDICTS)
     investigation_answers = None
-    if request.get('investigation_reply_policy') in {'M05_RECLAIM_V1','M05_SEQUENCE_V2','AI_INTERPRETATION_V3'}:
+    if request.get('investigation_reply_policy') in INVESTIGATION_POLICIES:
         investigation_answers = _validate_investigation_answers(envelope.pop('investigation_answers', []),
                                                                 request, assessment)
     rows = []
@@ -249,6 +318,9 @@ def _validate_view(reply, request):
         _choice(original.get('id'), ids, 'AGENT_REPLY_CARD')
         row = dict(original, id=ids[original['id']])
         ai_view.normalize_citations(row, scopes[row['id']])
+        if policy == INDIVIDUAL_INTERPRETATION_POLICY:
+            row['summary'] = _expand_cited_text(
+                row['summary'], {alias: evidence_id for evidence_id, alias in citations.items()})
         rows.append(row)
     finding = reply.get('assessment')
     _need(isinstance(finding, dict) and set(finding) == {'finding', 'citations'})
@@ -280,14 +352,25 @@ def _validate_view(reply, request):
 
 
 def _validate_investigation_answers(rows, request, aliases):
-    """Accept factual closure only for a typed test with an explicit observed event."""
+    """Bind each answer to the actual question and its observed evidence.
+
+    V3 retains the original factual-closure contract. V4 adds the minimum
+    non-binary outcomes needed to report a partly answered question, a source
+    gap, a future-event requirement or a question that stopped being material.
+    """
+    policy = request.get('investigation_reply_policy')
+    extended = policy in INVESTIGATION_POLICIES_V4
     investigations = {f'Q{index:02}': item for index, item in enumerate(request['investigations'], 1)}
     _need(isinstance(rows, list) and len(rows) <= len(investigations), 'AGENT_REPLY_INVESTIGATION')
+    outcomes = {'SUPPORTED', 'CONTRADICTED', 'UNRESOLVED'}
+    if extended:
+        outcomes |= {'PARTIALLY_ANSWERED', 'UNRESOLVED_SOURCE',
+                     'UNRESOLVED_FUTURE', 'NO_LONGER_MATERIAL'}
     answers = {}
     for row in rows:
         fields = {'question_id', 'outcome', 'citation'}
-        allowed_fields = (fields | {'explanation'} if request.get('investigation_reply_policy') == 'AI_INTERPRETATION_V3'
-                          else fields)
+        allowed_fields = (fields | {'explanation'}
+                          if policy in RICH_INVESTIGATION_POLICIES else fields)
         _need(isinstance(row, dict) and fields <= set(row) <= allowed_fields,
               'AGENT_REPLY_INVESTIGATION')
         question = row['question_id']
@@ -295,22 +378,25 @@ def _validate_investigation_answers(rows, request, aliases):
         _need(question not in answers, 'AGENT_REPLY_INVESTIGATION')
         item = investigations[question]
         outcome = row['outcome']
-        _choice(outcome, {'SUPPORTED', 'CONTRADICTED', 'UNRESOLVED'}, 'AGENT_REPLY_INVESTIGATION')
+        _choice(outcome, outcomes, 'AGENT_REPLY_INVESTIGATION')
         evidence_id = item.get('evidence_id')
-        response_objective = item.get('hypothesis', {}).get('objective') == 'TEST_OPPOSING_RESPONSE_AFTER_RECLAIM'
+        response_objective = item.get('hypothesis', {}).get(
+            'objective') == 'TEST_OPPOSING_RESPONSE_AFTER_RECLAIM'
         test_key = 'response_test' if response_objective else 'reclaim_test'
-        expected = (None if response_objective and request.get('investigation_reply_policy') not in {'M05_SEQUENCE_V2','AI_INTERPRETATION_V3'}
+        expected = (None if response_objective and policy
+                    not in {'M05_SEQUENCE_V2', *RICH_INVESTIGATION_POLICIES}
                     else item.get(test_key, {}).get('observed_outcome'))
         result = {'question_id': item['question_id'], 'outcome': outcome,
-                  'evidence_id': evidence_id if outcome != 'UNRESOLVED' else None}
-        if outcome != 'UNRESOLVED':
+                  'evidence_id': evidence_id if outcome in {'SUPPORTED', 'CONTRADICTED',
+                                                             'PARTIALLY_ANSWERED'} else None}
+        if outcome in {'SUPPORTED', 'CONTRADICTED'}:
             _need(evidence_id in aliases and row['citation'] == aliases[evidence_id],
                   'AGENT_REPLY_INVESTIGATION')
             if expected != outcome:
                 observation = item.get('observation')
                 observation = observation if isinstance(observation, dict) else {}
                 value = observation.get('value') or {}
-                _need(request.get('investigation_reply_policy') == 'AI_INTERPRETATION_V3'
+                _need(policy in RICH_INVESTIGATION_POLICIES
                       and expected is None and item.get('status') == 'VERIFIED_SOURCE_OBSERVATION'
                       and item.get('hypothesis', {}).get('objective') not in
                           {'TEST_SAME_REFERENCE_RECLAIM', 'TEST_OPPOSING_RESPONSE_AFTER_RECLAIM'}
@@ -322,10 +408,31 @@ def _validate_investigation_answers(rows, request, aliases):
                 result.update(outcome='AI_INTERPRETED_' + outcome,
                               interpretation_kind='MODEL_INTERPRETATION_NOT_DETERMINISTIC_CERTIFICATION',
                               explanation=row['explanation'])
+        elif outcome == 'PARTIALLY_ANSWERED':
+            _need(extended and evidence_id in aliases and row['citation'] == aliases[evidence_id],
+                  'AGENT_REPLY_INVESTIGATION')
+            _need(item.get('reference_correspondence') == 'SAME_REFERENCE'
+                  and (isinstance(item.get('observation'), dict)
+                       or isinstance(item.get('context_observation'), dict))
+                  and _advice_text(row.get('explanation'), set(aliases.values())),
+                  'AGENT_REPLY_INVESTIGATION')
+            result.update(evidence_id=evidence_id, outcome='AI_INTERPRETED_PARTIALLY_ANSWERED',
+                          interpretation_kind='MODEL_INTERPRETATION_NOT_DETERMINISTIC_CERTIFICATION',
+                          explanation=row['explanation'])
+        elif outcome in {'UNRESOLVED_SOURCE', 'UNRESOLVED_FUTURE', 'NO_LONGER_MATERIAL'}:
+            _need(extended and row['citation'] is None
+                  and _advice_text(row.get('explanation'), set(aliases.values())),
+                  'AGENT_REPLY_INVESTIGATION')
+            result.update(evidence_id=None, reason=outcome, explanation=row['explanation'])
         else:
             _need(row['citation'] is None, 'AGENT_REPLY_INVESTIGATION')
+            if row.get('explanation') is not None:
+                _need(extended and _advice_text(row['explanation'], set(aliases.values())),
+                      'AGENT_REPLY_INVESTIGATION')
+                result['explanation'] = row['explanation']
         answers[question] = result
-    return [answers.get(question, {'question_id': item['question_id'], 'outcome': 'UNRESOLVED', 'evidence_id': None})
+    return [answers.get(question, {'question_id': item['question_id'], 'outcome': 'UNRESOLVED',
+                                    'evidence_id': None})
             for question, item in investigations.items()]
 
 
@@ -342,11 +449,18 @@ def _validate_legacy(reply, request):
         keys.add('material_sha256')
     if request['stage'] in FINAL_STAGES:
         keys.add('assessment')
+    elif (request.get('individual_interpretation_policy') == INDIVIDUAL_INTERPRETATION_POLICY
+          and request['stage'] == DISCOVERY):
+        keys.add('market_view')
     _need(isinstance(reply, dict) and set(reply) == keys
         and reply['schema_version'] == REPLY and reply['stage'] == request['stage']
         and (request.get('reply_binding_policy') == 'SERVER_BOUND_MATERIAL_V1'
              or reply['material_sha256'] == request['material_sha256'])
         and reply['trade_authorization'] is False and isinstance(reply['rows'], list))
+    if (request.get('individual_interpretation_policy') == INDIVIDUAL_INTERPRETATION_POLICY
+            and request['stage'] == DISCOVERY and 'model_view' not in request):
+        allowed = {key: key for item in request['evidence'] for key in item['citations']}
+        _validate_market_view(reply['market_view'], allowed)
     supplied = {row['id']: row for row in request['evidence']}
     previous = set()
     if request['stage'] == DISCOVERY:
@@ -364,10 +478,14 @@ def _validate_legacy(reply, request):
     else:
         _need(len(reply['rows']) == len(supplied) and len(reply['rows']) <= request['card_limit'])
         selected = 0
+        summary_policy = (request.get('individual_interpretation_policy')
+                          == INDIVIDUAL_INTERPRETATION_POLICY)
+        row_fields = {'id', 'interpretation', 'rival', 'stage', 'decision', 'support',
+                      'contradiction', 'next_question', 'deciding_factor'}
+        if summary_policy:
+            row_fields |= {'summary', 'rival_verdict'}
         for row in reply['rows']:
-            _need(isinstance(row, dict) and set(row) == {
-                'id', 'interpretation', 'rival', 'stage', 'decision', 'support', 'contradiction', 'next_question',
-                'deciding_factor'})
+            _need(isinstance(row, dict) and set(row) == row_fields)
             _choice(row['id'], supplied, 'AGENT_REPLY_CARD')
             _need(row['id'] not in previous, 'AGENT_REPLY_CARD')
             previous.add(row['id'])
@@ -394,24 +512,47 @@ def _validate_legacy(reply, request):
                 elif row['rival'] not in {'NULL','UNKNOWN'}:
                     _need(row['rival'] in known_rivals,'AGENT_REPLY_RIVAL')
             _choice(row['stage'], STAGES)
-            _choice(row['decision'], {'HANDOFF', 'WATCH', 'DECLINE', 'UNKNOWN'})
+            _choice(row['decision'], {'HANDOFF', 'CONDITIONAL_RESEARCH',
+                                      'WATCH', 'DECLINE', 'UNKNOWN'})
             _choice(row['next_question'], ALLOWED_QUESTIONS)
             _choice(row['deciding_factor'], {'ORDERED_CONFIRMATION', 'EARLY_SEQUENCE', 'RIVAL_STRONGER',
                 'CONTRADICTION', 'SOURCE_GAP', 'EXPIRED_OR_NO_ROOM', 'FRICTION', 'SHARED_EXPOSURE',
                 'NO_SUPPORTED_FORMATION'})
             _citations(row['support'], row['contradiction'], set(card['citations']))
-            if row['decision'] == 'HANDOFF':
+            if summary_policy:
+                _need(_analytical_text(row['summary'], set(card['citations'])),
+                      'AGENT_REPLY_ADVICE')
+                cited = set(row['support']) | set(row['contradiction'])
+                _need(any(alias in row['summary'] for alias in cited), 'AGENT_REPLY_CITATION')
+                _choice(row['rival_verdict'], RIVAL_VERDICTS)
+                _need(row['rival_verdict'] != 'NO_MATERIAL_RIVAL'
+                      or row['rival'] in {'NULL', 'UNKNOWN'}, 'AGENT_REPLY_RIVAL')
+                _need(row['rival'] not in {'NULL', 'UNKNOWN'}
+                      or row['rival_verdict'] in {'NO_MATERIAL_RIVAL', 'UNRESOLVED'},
+                      'AGENT_REPLY_RIVAL')
+            if row['decision'] in {'HANDOFF', 'CONDITIONAL_RESEARCH'}:
                 target=card
                 if row['interpretation'] != card['primary_family']:
                     target=supplied.get(alternatives.get(row['interpretation']))
+                    need_qualified = row['decision'] == 'HANDOFF'
                     _need(isinstance(target,dict) and target['primary_family']==row['interpretation']
-                        and target.get('qualification')=='QUALIFIED'
+                        and (not need_qualified or target.get('qualification')=='QUALIFIED')
                         and target['native_symbol']==card['native_symbol']
                         and target['timeframe']==card['timeframe']
                         and target['reference']['id']==card['reference']['id'], 'AGENT_REPLY_ADVICE')
                     _need(any(c in row['support'] and c in card['citations'] and
                         card['citations'][c]==target['citations'].get(c) for c in target['formation_citations']),
                         'AGENT_REPLY_CITATION')
+                if row['decision'] == 'CONDITIONAL_RESEARCH':
+                    # Honest representation only: the deterministic conditional
+                    # gate must already permit this card. No READY label is implied.
+                    _need(target.get('conditional_research_eligible') is True
+                          and row['stage'] not in {'READY_FOR_DEEP', 'FAST_WITH_ROOM'},
+                          'AGENT_REPLY_ADVICE')
+                    _need(bool(set(row['support']).intersection(target['formation_citations'])),
+                          'AGENT_REPLY_CITATION')
+                    selected += 1
+                    continue
                 _need(row['stage'] in {'READY_FOR_DEEP', 'FAST_WITH_ROOM'} and
                       (target['eligible'] or target.get('conditional_research_eligible')),
                       'AGENT_REPLY_ADVICE')
@@ -516,33 +657,37 @@ def file_brief(request):
         guidance += ('\nChoose decision-changing questions: acceptance versus rejection, reclaim versus '
                      'continuation, reference validity, higher-timeframe conflict, remaining room, '
                      'relative strength or an essential source gap. Closed-history methods use the '
-                     'registered method-sequence query. M25/M26/M27 may use qualified current points; '
-                     'a current point does not establish a historical sequence. An executed '
-                     'observation does not itself resolve the analytical question.')
+                     'registered method-sequence query. Any closed-history question may request '
+                     'compatible executed participation, relative performance or derivatives context; '
+                     'the initiating family is provenance, not an evidence restriction. M25/M26/M27/M29 '
+                     'may use qualified current points; a current point does not establish a historical '
+                     'sequence. An executed observation does not itself resolve the analytical question.')
     if (request.get('shortlist_layout') or
             request.get('stage') == DISCOVERY and request.get('input_budget_policy') == 'FILE_ANALYTICAL_INPUT_V2'):
         guidance += '\n' + ai_view.SHORTLIST_LEGEND
-    if request.get('investigation_reply_policy') in {'M05_RECLAIM_V1','M05_SEQUENCE_V2','AI_INTERPRETATION_V3'}:
+    if request.get('investigation_reply_policy') in INVESTIGATION_POLICIES:
         if request['stage'] == DISCOVERY:
             guidance += ('\nFor F4/M05 with exactly one supporting frozen reference, you may use '
                          'TEST_SAME_REFERENCE_RECLAIM to ask whether a reclaim was observed before '
                          'qualified outside acceptance in the selected sequence. Use another objective '
                          'for any different question.')
-            if request['investigation_reply_policy'] == 'M05_SEQUENCE_V2':
+            if request['investigation_reply_policy'] in {'M05_SEQUENCE_V2', *RICH_INVESTIGATION_POLICIES}:
                 guidance += (' TEST_OPPOSING_RESPONSE_AFTER_RECLAIM asks whether later opposing initiative '
                              'occurred after that reclaim before accepted rebreak at the same reference.')
         else:
             field = ('reclaim_test' if request['investigation_reply_policy'] == 'M05_RECLAIM_V1'
                      else 'question-specific test')
-            if request['investigation_reply_policy'] == 'AI_INTERPRETATION_V3':
-                guidance += ('\nOptionally add investigation_answers. Each entry has question_id, outcome '
-                    'and citation. Use the Q alias and the investigation\'s A alias. For a typed test, '
-                    'SUPPORTED or CONTRADICTED must match its observed_outcome. For another question, use '
-                    'those outcomes only with a complete qualified observation linked to SAME_REFERENCE; '
-                    'add a brief explanation field without invented numbers. This is a model interpretation, '
-                    'not deterministic certification. If reference, observation or sequence is incomplete, '
-                    'use UNRESOLVED and null citation. Missing answers remain UNRESOLVED. '
-                    'Never change admission gates.')
+            if request['investigation_reply_policy'] in RICH_INVESTIGATION_POLICIES:
+                guidance += ('\nOptionally add investigation_answers. Each entry has question_id, outcome, '
+                    'citation and, where required, explanation. Use the Q alias and the investigation\'s A '
+                    'alias. For a typed test, SUPPORTED or CONTRADICTED must match its observed_outcome. For '
+                    'another question, use those outcomes only with a complete qualified observation linked '
+                    'to SAME_REFERENCE and a brief explanation without invented numbers. Use '
+                    'PARTIALLY_ANSWERED with the linked A alias when only part of the question is settled. '
+                    'Use UNRESOLVED_SOURCE, UNRESOLVED_FUTURE or NO_LONGER_MATERIAL with null citation and a '
+                    'brief explanation when that is the honest outcome. Otherwise use UNRESOLVED and null '
+                    'citation. This is a model interpretation, not deterministic certification. Missing '
+                    'answers remain UNRESOLVED. Never change admission gates.')
             else:
                 guidance += ('\nOptionally add investigation_answers to your reply. Each entry has question_id, '
                              'outcome and citation. Use the Q alias shown as question_id. Use '
@@ -624,8 +769,10 @@ class AIResearch:
             body['model_view'] = self.model_view
             body['guidance_sha256'] = digest(ai_view.GUIDANCE.read_bytes())
             body['reply_binding_policy'] = 'SERVER_BOUND_MATERIAL_V1'
-            if self.transport == FILE_TRANSPORT:
-                body['investigation_reply_policy'] = 'AI_INTERPRETATION_V3'
+            body['individual_interpretation_policy'] = INDIVIDUAL_INTERPRETATION_POLICY
+            if (stage == DISCOVERY or
+                    (stage in FINAL_STAGES and extra.get('investigations'))):
+                body['investigation_reply_policy'] = 'AI_INTERPRETATION_V4'
             if stage in FINAL_STAGES and self.offline_frame_trial:
                 _need(mode in {'AUTHENTIC_REPLAY', 'SYNTHETIC'}, 'AGENT_INPUT_SIZE')
                 body.update(max_input_bytes=OFFLINE_TRIAL_BYTES, input_budget_policy=OFFLINE_TRIAL)
@@ -973,13 +1120,24 @@ class AIResearch:
                if self.model_view else {})}, config=config)
 
     def _assessment_evidence(self):
-        return shortlist_assessment_evidence(self.discovery_rows,
+        evidence = shortlist_assessment_evidence(self.discovery_rows,
             self.status['stages'][DISCOVERY]['supplied_ids'], self.status['investigations'])
+        # A context observation placed on a card is cited through that card's
+        # E alias. Keeping the same fact in the global A scope would collide.
+        moved = getattr(self, '_context_in_cards', set())
+        return {key: value for key, value in evidence.items() if key not in moved}
 
     def _shortlist_evidence(self, cards, reviews, facts, *, at, mode, conditional,
                             candidate_ids, shadow_selected=()):
         by_review = {r['card_id']: r for r in reviews}
         admissible = {row['card_id'] for row in conditional}
+        self._context_in_cards = set()
+        context_by_scope = defaultdict(list)
+        for investigation in self.status.get('investigations', ()):
+            context_id = investigation.get('context_evidence_id')
+            if context_id in facts:
+                context_by_scope[(investigation.get('native_symbol'),
+                                  investigation.get('timeframe'))].append(investigation)
         evidence = []
         per_symbol = defaultdict(deque)
         selected_by_scope = {(entry['native_symbol'], entry['timeframe']): entry
@@ -1017,6 +1175,24 @@ class AIResearch:
                 values.update(analytical)
             else:
                 values = {**{i: _projection(catalog[i]) for i in salient}, **events}
+            investigation_context = []
+            for investigation in context_by_scope.get((card.native_symbol, card.timeframe), ()):
+                if card.reference.id not in _investigation_reference_ids(investigation):
+                    continue
+                context_id = investigation['context_evidence_id']
+                if context_id not in values:
+                    values[context_id] = _projection(facts[context_id], full=bool(self.model_view))
+                observation = investigation.get('context_observation') or {}
+                investigation_context.append({
+                    'id': context_id,
+                    'method': investigation.get('hypothesis', {}).get('method'),
+                    'family': investigation.get('hypothesis', {}).get('family'),
+                    'objective': investigation.get('hypothesis', {}).get('objective'),
+                    'scope': ('CONTEXT_OBSERVATION_QUALIFIED'
+                              if observation.get('complete') is True
+                              and observation.get('qualification') == 'QUALIFIED'
+                              else 'CONTEXT_OBSERVATION_PARTIAL_OR_UNQUALIFIED'),
+                })
             # Retained/synthetic comparisons may inspect the same source-bar
             # roots as the shadow methods. Live admission remains unaffected.
             shadow_rows=[]
@@ -1061,6 +1237,7 @@ class AIResearch:
                     'horizon_status': review.get('horizon', review.get('horizon_status'))} if self.model_view else {}),
                 'omitted_events': len(card.events) - len(events), 'qualification': card.qualification,
                 'rivals': rivals, 'missing': review['missing_necessary_inputs'],
+                **({'investigation_context': investigation_context} if investigation_context else {}),
                 **({'shadow_methods':shadow_rows} if shadow_rows else {}),
                 'room': {k:v for k,v in room.items() if k not in {'evidence_ids','missing_source_ids'}},
                 'economics': {k:v for k,v in review['economics'].items() if k not in {'evidence_ids','assumption_evidence_ids'}},
@@ -1099,6 +1276,8 @@ class AIResearch:
                         evidence.extend(group)
         else:
             evidence=evidence[:self.card_limit]
+        self._context_in_cards = {item['id'] for row in evidence
+                                  for item in row.get('investigation_context', ())}
         # A rival can replace a provisional family only if a separate card for
         # the same reference already passed its own qualification and review.
         for current in evidence:
@@ -1263,13 +1442,16 @@ def _select_rows(decisions, reviews, conditional, stage, *, file_mode):
         cid = decision['id']
         reason = decision['decision']
         selected_target = None
-        if reason == 'HANDOFF':
+        if reason in {'HANDOFF', 'CONDITIONAL_RESEARCH'}:
             primary=stage.get('primary_families',{}).get(cid)
             target=(cid if decision['interpretation']==primary else
                 stage.get('qualified_alternatives',{}).get(cid,{}).get(decision['interpretation']))
             if target not in stage.get('supplied_ids',[]):
                 target=None
-            row = strict.get(target) or qualified_conditional.get(target)
+            if reason == 'CONDITIONAL_RESEARCH':
+                row = qualified_conditional.get(target)
+            else:
+                row = strict.get(target) or qualified_conditional.get(target)
             if row is None:
                 reason = 'CURRENT_ADMISSION_GATE'
             elif row['instrument'] in seen:
@@ -1279,7 +1461,7 @@ def _select_rows(decisions, reviews, conditional, stage, *, file_mode):
                 chosen = {**row, 'rank': len(seen), 'ai_reasoning': decision,
                           'reasoning_status': ('FILE_VALIDATED_SHORTLIST' if file_mode
                                                else 'VERIFIED_AI_SHORTLIST')}
-                if target in strict:
+                if reason == 'HANDOFF' and target in strict:
                     chosen['next_deep_analyst_question'] = decision['next_question']
                     selected.append(chosen)
                 else:
@@ -1439,6 +1621,9 @@ def reconcile(report, research, decisions, reviews, conditional, *, as_of,
             report['consultant']['observed_model_attempts'] = None
     report['llm_calls'] = None if file_mode else status['provider_attempts']
     report['llm_status'] = status['state']
+    discovery_reply = status['stages'].get(DISCOVERY, {}).get('reply')
+    if isinstance(discovery_reply, dict) and isinstance(discovery_reply.get('market_view'), dict):
+        report['ai_market_view'] = discovery_reply['market_view']
     report['empty_shortlist_reason'] = (None if selected or conditional_selected else
         'AI_NO_QUALIFIED_HANDOFF_IN_REVIEWED_EVIDENCE' if status['state'] == 'AI_RESEARCH_COMPLETE'
         else (status.get('reason') or status['state']))
@@ -1515,6 +1700,19 @@ def _investigation_link(hypothesis, citations, fact, observation_references, rea
     return {'question_id': fact_id(hypothesis), 'original_reference_ids': original,
             'observation_reference_ids': sorted(observation_references or ()),
             'reference_correspondence': correspondence, 'remaining_uncertainty': uncertainty}
+
+
+def _investigation_reference_ids(investigation):
+    """Return only explicit frozen-reference IDs tied to a question."""
+    citations = investigation.get('origin_citations', {})
+    references = set()
+    for citation_id in investigation.get('original_reference_ids', ()):
+        citation = citations.get(citation_id)
+        reference = citation.get('reference') if isinstance(citation, dict) else None
+        reference_id = reference.get('id') if isinstance(reference, dict) else None
+        if isinstance(reference_id, str):
+            references.add(reference_id)
+    return references
 
 
 def live_specialist_acquisition(status):
@@ -1798,20 +1996,17 @@ def live_specialist_observations(hypotheses, rows, members, *, client, as_of, mo
             'status': 'UNAVAILABLE_SOURCE', 'reason': reason})
 
     requested = list(hypotheses or ())
-    # A validated price-structure question may explicitly identify executed
-    # participation as its discriminator without naming a specialist method.
-    context_methods = {
-        'COMPARE_EXECUTED_PARTICIPATION': ('M22', {'F2', 'F4', 'F5'}),
-        'COMPARE_RELATIVE_PERFORMANCE': ('M29', {'F8', 'F9'}),
-        'COMPARE_DERIVATIVES_CONTEXT': ('M26', {'F2', 'F4', 'F5', 'F9'}),
-    }
+    # A validated closed-history question may request a compatible analytical
+    # perspective independently of its initiating family. The need maps to an
+    # existing authorized route; the family remains provenance only.
     for item in hypotheses or ():
-        if not isinstance(item, dict) or item.get('objective') not in context_methods:
+        if not isinstance(item, dict) or item.get('objective') not in EVIDENCE_NEEDS:
             continue
-        method, families = context_methods[item['objective']]
-        if item.get('method') in CLOSED_METHODS and item.get('family') in families:
-            requested.append({**item, 'method': method, 'objective': 'CHECK_CURRENT_POINT'
-                              if method == 'M29' else item['objective']})
+        need = EVIDENCE_NEEDS[item['objective']]
+        if item.get('method') in CLOSED_METHODS:
+            requested.append({**item, 'method': need['method'],
+                              'objective': 'CHECK_CURRENT_POINT'
+                              if need['method'] == 'M29' else item['objective']})
     for hypothesis in requested:
         if not isinstance(hypothesis, dict):
             continue
@@ -1987,23 +2182,24 @@ def live_specialist_observations(hypotheses, rows, members, *, client, as_of, mo
                 'bars': 120, 'rollingWindow': 20}, receipt, [current.id])
 
     for item in hypotheses or ():
-        if not isinstance(item, dict) or item.get('objective') not in context_methods:
+        if not isinstance(item, dict) or item.get('objective') not in EVIDENCE_NEEDS:
             continue
-        method, families = context_methods[item['objective']]
-        if item.get('method') not in CLOSED_METHODS or item.get('family') not in families:
+        need = EVIDENCE_NEEDS[item['objective']]
+        if item.get('method') not in CLOSED_METHODS:
             continue
         origin = rows.get(item.get('row_id'), {})
         symbol, tf, family = origin.get('native_symbol'), origin.get('timeframe'), item['family']
-        if method == 'M22':
-            key = (symbol, tf, method, family)
+        if need['method'] == 'M22':
+            key = (symbol, tf, need['method'], family)
             observed = (specialist.get(key) or
                         (existing_specialist.get(key) if isinstance(existing_specialist, dict) else None)
                         or context.get(key))
         else:
-            key = (symbol, method)
+            key = (symbol, need['method'])
             observed = points.get(key) or (existing_points.get(key) if isinstance(existing_points, dict) else None)
         if observed is not None:
             context[(symbol, tf, item['method'], family)] = observed
+            context[(symbol, tf, need['method'] + '@CONTEXT', family)] = observed
     return specialist, points, context, partials, evidence, faults
 
 
