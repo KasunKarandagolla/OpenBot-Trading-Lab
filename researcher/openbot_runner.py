@@ -285,27 +285,39 @@ def file_status(key):
             submission = {}
         deadline = ready.get('deadline_unix')
         accept_until = ready.get('accept_until_unix', deadline)
+        timing = {}
+        if ready:
+            from .file_transport import timing as stage_timing
+            try:
+                timing = stage_timing(ready)
+            except ContractError:
+                timing = {'basis': 'INVALID'}
+        monotonic_basis = timing.get('basis') == 'MONOTONIC'
         draft_path = under_work(stage_dir/'draft.json')
         draft_present = draft_path.is_file()
         draft_mtime = draft_path.stat().st_mtime if draft_present else None
         now = time.time()
+        now_monotonic = time.monotonic()
         file_state = 'WAITING'
         if (stage_dir/'accepted.json').exists() or submission.get('state') == 'ACCEPTED':
             file_state = 'ACCEPTED'
         elif submission.get('state') == 'REJECTED':
             file_state = 'REJECTED'
-        elif submission.get('state') == 'TIMED_OUT' or (
-                isinstance(accept_until, (int, float)) and now > accept_until):
+        elif submission.get('state') == 'TIMED_OUT':
+            file_state = 'TIMED_OUT'
+        elif monotonic_basis and now_monotonic > timing['accept_until_monotonic']:
+            file_state = 'TIMED_OUT'
+        elif not monotonic_basis and isinstance(accept_until, (int, float)) and now > accept_until:
             file_state = 'TIMED_OUT'
         elif submission.get('state') == 'SUBMITTED':
             file_state = 'SUBMITTED'
-        elif draft_present and isinstance(deadline, (int, float)) and draft_mtime > deadline:
+        elif draft_present and not monotonic_basis and isinstance(deadline, (int, float)) and draft_mtime > deadline:
             file_state = 'DRAFT_LATE'
         elif draft_present:
             file_state = 'DRAFT_WRITTEN'
         actions = {
             'WAITING': 'Read complete evidence, write draft.json before submit_before_utc, then submit this stage.',
-            'DRAFT_WRITTEN': 'Draft is present. Submit this stage now; only a draft written before submit_before_utc is accepted.',
+            'DRAFT_WRITTEN': 'Draft is present. Submit this stage now; a complete draft observed before the stage deadline is accepted.',
             'DRAFT_LATE': 'Draft was written after submit_before_utc and will be rejected. Do not submit; report the stage timeout.',
             'SUBMITTED': 'Submission received. Keep polling for acceptance or a rejection reason.',
             'ACCEPTED': 'Stage accepted. Continue polling for the next stage.',
@@ -326,8 +338,13 @@ def file_status(key):
                           if isinstance(deadline, (int, float)) else None),
                       accept_until_utc=(datetime.fromtimestamp(accept_until, timezone.utc).isoformat()
                           if isinstance(accept_until, (int, float)) else None),
-                      remaining_seconds=(max(0, int(deadline-now))
-                          if isinstance(deadline, (int, float)) else None),
+                      timing_basis=timing.get('basis'),
+                      deadline_monotonic=timing.get('deadline_monotonic'),
+                      accept_until_monotonic=timing.get('accept_until_monotonic'),
+                      remaining_seconds=(max(0, int(timing['deadline_monotonic']-now_monotonic))
+                          if monotonic_basis else
+                          (max(0, int(deadline-now))
+                           if isinstance(deadline, (int, float)) else None)),
                       submission_state=submission.get('state'),
                       submission_reason=submission.get('reason'),
                       draft_state=file_state, draft_present=draft_present,

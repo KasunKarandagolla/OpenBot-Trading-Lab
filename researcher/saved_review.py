@@ -11,7 +11,7 @@ import zipfile
 from .agent_review import parse_reply
 from .contracts import ContractError, digest, encode
 from .diagnostic_export import _publish, sanitize, verify_zip
-from .file_transport import MAX_REPLY, _accept_until
+from .file_transport import MAX_REPLY, MONOTONIC_BASES, _accept_until
 from .native_identity import under_work
 
 SCHEMA = 'openbot.saved-file-review.v1'
@@ -124,6 +124,22 @@ def _stage_checks(stage, entries, documents, records):
     if accepted is not None:
         reply = accepted.get('reply')
         try:
+            evidence = accepted.get('timeliness')
+            observed = (isinstance(evidence, dict)
+                        and evidence.get('basis') in MONOTONIC_BASES)
+            if observed:
+                timely = (evidence.get('stage') == stage_id
+                          and evidence.get('draft_sha256') == accepted.get('reply_sha256')
+                          and type(evidence.get('observed_monotonic')) in (int, float)
+                          and isfinite(evidence['observed_monotonic'])
+                          and type(evidence.get('deadline_monotonic')) in (int, float)
+                          and isfinite(evidence['deadline_monotonic'])
+                          and evidence['observed_monotonic'] <= evidence['deadline_monotonic']
+                          and (not ready or (
+                              type(ready.get('deadline_monotonic')) in (int, float)
+                              and evidence['deadline_monotonic'] == ready['deadline_monotonic'])))
+                if not timely:
+                    raise ValueError('monotonic acceptance binding')
             valid = (isinstance(reply, str) and digest(reply.encode()) == accepted['reply_sha256']
                      and type(accepted['accepted_unix']) in (int, float)
                      and type(accepted.get('draft_mtime_unix', accepted['accepted_unix'])) in (int, float)
@@ -132,8 +148,10 @@ def _stage_checks(stage, entries, documents, records):
                      and (not ready or (
                          accepted['material_sha256'] == ready['material_sha256']
                          and accepted['deadline_unix'] == ready['deadline_unix']
-                         and accepted['accepted_unix'] <= _accept_until(ready)
-                         and accepted.get('draft_mtime_unix', accepted['accepted_unix']) <= ready['deadline_unix']))
+                         and (observed if observed else (
+                             accepted['accepted_unix'] <= _accept_until(ready)
+                             and accepted.get('draft_mtime_unix', accepted['accepted_unix'])
+                                 <= ready['deadline_unix']))))
                      and (not request or accepted['material_sha256'] == request['material_sha256']))
             if not valid:
                 raise ValueError('acceptance binding')

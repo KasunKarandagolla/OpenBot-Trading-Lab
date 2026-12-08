@@ -84,9 +84,9 @@ for live acceptance.
    if not workspace.is_absolute() or not workspace.is_dir():
        raise SystemExit('Use the existing absolute WSL agent workspace')
    source = (root / 'integration/openbot-market-research/SKILL.md').read_bytes()
-   if sha256(source).hexdigest() != '1170500f182592cf6fe89f7aae04fb74fe68b7a0de96ae68b2bb2d601f318a27':
+   if sha256(source).hexdigest() != 'd158d71de921842b3b2e4db1dfe9124e6aa72f066148bfc2755c52a6d9c86ab8':
        raise SystemExit('Unexpected orchestration skill source')
-   expected_review = '96830b0189fc13b141513d44d4146637a83f5ad6c10d8c51c954e2c9052250fb'
+   expected_review = 'e9e9ff6497f315585378a2ec9805ebe0bc2784b8cbc91876d1010140a41467d4'
    rendered = source.replace(b'@@RESEARCH_ROOT@@', str(root).encode('utf-8'))
    targets = [workspace / prefix / 'skills/openbot-market-research/SKILL.md'
               for prefix in ('.agents', '.claude')]

@@ -30,6 +30,33 @@ class FileTransport(unittest.TestCase):
     def draft(self, reply):
         (self.root/'discovery'/'draft.json').write_text(encode(reply), encoding='utf-8')
 
+    def rewrite_ready(self, **changes):
+        path = self.root/'discovery'/'ready.json'
+        ready = json.loads(path.read_text(encoding='utf-8'))
+        ready.update(changes)
+        path.write_text(encode(ready, compact=True)+'\n', encoding='utf-8')
+        return ready
+
+    def expire_ready(self, *, deadline_offset=-2, grace=0):
+        now = time.monotonic()
+        ready = json.loads((self.root/'discovery'/'ready.json').read_text(encoding='utf-8'))
+        deadline = now + deadline_offset
+        return self.rewrite_ready(deadline_monotonic=deadline,
+            accept_until_monotonic=deadline+grace,
+            published_monotonic=deadline-ready['stage_window_seconds'])
+
+    def start_wait(self, seconds):
+        outcome = {}
+        def run():
+            try:
+                outcome['raw'] = transport.wait(self.root, 'DISCOVERY', seconds,
+                    request=self.request, evidence='evidence')
+            except BaseException as error:
+                outcome['error'] = error
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        return thread, outcome
+
     def test_atomic_submission_duplicate_conflict_and_wait(self):
         transport.publish(self.root, self.request, 'evidence', 20)
         self.draft(self.reply)
@@ -54,40 +81,101 @@ class FileTransport(unittest.TestCase):
         with self.assertRaisesRegex(ContractError, 'FILE_STAGE_INTEGRITY'):
             transport.submit(self.root, 'DISCOVERY')
 
-    def test_timeout_and_confined_root(self):
-        transport.publish(self.root, self.request, 'evidence', 20)
+    def test_timeout_rejects_expired_stage_and_confines_root(self):
+        transport.publish(self.root, self.request, 'evidence', 1)
+        self.expire_ready(deadline_offset=-2, grace=0)
         self.draft(self.reply)
-        with patch('researcher.file_transport.time.time', return_value=time.time()+60):
-            with self.assertRaisesRegex(ContractError, 'FILE_STAGE_TIMEOUT'):
-                transport.submit(self.root, 'DISCOVERY')
+        with self.assertRaisesRegex(ContractError, 'FILE_STAGE_TIMEOUT'):
+            transport.submit(self.root, 'DISCOVERY')
         self.assertFalse((self.root/'discovery'/'accepted.json').exists())
         with self.assertRaisesRegex(ContractError, 'FILE_STAGE_TIMEOUT'):
             transport.wait(self.root, 'DISCOVERY', 0, request=self.request, evidence='evidence')
         with self.assertRaises(ContractError):
             transport.publish(ROOT.parent, self.request, 'evidence', 20)
 
-    def test_clock_regression_before_wait_fails_as_clock_uncertainty(self):
-        ready = transport.publish(self.root, self.request, 'evidence', 30)
-        with patch('researcher.file_transport.time.time',
-                   return_value=ready['deadline_unix'] - 40):
-            with self.assertRaisesRegex(ContractError, 'FILE_STAGE_CLOCK_UNCERTAINTY'):
-                transport.wait(self.root, 'DISCOVERY', 0,
-                               request=self.request, evidence='evidence')
-        self.assertFalse((self.root/'discovery'/'accepted.json').exists())
-        submission = json.loads((self.root/'discovery'/'submission.json').read_text())
-        self.assertEqual(submission['reason'], 'FILE_STAGE_CLOCK_UNCERTAINTY')
-
-    def test_clock_regression_during_wait_cannot_be_accepted(self):
-        ready = transport.publish(self.root, self.request, 'evidence', 30)
+    def test_backward_wall_adjustment_does_not_reject_valid_draft(self):
+        ready = transport.publish(self.root, self.request, 'evidence', 1)
         self.draft(self.reply)
-        t = ready['published_at_unix']
-        with patch('researcher.file_transport.time.time', side_effect=[t+1, t-1, t-1]):
-            with self.assertRaisesRegex(ContractError, 'FILE_STAGE_CLOCK_UNCERTAINTY'):
-                transport.wait(self.root, 'DISCOVERY', 30,
-                               request=self.request, evidence='evidence')
-        with self.assertRaisesRegex(ContractError, 'FILE_STAGE_CLOCK_UNCERTAINTY'):
-            transport.submit(self.root, 'DISCOVERY')
+        original = transport.time.time
+        with patch.object(transport.time, 'time',
+                          side_effect=lambda: original() - 3600):
+            with patch.object(transport, 'DRAFT_SETTLE_SECONDS', 0):
+                raw = transport.wait(self.root, 'DISCOVERY', 1,
+                    request=self.request, evidence='evidence')
+        self.assertEqual(json.loads(raw), self.reply)
+        accepted = json.loads((self.root/'discovery'/'accepted.json').read_text(encoding='utf-8'))
+        self.assertEqual(accepted['accepted_by'], 'worker_deadline')
+        self.assertEqual(accepted['timeliness']['basis'], transport.WORKER_OBSERVATION)
+        self.assertEqual(accepted['timeliness']['deadline_monotonic'],
+                         ready['deadline_monotonic'])
+
+    def test_forward_wall_adjustment_does_not_end_valid_wait(self):
+        transport.publish(self.root, self.request, 'evidence', 1)
+        self.draft(self.reply)
+        original = transport.time.time
+        with patch.object(transport.time, 'time',
+                          side_effect=lambda: original() + 3600):
+            with patch.object(transport, 'DRAFT_SETTLE_SECONDS', 0):
+                raw = transport.wait(self.root, 'DISCOVERY', 1,
+                    request=self.request, evidence='evidence')
+        self.assertEqual(json.loads(raw), self.reply)
+
+    def test_repeated_wall_adjustments_do_not_reset_or_extend(self):
+        with patch.object(transport, 'ACCEPTANCE_GRACE_SECONDS', 0), \
+                patch.object(transport, 'DRAFT_SETTLE_SECONDS', 0):
+            transport.publish(self.root, self.request, 'evidence', 1)
+            original = transport.time.time
+            calls = {'n': 0}
+            def stepping():
+                calls['n'] += 1
+                return original() + (50 if calls['n'] % 2 else -50)
+            start = time.monotonic()
+            with patch.object(transport.time, 'time', side_effect=stepping):
+                with self.assertRaisesRegex(ContractError, 'FILE_STAGE_TIMEOUT'):
+                    transport.wait(self.root, 'DISCOVERY', 1,
+                        request=self.request, evidence='evidence')
+            elapsed = time.monotonic() - start
+        self.assertLess(elapsed, 3)
+        submission = json.loads((self.root/'discovery'/'submission.json').read_text(encoding='utf-8'))
+        self.assertEqual(submission['state'], 'TIMED_OUT')
         self.assertFalse((self.root/'discovery'/'accepted.json').exists())
+
+    def test_lock_contention_before_wait_is_not_clock_uncertainty(self):
+        transport.publish(self.root, self.request, 'evidence', 2)
+        self.draft(self.reply)
+        import fcntl
+        stream = (self.root/'discovery'/'.lock').open('ab')
+        fcntl.flock(stream, fcntl.LOCK_EX)
+        def release():
+            time.sleep(1.3)
+            fcntl.flock(stream, fcntl.LOCK_UN)
+            stream.close()
+        thread = threading.Thread(target=release, daemon=True)
+        thread.start()
+        try:
+            with patch.object(transport, 'DRAFT_SETTLE_SECONDS', 0):
+                raw = transport.wait(self.root, 'DISCOVERY', 2,
+                    request=self.request, evidence='evidence')
+        finally:
+            thread.join(3)
+        self.assertEqual(json.loads(raw), self.reply)
+        self.assertFalse(thread.is_alive())
+
+    def test_delayed_ready_read_is_not_clock_uncertainty(self):
+        transport.publish(self.root, self.request, 'evidence', 2)
+        self.draft(self.reply)
+        original = transport._read
+        first = {'done': False}
+        def slow(path, limit):
+            if not first['done'] and Path(path).name == 'ready.json':
+                first['done'] = True
+                time.sleep(1.3)
+            return original(path, limit)
+        with patch.object(transport, '_read', side_effect=slow):
+            with patch.object(transport, 'DRAFT_SETTLE_SECONDS', 0):
+                raw = transport.wait(self.root, 'DISCOVERY', 2,
+                    request=self.request, evidence='evidence')
+        self.assertEqual(json.loads(raw), self.reply)
 
     def test_valid_in_time_submission_binds_deadline_and_draft_time(self):
         ready = transport.publish(self.root, self.request, 'evidence', 30)
@@ -105,17 +193,64 @@ class FileTransport(unittest.TestCase):
         self.assertLessEqual(accepted['draft_mtime_unix'], accepted['deadline_unix'])
 
     def test_near_deadline_draft_is_accepted_before_deadline(self):
-        ready = transport.publish(self.root, self.request, 'evidence', 30)
+        transport.publish(self.root, self.request, 'evidence', 30)
+        self.expire_ready(deadline_offset=1, grace=15)
         self.draft(self.reply)
-        stamp = ready['deadline_unix'] - .25
-        os.utime(self.root/'discovery'/'draft.json', (stamp, stamp))
         result = transport.submit(self.root, 'DISCOVERY')
         self.assertEqual(result['status'], 'ACCEPTED')
         accepted = json.loads((self.root/'discovery'/'accepted.json').read_text(encoding='utf-8'))
-        self.assertLessEqual(accepted['draft_mtime_unix'], ready['deadline_unix'])
+        self.assertEqual(accepted['accepted_by'], 'submit')
+        self.assertEqual(accepted['timeliness']['basis'], transport.SUBMIT_WINDOW)
+        self.assertLessEqual(accepted['timeliness']['observed_monotonic'],
+                             accepted['timeliness']['deadline_monotonic'])
+
+    def test_submit_is_not_rejected_by_backward_wall_adjustment(self):
+        transport.publish(self.root, self.request, 'evidence', 1)
+        self.draft(self.reply)
+        original = transport.time.time
+        with patch.object(transport.time, 'time',
+                          side_effect=lambda: original() - 7200):
+            result = transport.submit(self.root, 'DISCOVERY')
+        self.assertEqual(result['status'], 'ACCEPTED')
+        accepted = json.loads((self.root/'discovery'/'accepted.json').read_text(encoding='utf-8'))
+        self.assertEqual(accepted['timeliness']['basis'], transport.SUBMIT_WINDOW)
+
+    def test_legacy_ready_record_retains_wall_fallback(self):
+        transport.publish(self.root, self.request, 'evidence', 30)
+        ready = json.loads((self.root/'discovery'/'ready.json').read_text(encoding='utf-8'))
+        for name in ('published_monotonic', 'deadline_monotonic',
+                     'accept_until_monotonic', 'monotonic_boot_id',
+                     'timing_domain'):
+            ready.pop(name)
+        (self.root/'discovery'/'ready.json').write_text(
+            encode(ready, compact=True)+'\n', encoding='utf-8')
+        self.draft(self.reply)
+        result = transport.submit(self.root, 'DISCOVERY')
+        self.assertEqual(result['status'], 'ACCEPTED')
+        accepted = json.loads((self.root/'discovery'/'accepted.json').read_text(encoding='utf-8'))
+        self.assertEqual(accepted['timeliness'], {'basis': 'LEGACY_WALL_MTIME'})
+
+    def test_legacy_ready_record_keeps_clock_uncertainty_guard(self):
+        transport.publish(self.root, self.request, 'evidence', 30)
+        ready = json.loads((self.root/'discovery'/'ready.json').read_text(encoding='utf-8'))
+        for name in ('published_monotonic', 'deadline_monotonic',
+                     'accept_until_monotonic', 'monotonic_boot_id',
+                     'timing_domain'):
+            ready.pop(name)
+        (self.root/'discovery'/'ready.json').write_text(
+            encode(ready, compact=True)+'\n', encoding='utf-8')
+        self.draft(self.reply)
+        with patch('researcher.file_transport.time.time',
+                   return_value=ready['deadline_unix'] - 40):
+            with self.assertRaisesRegex(ContractError, 'FILE_STAGE_CLOCK_UNCERTAINTY'):
+                transport.wait(self.root, 'DISCOVERY', 0,
+                               request=self.request, evidence='evidence')
+        submission = json.loads((self.root/'discovery'/'submission.json').read_text(encoding='utf-8'))
+        self.assertEqual(submission['reason'], 'FILE_STAGE_CLOCK_UNCERTAINTY')
 
     def test_late_draft_is_rejected_and_not_accepted(self):
-        ready = transport.publish(self.root, self.request, 'evidence', 30)
+        ready = transport.publish(self.root, self.request, 'evidence', 1)
+        self.expire_ready(deadline_offset=-2, grace=0)
         self.draft(self.reply)
         stamp = ready['deadline_unix'] + 1
         os.utime(self.root/'discovery'/'draft.json', (stamp, stamp))
@@ -155,34 +290,71 @@ class FileTransport(unittest.TestCase):
         submission = json.loads((self.root/'discovery'/'submission.json').read_text(encoding='utf-8'))
         self.assertEqual(submission['state'], 'ACCEPTED')
 
-    def test_late_submit_does_not_discard_pre_deadline_draft(self):
-        ready = transport.publish(self.root, self.request, 'evidence', 30)
+    def test_delayed_submit_of_observed_timely_draft_is_accepted(self):
+        transport.publish(self.root, self.request, 'evidence', 2)
         self.draft(self.reply)
-        stamp = ready['deadline_unix'] - .5
-        os.utime(self.root/'discovery'/'draft.json', (stamp, stamp))
-        fake = {'now': ready['accept_until_unix'] + 1}
-        with patch('researcher.file_transport.time.time', side_effect=lambda: fake['now']):
+        with patch.object(transport, 'DRAFT_SETTLE_SECONDS', 2):
+            thread, outcome = self.start_wait(2)
+            time.sleep(2.2)
             with self.assertRaisesRegex(ContractError, 'FILE_STAGE_TIMEOUT'):
                 transport.submit(self.root, 'DISCOVERY')
             submission = json.loads((self.root/'discovery'/'submission.json').read_text(encoding='utf-8'))
             self.assertEqual(submission['state'], 'SUBMITTED')
-            fake['now'] = ready['accept_until_unix'] - 1
-            raw = transport.wait(self.root, 'DISCOVERY', 30, request=self.request, evidence='evidence')
-            self.assertEqual(json.loads(raw), self.reply)
+            thread.join(6)
+        self.assertFalse(thread.is_alive())
+        self.assertNotIn('error', outcome)
+        self.assertEqual(json.loads(outcome['raw']), self.reply)
         accepted = json.loads((self.root/'discovery'/'accepted.json').read_text(encoding='utf-8'))
         self.assertEqual(accepted['accepted_by'], 'worker_deadline')
-        self.assertLessEqual(accepted['accepted_unix'], ready['accept_until_unix'])
+        self.assertEqual(accepted['timeliness']['basis'], transport.WORKER_OBSERVATION)
 
     def test_worker_rejects_predeadline_draft_after_acceptance_grace(self):
-        ready = transport.publish(self.root, self.request, 'evidence', 30)
+        transport.publish(self.root, self.request, 'evidence', 30)
+        self.expire_ready(deadline_offset=-20, grace=0)
         self.draft(self.reply)
-        stamp = ready['deadline_unix'] - 1
+        stamp = time.time() - 1
         os.utime(self.root/'discovery'/'draft.json', (stamp, stamp))
-        with patch('researcher.file_transport.time.time',
-                   return_value=ready['accept_until_unix'] + 1):
+        with self.assertRaisesRegex(ContractError, 'FILE_STAGE_TIMEOUT'):
+            transport.wait(self.root, 'DISCOVERY', 30,
+                           request=self.request, evidence='evidence')
+        self.assertFalse((self.root/'discovery'/'accepted.json').exists())
+
+    def test_draft_modified_after_timely_observation_is_not_accepted(self):
+        with patch.object(transport, 'ACCEPTANCE_GRACE_SECONDS', 2), \
+                patch.object(transport, 'DRAFT_SETTLE_SECONDS', 1):
+            transport.publish(self.root, self.request, 'evidence', 1)
+            self.draft(self.reply)
+            thread, outcome = self.start_wait(1)
+            time.sleep(1.2)
+            self.draft({**self.reply, 'rows': []})
+            thread.join(6)
+        self.assertFalse(thread.is_alive())
+        self.assertIn('error', outcome)
+        self.assertIn('FILE_STAGE_TIMEOUT', str(outcome['error']))
+        self.assertFalse((self.root/'discovery'/'accepted.json').exists())
+        submission = json.loads((self.root/'discovery'/'submission.json').read_text(encoding='utf-8'))
+        self.assertEqual(submission['state'], 'TIMED_OUT')
+        self.assertEqual(submission['diagnostic']['detail'],
+                         'DRAFT_CHANGED_AFTER_TIMELY_OBSERVATION')
+
+    def test_incomplete_draft_is_not_accepted(self):
+        with patch.object(transport, 'ACCEPTANCE_GRACE_SECONDS', 0), \
+                patch.object(transport, 'DRAFT_SETTLE_SECONDS', 0):
+            transport.publish(self.root, self.request, 'evidence', 1)
+            (self.root/'discovery'/'draft.json').write_text('{', encoding='utf-8')
             with self.assertRaisesRegex(ContractError, 'FILE_STAGE_TIMEOUT'):
-                transport.wait(self.root, 'DISCOVERY', 30,
-                               request=self.request, evidence='evidence')
+                transport.wait(self.root, 'DISCOVERY', 1,
+                    request=self.request, evidence='evidence')
+        self.assertFalse((self.root/'discovery'/'accepted.json').exists())
+        submission = json.loads((self.root/'discovery'/'submission.json').read_text(encoding='utf-8'))
+        self.assertEqual(submission['state'], 'TIMED_OUT')
+
+    def test_wrong_stage_ready_is_rejected(self):
+        transport.publish(self.root, self.request, 'evidence', 30)
+        self.draft(self.reply)
+        self.rewrite_ready(stage='SHORTLIST')
+        with self.assertRaisesRegex(ContractError, 'FILE_STAGE_INTEGRITY'):
+            transport.submit(self.root, 'DISCOVERY')
         self.assertFalse((self.root/'discovery'/'accepted.json').exists())
 
     def test_invalid_then_corrected_draft_is_explicitly_rejected_then_accepted(self):
@@ -217,6 +389,12 @@ class FileTransport(unittest.TestCase):
             self.assertGreater(live['remaining_seconds'], 0)
             self.assertTrue(live['submit_before_utc'].endswith('+00:00'))
             self.assertIn('file-submit --job-id '+job+' --stage DISCOVERY', live['submit_command'])
+            with patch.object(runner.time, 'time',
+                              return_value=ready['published_at_unix'] - 3600):
+                shifted = runner.file_status(job)
+            self.assertEqual(shifted['timing_basis'], 'MONOTONIC')
+            self.assertEqual(shifted['draft_state'], 'DRAFT_WRITTEN')
+            self.assertGreater(shifted['remaining_seconds'], 0)
             runner._write(folder/'process.json', {'pid':1})
             with patch.object(runner, '_process_alive', return_value=False):
                 dead = runner.file_status(job)

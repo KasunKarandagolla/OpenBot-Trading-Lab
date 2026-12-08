@@ -63,6 +63,41 @@ class SavedReview(unittest.TestCase):
                     self.assertEqual(original.read_bytes(), archive.read(name))
                     self.assertEqual(sums[name], digest(original.read_bytes()))
 
+    def test_saved_review_prefers_monotonic_timeliness_after_wall_step(self):
+        from researcher.saved_review import export_saved_review
+        self.stage('DISCOVERY')
+        path = self.source / 'review/discovery/accepted.json'
+        accepted = json.loads(path.read_text(encoding='utf-8'))
+        ready = json.loads((self.source / 'review/discovery/ready.json').read_text(encoding='utf-8'))
+        accepted['accepted_unix'] = ready['accept_until_unix'] + 3600
+        accepted['timeliness']['observed_monotonic'] = ready['deadline_monotonic'] + 1
+        path.write_bytes(encode(accepted).encode())
+        manifest = export_saved_review(self.source, self.root / 'late-evidence.zip')
+        self.assertEqual(manifest['records']['review/discovery/accepted.json']['status'],
+                         'INVALID')
+        accepted['timeliness']['observed_monotonic'] = ready['deadline_monotonic'] - 1
+        path.write_bytes(encode(accepted).encode())
+        manifest = export_saved_review(self.source, self.root / 'timely-evidence.zip')
+        self.assertEqual(manifest['records']['review/discovery/accepted.json']['status'],
+                         'PRESENT')
+        self.assertEqual(manifest['stage_checks']['discovery']
+                         ['accepted_reply_contract']['accepted_rows'], 0)
+
+    def test_legacy_accepted_record_without_monotonic_evidence_still_replays(self):
+        from researcher.saved_review import export_saved_review
+        self.stage('DISCOVERY')
+        path = self.source / 'review/discovery/accepted.json'
+        accepted = json.loads(path.read_text(encoding='utf-8'))
+        ready = json.loads((self.source / 'review/discovery/ready.json').read_text(encoding='utf-8'))
+        accepted.pop('timeliness')
+        accepted['accepted_unix'] = ready['deadline_unix'] - 1
+        accepted['draft_mtime_unix'] = ready['deadline_unix'] - 2
+        path.write_bytes(encode(accepted).encode())
+        manifest = export_saved_review(self.source, self.root / 'legacy-evidence.zip')
+        self.assertEqual(manifest['records']['review/discovery/accepted.json']['status'],
+                         'PRESENT')
+        self.assertIn('accepted_reply_contract', manifest['stage_checks']['discovery'])
+
     def test_transfer_missing_corrupt_and_excluded_are_distinct(self):
         from researcher.saved_review import export_saved_review
         self.stage('DISCOVERY')

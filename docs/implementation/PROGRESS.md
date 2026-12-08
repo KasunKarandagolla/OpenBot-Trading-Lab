@@ -3870,3 +3870,78 @@ Live provider/source qualification, authentic prospective pre-known
 admission, strict favourable economics, model reasoning quality, M14/M15
 definitions, M28 forced-flow evidence and M32/M33 promotion remain unresolved.
 The controlled artifact does not establish any of them.
+
+## 2026-12-08 Operational timing correction and host acceptance
+
+**Outcome:** File-exchange execution timing and submission evidence corrected
+and accepted on the actual Windows/WSL host. Starting HEAD
+`d8f38cddc3f3b934accc1bd59b39c83e9c1ff180`; worktree branch
+`codex/operational-timing-correction`; delivery branch
+`feature/external-first-market-researcher`. `main` remains
+`2343053ce68f6fff4525c5b67771ea445deb3779`. No live Basis/Binance request,
+AI model call, paid service, trade, merge or force push was used.
+`trade_authorization=false` throughout.
+
+### Reproduced defects
+
+- On `d8f38cd`, `wait()` sampled wall time before the readiness-file lock/read
+  and monotonic time afterwards. A controlled 1.3 s lock hold or 1.3 s
+  readiness-read delay raised `FILE_STAGE_CLOCK_UNCERTAINTY` with the stage
+  window intact. Evidence:
+  `work/operational-evidence/repro_d8f38cd.txt`.
+- A controlled 2 s backward wall step rejected a valid 30 s wait in 0.026 s.
+  The same wall/mtime path rejected drafts solely from filesystem mtime.
+- The actual host moved its wall clock forward by 24.25 s relative to
+  `CLOCK_MONOTONIC` across a 973 s acceptance run: 11 sampled intervals
+  exceeded 1 s and the maximum sampled drift was 1.507 s. In the 900 s
+  Discovery stage of cycle 2, wall time advanced 924.2 s while monotonic time
+  advanced 901.0 s. The exact historical 2026-12-08 rejection remains
+  unreconstructed; a 1.068 s wall regression is consistent with it, and the
+  lock/read misalignment is independently reproduced.
+
+### Correction
+
+- `ready.json` publishes same-boot `published_monotonic`,
+  `deadline_monotonic`, `accept_until_monotonic`, `timing_domain` and
+  `monotonic_boot_id` alongside the existing UTC fields.
+- `wait()` ends on the monotonic deadline, records the SHA-256 of each complete
+  draft observed before that deadline, and after settle accepts only that exact
+  digest, rebinding the immutable request, evidence and draft under the lock.
+  A delayed submit defers to that observation. A draft first seen after the
+  deadline is not accepted from its mtime.
+- `submit()` uses the monotonic deadline for new records and retains
+  wall/mtime validation for legacy records. Validation, atomic single
+  acceptance, duplicate conflict protection and job/stage/request/evidence
+  identity are unchanged.
+- `file_status()` and `saved_review` use the same policy; legacy replay
+  remains. Rejections now retain paired wall/monotonic samples and the timely
+  or current draft digests. Decision amendment:
+  `docs/implementation/FILE_EXCHANGE_DECISION_2026-12-01.md`. Skill hashes in
+  `NATIVE_HANDOFF_V2.md` now match the installed source and review files.
+
+### Verification
+
+| Check | Result | Evidence |
+| --- | --- | --- |
+| Focused file transport | 32 tests, OK | `tests/test_file_transport.py` |
+| Focused functional closure | 17 tests, OK | `tests/test_functional_closure.py` |
+| Full regression | 888 tests, OK (1568.6 s); 11 added timing/replay tests | `work/operational-evidence/full-regression.log` (`7f6d2ae2704387cebcb5cb970f1f006c54156807e6642a60466d3e6c60f6e864`) |
+| Configuration | `VALID`; 9 families, 31 methods, zero enabled full-CORE detectors/packs | `python3 -m researcher config validate` |
+| Historical replay | Real 2026-12-08 partial ZIP archived; ready/request/evidence retained, missing accepted/draft handled without a false acceptance claim | `work/operational-evidence/historical-replay-20261208.zip` (`e19f6cf10725fab18c2b6283c1e1d44d889c4d4beff14242dd69effa850d02a1`) |
+| Host acceptance, cycle 1 | Job `20261208T063823Z-430b03eca41246fa89f3af45ef0b6fa7`, `COMPLETED`; Discovery and Shortlist accepted by `file-submit` before their monotonic deadlines; 3 investigations; 40 Shortlist rows accepted; final report written | `work/operational-evidence/host-acceptance/host-acceptance-20261208T063820Z-fa486efe.json` (`f610ace797aea1daddcb66ab2360e11f2e76f82abc5a508df385f826913c827a`) |
+| Host acceptance, cycle 2 | Job `20261208T063911Z-7cfc17b0618442438c750b0e58bea742`, `COMPLETED`; Discovery accepted by the worker's pre-deadline digest observation after a 901.0 s monotonic / 924.2 s wall stage; Shortlist accepted by `file-submit`; 3 investigations; 40 Shortlist rows accepted; final report written | Same evidence file |
+| Host timing observation | 194 paired samples over 972.9 s monotonic / 997.2 s wall; two complete configured 900 s cycles | Same evidence file |
+| No network during workflow | Guarded smoke: 2 completed cycles, 0 socket connection attempts. Host reports: `http_requests=0`, Basis 0, Binance 0, `llm_calls=null` (`FILE_SUBMISSIONS`) | `work/operational-evidence/host-acceptance/smoke-20261208T064438Z-91577bf6.json` (`c7dd79fd0b764ee4d8c7fb2ae9fe5d614246ef10af95fcdccc65af6799c26e30`); `work/operational-evidence/research-only-check.json` (`360ea194ea01143366660ea572c645f8949c611da9ed89c3ff372d7ec98f7c55`) |
+
+### Preserved limits
+
+The exact historical rejection remains uncertain and was not reconstructed. The
+scripted replies establish transport behavior only; they do not establish model
+reasoning or genuine analytical intelligence. The retained offline fixture
+reports `operation_status=PARTIAL`, `empty_shortlist_reason=
+AI_NO_QUALIFIED_HANDOFF_IN_REVIEWED_EVIDENCE` and zero current handoffs or
+conditional candidates; that is an admission/freshness outcome, not a stage
+failure. The observed host wall/monotonic divergence demonstrates the value of
+monotonic execution timing but is not a general proof of future host clock
+stability. Genuine prospective live analytical acceptance remains outstanding
+and requires separate owner authorization.

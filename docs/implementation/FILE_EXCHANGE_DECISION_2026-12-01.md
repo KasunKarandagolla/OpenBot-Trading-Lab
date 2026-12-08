@@ -57,3 +57,18 @@ The v2 planner maps closed-history hypotheses to the registered method-sequence
 query; its different narrative objectives do not create distinct arbitrary
 queries. Specialist source and current-point questions use the existing
 allowlisted source checks. Free-text falsifiers are not executed as code.
+
+## Timing amendment (2026-12-08)
+
+Execution timing and market chronology are separate. `ready.json` now publishes
+same-boot monotonic publication, deadline and acceptance-grace values alongside
+the existing UTC fields. The worker ends its wait on the monotonic deadline.
+UTC values remain the communication, diagnostic and market-chronology record;
+a wall-clock adjustment neither resets nor terminates a valid execution window.
+The worker records the SHA-256 of each complete draft it observes before that
+deadline and accepts only that exact digest. A delayed submit defers to that
+observation; it cannot use a filesystem timestamp to prove timely completion.
+Legacy stage files without monotonic fields keep the prior wall/mtime fallback
+for historical replay. Validation, atomic single acceptance, duplicate
+conflict protection, request/evidence binding and `trade_authorization=false`
+are unchanged.
