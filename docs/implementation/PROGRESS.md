@@ -3945,3 +3945,38 @@ failure. The observed host wall/monotonic divergence demonstrates the value of
 monotonic execution timing but is not a general proof of future host clock
 stability. Genuine prospective live analytical acceptance remains outstanding
 and requires separate owner authorization.
+
+---
+
+## 2026-12-08 continuation from the 47% checkpoint
+
+This entry continues the existing implementation on `codex/operational-timing-correction` at investigative baseline `f9a2706fd6933bc6faaea73b77aeec2f37d6e250`. Existing report history was preserved. The staged checkpoint below contains only the mission's source, tests and this progress update; it will not be pushed.
+
+### Progress by mission weights
+
+| Milestone | Weight | Current credit | State |
+| --- | ---: | ---: | --- |
+| Targeted source-code audit | 10% | 10% | Prior audit and evidence review retained |
+| Operational reliability | 30% | 18% | Deadline, retry, partial response and final-report crash recovery changes exist; interrupted-scan resume is open |
+| Evidence acquisition and analytical readiness | 25% | 0% | The prior audit found no full CORE capability; no new unvalidated method or economic claim is enabled |
+| AI orchestration improvements | 15% | 12% | Bounded runtime and validated file-mode partial Shortlist handling are implemented |
+| Automated reliability and regression tests | 10% | 7% | Targeted suites pass after a status-scope correction; full suite must be rerun |
+| Controlled live validation | 10% | 0% | Not run; live-provider cost/quota gate is unresolved |
+| **Total** | **100%** | **47%** | **Partial; no completion claim** |
+
+### Work and verification carried forward
+
+- File-mode absolute runtime, bounded Binance retry, partial Shortlist handling and hash-verified final-report recovery were implemented before this continuation.
+- The 894-test WSL regression completed in 1,903.537 seconds with six failures. The visible failures showed non-file workflows being marked partial when rows were omitted by their input budget. Pending-card status is now restricted to `FILE_EXCHANGE_V1`.
+- After that correction, `test_phase0_view` (21), `test_workflow_e2e` (2), `test_ai_core` (24), `test_file_transport` (34) and `test_retry_policy` (3) passed: 84 tests total. Python compilation and `git diff --check` passed. The full suite has not yet been rerun after the correction.
+- Earlier host acceptance records in this file used local file submissions with zero network calls; they are not live-provider validation and do not establish provider cost or quota.
+- The exact cause of the prior 133-second-late Shortlist remains unconfirmed. Current completion recovery covers a crash after the final report is written; it does not resume an interrupted market scan from a Discovery or investigation checkpoint.
+
+### Current gates and next actions
+
+- First create the scoped local version-control checkpoint; inspect its staged paths and content for secrets and unrelated changes. Do not push it.
+- Implement run/config/method/evidence-bound stage checkpoints and resume without accepting stale evidence or repeating completed work unnecessarily.
+- Simulate interruption during market observation, Discovery, investigation and partial Shortlist; test duplicate prevention, freshness and bounded runtime.
+- Investigate the specific P1 gaps from existing reports before changing price, room, economics or CORE logic. Preserve current qualification gates and disabled method status.
+- Review whether current Discovery has a real evidence-triggered investigation path; verify it with fixtures rather than manufacturing hypotheses.
+- Rerun the full suite after corrections and preserve raw output plus a hash. Verify provider price/quota/capacity before considering the one authorized read-only live cycle. Do not use paid capacity while its cost is unknown.

@@ -1690,6 +1690,7 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                 control=[r['card_id'] for r in [*report['shortlist'],*report.get('conditional_research_candidates',[])]]
                 original_stage=ai_research.status['stages'].get(FINAL,{})
                 original_had_shortlist=ai_decisions is not None
+                partial_shortlist=bool(original_stage.get('pending_ids'))
                 original_selected,original_conditional,original_reconciled=(
                     _select_rows(ai_decisions,shortlist_reviews,shortlist_conditional,original_stage,
                         file_mode=file_mode) if original_had_shortlist else ([],[],[]))
@@ -1698,24 +1699,29 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                 final_reviews=current_reviews
                 final_conditional=eligible_conditional
                 valid_ids=None
-                final_state=None
-                final_reason=None
+                final_state='AI_RESEARCH_PARTIAL' if partial_shortlist else None
+                final_reason='SHORTLIST_REVIEW_INCOMPLETE' if partial_shortlist else None
                 revalidation=None
                 if original_had_shortlist and mode=='LIVE':
-                    from .revalidation import revalidate_shortlist
-                    def revalidation_fetch(n,tf,cutoff):
-                        bars,source=api.klines(members[n],timeframe=tf,cutoff=cutoff)
-                        validate_bars(bars,cutoff=cutoff,require_current=True)
-                        if (bars[0].native_symbol!=n or bars[0].timeframe!=tf
-                                or source.get('native_symbol')!=n or source.get('timeframe')!=tf
-                                or utc(source.get('cutoff'))!=utc(cutoff)):
-                            raise ContractError('REVALIDATION_BAR_IDENTITY')
-                        run_clock.observe(source['receipt']['received_at_utc'])
-                        return bars,source
-                    revalidation=revalidate_shortlist(ai_research,shortlist_cards,current_reviews,
-                        ai_decisions,facts,references,as_of=final_as_of,mode=mode,
-                        context=report['context'],config=config,fetch=revalidation_fetch,
-                        members=members,clock=evaluation_time)
+                    if partial_shortlist:
+                        revalidation={'required':False,'status':'NOT_RUN_INCOMPLETE_SHORTLIST',
+                            'reason':'SHORTLIST_REVIEW_INCOMPLETE','affected_card_ids':[],
+                            'records':[],'unresolved':{},'refreshed':{},'decisions':[]}
+                    else:
+                        from .revalidation import revalidate_shortlist
+                        def revalidation_fetch(n,tf,cutoff):
+                            bars,source=api.klines(members[n],timeframe=tf,cutoff=cutoff)
+                            validate_bars(bars,cutoff=cutoff,require_current=True)
+                            if (bars[0].native_symbol!=n or bars[0].timeframe!=tf
+                                    or source.get('native_symbol')!=n or source.get('timeframe')!=tf
+                                    or utc(source.get('cutoff'))!=utc(cutoff)):
+                                raise ContractError('REVALIDATION_BAR_IDENTITY')
+                            run_clock.observe(source['receipt']['received_at_utc'])
+                            return bars,source
+                        revalidation=revalidate_shortlist(ai_research,shortlist_cards,current_reviews,
+                            ai_decisions,facts,references,as_of=final_as_of,mode=mode,
+                            context=report['context'],config=config,fetch=revalidation_fetch,
+                            members=members,clock=evaluation_time)
                     rollover=bool(revalidation['required'])
                     if rollover:
                         final_as_of=revalidation.get('as_of') or final_as_of
@@ -1734,7 +1740,8 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                                     if p['qualification']=='REVOKED_SELECTED_ORACLE_MISMATCH'}]
                             valid_ids=revalidation['valid_card_ids']
                             if revalidation['status']=='COMPLETE':
-                                final_state='AI_RESEARCH_COMPLETE'
+                                final_state='AI_RESEARCH_PARTIAL' if partial_shortlist else 'AI_RESEARCH_COMPLETE'
+                                final_reason='SHORTLIST_REVIEW_INCOMPLETE' if partial_shortlist else None
                             else:
                                 final_state='AI_REVALIDATION_PARTIAL'
                                 final_reason=revalidation['reason']
@@ -1757,9 +1764,15 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                         'provider_model':ai_research.status.get('provider_model'),
                         'trade_authorization':False}
                 else:
-                    summary={'required':False,'status':'NOT_REQUIRED','reason':None,
-                        'affected_card_ids':[],'records':[],'unresolved':[],
-                        'refreshed_cards':{},'original_cutoffs':dict(report['frozen_cutoffs']),
+                    summary={'required':False,
+                        'status':revalidation.get('status','NOT_REQUIRED') if revalidation else 'NOT_REQUIRED',
+                        'reason':revalidation.get('reason') if revalidation else None,
+                        'affected_card_ids':revalidation.get('affected_card_ids',[]) if revalidation else [],
+                        'records':revalidation.get('records',[]) if revalidation else [],
+                        'unresolved':[{'card_id':cid,'reason':reason}
+                            for cid,reason in sorted(revalidation.get('unresolved',{}).items())] if revalidation else [],
+                        'refreshed_cards':revalidation.get('refreshed',{}) if revalidation else {},
+                        'original_cutoffs':dict(report['frozen_cutoffs']),
                         'current_cutoffs':dict(report['frozen_cutoffs']),
                         'provider_model':ai_research.status.get('provider_model'),
                         'trade_authorization':False}
@@ -1773,12 +1786,19 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                     'frozen_cutoffs':dict(report['frozen_cutoffs']),
                     'decisions':deepcopy(ai_decisions),
                     'reconciliation':deepcopy(original_reconciled),
-                    'shortlist':deepcopy(original_selected),
-                    'conditional_research_candidates':deepcopy(original_conditional),
+                    'shortlist':deepcopy([] if partial_shortlist else original_selected),
+                    'conditional_research_candidates':deepcopy([] if partial_shortlist else original_conditional),
+                    'provisional_handoffs':deepcopy(original_selected if partial_shortlist else []),
+                    'provisional_conditional_candidates':deepcopy(original_conditional if partial_shortlist else []),
+                    'pending_card_ids':deepcopy(original_stage.get('pending_ids',[])),
                     'current':not rollover,
-                    'preservation':('HISTORICAL_ACCEPTED_SHORTLIST' if rollover
-                        else 'CURRENT_ACCEPTED_SHORTLIST'),
+                    'preservation':('PARTIAL_REVIEW_ONLY' if partial_shortlist else
+                        'HISTORICAL_ACCEPTED_SHORTLIST' if rollover else 'CURRENT_ACCEPTED_SHORTLIST'),
                     'trade_authorization':False}
+                if partial_shortlist:
+                    for item in report['ai_shortlist_original']['reconciliation']:
+                        if item.get('disposition')=='SELECTED':
+                            item['disposition']='PROVISIONAL_PARTIAL_REVIEW'
                 reconcile(report,ai_research,final_decisions,final_reviews,final_conditional,
                     as_of=final_as_of,valid_card_ids=valid_ids,final_state=final_state,
                     final_reason=final_reason,
@@ -1801,6 +1821,7 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                     'supplied_final_card_ids':[i for stage in final_stages for i in stage.get('supplied_ids',[])],
                     'validated_card_ids':[r['id'] for stage in final_stages
                         for r in stage.get('reply',{}).get('rows',[])],
+                    'pending_card_ids':list(original_stage.get('pending_ids',[])),
                     'omitted_count':sum(stage.get('omitted_count',0) for stage in final_stages),
                     'complete_for_final_candidates':reconciled}
                 ai_dispositions={r['card_id']:r for r in ai_research.status['reconciliation']}
@@ -1808,9 +1829,12 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                 for candidate in report.get('candidate_consideration',[]):
                     row=ai_dispositions[candidate['card_id']]
                     historical=row['disposition']=='HISTORICAL_REVIEW_ONLY'
+                    provisional=(ai_research.status['state']=='AI_RESEARCH_PARTIAL'
+                        and 'reasoning' in row)
                     candidate.update(ai_disposition=row['disposition'],
                         reviewed=historical or 'reasoning' in row, native_review_status=(
                             'HISTORICAL_REVIEW_ONLY' if historical else
+                            'PROVISIONAL_PARTIAL_REVIEW' if provisional else
                             'AI_COMPARED' if 'reasoning' in row else 'NOT_REVIEWED'))
                     rank=final_rank.get(row['card_id'])
                     if rank is None and row.get('selected_card_id'):

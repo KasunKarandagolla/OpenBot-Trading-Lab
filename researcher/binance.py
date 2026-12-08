@@ -8,7 +8,7 @@ from .contracts import ContractError, digest, now_utc
 from .inventory import OfficialBinanceInventory, json_document
 from .market import normalize_market
 from .numerics import parse_klines
-from .transport import ProviderError, PublicHTTP
+from .transport import ProviderError, PublicHTTP, bounded_retry_delay
 
 
 class CachedPublicHTTP:
@@ -34,13 +34,15 @@ class CachedPublicHTTP:
 
 
 class OfficialResearchAPI:
-    def __init__(self,http=None,*,access_denial=None,max_sample_symbols=5,max_sample_calls=10):
+    def __init__(self,http=None,*,access_denial=None,max_sample_symbols=5,max_sample_calls=10,
+                 retry_sleeper=None):
         # A fresh authorized host probes its normal official route. Existing
         # recorded denials can still be supplied; never clear one within a run.
         if (type(max_sample_symbols) is not int or not 1<=max_sample_symbols<=80
                 or type(max_sample_calls) is not int or not 1<=max_sample_calls<=80):
             raise ContractError('BOUNDED_CLOSED_SAMPLE_REQUIRED')
         self.http=CachedPublicHTTP(http)
+        self.retry_sleeper=retry_sleeper or time.sleep
         self.max_sample_symbols=max_sample_symbols;self.max_sample_calls=max_sample_calls
         self.access_denial=access_denial
         self.sample_symbols=set()
@@ -50,7 +52,9 @@ class OfficialResearchAPI:
         source=OfficialBinanceInventory(self.http,access_denial=self.access_denial)
         try:return source.load(now_utc())
         except ProviderError as error:
-            if str(error) not in {'NETWORK_OR_TLS_FAILURE','HTTP_502','HTTP_503','HTTP_504'}:raise
+            delay=bounded_retry_delay(error,1)
+            if delay is None:raise
+            self.retry_sleeper(delay)
             return source.load(now_utc())
 
     def pulse(self,inventory,*,partial=False,kinds=('ticker','book','premium')):
@@ -87,14 +91,17 @@ class OfficialResearchAPI:
         try:response=self.http.request("binance_klines",query=query)
         except ProviderError as error:
             # A finite retry of the identical endTime query preserves chronology.
-            # Denials/rate limits are never retried or cleared. Physical attempts
-            # consume the existing selected-history and HTTP ceilings.
-            if str(error) not in {'NETWORK_OR_TLS_FAILURE','HTTP_502','HTTP_503','HTTP_504'} or self.sample_calls>=self.max_sample_calls:
+            # Transient failures back off; long Retry-After values defer the
+            # retry rather than being shortened. Denials/rate limits never retry.
+            delay=bounded_retry_delay(error,1)
+            if delay is None or self.sample_calls>=self.max_sample_calls:
                 raise
             self.sample_calls+=1
+            self.retry_sleeper(delay)
             response=self.http.request('binance_klines',query=query)
             response.receipt['selected_history_recovery_of']=error.receipt.get('response_sha256')
             response.receipt['selected_history_recovery_reason']=str(error)
+            response.receipt['selected_history_recovery_wait_seconds']=delay
         data=parse_klines(json_document(response.body),native_symbol=instrument.native_symbol,
             timeframe=timeframe,cutoff=cutoff,receipt=response.receipt,requested_bars=bars)
         if instrument.onboard_at_utc and data[0].open_ms<int(utc(instrument.onboard_at_utc).timestamp()*1000):

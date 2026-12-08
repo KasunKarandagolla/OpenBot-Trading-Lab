@@ -62,6 +62,71 @@ def _write(path,value):
     finally:temp.unlink(missing_ok=True)
 
 
+def _write_completion_checkpoint(folder,job_id,commit,state):
+    if state not in {'COMPLETED','PARTIAL','FAILED'}:
+        raise ContractError('RUNNER_COMPLETION_CHECKPOINT_INVALID')
+    target=under_work(folder/'report.json')
+    if not target.is_file():raise ContractError('RUNNER_COMPLETION_CHECKPOINT_INVALID')
+    import hashlib
+    checksum=hashlib.sha256()
+    with target.open('rb') as stream:
+        for chunk in iter(lambda:stream.read(1024*1024),b''):
+            checksum.update(chunk)
+    _write(folder/'completion.json',{'schema_version':'openbot.file-completion.v1',
+        'job_id':job_id,'commit':commit,'state':state,'report_sha256':checksum.hexdigest(),
+        'trade_authorization':False,'written_at_utc':now_utc()})
+
+
+def _recover_completion_checkpoint(folder,job_id,data):
+    if data.get('state') in {'COMPLETED','PARTIAL','FAILED'}:return data
+    if data.get('state') not in {'STARTING','SCANNING','FILE_REVIEW_ACCEPTED','INTERRUPTED'}:return data
+    checkpoint=folder/'completion.json';target=folder/'report.json'
+    if not checkpoint.is_file() or not target.is_file():return data
+    try:
+        target=under_work(target)
+        marker=_read(checkpoint)
+        if (set(marker)!={'schema_version','job_id','commit','state','report_sha256',
+                'trade_authorization','written_at_utc'}
+                or marker.get('schema_version')!='openbot.file-completion.v1'
+                or marker.get('job_id')!=job_id or marker.get('commit')!=data.get('commit')
+                or marker.get('trade_authorization') is not False
+                or marker.get('state') not in {'COMPLETED','PARTIAL','FAILED'}
+                or not re.fullmatch(SHA256,marker.get('report_sha256',''))):
+            return data
+        if target.stat().st_size>128*1024*1024:return data
+        import hashlib
+        checksum=hashlib.sha256()
+        with target.open('rb') as stream:
+            for chunk in iter(lambda:stream.read(1024*1024),b''):
+                checksum.update(chunk)
+        if checksum.hexdigest()!=marker['report_sha256']:return data
+        report=json.loads(target.read_text(encoding='utf-8'))
+        if (not isinstance(report,dict) or report.get('job_id')!=job_id
+                or report.get('trade_authorization') is not False):
+            return data
+        expected=marker['state']
+        if expected=='FAILED':
+            if report.get('state')!='FAILED':return data
+        else:
+            ai=report.get('ai_research',{})
+            complete=(isinstance(ai,dict) and ai.get('state')=='AI_RESEARCH_COMPLETE'
+                and not bool(report.get('point_reconciliation',{}).get('source_faults')))
+            if expected!=('COMPLETED' if complete else 'PARTIAL'):return data
+    except (ContractError,OSError,ValueError,TypeError,KeyError):
+        return data
+    with _file_guard(folder/'state.lock'):
+        latest=_read(folder/'state.json')
+        if latest.get('state') in {'COMPLETED','PARTIAL','FAILED'}:return latest
+        at=now_utc()
+        latest.setdefault('lifecycle',[]).append({'state':expected,'at_utc':at,
+            'recovery':'VERIFIED_FINAL_REPORT_CHECKPOINT'})
+        latest.update(state=expected,updated_at_utc=at,report_path=str(target),
+            report_recovery='VERIFIED_FINAL_REPORT_CHECKPOINT',
+            recovered_report_sha256=marker['report_sha256'])
+        _write(folder/'state.json',latest)
+        return latest
+
+
 def _transition(folder,state,**fields):
     with _file_guard(folder/'state.lock'):
         return _transition_locked(folder,state,**fields)
@@ -227,6 +292,10 @@ def start_file(configured_provider=None, configured_model=None):
     sha = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
     if subprocess.check_output(['git', 'status', '--porcelain'], cwd=ROOT, text=True):
         raise ContractError('RUNNER_DIRTY_CHECKOUT')
+    from .ai_core import Limits
+    from .file_transport import BOOT_ID
+    from .settings import load_config
+    limits = Limits(**load_config().get('ai_core', {}))
     BASE.mkdir(parents=True, exist_ok=True)
     with _file_guard(BASE/'file-start.lock', nonblocking=True):
         active = BASE/'file-active.json'
@@ -239,6 +308,8 @@ def start_file(configured_provider=None, configured_model=None):
         initial = {'schema_version':'openbot.research-job.v1', 'job_id':key,
             'state':'STARTING', 'created_at_utc':now_utc(), 'updated_at_utc':now_utc(),
             'commit':sha, 'review_transport':FILE_TRANSPORT, 'trade_authorization':False,
+            'runtime':{'started_monotonic':time.monotonic(),'monotonic_boot_id':BOOT_ID,
+                'absolute_runtime_seconds':limits.absolute_runtime_seconds},
             'authorization':'OWNER_REQUEST_REQUIRED; NOT_INDEPENDENTLY_ATTESTED',
             'provider_model':{'provider':configured_provider, 'model':configured_model,
                 'status':'REPORTED_CONFIGURATION_NOT_INDEPENDENTLY_VERIFIED'},
@@ -262,10 +333,26 @@ def file_status(key):
     data = _read(folder/'state.json')
     if data.get('review_transport') != FILE_TRANSPORT:
         raise ContractError('FILE_STAGE_INVALID')
+    data = _recover_completion_checkpoint(folder,key,data)
     if data['state'] not in FINAL and (folder/'process.json').exists() and not _process_alive(_read(folder/'process.json')):
         data = _transition(folder, 'INTERRUPTED', reason='RUNNER_PROCESS_ENDED; NO_AUTOMATIC_REPLAY')
     result = {k:data[k] for k in ('job_id','state','stage','ai_stage','reason','commit','trade_authorization',
-        'authorization','provider_model','report_path') if k in data}
+        'authorization','provider_model','report_path','last_successful_checkpoint',
+        'report_recovery','runtime_elapsed_seconds','runtime_remaining_seconds') if k in data}
+    runtime=data.get('runtime')
+    if isinstance(runtime,dict):
+        from .file_transport import BOOT_ID
+        started=runtime.get('started_monotonic');limit=runtime.get('absolute_runtime_seconds')
+        if (runtime.get('monotonic_boot_id')==BOOT_ID and type(started) in (int,float)
+                and type(limit) is int and limit>0):
+            elapsed=max(0,time.monotonic()-started)
+            result['runtime']={'basis':'SAME_BOOT_MONOTONIC','elapsed_seconds':round(elapsed,3),
+                'absolute_runtime_seconds':limit,
+                'remaining_seconds':max(0,round(limit-elapsed,3))}
+        else:
+            result['runtime']={'basis':'UNAVAILABLE_AFTER_BOOT_CHANGE',
+                'absolute_runtime_seconds':limit if type(limit) is int else None,
+                'remaining_seconds':None}
     if data['state'] in {'FILE_REVIEW_READY','INTERRUPTED'} and 'ai_stage' in data:
         stage = data['ai_stage']
         if stage not in {'DISCOVERY', 'SHORTLIST', 'REVALIDATION'}:
@@ -377,12 +464,43 @@ def run_file_job(key):
         from .settings import live_specialist_scope
         from .__main__ import write_report
         from .diagnostic_export import sanitize
+        runtime=state.get('runtime',{})
+        from .file_transport import BOOT_ID
+        def runtime_remaining():
+            if not isinstance(runtime,dict):
+                return None
+            started=runtime.get('started_monotonic');limit=runtime.get('absolute_runtime_seconds')
+            if type(started) not in (int,float) or type(limit) is not int:
+                return None
+            if runtime.get('monotonic_boot_id')!=BOOT_ID:
+                raise ContractError('RUNNER_MONOTONIC_CLOCK_CHANGED')
+            return limit-(time.monotonic()-started)
         def progress(stage, seconds):
-            _transition(folder, None, stage=stage, stage_seconds=seconds)
+            remaining=runtime_remaining()
+            if remaining is not None and remaining<=0:
+                raise ContractError('RUN_ABSOLUTE_RUNTIME_LIMIT')
+            _transition(folder, None, stage=stage, stage_seconds=seconds,
+                **({'runtime_elapsed_seconds':round(runtime['absolute_runtime_seconds']-remaining,3),
+                    'runtime_remaining_seconds':round(remaining,3)} if remaining is not None else {}))
         def file_progress(state, **fields):
+            remaining=runtime_remaining()
+            checkpoint=None
+            if state=='FILE_REVIEW_ACCEPTED' and fields.get('ai_stage') in {'DISCOVERY','SHORTLIST','REVALIDATION'}:
+                accepted=folder/'review'/fields['ai_stage'].lower()/'accepted.json'
+                if accepted.is_file():
+                    checkpoint={'stage':fields['ai_stage'],'accepted_file_sha256':digest(accepted.read_bytes()),
+                        'checkpointed_at_utc':now_utc()}
+            if checkpoint:
+                fields['last_successful_checkpoint']=checkpoint
+            if remaining is not None:
+                fields['runtime_elapsed_seconds']=round(runtime['absolute_runtime_seconds']-remaining,3)
+                fields['runtime_remaining_seconds']=round(max(0,remaining),3)
             _transition(folder, state, **fields)
+            if remaining is not None and remaining<=0:
+                raise ContractError('RUN_ABSOLUTE_RUNTIME_LIMIT')
         research = research_with_files(folder/'review', clock=now_utc, progress=file_progress,
-            provider_model=state.get('provider_model'))
+            provider_model=state.get('provider_model'),
+            absolute_started=runtime.get('started_monotonic') if runtime.get('monotonic_boot_id')==BOOT_ID else None)
         report = scan_market_research(ledger_path=BASE/'research.sqlite', progress=progress,
                                       job_id=key, clock=now_utc, ai_research=research,
                                       live_specialists=live_specialist_scope())
@@ -394,7 +512,9 @@ def run_file_job(key):
         write_report(target, sanitize(report))
         complete = report.get('ai_research', {}).get('state') == 'AI_RESEARCH_COMPLETE'
         complete = complete and not bool(report.get('point_reconciliation',{}).get('source_faults'))
-        _transition(folder, 'COMPLETED' if complete else 'PARTIAL', report_path=str(target))
+        final_state='COMPLETED' if complete else 'PARTIAL'
+        _write_completion_checkpoint(folder,key,state['commit'],final_state)
+        _transition(folder, final_state, report_path=str(target))
     except ResearchExecutionFailure as error:
         diagnostic=error.diagnostic
         code=diagnostic.get('contract_code') if isinstance(diagnostic,dict) else None
@@ -419,6 +539,7 @@ def run_file_job(key):
             partial['conditional_research_candidates']=[]
             partial=sanitize(partial)
             write_report(target,partial);written=True
+            _write_completion_checkpoint(folder,key,state['commit'],'FAILED')
             artifact=export_job(folder,partial,load_config())
         except (ContractError,OSError,ValueError,TypeError,KeyError,sqlite3.Error):
             pass
@@ -439,6 +560,7 @@ def run_file_job(key):
                 'state':'FAILED', 'reason':code, 'failure_diagnostic':diagnostic,
                 'trade_authorization':False, 'shortlist':[],
                 'coverage':'INCOMPLETE', 'model_execution_observed':False}))
+            _write_completion_checkpoint(folder,key,state['commit'],'FAILED')
             _transition(folder, 'FAILED', reason=code, report_path=str(target),failure_diagnostic=diagnostic)
         except (ContractError, OSError, ValueError, TypeError):
             _transition(folder, 'FAILED', reason=code,failure_diagnostic=diagnostic)

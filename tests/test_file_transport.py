@@ -404,6 +404,36 @@ class FileTransport(unittest.TestCase):
             with self.assertRaisesRegex(ContractError, 'FILE_STAGE_ORDER'):
                 runner.run_file_job(job)
 
+    def test_restart_recovers_only_a_hash_valid_final_report_checkpoint(self):
+        from contextlib import nullcontext
+        from researcher import openbot_runner as runner
+        with patch.object(runner,'BASE',self.root), patch.object(runner,'_file_guard',
+                side_effect=lambda *_args,**_kwargs:nullcontext()):
+            job='20261201T000000Z-'+'f'*32
+            folder=runner._job(job)
+            commit='a'*40
+            state={'job_id':job,'state':'INTERRUPTED','review_transport':runner.FILE_TRANSPORT,
+                'commit':commit,'trade_authorization':False,'created_at_utc':'2026-12-01T00:00:00Z'}
+            runner._write(folder/'state.json',state)
+            report={'job_id':job,'trade_authorization':False,
+                'ai_research':{'state':'AI_RESEARCH_COMPLETE'},'point_reconciliation':{'source_faults':[]}}
+            (folder/'report.json').write_text(encode(report),encoding='utf-8')
+            runner._write_completion_checkpoint(folder,job,commit,'COMPLETED')
+            recovered=runner.file_status(job)
+            self.assertEqual(recovered['state'],'COMPLETED')
+            self.assertEqual(recovered['report_recovery'],'VERIFIED_FINAL_REPORT_CHECKPOINT')
+
+            damaged='20261201T000000Z-'+'e'*32
+            damaged_folder=runner._job(damaged)
+            runner._write(damaged_folder/'state.json',{**state,'job_id':damaged})
+            damaged_report={**report,'job_id':damaged}
+            (damaged_folder/'report.json').write_text(encode(damaged_report),encoding='utf-8')
+            runner._write_completion_checkpoint(damaged_folder,damaged,commit,'COMPLETED')
+            (damaged_folder/'report.json').write_text(encode({**damaged_report,'shortlist':[{'tampered':True}]}),
+                encoding='utf-8')
+            rejected=runner.file_status(damaged)
+            self.assertEqual(rejected['state'],'INTERRUPTED')
+
     def test_accepted_discovery_unlocks_next_stage(self):
         shortlist = {'stage':'SHORTLIST', 'material_sha256':'b'*64, 'question_limit':1,
             'evidence':[{'id':'R1','citations':{'E1':{'value':'fixture'}}}]}
@@ -506,6 +536,35 @@ class FileTransport(unittest.TestCase):
         self.assertEqual(preserved['failure_diagnostic']['exception_type'],'KeyError')
         self.assertFalse(preserved['trade_authorization'])
 
+    def test_file_worker_records_the_last_accepted_stage_checkpoint(self):
+        from contextlib import nullcontext
+        from researcher import openbot_runner as runner
+        job='20261201T000000Z-'+'9'*32
+        with patch.object(runner,'BASE',self.root), patch.object(runner,'_file_guard',
+                side_effect=lambda *_args,**_kwargs:nullcontext()):
+            folder=runner._job(job)
+            state={'job_id':job,'state':'STARTING','review_transport':runner.FILE_TRANSPORT,
+                'commit':'a'*40,'authorization':'OWNER_REQUEST_REQUIRED; NOT_INDEPENDENTLY_ATTESTED',
+                'provider_model':{'provider':None,'model':None},'created_at_utc':'2026-12-01T00:00:00Z',
+                'trade_authorization':False}
+            runner._write(folder/'state.json',state)
+            accepted=folder/'review'/'discovery'/'accepted.json'
+            accepted.parent.mkdir(parents=True,exist_ok=True)
+            accepted.write_text('{"fixture":"validated"}',encoding='utf-8')
+            class Research:
+                status={'state':'AI_RESEARCH_COMPLETE'}
+            def fake_research(directory,**kwargs):
+                kwargs['progress']('FILE_REVIEW_ACCEPTED',ai_stage='DISCOVERY')
+                return Research()
+            report={'job_id':job,'ai_research':{'state':'AI_RESEARCH_COMPLETE'},
+                'trade_authorization':False,'shortlist':[]}
+            with patch('researcher.ai_core.research_with_files',side_effect=fake_research), \
+                    patch('researcher.discovery.scan_market_research',return_value=report):
+                result=runner.run_file_job(job)
+            checkpoint=result['last_successful_checkpoint']
+            self.assertEqual(checkpoint['stage'],'DISCOVERY')
+            self.assertEqual(checkpoint['accepted_file_sha256'],runner.digest(accepted.read_bytes()))
+
     def test_file_reconciliation_admits_only_current_qualified_card(self):
         from researcher import ai_view
         from researcher.ai_core import AIResearch, FILE_TRANSPORT, FINAL, reconcile
@@ -524,6 +583,19 @@ class FileTransport(unittest.TestCase):
         report = {'mode':'SYNTHETIC','operation_status':'PARTIAL'}
         reconcile(report, research, [decision], [{**qualified,'stage':'LATE'}], [], as_of='2026-01-20T12:00:00Z')
         self.assertEqual(report['shortlist'], [])
+
+        research = AIResearch(model_view=ai_view.VIEW, transport=FILE_TRANSPORT)
+        research.status['stages'][FINAL] = {'primary_families':{'A':'F4'},
+            'qualified_alternatives':{},'supplied_ids':['A','B'],'pending_ids':['B']}
+        report = {'mode':'SYNTHETIC','operation_status':'PARTIAL'}
+        reconcile(report,research,[decision],[qualified],[],as_of='2026-01-20T12:00:00Z')
+        self.assertEqual(research.status['state'],'AI_RESEARCH_PARTIAL')
+        self.assertEqual(report['shortlist'],[])
+        self.assertEqual(len(report['partial_shortlist_review']['provisional_handoffs']),1)
+        self.assertEqual(report['partial_shortlist_review']['pending_card_ids'],['B'])
+        self.assertEqual(research.status['reconciliation'][0]['disposition'],
+            'PROVISIONAL_PARTIAL_REVIEW')
+        self.assertFalse(research.status['current_market_interpretation'])
 
     def test_missing_file_reply_cannot_complete_research(self):
         from researcher.ai_core import research_with_files
@@ -547,19 +619,26 @@ class FileTransport(unittest.TestCase):
 
     def test_retained_source_scanner_runs_both_file_stages(self):
         from researcher.replay import retained_session5
-        report = self.run_file_scan(retained_session5, None)
+        report = self.run_file_scan(retained_session5, None, allow_partial=True)
         self.assertEqual(report['mode'], 'AUTHENTIC_REPLAY')
+        self.assertEqual(report['ai_research']['state'],'AI_RESEARCH_PARTIAL')
+        self.assertEqual(report['operation_status'],'PARTIAL')
+        self.assertGreater(len(report['native_review_coverage']['pending_card_ids']),0)
+        self.assertEqual(report['shortlist'],[])
 
-    def test_retained_source_worker_writes_full_zero_handoff_report(self):
+    def test_retained_source_worker_writes_partial_zero_handoff_report(self):
         from researcher.replay import retained_session5
-        report = self.run_file_scan(retained_session5, None, worker=True)
+        report = self.run_file_scan(retained_session5, None, worker=True, allow_partial=True)
         self.assertEqual(report['mode'], 'AUTHENTIC_REPLAY')
+        self.assertEqual(report['ai_research']['state'],'AI_RESEARCH_PARTIAL')
+        self.assertGreater(len(report['native_review_coverage']['pending_card_ids']),0)
+        self.assertEqual(report['shortlist'],[])
         self.assertEqual(report['file_orchestration']['provenance'],
                          'FILE_SUBMISSION; MODEL_AUTHORSHIP_NOT_INDEPENDENTLY_VERIFIED')
         self.assertEqual(report['file_orchestration']['owner_authorization_status'],
                          'OWNER_REQUEST_REQUIRED; NOT_INDEPENDENTLY_ATTESTED')
 
-    def run_file_scan(self, factory, symbol, worker=False):
+    def run_file_scan(self, factory, symbol, worker=False, allow_partial=False):
         from researcher import ai_view
         from researcher.ai_core import research_with_files
         from researcher.discovery import scan_market_research
@@ -649,7 +728,8 @@ class FileTransport(unittest.TestCase):
                 return scan_market_research(**kwargs)
             with patch('researcher.discovery.scan_market_research', side_effect=scan):
                 result = runner.run_file_job(job)
-            self.assertEqual(result['state'], 'COMPLETED', result)
+            expected_state='PARTIAL' if allow_partial else 'COMPLETED'
+            self.assertEqual(result['state'], expected_state, result)
             report = json.loads((folder/'report.json').read_text(encoding='utf-8'))
         else:
             research = research_with_files(directory, clock=lambda:at)
@@ -659,7 +739,11 @@ class FileTransport(unittest.TestCase):
         thread.join(3)
         self.assertFalse(thread.is_alive())
         self.assertEqual(faults, [])
-        self.assertEqual(report['ai_research']['state'], 'AI_RESEARCH_COMPLETE', report['ai_research'].get('stages'))
+        if allow_partial:
+            self.assertEqual(report['ai_research']['state'],'AI_RESEARCH_PARTIAL',
+                report['ai_research'].get('stages'))
+        else:
+            self.assertEqual(report['ai_research']['state'], 'AI_RESEARCH_COMPLETE', report['ai_research'].get('stages'))
         shortlist_request = json.loads((directory/'shortlist'/'request.json').read_text(encoding='utf-8'))
         self.assertEqual(shortlist_request['max_input_bytes'], 180000)
         self.assertEqual(shortlist_request['input_budget_policy'], 'FILE_ANALYTICAL_INPUT_V2')

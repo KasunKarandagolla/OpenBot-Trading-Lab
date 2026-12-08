@@ -32,6 +32,7 @@
     "file_max_cards": 40,
     "file_max_questions": 8,
     "deadline_seconds": 1200,
+    "absolute_runtime_seconds": 3600,
     "freshness_seconds": 600,
     "file_stage_seconds": 900
   },

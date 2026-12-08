@@ -1,6 +1,7 @@
 """Evidence-bound planning and comparison for the two required AI stages."""
 from dataclasses import asdict, dataclass
 from collections import Counter, defaultdict, deque
+from copy import deepcopy
 from decimal import Decimal
 import re
 from time import monotonic
@@ -28,6 +29,7 @@ REVALIDATION = 'REVALIDATION'
 FINAL_STAGES = frozenset({FINAL, REVALIDATION})
 FILE_TRANSPORT = 'FILE_EXCHANGE_V1'
 FILE_SHORTLIST_BUDGET = 'FILE_SHORTLIST_INPUT_V1'
+PARTIAL_SHORTLIST_POLICY = 'VALIDATED_SUBSET_V1'
 GUIDANCE = ROOT / '.agents/skills/market-research-review/ai-core.md'
 # These are approved questions about a method's evidence. The registry still
 # determines implementation/fidelity and no method obtains a live certificate.
@@ -77,6 +79,7 @@ class Limits:
     max_questions: int = 6
     max_cards: int = 10
     deadline_seconds: int = 1200
+    absolute_runtime_seconds: int = 3600
     freshness_seconds: int = 600
     max_native_shortlist_input_bytes: int | None = None
     file_max_input_bytes: int = 180000
@@ -86,7 +89,7 @@ class Limits:
     file_stage_seconds: int = 900
 
     def __post_init__(self):
-        maximum = (2, 2 * (MAX_EVIDENCE_PAGES + 1), MAX_BRIEF_BYTES, 100, 12, 12, 1200, 600)
+        maximum = (2, 2 * (MAX_EVIDENCE_PAGES + 1), MAX_BRIEF_BYTES, 100, 12, 12, 1200, 7200, 600)
         values = asdict(self)
         file_bytes = values.pop('file_max_input_bytes')
         file_rows = values.pop('file_max_broad_rows')
@@ -476,7 +479,11 @@ def _validate_legacy(reply, request):
                 accepted.append(row)
         return {'reply':reply,'accepted':len(accepted),'accepted_rows':accepted,'rejected_rows':rejected}
     else:
-        _need(len(reply['rows']) == len(supplied) and len(reply['rows']) <= request['card_limit'])
+        partial_shortlist = (request['stage'] == FINAL and
+            request.get('partial_response_policy') == PARTIAL_SHORTLIST_POLICY)
+        _need((len(reply['rows']) <= len(supplied) if partial_shortlist
+               else len(reply['rows']) == len(supplied))
+              and len(reply['rows']) <= request['card_limit'])
         selected = 0
         summary_policy = (request.get('individual_interpretation_policy')
                           == INDIVIDUAL_INTERPRETATION_POLICY)
@@ -577,7 +584,11 @@ def _validate_legacy(reply, request):
         overall = set(request['assessment_evidence'])
         overall.update(i for card in supplied.values() for i in card['citations'])
         _citations(assessment['citations'], [], overall)
-    return {'reply': reply, 'accepted': len(reply['rows'])}
+    result = {'reply': reply, 'accepted': len(reply['rows'])}
+    if request['stage'] == FINAL and request.get('partial_response_policy') == PARTIAL_SHORTLIST_POLICY:
+        result['pending_ids'] = [card_id for card_id in supplied if card_id not in previous]
+        result['partial_acceptance'] = bool(result['pending_ids'])
+    return result
 
 
 def _ordered_rows(rows, nominations, at):
@@ -665,6 +676,14 @@ def file_brief(request):
     if (request.get('shortlist_layout') or
             request.get('stage') == DISCOVERY and request.get('input_budget_policy') == 'FILE_ANALYTICAL_INPUT_V2'):
         guidance += '\n' + ai_view.SHORTLIST_LEGEND
+    if request.get('partial_response_policy') == PARTIAL_SHORTLIST_POLICY:
+        guidance += ('\nA Shortlist may return a validated subset of rows when time is limited. '
+                     'Include exactly one complete row for every card you finish reviewing; omit '
+                     'unfinished cards and do not invent a decline or watch for them. The assessment '
+                     'must describe only the submitted rows. Omitted cards remain pending and the '
+                     'host will report the review as partial; do not claim full coverage or rank the '
+                     'entire candidate set. This is the file-stage exception to the earlier one-row-'
+                     'per-card instruction; every submitted row must still pass the full validator.')
     if request.get('investigation_reply_policy') in INVESTIGATION_POLICIES:
         if request['stage'] == DISCOVERY:
             guidance += ('\nFor F4/M05 with exactly one supporting frozen reference, you may use '
@@ -708,7 +727,7 @@ def file_brief(request):
 class AIResearch:
     def __init__(self, *, gateway=None, identity=None, limits=None, clock=None,
                  model_view=None, packet_directory=None, offline_frame_trial=False,
-                 transport=None):
+                 transport=None, absolute_started=None):
         self.gateway = gateway
         self.identity = identity
         self.limits = limits or Limits()
@@ -728,6 +747,7 @@ class AIResearch:
         # Scanning and evidence preparation happen before AI work and must not
         # consume the two-stage operational allowance.
         self.started = None
+        self.absolute_started = absolute_started
         self.revalidation_started = None
         self.file_interactive_seconds = 0.0
         self.status = {'state': 'AI_DISCOVERY_NOT_STARTED', 'stages': {}, 'investigations': [],
@@ -797,6 +817,8 @@ class AIResearch:
             body['input_transport'] = FILE_TRANSPORT
             body['max_input_bytes'] = self.limits.file_max_input_bytes
             body['input_budget_policy'] = 'FILE_ANALYTICAL_INPUT_V2'
+            if stage == FINAL:
+                body['partial_response_policy'] = PARTIAL_SHORTLIST_POLICY
             body.pop('dispatch_reservation_policy', None)
             body.pop('page_command_policy', None)
             body['reply_binding_policy'] = 'SERVER_BOUND_MATERIAL_V1'
@@ -807,7 +829,16 @@ class AIResearch:
     def _start_clock(self):
         if self.started is None:
             self.started = monotonic()
+        if self.absolute_started is None:
+            self.absolute_started = self.started
         return self.started
+
+    def _absolute_elapsed(self):
+        self._start_clock()
+        return max(0, monotonic() - self.absolute_started)
+
+    def _absolute_remaining(self):
+        return max(0, int(self.limits.absolute_runtime_seconds - self._absolute_elapsed()))
 
     def _start_revalidation_clock(self):
         if self.revalidation_started is None:
@@ -855,8 +886,14 @@ class AIResearch:
             detail['candidate_ids'] = list(extra['candidate_ids'])
         self.status['state'] = pending
         self.status['stages'][stage] = detail
+        detail.update(processing_elapsed_seconds=round(self._elapsed(), 3),
+            absolute_elapsed_seconds=round(self._absolute_elapsed(), 3),
+            absolute_runtime_remaining_seconds=self._absolute_remaining())
         if self.gateway is None:
             detail.update(status='AI_PROVIDER_UNAVAILABLE', reason='NO_NATIVE_GATEWAY')
+        elif self._absolute_remaining() <= 0:
+            detail.update(status='AI_WORKFLOW_ABSOLUTE_RUNTIME_LIMIT',
+                          reason='ABSOLUTE_RUNTIME_LIMIT_REACHED')
         elif revalidation and (self.status.get('revalidation_attempts', 0) >= 1
                 or self._revalidation_remaining() <= 0):
             detail.update(status='AI_REVALIDATION_INCOMPLETE', reason='REVALIDATION_STAGE_DEADLINE_EXHAUSTED')
@@ -933,10 +970,12 @@ class AIResearch:
                 if remaining <= 0:
                     raise ContractError('REVALIDATION_STAGE_DEADLINE_EXHAUSTED' if revalidation
                                         else 'NATIVE_TASK_OR_TIME_BUDGET_EXHAUSTED')
-                per_request_wait = self._request_wait(remaining)
+                per_request_wait = min(self._request_wait(remaining), self._absolute_remaining())
                 if revalidation:
                     per_request_wait = min(per_request_wait, remaining)
                 detail['reasoning_allowance_seconds'] = per_request_wait
+                if per_request_wait <= 0:
+                    raise ContractError('ABSOLUTE_RUNTIME_LIMIT_REACHED')
                 if self.transport == FILE_TRANSPORT and not revalidation:
                     wait_started = monotonic()
                     try:
@@ -1000,6 +1039,14 @@ class AIResearch:
                     if revalidation:
                         verified = ('AI_REVALIDATION_FILE_VALIDATED' if self.transport == FILE_TRANSPORT
                                     else 'AI_REVALIDATION_VERIFIED')
+                    pending_ids = (sorted(set(checked.get('pending_ids', ()))
+                        | set(detail.get('omitted_ids', ())))
+                        if stage == FINAL and self.transport == FILE_TRANSPORT else [])
+                    if pending_ids:
+                        verified = 'AI_SHORTLIST_FILE_PARTIALLY_ACCEPTED'
+                        detail.update(partial_acceptance=True, pending_ids=pending_ids,
+                            accepted_ids=[row['id'] for row in checked['reply']['rows']],
+                            reason='SHORTLIST_REVIEW_INCOMPLETE')
                     detail.update(status=verified,reply=checked['reply'],accepted=checked['accepted'])
                     if checked.get('contradiction_attributions'):
                         detail['contradiction_attributions'] = checked['contradiction_attributions']
@@ -1019,8 +1066,11 @@ class AIResearch:
                         detail['revalidation_completed_at_utc'] = detail['completed_at_utc']
                     return checked['reply']['rows']
             except ContractError as error:
-                detail.update(status=('AI_REVALIDATION_INCOMPLETE' if revalidation
-                    else _failed_state(str(error))), reason=str(error))
+                absolute_timeout = (str(error) == 'ABSOLUTE_RUNTIME_LIMIT_REACHED'
+                    or self._absolute_remaining() <= 0)
+                detail.update(status=('AI_WORKFLOW_ABSOLUTE_RUNTIME_LIMIT' if absolute_timeout else
+                    'AI_REVALIDATION_INCOMPLETE' if revalidation else _failed_state(str(error))),
+                    reason='ABSOLUTE_RUNTIME_LIMIT_REACHED' if absolute_timeout else str(error))
         self.status['state'] = detail['status']
         return None
 
@@ -1353,7 +1403,7 @@ def _failed_state(reason):
     return 'AI_RECEIPT_UNVERIFIED'
 
 
-def research_with_files(directory, *, clock, progress=None, provider_model=None):
+def research_with_files(directory, *, clock, progress=None, provider_model=None, absolute_started=None):
     """Use the existing worker and scanner with a bounded local exchange."""
     from .file_transport import publish, wait
     from .settings import load_config
@@ -1374,7 +1424,8 @@ def research_with_files(directory, *, clock, progress=None, provider_model=None)
             'interactive_wait_seconds': wait_seconds}}
 
     research = AIResearch(gateway=gateway, clock=clock, limits=Limits(**load_config().get('ai_core', {})),
-                          model_view=ai_view.VIEW, transport=FILE_TRANSPORT)
+                          model_view=ai_view.VIEW, transport=FILE_TRANSPORT,
+                          absolute_started=absolute_started)
     research.status.update(transport=FILE_TRANSPORT, model_execution_observed=False,
                            provenance='FILE_SUBMISSION; MODEL_AUTHORSHIP_NOT_INDEPENDENTLY_VERIFIED')
     if provider_model is not None:
@@ -1499,6 +1550,9 @@ def reconcile(report, research, decisions, reviews, conditional, *, as_of,
                 **revalidation_stage.get('primary_families', {})},
             'qualified_alternatives': {**final.get('qualified_alternatives', {}),
                 **revalidation_stage.get('qualified_alternatives', {})}}
+    if final.get('pending_ids') and final_state is None:
+        final_state='AI_RESEARCH_PARTIAL'
+        final_reason='SHORTLIST_REVIEW_INCOMPLETE'
     investigation_complete = status.get('closed_investigation_complete', status.get('investigation_complete', True))
     status['current_market_interpretation'] = False
     status.pop('snapshot_research', None)
@@ -1576,6 +1630,25 @@ def reconcile(report, research, decisions, reviews, conditional, *, as_of,
             status['reason'] = final_reason
         selected, conditional_selected, reconciled = _select_rows(
             decisions, reviews, conditional, final, file_mode=file_mode)
+        if status['state'] == 'AI_RESEARCH_PARTIAL':
+            pending_ids=list(final.get('pending_ids', ()))
+            provisional_handoffs=[{**row,'reasoning_status':'PROVISIONAL_PARTIAL_SHORTLIST_REVIEW'}
+                for row in selected]
+            provisional_conditional=[{**row,'reasoning_status':'PROVISIONAL_PARTIAL_SHORTLIST_REVIEW'}
+                for row in conditional_selected]
+            for row in reconciled:
+                if row.get('disposition') == 'SELECTED':
+                    row['disposition'] = 'PROVISIONAL_PARTIAL_REVIEW'
+            status['partial_shortlist_review']={'status':'VALIDATED_SUBSET_PENDING_REMAINDER',
+                'accepted_card_ids':[row['id'] for row in decisions],
+                'pending_card_ids':pending_ids,'trade_authorization':False}
+            report['partial_shortlist_review']={'status':'VALIDATED_SUBSET_PENDING_REMAINDER',
+                'accepted_decisions':deepcopy(decisions),'pending_card_ids':pending_ids,
+                'provisional_handoffs':provisional_handoffs,
+                'provisional_conditional_candidates':provisional_conditional,
+                'trade_authorization':False}
+            selected=[]
+            conditional_selected=[]
         reconciled.extend(stale_reconciled)
         for cid, reason in (unresolved or {}).items():
             reconciled.append({'card_id': cid, 'disposition': 'UNRESOLVED_REVALIDATION',
@@ -1632,7 +1705,7 @@ def reconcile(report, research, decisions, reviews, conditional, *, as_of,
     report['ai_research'] = status
     if status['state'] != 'AI_RESEARCH_COMPLETE' and report['operation_status'] != 'BLOCKED_OR_UNQUALIFIED':
         report['operation_status'] = ('PARTIAL' if status['state'] in
-            {'AI_REVALIDATION_PARTIAL','AI_REVALIDATION_INCOMPLETE'}
+            {'AI_RESEARCH_PARTIAL','AI_REVALIDATION_PARTIAL','AI_REVALIDATION_INCOMPLETE'}
             else 'AI_REQUIRED_INCOMPLETE')
 
 

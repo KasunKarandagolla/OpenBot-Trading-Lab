@@ -23,6 +23,8 @@ ENDPOINTS = {
     "binance_oi_history": "https://fapi.binance.com/futures/data/openInterestHist",
 }
 MAX_BYTES = 2 * 1024 * 1024
+TRANSIENT_RETRY_CODES = frozenset({'NETWORK_OR_TLS_FAILURE','HTTP_502','HTTP_503','HTTP_504'})
+MAX_TRANSIENT_RETRY_WAIT_SECONDS = 5.0
 MCP_READ_TOOLS = frozenset({"catalog_search", "catalog_describe", "market_candles",
                             "formula_evaluate", "screener_run"})
 MCP_SPECIALIST_PROBES = frozenset({'orderflow_read','market_derivatives','market_relationships'})
@@ -61,6 +63,34 @@ def safe_retry_after(value):
         return format_datetime(parsed.astimezone(timezone.utc), usegmt=True) if parsed.tzinfo else None
     except (ValueError, TypeError, OverflowError):
         return None
+
+
+def bounded_retry_delay(error, attempt, *, max_wait=MAX_TRANSIENT_RETRY_WAIT_SECONDS, now=None):
+    """Return a finite delay for a transient retry, or None when it must stop.
+
+    Provider Retry-After values longer than the local wait cap are not shortened:
+    the caller skips the retry instead of contacting the provider too early.
+    Denials and rate limits are never retryable here.
+    """
+    if (not isinstance(error, ProviderError) or str(error) not in TRANSIENT_RETRY_CODES
+            or type(attempt) is not int or not 1 <= attempt <= 8
+            or type(max_wait) not in (int,float) or not 0 < max_wait <= 60):
+        return None
+    retry_after=safe_retry_after(error.receipt.get('retry_after'))
+    if retry_after is not None:
+        if retry_after.isascii() and retry_after.isdigit():
+            delay=float(retry_after)
+        else:
+            try:
+                from datetime import datetime
+                parsed=parsedate_to_datetime(retry_after)
+                current=now or datetime.now(timezone.utc)
+                if current.tzinfo is None:return None
+                delay=max(0.0,(parsed.astimezone(timezone.utc)-current.astimezone(timezone.utc)).total_seconds())
+            except (ValueError,TypeError,OverflowError):
+                return None
+        return delay if delay <= max_wait else None
+    return min(max_wait,0.25*(2**(attempt-1)))
 
 
 class PublicHTTP:

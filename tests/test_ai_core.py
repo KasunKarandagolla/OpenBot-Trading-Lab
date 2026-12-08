@@ -86,6 +86,7 @@ class AICore(unittest.TestCase):
 
     def test_workflow_deadline_is_bounded_at_twenty_minutes_and_freshness_stays_ten(self):
         self.assertEqual(Limits().deadline_seconds, 1200)
+        self.assertEqual(Limits().absolute_runtime_seconds, 3600)
         self.assertEqual(Limits().freshness_seconds, 600)
         self.assertEqual(Limits().file_stage_seconds, 900)
         Limits(deadline_seconds=1200)
@@ -95,6 +96,9 @@ class AICore(unittest.TestCase):
         for value in (0, 1201, True, '900'):
             with self.subTest(file_stage_seconds=value), self.assertRaisesRegex(ContractError, 'AGENT_INPUT_SIZE'):
                 Limits(file_stage_seconds=value)
+        for value in (0, 7201, True, '3600'):
+            with self.subTest(absolute_runtime_seconds=value), self.assertRaisesRegex(ContractError, 'AGENT_INPUT_SIZE'):
+                Limits(absolute_runtime_seconds=value)
 
     def test_file_stage_wait_ignores_market_freshness_cap(self):
         from researcher import ai_view
@@ -116,7 +120,8 @@ class AICore(unittest.TestCase):
             now[0] += 780
             raise ContractError('FILE_STAGE_TIMEOUT')
         research = AIResearch(gateway=gateway, transport=FILE_TRANSPORT,
-            model_view=ai_view.VIEW, limits=Limits(deadline_seconds=1200, file_stage_seconds=900))
+            model_view=ai_view.VIEW, limits=Limits(deadline_seconds=1200, file_stage_seconds=900,
+                absolute_runtime_seconds=1300))
         def request(stage, chosen, **kwargs):
             return {'stage': stage, 'material_sha256': 'a'*64, 'omitted_count': 0,
                     'evidence': [], 'view_coverage': {}, 'as_of_utc': '2026-01-20T12:00:00Z'}
@@ -128,9 +133,10 @@ class AICore(unittest.TestCase):
             now[0] += 400  # Investigation, counted against the processing limit.
             research._run(FINAL, [], at='2026-01-20T12:00:00Z',
                           mode='SYNTHETIC', extra={}, config={})
-            self.assertEqual(budgets, [900, 900])
+            self.assertEqual(budgets, [900, 120])
             self.assertEqual(research._elapsed(), 400)
             self.assertEqual(research.status['file_interactive_seconds'], 1560)
+            self.assertEqual(research.status['state'], 'AI_WORKFLOW_ABSOLUTE_RUNTIME_LIMIT')
 
     def test_server_bound_native_reply_drops_hash_echo_but_legacy_reply_keeps_it(self):
         request={'stage':DISCOVERY,'evidence':[],'question_limit':0,
@@ -234,6 +240,31 @@ class AICore(unittest.TestCase):
         self.assertIn(FINAL,ai['stages'])
         self.assertEqual(ai['stages'][FINAL]['status'],'AI_SHORTLIST_VERIFIED')
         self.assertFalse(report['trade_authorization'])
+
+    def test_file_shortlist_accepts_a_validated_subset_and_marks_unreviewed_cards_pending(self):
+        from researcher.ai_core import PARTIAL_SHORTLIST_POLICY
+        def card(card_id, citation):
+            return {'id':card_id,'families':['F4'],'primary_family':'F4',
+                'qualified_alternatives':{},'rivals':[],'native_symbol':card_id+'USDT',
+                'timeframe':'15m','reference':{'id':'REF-'+card_id},'eligible':False,
+                'conditional_research_eligible':False,'qualification':'UNQUALIFIED',
+                'formation_citations':[citation],
+                'citations':{citation:{'scope':'FROZEN_REFERENCE','value':'fixture'}}}
+        request={'stage':FINAL,'material_sha256':'c'*64,'card_limit':2,
+            'assessment_evidence':{},'evidence':[card('A','EA'),card('B','EB')],
+            'partial_response_policy':PARTIAL_SHORTLIST_POLICY}
+        row={'id':'A','interpretation':'F4','rival':'NULL','stage':'DEVELOPING',
+            'decision':'WATCH','support':['EA'],'contradiction':[],
+            'next_question':'SOURCE_GAP','deciding_factor':'SOURCE_GAP'}
+        reply={'schema_version':REPLY,'stage':FINAL,'material_sha256':request['material_sha256'],
+            'trade_authorization':False,'rows':[row],
+            'assessment':{'finding':'WATCH_ONLY','citations':['EA']}}
+        checked=validate(reply,request)
+        self.assertEqual(checked['accepted'],1)
+        self.assertEqual(checked['pending_ids'],['B'])
+        self.assertTrue(checked['partial_acceptance'])
+        with self.assertRaisesRegex(ContractError,'AGENT_REPLY_CONTRACT'):
+            validate(reply,{**request,'partial_response_policy':None})
 
     def test_all_invalid_discovery_rows_are_analytical_failure_not_zero_opportunities(self):
         def propose(request):
