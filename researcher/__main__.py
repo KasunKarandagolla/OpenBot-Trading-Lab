@@ -71,12 +71,12 @@ def main():
     show.add_argument('--json',action='store_true',help='full saved evidence instead of the readable operator view')
     args = parser.parse_args()
     try:
-        direct_started=None
+        direct_started=None;direct_limit=None
         if (args.command=='scan' and args.action in {'now','live','smoke','qualify'}
                 and not args.replay and not args.replay_archive):
             from .openbot_runner import bounded_direct_cli,verify_direct_cli_parent
             if 'OPENBOT_DIRECT_PARENT' in os.environ or 'OPENBOT_DIRECT_LOCK_FD' in os.environ:
-                direct_started=verify_direct_cli_parent()
+                direct_started,direct_limit=verify_direct_cli_parent()
             else:
                 return bounded_direct_cli(sys.argv[1:],started=_CLI_STARTED_MONOTONIC)
         if args.command == 'archive-review':
@@ -151,7 +151,9 @@ def main():
                 from .query_planner import ResearchSources
                 sources=ResearchSources.from_file(args.qualifications) if args.qualifications else None
                 from .ai_core import AIResearch, Limits
-                limits=Limits(**config.get('ai_core',{}))
+                limits_config=dict(config.get('ai_core',{}))
+                if direct_limit is not None:limits_config['absolute_runtime_seconds']=direct_limit
+                limits=Limits(**limits_config)
                 report=scan_market_research(config=config,ledger_path=args.db,sources=sources,
                     ai_research=AIResearch(limits=limits,absolute_started=direct_started),
                     runtime_remaining=(lambda:max(0,limits.absolute_runtime_seconds-(time.monotonic()-direct_started)))

@@ -119,6 +119,15 @@ class AICore(unittest.TestCase):
             self.assertEqual(research._processing_remaining(),2100)
             self.assertEqual(research._revalidation_remaining(),2100)
 
+    def test_file_research_uses_reserved_limit_when_configuration_changes(self):
+        from researcher.ai_core import research_with_files
+        from researcher.settings import ROOT
+        with patch('researcher.settings.load_config',return_value={'ai_core':{'absolute_runtime_seconds':3600}}), \
+                patch('researcher.ai_core.monotonic',return_value=160):
+            research=research_with_files(ROOT/'work'/'fixture',clock=lambda:'2026-01-01T00:00:00Z',
+                absolute_started=100,absolute_runtime_seconds=120)
+            self.assertEqual(research._absolute_remaining(),60)
+
     def test_file_reasoning_time_does_not_starve_second_stage(self):
         from researcher import ai_view
         from researcher.ai_core import FILE_TRANSPORT

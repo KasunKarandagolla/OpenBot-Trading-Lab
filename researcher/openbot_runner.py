@@ -310,6 +310,27 @@ def _reject_direct_live():
         pass
 
 
+def _direct_configured_limit(started):
+    """Read the direct run's limit under the outer 60-minute boundary."""
+    remaining=3600-(time.monotonic()-started)
+    if remaining<=0:raise ContractError('RUN_ABSOLUTE_RUNTIME_LIMIT')
+    code=('from researcher.settings import load_config; from researcher.ai_core import Limits; '
+          'print(Limits(**load_config().get("ai_core", {})).absolute_runtime_seconds)')
+    child=subprocess.Popen([sys.executable,'-c',code],cwd=ROOT,stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,start_new_session=True)
+    try:stdout,_stderr=child.communicate(timeout=remaining)
+    except subprocess.TimeoutExpired:
+        try:_stop_process_group(child)
+        finally:
+            if child.stdout is not None:child.stdout.close()
+            if child.stderr is not None:child.stderr.close()
+        raise ContractError('RUN_ABSOLUTE_RUNTIME_LIMIT') from None
+    try:limit=int(stdout.strip())
+    except (ValueError,TypeError):raise ContractError('RUNNER_CONFIGURATION_INVALID') from None
+    if child.returncode or not 0<limit<=3600:raise ContractError('RUNNER_CONFIGURATION_INVALID')
+    return limit
+
+
 def bounded_direct_cli(arguments, *, started):
     """Preserve direct CLI output while supervising its live process group."""
     remaining=3600-(time.monotonic()-started)
@@ -318,15 +339,19 @@ def bounded_direct_cli(arguments, *, started):
         with _file_guard(BASE/'start.lock',nonblocking=True):
             _reject_other_active(BASE/'active.json')
             _reject_other_active(BASE/'file-active.json')
+        limit=_direct_configured_limit(started)
+        deadline=started+limit
+        if time.monotonic()>=deadline:raise ContractError('RUN_ABSOLUTE_RUNTIME_LIMIT')
         parent=os.getpid()
         env=dict(os.environ)
         env['OPENBOT_DIRECT_PARENT']=str(parent)
         env['OPENBOT_DIRECT_LOCK_FD']=str(direct_lock.fileno())
         env['OPENBOT_DIRECT_STARTED']=repr(started)
+        env['OPENBOT_DIRECT_LIMIT']=str(limit)
         child=subprocess.Popen([sys.executable,'-m','researcher',*arguments],
             env=env,pass_fds=(direct_lock.fileno(),),start_new_session=True,
             preexec_fn=lambda:_parent_death_guard(parent))
-        if not _wait_for_worker(child,started+3600):
+        if not _wait_for_worker(child,deadline):
             raise ContractError('RUN_ABSOLUTE_RUNTIME_LIMIT')
         return child.returncode
 
@@ -337,13 +362,14 @@ def verify_direct_cli_parent():
         parent=int(os.environ['OPENBOT_DIRECT_PARENT'])
         fd=int(os.environ['OPENBOT_DIRECT_LOCK_FD'])
         started=float(os.environ['OPENBOT_DIRECT_STARTED'])
+        limit=int(os.environ['OPENBOT_DIRECT_LIMIT'])
         supplied=os.fstat(fd);expected=os.stat(BASE/'direct-live.lock')
     except (KeyError,ValueError,OSError):
         raise ContractError('RUNNER_DIRECT_OWNERSHIP_INVALID') from None
-    if (parent!=os.getppid() or not 0<=started<=time.monotonic()
+    if (parent!=os.getppid() or not 0<=started<=time.monotonic() or not 0<limit<=3600
             or (supplied.st_dev,supplied.st_ino)!=(expected.st_dev,expected.st_ino)):
         raise ContractError('RUNNER_DIRECT_OWNERSHIP_INVALID')
-    return started
+    return started,limit
 
 
 def _owner_proof(identity,config,*,expected_commit=None):
@@ -622,10 +648,14 @@ def file_status(key, *, _start_guard_held=False):
         def interrupt_unregistered():
             with _file_guard(folder/'state.lock'):
                 latest=_read(folder/'state.json')
-                if (latest.get('state')=='STARTING' and not (folder/'process.json').exists()
-                        and not (folder/'worker-process.json').exists()):
-                    return _transition_locked(folder,'INTERRUPTED',
-                        reason='RUNNER_START_PUBLICATION_INTERRUPTED; NO_AUTOMATIC_REPLAY')
+                worker=folder/'worker-process.json'
+                if latest.get('state') not in FINAL and not (folder/'process.json').exists():
+                    if worker.exists() and _process_state(_read(worker))=='DEAD':
+                        return _transition_locked(folder,'INTERRUPTED',
+                            reason='RUNNER_WORKER_ENDED_WITHOUT_SUPERVISOR_RECORD; NO_AUTOMATIC_REPLAY')
+                    if latest.get('state')=='STARTING' and not worker.exists():
+                        return _transition_locked(folder,'INTERRUPTED',
+                            reason='RUNNER_START_PUBLICATION_INTERRUPTED; NO_AUTOMATIC_REPLAY')
                 return latest
         if _start_guard_held:
             data=interrupt_unregistered()
@@ -838,7 +868,8 @@ def run_file_job(key):
                 'sha256':digest(target.read_bytes())})
         research = research_with_files(folder/'review', clock=now_utc, progress=file_progress,
             provider_model=state.get('provider_model'),
-            absolute_started=runtime.get('started_monotonic') if runtime.get('monotonic_boot_id')==BOOT_ID else None)
+            absolute_started=runtime.get('started_monotonic') if runtime.get('monotonic_boot_id')==BOOT_ID else None,
+            absolute_runtime_seconds=runtime.get('absolute_runtime_seconds') if state.get('supervisor_required') else None)
         report = scan_market_research(ledger_path=BASE/'research.sqlite', progress=progress,
                                       job_id=key, clock=now_utc, ai_research=research,
                                       live_specialists=live_specialist_scope(),checkpoint=checkpoint,

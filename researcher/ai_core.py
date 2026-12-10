@@ -1409,7 +1409,8 @@ def _failed_state(reason):
     return 'AI_RECEIPT_UNVERIFIED'
 
 
-def research_with_files(directory, *, clock, progress=None, provider_model=None, absolute_started=None):
+def research_with_files(directory, *, clock, progress=None, provider_model=None, absolute_started=None,
+                        absolute_runtime_seconds=None):
     """Use the existing worker and scanner with a bounded local exchange."""
     from .file_transport import publish, wait
     from .settings import load_config
@@ -1429,7 +1430,10 @@ def research_with_files(directory, *, clock, progress=None, provider_model=None,
             'reply_sha256': digest(raw.encode()), 'provenance': ready['provenance'],
             'interactive_wait_seconds': wait_seconds}}
 
-    research = AIResearch(gateway=gateway, clock=clock, limits=Limits(**load_config().get('ai_core', {})),
+    limits_config=dict(load_config().get('ai_core', {}))
+    if absolute_runtime_seconds is not None:
+        limits_config['absolute_runtime_seconds']=absolute_runtime_seconds
+    research = AIResearch(gateway=gateway, clock=clock, limits=Limits(**limits_config),
                           model_view=ai_view.VIEW, transport=FILE_TRANSPORT,
                           absolute_started=absolute_started)
     research.status.update(transport=FILE_TRANSPORT, model_execution_observed=False,
