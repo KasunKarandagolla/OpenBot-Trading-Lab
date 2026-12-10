@@ -1,3 +1,11 @@
+# D82 Session 03 ? implementation and offline verification
+
+- Implementation `901325357e10c89e09e4ce9aa6bcea70d7e848e5` builds on `c2840d0e3999cbb4724d2cb7d520327843dacb51`.
+- The [Session 03 report](SESSION_03.md) records the method, family and measurement coverage, the passing analytical and simulated publication checks, retained archive hashes and baseline failures. The archived native Shortlist fixture remains invalid on both revisions.
+- Next dependency is independent supervisory review. Production qualification, complete Basis coverage and owner delivery remain open.
+
+---
+
 # December 5 offline analytical continuation — partial, verification in progress
 
 - Starting commit `1940263ecf42abb361124c431bb89034f01d8018`. No market or model requests, new provider operations, or trading were authorized or performed.
