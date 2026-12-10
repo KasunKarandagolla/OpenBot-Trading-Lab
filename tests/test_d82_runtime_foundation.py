@@ -29,6 +29,34 @@ class RuntimeFoundation(unittest.TestCase):
             if child.poll() is None:
                 runner._stop_process_group(child)
 
+    def test_unconfirmed_kill_has_bounded_reap_and_does_not_report_interrupted(self):
+        class Stuck:
+            pid=123
+            def poll(self):return None
+            def wait(self,timeout):
+                self.timeout=timeout
+                raise subprocess.TimeoutExpired('fixture',timeout)
+        child=Stuck()
+        with patch.object(runner.os,'getpgid',return_value=123), \
+                patch.object(runner.os,'killpg') as kill, \
+                patch.object(runner.time,'monotonic',return_value=100):
+            with self.assertRaisesRegex(ContractError,'RUNNER_TERMINATION_UNCONFIRMED'):
+                runner._wait_for_worker(child,99)
+        self.assertEqual(child.timeout,0.25)
+        kill.assert_called_once_with(123,runner.signal.SIGKILL)
+
+    def test_exited_or_wrong_group_process_is_never_signalled(self):
+        class Exited:
+            pid=123
+            def poll(self):return 0
+        class WrongGroup:
+            pid=456
+            def poll(self):return None
+        with patch.object(runner.os,'killpg') as kill, patch.object(runner.os,'getpgid',return_value=999):
+            self.assertTrue(runner._stop_process_group(Exited()))
+            self.assertFalse(runner._stop_process_group(WrongGroup()))
+        kill.assert_not_called()
+
     def test_launcher_preflight_is_killed_at_original_deadline(self):
         popen=subprocess.Popen
         def blocked(_command,**kwargs):
@@ -38,6 +66,16 @@ class RuntimeFoundation(unittest.TestCase):
             with self.assertRaisesRegex(ContractError,'RUN_ABSOLUTE_RUNTIME_LIMIT'):
                 runner.bounded_file_start(None,None,'a'*32,started=started)
         self.assertLess(time.monotonic()-(started+3599.75),3)
+
+    def test_git_preflight_uses_deadline_and_bounded_cleanup(self):
+        popen=subprocess.Popen
+        def blocked(_command,**kwargs):
+            return popen([sys.executable,'-c','import time; time.sleep(30)'],**kwargs)
+        started=time.monotonic()
+        with patch.object(runner.subprocess,'Popen',side_effect=blocked):
+            with self.assertRaisesRegex(ContractError,'RUN_ABSOLUTE_RUNTIME_LIMIT'):
+                runner._bounded_git_output(('status','--porcelain'),deadline=started+0.25)
+        self.assertLess(time.monotonic()-started,3)
 
     def test_launcher_passes_its_original_monotonic_origin_to_child(self):
         class Child:
@@ -78,6 +116,26 @@ class RuntimeFoundation(unittest.TestCase):
                 with self.assertRaisesRegex(ContractError,'RUNNER_ALREADY_ACTIVE'):
                     runner.bounded_direct_cli(['scan','now'],started=time.monotonic())
                 spawn.assert_not_called()
+
+    def test_unconfirmed_direct_worker_keeps_exclusion_after_parent_returns(self):
+        work=ROOT/'work';work.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=work) as tmp, patch.object(runner,'BASE',Path(tmp)):
+            popen=subprocess.Popen;children=[]
+            def blocked(_command,**kwargs):
+                child=popen([sys.executable,'-c','import time; time.sleep(30)'],**kwargs)
+                children.append(child)
+                return child
+            try:
+                with patch.object(runner,'_direct_configured_limit',return_value=3600), \
+                        patch.object(runner.subprocess,'Popen',side_effect=blocked), \
+                        patch.object(runner,'_wait_for_worker',side_effect=ContractError('RUNNER_TERMINATION_UNCONFIRMED')):
+                    with self.assertRaisesRegex(ContractError,'RUNNER_TERMINATION_UNCONFIRMED'):
+                        runner.bounded_direct_cli(['scan','now'],started=time.monotonic())
+                with self.assertRaisesRegex(ContractError,'RUNNER_ALREADY_ACTIVE'):
+                    runner._reject_direct_live()
+            finally:
+                for child in children:runner._stop_process_group(child)
+            runner._reject_direct_live()
 
     def test_direct_cli_supervisor_uses_the_reserved_configured_limit(self):
         work=ROOT/'work';work.mkdir(exist_ok=True)
@@ -141,11 +199,13 @@ class RuntimeFoundation(unittest.TestCase):
                 self.assertFalse(runner._verified_process(record))
         with patch.object(runner, '_process_token', return_value=None):
             self.assertFalse(runner._verified_process({'pid':123,'start_token':'original'}))
-        with patch.object(runner.os, 'kill'), patch.object(runner, '_process_token', return_value=None):
+        with patch.object(runner.os, 'kill'), patch.object(runner, '_proc_identity', return_value=(None,None)):
             self.assertEqual(runner._process_state({'pid':123,'start_token':'original'}), 'UNKNOWN')
-        with patch.object(runner.os,'kill'), patch.object(runner,'_process_token',return_value='replacement'):
+        with patch.object(runner.os,'kill'), patch.object(runner,'_proc_identity',return_value=('S','replacement')):
             self.assertEqual(runner._process_state({'pid':123,'start_token':'original'}),'DEAD')
             self.assertEqual(runner._process_state({'pid':123,'start_token':'replacement'}),'ALIVE')
+        with patch.object(runner.os,'kill'), patch.object(runner,'_proc_identity',return_value=('Z','original')):
+            self.assertEqual(runner._process_state({'pid':123,'start_token':'original'}),'DEAD')
 
     def test_other_runner_reservation_blocks_until_known_terminal(self):
         work=ROOT/'work';work.mkdir(exist_ok=True)
@@ -182,13 +242,39 @@ class RuntimeFoundation(unittest.TestCase):
             runner._write(folder/'state.json',{'job_id':job,'state':'SCANNING',
                 'review_transport':runner.FILE_TRANSPORT,'supervisor_required':True})
             runner._write(folder/'worker-process.json',{'pid':123,'start_token':'original'})
-            for state in ('UNKNOWN','ALIVE'):
+            for state,label in (('UNKNOWN','UNKNOWN'),('ALIVE','VERIFIED_ALIVE')):
                 with patch.object(runner,'_process_state',return_value=state):
-                    self.assertEqual(runner.file_status(job)['state'],'SCANNING')
+                    status=runner.file_status(job)
+                    self.assertEqual(status['state'],'SCANNING')
+                    self.assertEqual(status['ownership'],{'supervisor':'MISSING','worker':label})
             with patch.object(runner,'_process_state',return_value='DEAD'):
                 result=runner.file_status(job)
             self.assertEqual(result['state'],'INTERRUPTED')
+            self.assertEqual(result['ownership']['worker'],'NOT_ALIVE_AS_RECORDED')
             self.assertIn('NO_AUTOMATIC_REPLAY',result['reason'])
+
+    def test_unreadable_worker_identity_stays_reserved_without_supervisor(self):
+        work=ROOT/'work';work.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=work) as tmp, patch.object(runner,'BASE',Path(tmp)):
+            job='20261201T000000Z-'+'6'*32;folder=runner._job(job)
+            runner._write(folder/'state.json',{'job_id':job,'state':'SCANNING',
+                'review_transport':runner.FILE_TRANSPORT,'supervisor_required':True})
+            (folder/'worker-process.json').write_text('{',encoding='utf-8')
+            result=runner.file_status(job)
+            self.assertEqual(result['state'],'SCANNING')
+            self.assertEqual(result['ownership'],{'supervisor':'MISSING','worker':'UNKNOWN'})
+
+    def test_missing_worker_record_after_scanning_stays_reserved(self):
+        work=ROOT/'work';work.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=work) as tmp, patch.object(runner,'BASE',Path(tmp)):
+            job='20261201T000000Z-'+'d'*32;folder=runner._job(job)
+            runner._write(folder/'state.json',{'job_id':job,'state':'SCANNING',
+                'review_transport':runner.FILE_TRANSPORT,'supervisor_required':True})
+            runner._write(folder/'process.json',{'pid':123,'start_token':'supervisor'})
+            with patch.object(runner,'_process_state',return_value='DEAD'):
+                result=runner.file_status(job)
+            self.assertEqual(result['state'],'SCANNING')
+            self.assertEqual(result['ownership']['worker'],'MISSING')
 
     def test_expired_checkpoint_cannot_restore_success(self):
         from researcher.file_transport import BOOT_ID
@@ -262,6 +348,36 @@ class RuntimeFoundation(unittest.TestCase):
             self.assertIn('RUN_ABSOLUTE_RUNTIME_LIMIT',state['reason'])
             self.assertEqual(evidence.read_text(encoding='utf-8'),'committed evidence')
 
+    def test_unconfirmed_file_worker_remains_reserved(self):
+        from researcher.file_transport import BOOT_ID
+        work=ROOT/'work';work.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=work) as tmp, patch.object(runner,'BASE',Path(tmp)):
+            job='20261201T000000Z-'+'c'*32;folder=runner._job(job)
+            state={'job_id':job,'state':'STARTING','review_transport':runner.FILE_TRANSPORT,
+                'supervisor_required':True,'runtime':{'started_monotonic':time.monotonic(),
+                    'absolute_runtime_seconds':60,'monotonic_boot_id':BOOT_ID}}
+            runner._write(folder/'state.json',state)
+            runner._write(folder/'process.json',runner._process_record(os.getpid()))
+            popen=subprocess.Popen;children=[]
+            def blocked(_argv,**kwargs):
+                child=popen([sys.executable,'-c','import time; time.sleep(30)'],**kwargs)
+                children.append(child)
+                runner._write(folder/'worker-process.json',runner._process_record(child.pid))
+                runner._write(folder/'state.json',{**state,'state':'SCANNING'})
+                return child
+            try:
+                with patch.object(runner.subprocess,'Popen',side_effect=blocked), \
+                        patch.object(runner,'_wait_for_worker',side_effect=ContractError('RUNNER_TERMINATION_UNCONFIRMED')):
+                    with self.assertRaisesRegex(ContractError,'RUNNER_TERMINATION_UNCONFIRMED'):
+                        runner.supervise_file_job(job)
+                def identities(record):return 'DEAD' if record['pid']==os.getpid() else 'ALIVE'
+                with patch.object(runner,'_process_state',side_effect=identities):
+                    result=runner.file_status(job)
+                self.assertEqual(result['state'],'SCANNING')
+                self.assertEqual(result['ownership']['worker'],'VERIFIED_ALIVE')
+            finally:
+                for child in children:runner._stop_process_group(child)
+
     def test_worker_dies_when_supervisor_process_dies(self):
         work=ROOT/'work';work.mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(dir=work) as tmp:
@@ -319,6 +435,7 @@ class RuntimeFoundation(unittest.TestCase):
             self.assertEqual(runner.file_status(job)['delivery_status'],'NOT_VERIFIED')
             runner._write_completion_checkpoint(folder,job,commit,'COMPLETED',publication_receipt=True)
             status=runner.file_status(job)
+            self.assertEqual(status['state'],'INTERRUPTED')
             self.assertEqual(status['publication_status'],'LOCALLY_VERIFIED')
             self.assertEqual(status['delivery_status'],'NOT_VERIFIED')
             (folder/'report.json').write_text('{}',encoding='utf-8')
@@ -352,13 +469,13 @@ class RuntimeFoundation(unittest.TestCase):
             class Child:
                 pid = 123
             def git(argv, **kwargs):
-                calls.append(kwargs['timeout'])
+                calls.append(kwargs['deadline']-clock[0])
                 clock[0] += 5
-                return 'a' * 40 if argv[-1] == 'HEAD' else ''
+                return 'a' * 40 if 'rev-parse' in argv else ''
             with patch.object(runner, 'BASE', base), patch.object(runner.Path, 'cwd', return_value=ROOT), \
                     patch.object(runner.time, 'monotonic', side_effect=lambda:clock[0]), \
                     patch('researcher.settings.load_config', return_value={'ai_core':{'absolute_runtime_seconds':60}}), \
-                    patch.object(runner.subprocess, 'check_output', side_effect=git), \
+                    patch.object(runner, '_bounded_git_output', side_effect=git), \
                     patch.object(runner.subprocess, 'Popen', return_value=Child()) as spawn, \
                     patch.object(runner, '_process_record', return_value={'pid':123,'start_token':'token'}), \
                     patch.object(runner, '_process_state', return_value='ALIVE'):
@@ -378,6 +495,13 @@ class RuntimeFoundation(unittest.TestCase):
                 self.assertEqual(calls[:2], [60, 55])
                 second=runner.start_file(request_id=request_id)
                 self.assertEqual(second['job_id'], first['job_id'])
+                with self.assertRaisesRegex(ContractError,'RUNNER_ALREADY_ACTIVE'):
+                    runner.start_file(request_id='e'*32)
+                self.assertFalse((base/'file-requests'/('e'*32+'.json')).exists())
+                corrupt=base/'file-requests'/('f'*32+'.json')
+                runner._write(corrupt,{'job_id':first['job_id'],'request_id':'0'*32})
+                with self.assertRaisesRegex(ContractError,'RUNNER_REQUEST_BINDING_INVALID'):
+                    runner.start_file(request_id='f'*32)
                 runner._transition(runner._job(first['job_id']),'INTERRUPTED',reason='TEST_INTERRUPTION')
                 retry=runner.start_file(request_id=request_id)
                 self.assertEqual(retry['job_id'],first['job_id'])
@@ -385,6 +509,123 @@ class RuntimeFoundation(unittest.TestCase):
                 with self.assertRaisesRegex(ContractError,'RUNNER_REQUEST_ID_REQUIRED_FOR_NEW_RUN'):
                     runner.start_file()
                 self.assertEqual(spawn.call_count, 1)
+
+    def test_next_start_repairs_interrupted_index_before_replacing_active(self):
+        work=ROOT/'work';work.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=work) as tmp, patch.object(runner,'BASE',Path(tmp)), \
+                patch.object(runner.Path,'cwd',return_value=ROOT), \
+                patch('researcher.settings.load_config',return_value={'ai_core':{'absolute_runtime_seconds':60}}), \
+                patch.object(runner,'_bounded_git_output',side_effect=lambda args,**kw:'a'*40 if 'rev-parse' in args else ''), \
+                patch.object(runner.subprocess,'Popen') as spawn, \
+                patch.object(runner,'_process_record',return_value={'pid':123,'start_token':'token'}):
+            original=runner._write
+            def fail_index(path,value):
+                if path.parent.name=='file-requests':raise OSError('injected index failure')
+                return original(path,value)
+            request='9'*32
+            with patch.object(runner,'_write',side_effect=fail_index):
+                with self.assertRaises(OSError):runner.start_file(request_id=request)
+            old=runner._read(Path(tmp)/'file-active.json')['job_id']
+            spawn.assert_not_called()
+            successor=runner.start_file(request_id='a'*32)
+            self.assertNotEqual(successor['job_id'],old)
+            retry=runner.start_file(request_id=request)
+            self.assertEqual(retry['job_id'],old)
+            self.assertEqual(retry['state'],'INTERRUPTED')
+            self.assertEqual(runner._bound_file_request(Path(tmp)/'file-requests'/(request+'.json'),request),retry['job_id'])
+            spawn.assert_called_once()
+
+    def test_failed_supervisor_publication_stops_child_before_releasing_worker_gate(self):
+        import fcntl
+        work=ROOT/'work';work.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=work) as tmp, patch.object(runner,'BASE',Path(tmp)), \
+                patch.object(runner.Path,'cwd',return_value=ROOT), \
+                patch('researcher.settings.load_config',return_value={}), \
+                patch.object(runner,'_bounded_git_output',side_effect=lambda args,**kw:'a'*40 if 'rev-parse' in args else ''), \
+                patch.object(runner.subprocess,'Popen') as spawn, \
+                patch.object(runner,'_process_record',return_value={'pid':123,'start_token':'token'}):
+            original=runner._write
+            def fail_after_publish(path,value):
+                original(path,value)
+                if path.name=='process.json':raise OSError('injected directory sync failure')
+            def stop(child):
+                self.assertIs(child,spawn.return_value)
+                key=runner._read(Path(tmp)/'file-active.json')['job_id']
+                with (runner._job(key)/'state.lock').open('ab') as lock:
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                return True
+            with patch.object(runner,'_write',side_effect=fail_after_publish), \
+                    patch.object(runner,'_stop_process_group',side_effect=stop) as cleanup:
+                with self.assertRaisesRegex(ContractError,'RUNNER_PROCESS_START_FAILED'):
+                    runner.start_file(request_id='7'*32)
+            cleanup.assert_called_once()
+            self.assertEqual(runner.start_file(request_id='7'*32)['state'],'FAILED')
+            spawn.assert_called_once()
+
+    def test_failed_reservation_directory_sync_never_spawns(self):
+        work=ROOT/'work';work.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=work) as tmp, patch.object(runner,'BASE',Path(tmp)), \
+                patch.object(runner.Path,'cwd',return_value=ROOT), \
+                patch('researcher.settings.load_config',return_value={'ai_core':{'absolute_runtime_seconds':60}}), \
+                patch.object(runner,'_bounded_git_output',side_effect=lambda args,**kw:'a'*40 if 'rev-parse' in args else ''), \
+                patch.object(runner.subprocess,'Popen') as spawn:
+            request='8'*32
+            with patch.object(runner,'_sync_reservation_ancestors',side_effect=OSError('injected sync failure')):
+                with self.assertRaises(OSError):runner.start_file(request_id=request)
+            retry=runner.start_file(request_id=request)
+            self.assertEqual(retry['state'],'INTERRUPTED')
+            spawn.assert_not_called()
+
+    def test_worker_registration_race_does_not_false_interrupt(self):
+        work=ROOT/'work';work.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=work) as tmp, patch.object(runner,'BASE',Path(tmp)):
+            job='20261201T000000Z-'+'a'*32;folder=runner._job(job)
+            state={'job_id':job,'state':'STARTING','review_transport':runner.FILE_TRANSPORT,'supervisor_required':True}
+            runner._write(folder/'state.json',state)
+            runner._write(folder/'process.json',{'pid':111,'start_token':'supervisor'})
+            observed=[False]
+            def process_state(record):
+                if record['pid']==111 and not observed[0]:
+                    observed[0]=True
+                    runner._write(folder/'worker-process.json',{'pid':222,'start_token':'worker'})
+                    runner._write(folder/'state.json',{**state,'state':'SCANNING'})
+                return 'DEAD' if record['pid']==111 else 'ALIVE'
+            with patch.object(runner,'_process_state',side_effect=process_state):
+                self.assertEqual(runner.file_status(job)['state'],'SCANNING')
+
+    def test_recovery_does_not_block_on_held_state_lock(self):
+        import fcntl
+        work=ROOT/'work';work.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=work) as tmp, patch.object(runner,'BASE',Path(tmp)):
+            job='20261201T000000Z-'+'b'*32;folder=runner._job(job)
+            runner._write(folder/'state.json',{'job_id':job,'state':'SCANNING',
+                'review_transport':runner.FILE_TRANSPORT,'supervisor_required':True})
+            runner._write(folder/'worker-process.json',{'pid':222,'start_token':'worker'})
+            with (folder/'state.lock').open('ab') as held:
+                fcntl.flock(held,fcntl.LOCK_EX)
+                started=time.monotonic()
+                with patch.object(runner,'_process_state',return_value='DEAD'):
+                    self.assertEqual(runner.file_status(job)['state'],'SCANNING')
+                self.assertLess(time.monotonic()-started,2)
+
+    def test_request_index_and_run_must_bind_the_same_key_and_job(self):
+        work=ROOT/'work';work.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=work) as tmp, patch.object(runner,'BASE',Path(tmp)):
+            key='c'*32;job='20261201T000000Z-'+'8'*32
+            path=Path(tmp)/'file-requests'/(key+'.json')
+            runner._write(path,{'job_id':job,'request_id':key})
+            runner._write(runner._job(job)/'state.json',{'job_id':job,'request_id':key,
+                'state':'INTERRUPTED','review_transport':runner.FILE_TRANSPORT})
+            self.assertEqual(runner._bound_file_request(path,key),job)
+            runner._write(path,{'job_id':job,'request_id':'d'*32})
+            with self.assertRaisesRegex(ContractError,'RUNNER_REQUEST_BINDING_INVALID'):
+                runner._bound_file_request(path,key)
+            runner._write(path,{'job_id':job,'request_id':key})
+            runner._write(runner._job(job)/'state.json',{'job_id':job,'request_id':'d'*32,
+                'state':'INTERRUPTED','review_transport':runner.FILE_TRANSPORT})
+            with self.assertRaisesRegex(ContractError,'RUNNER_REQUEST_BINDING_INVALID'):
+                runner._bound_file_request(path,key)
 
 
 if __name__ == '__main__':

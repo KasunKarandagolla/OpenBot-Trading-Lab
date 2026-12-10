@@ -17,7 +17,7 @@ class OpenBotRunnerContract(unittest.TestCase):
         self.private.write_text(encode(self.f.config));self.key='a'*32
         for name,value in [('BASE',self.base),('PRIVATE',self.private)]:
             p=patch.object(runner,name,value);p.start();self.addCleanup(p.stop)
-        self.git=patch('subprocess.check_output',side_effect=lambda cmd,**kw:'a'*40+'\n' if 'rev-parse' in cmd else '')
+        self.git=patch.object(runner,'_bounded_git_output',side_effect=lambda cmd,**kw:'a'*40+'\n' if 'rev-parse' in cmd else '')
         self.git.start();self.addCleanup(self.git.stop)
         self.spawn=patch('subprocess.Popen',return_value=SimpleNamespace(pid=os.getpid()))
         self.process=self.spawn.start();self.addCleanup(self.spawn.stop)
@@ -37,6 +37,14 @@ class OpenBotRunnerContract(unittest.TestCase):
         with self.assertRaisesRegex(ContractError,'RUNNER_ALREADY_ACTIVE'):
             runner.start(self.key)
         self.process.assert_not_called()
+
+    def test_status_recovery_returns_busy_when_state_lock_is_held(self):
+        import fcntl
+        job=runner.start(self.key)['job_id']
+        with (runner._job(job)/'state.lock').open('ab') as held:
+            fcntl.flock(held,fcntl.LOCK_EX)
+            with self.assertRaisesRegex(ContractError,'RUNNER_ALREADY_ACTIVE'):
+                runner.status(job)
 
     def test_wrong_cwd_unowned_turn_and_no_current_native_turn_never_spawn(self):
         with patch('pathlib.Path.cwd',return_value=self.f.root):

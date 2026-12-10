@@ -331,7 +331,7 @@ class CompleteWorkflow(unittest.TestCase):
         for name,value in [('researcher.binance.OfficialResearchAPI',self.api),
                 ('researcher.discovery.BasisMCP',self.client),('researcher.screening.BasisScreenSource',self.screen)]:
             p=patch(name,return_value=value);p.start();self.addCleanup(p.stop)
-        p=patch('subprocess.check_output',side_effect=lambda cmd,**kw:'7'*40+'\n' if 'rev-parse' in cmd else '')
+        p=patch.object(runner,'_bounded_git_output',side_effect=lambda cmd,**kw:'7'*40+'\n' if 'rev-parse' in cmd else '')
         p.start();self.addCleanup(p.stop)
 
     def run_workflow(self,*,invalidate=False,age_points=False):

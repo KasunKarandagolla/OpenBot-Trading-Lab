@@ -54,6 +54,24 @@ def _read(path):
     return value
 
 
+def _sync_directory(path):
+    if os.name=='nt':return  # The supervised runner requires POSIX locks.
+    fd=os.open(path,os.O_RDONLY|getattr(os,'O_DIRECTORY',0))
+    try:os.fsync(fd)
+    finally:os.close(fd)
+
+
+def _sync_reservation_ancestors(path):
+    """Persist newly created reservation directories before spawning."""
+    work=(ROOT/'work').resolve()
+    current=under_work(path).resolve()
+    while current!=work:
+        _sync_directory(current)
+        current=current.parent
+    _sync_directory(work)
+    _sync_directory(work.parent)
+
+
 def _write(path,value):
     path=under_work(path);path.parent.mkdir(parents=True,exist_ok=True)
     temp=path.with_name('.'+path.name+'-'+uuid.uuid4().hex)
@@ -61,6 +79,7 @@ def _write(path,value):
         with temp.open('x',encoding='utf-8') as f:
             f.write(encode(value)+'\n');f.flush();os.fsync(f.fileno())
         os.replace(temp,path)
+        _sync_directory(path.parent)
     finally:temp.unlink(missing_ok=True)
 
 
@@ -107,6 +126,7 @@ def _valid_publication_receipt(folder,job_id,commit,expected_hash):
 def _recover_completion_checkpoint(folder,job_id,data):
     if data.get('state') in {'COMPLETED','PARTIAL','FAILED'}:return data
     if data.get('state') not in {'STARTING','SCANNING','FILE_REVIEW_ACCEPTED','INTERRUPTED'}:return data
+    if data.get('supervisor_required') and data.get('state')=='INTERRUPTED':return data
     if data.get('supervisor_required'):
         from .file_transport import BOOT_ID
         runtime=data.get('runtime',{})
@@ -151,9 +171,10 @@ def _recover_completion_checkpoint(folder,job_id,data):
             if expected!=('COMPLETED' if complete else 'PARTIAL'):return data
     except (ContractError,OSError,ValueError,TypeError,KeyError):
         return data
-    with _file_guard(folder/'state.lock'):
+    with _file_guard(folder/'state.lock',nonblocking=True):
         latest=_read(folder/'state.json')
         if latest.get('state') in {'COMPLETED','PARTIAL','FAILED'}:return latest
+        if latest.get('supervisor_required') and latest.get('state')=='INTERRUPTED':return latest
         if latest.get('supervisor_required'):
             from .file_transport import BOOT_ID
             latest_runtime=latest.get('runtime',{})
@@ -171,8 +192,8 @@ def _recover_completion_checkpoint(folder,job_id,data):
         return latest
 
 
-def _transition(folder,state,**fields):
-    with _file_guard(folder/'state.lock'):
+def _transition(folder,state,*,nonblocking=False,**fields):
+    with _file_guard(folder/'state.lock',nonblocking=nonblocking):
         return _transition_locked(folder,state,**fields)
 
 
@@ -205,7 +226,8 @@ def _transition_locked(folder,state,**fields):
 
 
 @contextmanager
-def _file_guard(path, *, nonblocking=False, deadline=None):
+def _file_guard(path, *, nonblocking=False, deadline=None, unlock_on_exit=True,
+                timeout_error='RUN_ABSOLUTE_RUNTIME_LIMIT'):
     # The approved runner executes in WSL/POSIX. OS ownership releases this
     # guard on a crash; an abandoned exclusive-create file must not block forever.
     try:import fcntl
@@ -220,15 +242,26 @@ def _file_guard(path, *, nonblocking=False, deadline=None):
             except BlockingIOError:
                 if nonblocking:raise ContractError('RUNNER_ALREADY_ACTIVE') from None
                 remaining=deadline-time.monotonic()
-                if remaining<=0:raise ContractError('RUN_ABSOLUTE_RUNTIME_LIMIT') from None
+                if remaining<=0:raise ContractError(timeout_error) from None
                 time.sleep(min(0.05,remaining))
         try:yield stream
-        finally:fcntl.flock(stream,fcntl.LOCK_UN)
+        finally:
+            # A direct worker inherits the same open-file description. If its
+            # termination is unconfirmed, closing only our descriptor retains
+            # exclusion until that worker actually exits.
+            if unlock_on_exit:fcntl.flock(stream,fcntl.LOCK_UN)
+
+
+def _proc_identity(pid):
+    try:
+        fields=(Path('/proc')/str(pid)/'stat').read_text().rsplit(') ',1)[1].split()
+        return fields[0],fields[19]
+    except (OSError,IndexError):
+        return None,None
 
 
 def _process_token(pid):
-    try:return (Path('/proc')/str(pid)/'stat').read_text().rsplit(') ',1)[1].split()[19]
-    except (OSError,IndexError):return None
+    return _proc_identity(pid)[1]
 
 
 def _process_record(pid):
@@ -256,16 +289,44 @@ def _process_state(record):
         return 'UNKNOWN'
     try:os.kill(record['pid'],0)
     except ProcessLookupError:return 'DEAD'
-    except (PermissionError,OSError):return 'UNKNOWN'
-    expected=record.get('start_token');actual=_process_token(record['pid'])
+    except (OSError,OverflowError):return 'UNKNOWN'
+    state,actual=_proc_identity(record['pid'])
+    if state in {'Z','X','x'}:return 'DEAD'
+    expected=record.get('start_token')
     if not isinstance(expected,str) or not expected or not actual:return 'UNKNOWN'
     return 'ALIVE' if expected==actual else 'DEAD'
 
 
+def _record_process_state(path):
+    try:
+        return _process_state(_read(path))
+    except FileNotFoundError:
+        return 'MISSING'
+    except (OSError,ValueError,TypeError,KeyError,ContractError):
+        return 'UNKNOWN'
+
+
+def _record_identity_status(path):
+    state=_record_process_state(path)
+    return {'ALIVE':'VERIFIED_ALIVE','DEAD':'NOT_ALIVE_AS_RECORDED'}.get(state,state)
+
+
 def _stop_process_group(child):
-    try:os.killpg(child.pid,signal.SIGKILL)
-    except ProcessLookupError:pass
-    child.wait()
+    """Kill only our unreaped session leader and bound the cleanup wait."""
+    if child.poll() is not None:return True
+    try:
+        if os.getpgid(child.pid)!=child.pid:return False
+        os.killpg(child.pid,signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except (PermissionError,OSError):
+        return False
+    try:
+        # Cleanup grace only: it never extends permission to execute research.
+        child.wait(timeout=0.25)
+        return True
+    except subprocess.TimeoutExpired:
+        return False
 
 
 def _wait_for_worker(child, deadline):
@@ -277,7 +338,8 @@ def _wait_for_worker(child, deadline):
             return True
         except subprocess.TimeoutExpired:
             pass
-    _stop_process_group(child)
+    if not _stop_process_group(child):
+        raise ContractError('RUNNER_TERMINATION_UNCONFIRMED')
     return False
 
 
@@ -291,6 +353,27 @@ def _parent_death_guard(parent_pid):
         os._exit(127)
 
 
+def _bounded_git_output(args,*,deadline):
+    """Bound Git and its cleanup without an unbounded post-kill wait."""
+    if time.monotonic()>=deadline:raise ContractError('RUN_ABSOLUTE_RUNTIME_LIMIT')
+    parent=os.getpid()
+    child=subprocess.Popen(['git',*args],cwd=ROOT,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,text=True,start_new_session=True,
+        preexec_fn=lambda:_parent_death_guard(parent))
+    try:
+        stdout,_stderr=child.communicate(timeout=max(0,deadline-time.monotonic()))
+    except subprocess.TimeoutExpired:
+        stopped=False
+        try:stopped=_stop_process_group(child)
+        finally:
+            if child.stdout is not None:child.stdout.close()
+            if child.stderr is not None:child.stderr.close()
+        if not stopped:raise ContractError('RUNNER_TERMINATION_UNCONFIRMED') from None
+        raise ContractError('RUN_ABSOLUTE_RUNTIME_LIMIT') from None
+    if child.returncode:raise ContractError('RUNNER_GIT_PREFLIGHT_FAILED')
+    return stdout
+
+
 def _reject_other_active(pointer):
     """Called with the shared start lock; uncertain prior ownership fails closed."""
     if not pointer.exists():return
@@ -301,6 +384,22 @@ def _reject_other_active(pointer):
         raise ContractError('RUNNER_OTHER_OWNERSHIP_UNCERTAIN') from None
     if state.get('job_id')!=reservation.get('job_id') or state.get('state') not in FINAL:
         raise ContractError('RUNNER_ALREADY_ACTIVE')
+
+
+def _bound_file_request(path,request_id):
+    """A durable key is valid only if both its index and run agree."""
+    try:
+        binding=_read(path)
+        if set(binding)!={'job_id','request_id'} or binding.get('request_id')!=request_id:
+            raise ValueError()
+        key=binding['job_id']
+        state=_read(_job(key)/'state.json')
+        if (state.get('job_id')!=key or state.get('request_id')!=request_id
+                or state.get('review_transport')!=FILE_TRANSPORT):
+            raise ValueError()
+        return key
+    except (OSError,ValueError,TypeError,KeyError,ContractError):
+        raise ContractError('RUNNER_REQUEST_BINDING_INVALID') from None
 
 
 def _reject_direct_live():
@@ -320,10 +419,12 @@ def _direct_configured_limit(started):
         stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,start_new_session=True)
     try:stdout,_stderr=child.communicate(timeout=remaining)
     except subprocess.TimeoutExpired:
-        try:_stop_process_group(child)
+        stopped=False
+        try:stopped=_stop_process_group(child)
         finally:
             if child.stdout is not None:child.stdout.close()
             if child.stderr is not None:child.stderr.close()
+        if not stopped:raise ContractError('RUNNER_TERMINATION_UNCONFIRMED') from None
         raise ContractError('RUN_ABSOLUTE_RUNTIME_LIMIT') from None
     try:limit=int(stdout.strip())
     except (ValueError,TypeError):raise ContractError('RUNNER_CONFIGURATION_INVALID') from None
@@ -335,7 +436,7 @@ def bounded_direct_cli(arguments, *, started):
     """Preserve direct CLI output while supervising its live process group."""
     remaining=3600-(time.monotonic()-started)
     if remaining<=0:raise ContractError('RUN_ABSOLUTE_RUNTIME_LIMIT')
-    with _file_guard(BASE/'direct-live.lock',nonblocking=True) as direct_lock:
+    with _file_guard(BASE/'direct-live.lock',nonblocking=True,unlock_on_exit=False) as direct_lock:
         with _file_guard(BASE/'start.lock',nonblocking=True):
             _reject_other_active(BASE/'active.json')
             _reject_other_active(BASE/'file-active.json')
@@ -422,14 +523,15 @@ def _owner_proof(identity,config,*,expected_commit=None):
 
 
 def start(request_id):
+    started=time.monotonic()
     if not isinstance(request_id,str) or not re.fullmatch('[0-9a-f]{32}',request_id):
         raise ContractError('RUNNER_REQUEST_INVALID')
     if Path.cwd().resolve()!=ROOT:raise ContractError('RUNNER_WRONG_WORKING_DIRECTORY')
     config=load_private(PRIVATE);identity=active_identity(config)
     from .native_identity import compact_adapter_supported
     if not compact_adapter_supported(identity):raise ContractError('RUNNER_AUTONOMOUS_HANDOFF_UNSUPPORTED_FOR_PROVIDER')
-    sha=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip()
-    if subprocess.check_output(['git','status','--porcelain'],cwd=ROOT,text=True):
+    sha=_bounded_git_output(('rev-parse','HEAD'),deadline=started+3600).strip()
+    if _bounded_git_output(('status','--porcelain'),deadline=started+3600):
         raise ContractError('RUNNER_DIRTY_CHECKOUT')
     owner=_owner_proof(identity,config,expected_commit=sha)
     BASE.mkdir(parents=True,exist_ok=True);lock=under_work(BASE/'active.json')
@@ -456,14 +558,14 @@ def start(request_id):
             'trade_authorization':False,'live_acceptance':'PARTIAL; NO_LIVE_RUN_YET'}
         # Atomically publish enough state to recover a crash before state.json.
         folder=_job(key)
-        with _file_guard(folder/'state.lock'):
+        with _file_guard(folder/'state.lock',deadline=started+3600):
             _write(lock,{'job_id':key,'turn_ref':identity['turn_ref'],'initial_state':initial})
             _write(folder/'state.json',initial)
     try:
         with (folder/'worker.log').open('x',encoding='utf-8') as log:
             child=subprocess.Popen([sys.executable,'-m','researcher.openbot_runner','_worker','--job-id',key],
                 cwd=ROOT,stdin=subprocess.DEVNULL,stdout=log,stderr=log,start_new_session=True)
-        with _file_guard(folder/'state.lock'):
+        with _file_guard(folder/'state.lock',deadline=started+3600):
             _write(folder/'process.json',_process_record(child.pid))
     except OSError:
         _transition(folder,'FAILED',reason='RUNNER_PROCESS_START_FAILED');raise ContractError('RUNNER_PROCESS_START_FAILED') from None
@@ -493,34 +595,46 @@ def start_file(configured_provider=None, configured_model=None, request_id=None,
     limits = Limits(**load_config().get('ai_core', {}))
     if not BOOT_ID:
         raise ContractError('RUNNER_MONOTONIC_CLOCK_UNAVAILABLE')
-    def git_preflight(*args):
-        remaining = limits.absolute_runtime_seconds - (time.monotonic() - started)
-        if remaining <= 0:
-            raise ContractError('RUN_ABSOLUTE_RUNTIME_LIMIT')
-        try:
-            return subprocess.check_output(['git', *args], cwd=ROOT, text=True, timeout=remaining)
-        except subprocess.TimeoutExpired:
-            raise ContractError('RUN_ABSOLUTE_RUNTIME_LIMIT') from None
-    sha = git_preflight('rev-parse', 'HEAD').strip()
-    if git_preflight('status', '--porcelain'):
+    deadline=started+limits.absolute_runtime_seconds
+    sha = _bounded_git_output(('rev-parse','HEAD'),deadline=deadline).strip()
+    if _bounded_git_output(('status','--porcelain'),deadline=deadline):
         raise ContractError('RUNNER_DIRTY_CHECKOUT')
     BASE.mkdir(parents=True, exist_ok=True)
     with _file_guard(BASE/'start.lock', nonblocking=True):
-        _reject_direct_live()
-        _reject_other_active(BASE/'active.json')
         request_path=BASE/'file-requests'/('%s.json' % request_id) if request_id else None
         if request_path is not None and request_path.exists():
-            return file_status(_read(request_path)['job_id'],_start_guard_held=True)
+            return file_status(_bound_file_request(request_path,request_id),_start_guard_held=True)
+        _reject_direct_live()
+        _reject_other_active(BASE/'active.json')
         active = BASE/'file-active.json'
         if active.exists():
-            old = _read(active)['job_id']
+            try:
+                active_record=_read(active)
+                if set(active_record)!={'job_id'}:raise ValueError()
+                old=active_record['job_id']
+                old_state=_read(_job(old)/'state.json')
+                if old_state.get('job_id')!=old or old_state.get('review_transport')!=FILE_TRANSPORT:
+                    raise ValueError()
+                old_request=old_state.get('request_id')
+                if old_request is not None and (not isinstance(old_request,str)
+                        or not re.fullmatch('[0-9a-f]{32}',old_request)):
+                    raise ValueError()
+            except (OSError,ValueError,TypeError,KeyError,ContractError):
+                raise ContractError('RUNNER_REQUEST_BINDING_INVALID') from None
             prior=file_status(old,_start_guard_held=True)
-            old_state=_read(_job(old)/'state.json')
-            if request_id is not None and old_state.get('request_id')==request_id:
-                _write(request_path,{'job_id':old,'request_id':request_id})
+            if old_request is not None and (old_request==request_id or prior['state'] in FINAL):
+                old_path=BASE/'file-requests'/('%s.json' % old_request)
+                if old_path.exists():
+                    if _bound_file_request(old_path,old_request)!=old:
+                        raise ContractError('RUNNER_REQUEST_BINDING_INVALID')
+                else:
+                    # Keep the previous key reachable before replacing active.
+                    _write(old_path,{'job_id':old,'request_id':old_request})
+                    _sync_reservation_ancestors(old_path.parent)
+            if request_id is not None and old_request==request_id:
                 return prior
             if prior['state'] not in FINAL:
-                return prior
+                raise ContractError('RUNNER_ALREADY_ACTIVE')
             if request_id is None:
                 # An unkeyed retry cannot be distinguished from a new owner
                 # request once the previous run is terminal. Fail closed.
@@ -544,19 +658,29 @@ def start_file(configured_provider=None, configured_model=None, request_id=None,
         _write(active, {'job_id':key})
         if request_path is not None:
             _write(request_path,{'job_id':key,'request_id':request_id})
-        try:
-            with (folder/'worker.log').open('x', encoding='utf-8') as log:
-                child = subprocess.Popen([sys.executable, '-m', 'researcher.openbot_runner',
-                    '_file_supervisor', '--job-id', key], cwd=ROOT, stdin=subprocess.DEVNULL,
-                    stdout=log, stderr=log, start_new_session=True)
-            record=_process_record(child.pid)
-            if not record['start_token']:
-                child.kill();child.wait()
-                raise OSError('supervisor identity unavailable')
-            _write(folder/'process.json', record)
-        except OSError:
-            _transition(folder, 'FAILED', reason='RUNNER_PROCESS_START_FAILED')
-            raise ContractError('RUNNER_PROCESS_START_FAILED') from None
+        _sync_reservation_ancestors(folder)
+        if request_path is not None:
+            _sync_reservation_ancestors(request_path.parent)
+        with _file_guard(folder/'state.lock',deadline=deadline):
+            if time.monotonic()>=deadline:
+                _transition_locked(folder,'INTERRUPTED',reason='RUN_ABSOLUTE_RUNTIME_LIMIT; NO_AUTOMATIC_REPLAY')
+                raise ContractError('RUN_ABSOLUTE_RUNTIME_LIMIT')
+            child=None
+            try:
+                with (folder/'worker.log').open('x', encoding='utf-8') as log:
+                    child = subprocess.Popen([sys.executable, '-m', 'researcher.openbot_runner',
+                        '_file_supervisor', '--job-id', key], cwd=ROOT, stdin=subprocess.DEVNULL,
+                        stdout=log, stderr=log, start_new_session=True)
+                record=_process_record(child.pid)
+                if not record['start_token']:raise OSError('supervisor identity unavailable')
+                _write(folder/'process.json', record)
+            except OSError:
+                # The supervisor needs this lock before it can spawn a worker.
+                # A failed directory sync can leave the process record visible.
+                if child is not None and not _stop_process_group(child):
+                    raise ContractError('RUNNER_TERMINATION_UNCONFIRMED') from None
+                _transition_locked(folder,'FAILED',reason='RUNNER_PROCESS_START_FAILED')
+                raise ContractError('RUNNER_PROCESS_START_FAILED') from None
     return file_status(key)
 
 
@@ -573,10 +697,12 @@ def bounded_file_start(provider,model,request_id,*,started):
     try:
         stdout,_stderr=child.communicate(timeout=remaining)
     except subprocess.TimeoutExpired:
-        try:_stop_process_group(child)
+        stopped=False
+        try:stopped=_stop_process_group(child)
         finally:
             if child.stdout is not None:child.stdout.close()
             if child.stderr is not None:child.stderr.close()
+        if not stopped:raise ContractError('RUNNER_TERMINATION_UNCONFIRMED') from None
         raise ContractError('RUN_ABSOLUTE_RUNTIME_LIMIT') from None
     try:result=json.loads(stdout)
     except (ValueError,TypeError):raise ContractError('RUNNER_START_RESULT_INVALID') from None
@@ -598,7 +724,7 @@ def supervise_file_job(key):
     started=runtime.get('started_monotonic');limit=runtime.get('absolute_runtime_seconds')
     if (not BOOT_ID or runtime.get('monotonic_boot_id')!=BOOT_ID
             or type(started) not in (int,float) or type(limit) is not int or not 0 < limit <= 3600):
-        _transition(folder,'INTERRUPTED',reason='RUNNER_MONOTONIC_CLOCK_CHANGED; NO_AUTOMATIC_REPLAY')
+        _transition(folder,'INTERRUPTED',nonblocking=True,reason='RUNNER_MONOTONIC_CLOCK_CHANGED; NO_AUTOMATIC_REPLAY')
         return
     deadline=started+limit
     # The launcher publishes our identity. If it dies before publication, no
@@ -613,7 +739,7 @@ def supervise_file_job(key):
             return
         time.sleep(min(0.05,max(0,deadline-time.monotonic())))
     else:
-        _transition(folder,'INTERRUPTED',reason='RUN_ABSOLUTE_RUNTIME_LIMIT; NO_AUTOMATIC_REPLAY')
+        _transition(folder,'INTERRUPTED',nonblocking=True,reason='RUN_ABSOLUTE_RUNTIME_LIMIT; NO_AUTOMATIC_REPLAY')
         return
     with _file_guard(folder/'state.lock',deadline=deadline):
         if _read(folder/'state.json').get('state')!='STARTING':return
@@ -626,11 +752,11 @@ def supervise_file_job(key):
             preexec_fn=lambda:_parent_death_guard(parent))
     completed=_wait_for_worker(child,deadline)
     if not completed:
-        _transition(folder,'INTERRUPTED',reason='RUN_ABSOLUTE_RUNTIME_LIMIT; NO_AUTOMATIC_REPLAY')
+        _transition(folder,'INTERRUPTED',nonblocking=True,reason='RUN_ABSOLUTE_RUNTIME_LIMIT; NO_AUTOMATIC_REPLAY')
     else:
         state=_read(folder/'state.json')
         if state.get('state') not in FINAL:
-            _transition(folder,'INTERRUPTED',reason='RUNNER_WORKER_ENDED; NO_AUTOMATIC_REPLAY')
+            _transition(folder,'INTERRUPTED',nonblocking=True,reason='RUNNER_WORKER_ENDED; NO_AUTOMATIC_REPLAY')
 
 
 def file_status(key, *, _start_guard_held=False):
@@ -643,17 +769,18 @@ def file_status(key, *, _start_guard_held=False):
         from .file_transport import BOOT_ID
         origin=data.get('runtime',{}).get('monotonic_boot_id')
         if BOOT_ID and origin and BOOT_ID!=origin:
-            data=_transition(folder,'INTERRUPTED',reason='RUNNER_MONOTONIC_CLOCK_CHANGED; NO_AUTOMATIC_REPLAY')
+            data=_transition(folder,'INTERRUPTED',nonblocking=True,reason='RUNNER_MONOTONIC_CLOCK_CHANGED; NO_AUTOMATIC_REPLAY')
     if data['state'] not in FINAL and data.get('supervisor_required') and not (folder/'process.json').exists():
         def interrupt_unregistered():
-            with _file_guard(folder/'state.lock'):
+            with _file_guard(folder/'state.lock',nonblocking=True):
                 latest=_read(folder/'state.json')
                 worker=folder/'worker-process.json'
                 if latest.get('state') not in FINAL and not (folder/'process.json').exists():
-                    if worker.exists() and _process_state(_read(worker))=='DEAD':
+                    worker_state=_record_process_state(worker)
+                    if worker_state=='DEAD':
                         return _transition_locked(folder,'INTERRUPTED',
                             reason='RUNNER_WORKER_ENDED_WITHOUT_SUPERVISOR_RECORD; NO_AUTOMATIC_REPLAY')
-                    if latest.get('state')=='STARTING' and not worker.exists():
+                    if latest.get('state')=='STARTING' and worker_state=='MISSING':
                         return _transition_locked(folder,'INTERRUPTED',
                             reason='RUNNER_START_PUBLICATION_INTERRUPTED; NO_AUTOMATIC_REPLAY')
                 return latest
@@ -666,16 +793,27 @@ def file_status(key, *, _start_guard_held=False):
             except ContractError as error:
                 if str(error)!='RUNNER_ALREADY_ACTIVE':raise
     if data['state'] not in FINAL and (folder/'process.json').exists():
-        record=_read(folder/'process.json')
-        dead=(_process_state(record)=='DEAD') if data.get('supervisor_required') else not _process_alive(record)
+        process=folder/'process.json'
+        dead=(_record_process_state(process)=='DEAD') if data.get('supervisor_required') else not _process_alive(_read(process))
         if dead:
-            worker=folder/'worker-process.json'
-            if not worker.exists() or _process_state(_read(worker))=='DEAD':
-                data = _transition(folder, 'INTERRUPTED', reason='RUNNER_PROCESS_ENDED; NO_AUTOMATIC_REPLAY')
+            # Recheck both records under the worker's registration lock. A
+            # worker may have registered after our first liveness observation.
+            with _file_guard(folder/'state.lock',nonblocking=True):
+                latest=_read(folder/'state.json');process=folder/'process.json';worker=folder/'worker-process.json'
+                if latest.get('state') not in FINAL and process.exists():
+                    still_dead=(_record_process_state(process)=='DEAD') if latest.get('supervisor_required') else not _process_alive(_read(process))
+                    worker_state=_record_process_state(worker)
+                    worker_dead=worker_state=='DEAD' or (worker_state=='MISSING' and (
+                        latest.get('state')=='STARTING' or not latest.get('supervisor_required')))
+                    if still_dead and worker_dead:
+                        latest=_transition_locked(folder,'INTERRUPTED',reason='RUNNER_PROCESS_ENDED; NO_AUTOMATIC_REPLAY')
+                data=latest
     result = {k:data[k] for k in ('job_id','state','stage','ai_stage','reason','commit','trade_authorization',
         'authorization','provider_model','report_path','last_successful_checkpoint',
         'last_durable_evidence_checkpoint','report_recovery','runtime_elapsed_seconds','runtime_remaining_seconds') if k in data}
     if data.get('supervisor_required'):
+        result['ownership']={'supervisor':_record_identity_status(folder/'process.json'),
+            'worker':_record_identity_status(folder/'worker-process.json')}
         result['delivery_status']='NOT_VERIFIED'
         result['publication_status']='NOT_VERIFIED'
         try:
@@ -1546,7 +1684,8 @@ def review_page(key,material,fingerprint,page,*,stage=None,batch_index=1):
 def status(key,include_review=False,*,_allow_compact_dispatch=True):
     folder=_job(key)
     confirmed_result={}
-    with _file_guard(folder/'state.lock'):
+    with _file_guard(folder/'state.lock',deadline=time.monotonic()+1,
+                     timeout_error='RUNNER_ALREADY_ACTIVE'):
         try:data=_read(folder/'state.json')
         except FileNotFoundError:
             reservation=_read(BASE/'active.json');initial=reservation.get('initial_state',{})
@@ -1573,7 +1712,7 @@ def status(key,include_review=False,*,_allow_compact_dispatch=True):
         try:
             from .native_runtime import delivery_proof
             receipt=delivery_proof(data,load_private(PRIVATE))
-            if receipt:data=_transition(folder,'FINAL_DELIVERED',delivery_receipt=receipt)
+            if receipt:data=_transition(folder,'FINAL_DELIVERED',nonblocking=True,delivery_receipt=receipt)
         except (ContractError,OSError,ValueError,TypeError,KeyError,sqlite3.Error) as error:
             from .native_app import failure
             delivery_error=failure(error,'FINAL_DELIVERY_OBSERVATION')
@@ -1690,7 +1829,8 @@ def watch_delivery(key,*,wait_seconds=600):
         result=status(key)
         if result['state']=='FINAL_DELIVERED' or result['state'] not in {'COMPLETED','PARTIAL'}:return result
         if time.monotonic()>=deadline:
-            _transition(_job(key),result['state'],delivery_observation_status='FINAL_DELIVERY_NOT_OBSERVED_WITHIN_BOUND')
+            _transition(_job(key),result['state'],nonblocking=True,
+                delivery_observation_status='FINAL_DELIVERY_NOT_OBSERVED_WITHIN_BOUND')
             return status(key)
         time.sleep(min(5,max(0,deadline-time.monotonic())))
 
