@@ -54,6 +54,59 @@ class RuntimeFoundation(unittest.TestCase):
         args=spawn.call_args.args[0]
         self.assertEqual(args[args.index('--started-monotonic')+1],'100.0')
 
+    def test_direct_cli_excludes_file_runner_and_kills_blocked_worker(self):
+        work=ROOT/'work';work.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=work) as tmp, patch.object(runner,'BASE',Path(tmp)):
+            popen=subprocess.Popen
+            def blocked(_command,**kwargs):
+                with self.assertRaisesRegex(ContractError,'RUNNER_ALREADY_ACTIVE'):
+                    runner._reject_direct_live()
+                return popen([sys.executable,'-c','import time; time.sleep(30)'],**kwargs)
+            with patch.object(runner.subprocess,'Popen',side_effect=blocked):
+                with self.assertRaisesRegex(ContractError,'RUN_ABSOLUTE_RUNTIME_LIMIT'):
+                    runner.bounded_direct_cli(['scan','now'],started=time.monotonic()-3599.7)
+            runner._reject_direct_live()
+
+    def test_direct_cli_does_not_overlap_reserved_file_job(self):
+        work=ROOT/'work';work.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=work) as tmp, patch.object(runner,'BASE',Path(tmp)):
+            job='20261201T000000Z-'+'6'*32
+            runner._write(Path(tmp)/'file-active.json',{'job_id':job})
+            runner._write(runner._job(job)/'state.json',{'job_id':job,'state':'SCANNING'})
+            with patch.object(runner.subprocess,'Popen') as spawn:
+                with self.assertRaisesRegex(ContractError,'RUNNER_ALREADY_ACTIVE'):
+                    runner.bounded_direct_cli(['scan','now'],started=time.monotonic())
+                spawn.assert_not_called()
+
+    def test_direct_worker_requires_its_parent_and_inherited_lock(self):
+        work=ROOT/'work';work.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=work) as tmp, patch.object(runner,'BASE',Path(tmp)):
+            with runner._file_guard(Path(tmp)/'direct-live.lock',nonblocking=True) as lock:
+                env={'OPENBOT_DIRECT_PARENT':str(os.getpid()),'OPENBOT_DIRECT_LOCK_FD':str(lock.fileno()),
+                     'OPENBOT_DIRECT_STARTED':str(time.monotonic()-1)}
+                with patch.dict(os.environ,env), patch.object(runner.os,'getppid',return_value=os.getpid()):
+                    self.assertEqual(runner.verify_direct_cli_parent(),float(env['OPENBOT_DIRECT_STARTED']))
+                with patch.dict(os.environ,env), patch.object(runner.os,'getppid',return_value=os.getpid()+1):
+                    with self.assertRaisesRegex(ContractError,'RUNNER_DIRECT_OWNERSHIP_INVALID'):
+                        runner.verify_direct_cli_parent()
+
+    def test_direct_worker_passes_original_remaining_time_to_scan(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from researcher import __main__ as cli
+        started=time.monotonic()-100
+        with patch('sys.argv',['researcher','scan','now','--json']), \
+                patch.dict(os.environ,{'OPENBOT_DIRECT_PARENT':'fixture'}), \
+                patch.object(runner,'verify_direct_cli_parent',return_value=started), \
+                patch.object(cli,'load_config',return_value={}), \
+                patch.object(cli,'scan_market_research',return_value={'operation_status':'PARTIAL'}) as scan, \
+                redirect_stdout(StringIO()):
+            self.assertEqual(cli.main(),0)
+        self.assertEqual(scan.call_args.kwargs['ai_research'].absolute_started,started)
+        remaining=scan.call_args.kwargs['runtime_remaining']()
+        self.assertGreater(remaining,3490)
+        self.assertLessEqual(remaining,3500)
+
     def test_startup_lock_wait_is_bounded_by_run_deadline(self):
         import fcntl
         work=ROOT/'work';work.mkdir(exist_ok=True)

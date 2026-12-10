@@ -222,7 +222,7 @@ def _file_guard(path, *, nonblocking=False, deadline=None):
                 remaining=deadline-time.monotonic()
                 if remaining<=0:raise ContractError('RUN_ABSOLUTE_RUNTIME_LIMIT') from None
                 time.sleep(min(0.05,remaining))
-        try:yield
+        try:yield stream
         finally:fcntl.flock(stream,fcntl.LOCK_UN)
 
 
@@ -303,6 +303,49 @@ def _reject_other_active(pointer):
         raise ContractError('RUNNER_ALREADY_ACTIVE')
 
 
+def _reject_direct_live():
+    # The direct CLI passes this lock into its worker. It remains held even if
+    # the supervisor dies while the worker is still being terminated.
+    with _file_guard(BASE/'direct-live.lock',nonblocking=True):
+        pass
+
+
+def bounded_direct_cli(arguments, *, started):
+    """Preserve direct CLI output while supervising its live process group."""
+    remaining=3600-(time.monotonic()-started)
+    if remaining<=0:raise ContractError('RUN_ABSOLUTE_RUNTIME_LIMIT')
+    with _file_guard(BASE/'direct-live.lock',nonblocking=True) as direct_lock:
+        with _file_guard(BASE/'start.lock',nonblocking=True):
+            _reject_other_active(BASE/'active.json')
+            _reject_other_active(BASE/'file-active.json')
+        parent=os.getpid()
+        env=dict(os.environ)
+        env['OPENBOT_DIRECT_PARENT']=str(parent)
+        env['OPENBOT_DIRECT_LOCK_FD']=str(direct_lock.fileno())
+        env['OPENBOT_DIRECT_STARTED']=repr(started)
+        child=subprocess.Popen([sys.executable,'-m','researcher',*arguments],
+            env=env,pass_fds=(direct_lock.fileno(),),start_new_session=True,
+            preexec_fn=lambda:_parent_death_guard(parent))
+        if not _wait_for_worker(child,started+3600):
+            raise ContractError('RUN_ABSOLUTE_RUNTIME_LIMIT')
+        return child.returncode
+
+
+def verify_direct_cli_parent():
+    """Check the inherited lock and parent before a direct worker can scan."""
+    try:
+        parent=int(os.environ['OPENBOT_DIRECT_PARENT'])
+        fd=int(os.environ['OPENBOT_DIRECT_LOCK_FD'])
+        started=float(os.environ['OPENBOT_DIRECT_STARTED'])
+        supplied=os.fstat(fd);expected=os.stat(BASE/'direct-live.lock')
+    except (KeyError,ValueError,OSError):
+        raise ContractError('RUNNER_DIRECT_OWNERSHIP_INVALID') from None
+    if (parent!=os.getppid() or not 0<=started<=time.monotonic()
+            or (supplied.st_dev,supplied.st_ino)!=(expected.st_dev,expected.st_ino)):
+        raise ContractError('RUNNER_DIRECT_OWNERSHIP_INVALID')
+    return started
+
+
 def _owner_proof(identity,config,*,expected_commit=None):
     from .native_host import delegated,call
     if delegated(config):return call(config,'owner_proof',{'identity':identity,'expected_commit':expected_commit})
@@ -367,6 +410,7 @@ def start(request_id):
     # The owner message/turn is the idempotency key, even if the model invents a
     # new request id on retry. Concurrent or interrupted work never starts twice.
     with _file_guard(BASE/'start.lock',nonblocking=True):
+        _reject_direct_live()
         _reject_other_active(BASE/'file-active.json')
         if lock.exists():
             existing=_read(lock)
@@ -436,6 +480,7 @@ def start_file(configured_provider=None, configured_model=None, request_id=None,
         raise ContractError('RUNNER_DIRTY_CHECKOUT')
     BASE.mkdir(parents=True, exist_ok=True)
     with _file_guard(BASE/'start.lock', nonblocking=True):
+        _reject_direct_live()
         _reject_other_active(BASE/'active.json')
         request_path=BASE/'file-requests'/('%s.json' % request_id) if request_id else None
         if request_path is not None and request_path.exists():

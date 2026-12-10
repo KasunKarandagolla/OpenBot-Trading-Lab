@@ -1,5 +1,8 @@
 """python -m researcher: explicit, read-only operator commands."""
+import time
+_CLI_STARTED_MONOTONIC=time.monotonic()
 import argparse
+import os
 from pathlib import Path
 from .contracts import ContractError, encode
 from .discovery import scan_live, scan_now, smoke, scan_market_research
@@ -68,6 +71,14 @@ def main():
     show.add_argument('--json',action='store_true',help='full saved evidence instead of the readable operator view')
     args = parser.parse_args()
     try:
+        direct_started=None
+        if (args.command=='scan' and args.action in {'now','live','smoke','qualify'}
+                and not args.replay and not args.replay_archive):
+            from .openbot_runner import bounded_direct_cli,verify_direct_cli_parent
+            if 'OPENBOT_DIRECT_PARENT' in os.environ or 'OPENBOT_DIRECT_LOCK_FD' in os.environ:
+                direct_started=verify_direct_cli_parent()
+            else:
+                return bounded_direct_cli(sys.argv[1:],started=_CLI_STARTED_MONOTONIC)
         if args.command == 'archive-review':
             from .saved_review import export_saved_review
             print(encode(export_saved_review(args.source, args.output)))
@@ -140,8 +151,11 @@ def main():
                 from .query_planner import ResearchSources
                 sources=ResearchSources.from_file(args.qualifications) if args.qualifications else None
                 from .ai_core import AIResearch, Limits
+                limits=Limits(**config.get('ai_core',{}))
                 report=scan_market_research(config=config,ledger_path=args.db,sources=sources,
-                    ai_research=AIResearch(limits=Limits(**config.get('ai_core',{}))),
+                    ai_research=AIResearch(limits=limits,absolute_started=direct_started),
+                    runtime_remaining=(lambda:max(0,limits.absolute_runtime_seconds-(time.monotonic()-direct_started)))
+                        if direct_started is not None else None,
                     progress=lambda stage,seconds:print(f'{stage}: {seconds:.1f}s',file=sys.stderr,flush=True))
             elif args.action == 'qualify':
                 from .qualification5 import qualify_core
