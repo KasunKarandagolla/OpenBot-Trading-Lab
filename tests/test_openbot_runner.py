@@ -30,6 +30,14 @@ class OpenBotRunnerContract(unittest.TestCase):
         self.assertNotIn('shell',call.kwargs);self.assertEqual(call.kwargs['cwd'],ROOT)
         self.assertEqual(a['state'],'STARTING');self.assertIn('PARTIAL',a['live_acceptance'])
 
+    def test_native_start_does_not_overlap_reserved_file_job(self):
+        job='20261201T000000Z-'+'d'*32
+        runner._write(self.base/'file-active.json',{'job_id':job})
+        runner._write(runner._job(job)/'state.json',{'job_id':job,'state':'SCANNING'})
+        with self.assertRaisesRegex(ContractError,'RUNNER_ALREADY_ACTIVE'):
+            runner.start(self.key)
+        self.process.assert_not_called()
+
     def test_wrong_cwd_unowned_turn_and_no_current_native_turn_never_spawn(self):
         with patch('pathlib.Path.cwd',return_value=self.f.root):
             with self.assertRaisesRegex(ContractError,'WRONG_WORKING_DIRECTORY'):runner.start(self.key)

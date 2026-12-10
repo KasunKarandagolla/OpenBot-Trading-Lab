@@ -29,6 +29,31 @@ class RuntimeFoundation(unittest.TestCase):
             if child.poll() is None:
                 runner._stop_process_group(child)
 
+    def test_launcher_preflight_is_killed_at_original_deadline(self):
+        popen=subprocess.Popen
+        def blocked(_command,**kwargs):
+            return popen([sys.executable,'-c','import time; time.sleep(30)'],**kwargs)
+        started=time.monotonic()-3599.75
+        with patch.object(runner.subprocess,'Popen',side_effect=blocked):
+            with self.assertRaisesRegex(ContractError,'RUN_ABSOLUTE_RUNTIME_LIMIT'):
+                runner.bounded_file_start(None,None,'a'*32,started=started)
+        self.assertLess(time.monotonic()-(started+3599.75),3)
+
+    def test_launcher_passes_its_original_monotonic_origin_to_child(self):
+        class Child:
+            returncode=0
+            def communicate(self,*,timeout):
+                self.timeout=timeout
+                return ('{"job_id":"fixture","state":"STARTING"}','')
+        child=Child()
+        with patch.object(runner.time,'monotonic',return_value=125), \
+                patch.object(runner.subprocess,'Popen',return_value=child) as spawn:
+            result=runner.bounded_file_start('provider','model','a'*32,started=100.0)
+        self.assertEqual(child.timeout,3575)
+        self.assertEqual(result['job_id'],'fixture')
+        args=spawn.call_args.args[0]
+        self.assertEqual(args[args.index('--started-monotonic')+1],'100.0')
+
     def test_startup_lock_wait_is_bounded_by_run_deadline(self):
         import fcntl
         work=ROOT/'work';work.mkdir(exist_ok=True)
@@ -51,6 +76,23 @@ class RuntimeFoundation(unittest.TestCase):
             self.assertFalse(runner._verified_process({'pid':123,'start_token':'original'}))
         with patch.object(runner.os, 'kill'), patch.object(runner, '_process_token', return_value=None):
             self.assertEqual(runner._process_state({'pid':123,'start_token':'original'}), 'UNKNOWN')
+        with patch.object(runner.os,'kill'), patch.object(runner,'_process_token',return_value='replacement'):
+            self.assertEqual(runner._process_state({'pid':123,'start_token':'original'}),'DEAD')
+            self.assertEqual(runner._process_state({'pid':123,'start_token':'replacement'}),'ALIVE')
+
+    def test_other_runner_reservation_blocks_until_known_terminal(self):
+        work=ROOT/'work';work.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=work) as tmp, patch.object(runner,'BASE',Path(tmp)):
+            job='20261201T000000Z-'+'4'*32
+            pointer=Path(tmp)/'active.json'
+            runner._write(pointer,{'job_id':job})
+            with self.assertRaisesRegex(ContractError,'RUNNER_OTHER_OWNERSHIP_UNCERTAIN'):
+                runner._reject_other_active(pointer)
+            runner._write(runner._job(job)/'state.json',{'job_id':job,'state':'STARTING'})
+            with self.assertRaisesRegex(ContractError,'RUNNER_ALREADY_ACTIVE'):
+                runner._reject_other_active(pointer)
+            runner._write(runner._job(job)/'state.json',{'job_id':job,'state':'FAILED'})
+            runner._reject_other_active(pointer)
 
     def test_interrupted_reservation_without_process_does_not_spawn_a_worker(self):
         work=ROOT/'work'
@@ -239,6 +281,14 @@ class RuntimeFoundation(unittest.TestCase):
                     patch.object(runner, '_process_record', return_value={'pid':123,'start_token':'token'}), \
                     patch.object(runner, '_process_state', return_value='ALIVE'):
                 request_id='d'*32
+                native_job='20261201T000000Z-'+'5'*32
+                runner._write(base/'active.json',{'job_id':native_job})
+                runner._write(runner._job(native_job)/'state.json',{'job_id':native_job,'state':'SCANNING'})
+                with self.assertRaisesRegex(ContractError,'RUNNER_ALREADY_ACTIVE'):
+                    runner.start_file(request_id=request_id)
+                spawn.assert_not_called()
+                runner._write(runner._job(native_job)/'state.json',{'job_id':native_job,'state':'FAILED'})
+                clock[0]=100.0;calls.clear()
                 first=runner.start_file(request_id=request_id)
                 state=runner._read(runner._job(first['job_id'])/'state.json')
                 self.assertEqual(state['runtime']['started_monotonic'], 100)

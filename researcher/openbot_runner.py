@@ -4,6 +4,8 @@ Start is gated by a real current owner delivery AND a provider-recorded command
 in that agent's current main turn. This module never submits a model request.
 No MCP server, Local Scripts, scheduler, arbitrary shell endpoint or API key.
 """
+import time
+_MODULE_STARTED_MONOTONIC=time.monotonic()
 import argparse
 import io
 import json
@@ -14,7 +16,6 @@ import signal
 import subprocess
 import sqlite3
 import sys
-import time
 import uuid
 import zipfile
 from contextlib import contextmanager
@@ -290,6 +291,18 @@ def _parent_death_guard(parent_pid):
         os._exit(127)
 
 
+def _reject_other_active(pointer):
+    """Called with the shared start lock; uncertain prior ownership fails closed."""
+    if not pointer.exists():return
+    try:
+        reservation=_read(pointer)
+        state=_read(_job(reservation['job_id'])/'state.json')
+    except (OSError,ValueError,TypeError,KeyError,ContractError):
+        raise ContractError('RUNNER_OTHER_OWNERSHIP_UNCERTAIN') from None
+    if state.get('job_id')!=reservation.get('job_id') or state.get('state') not in FINAL:
+        raise ContractError('RUNNER_ALREADY_ACTIVE')
+
+
 def _owner_proof(identity,config,*,expected_commit=None):
     from .native_host import delegated,call
     if delegated(config):return call(config,'owner_proof',{'identity':identity,'expected_commit':expected_commit})
@@ -354,6 +367,7 @@ def start(request_id):
     # The owner message/turn is the idempotency key, even if the model invents a
     # new request id on retry. Concurrent or interrupted work never starts twice.
     with _file_guard(BASE/'start.lock',nonblocking=True):
+        _reject_other_active(BASE/'file-active.json')
         if lock.exists():
             existing=_read(lock)
             if existing.get('turn_ref')==identity['turn_ref']:
@@ -390,10 +404,12 @@ def start(request_id):
     return result
 
 
-def start_file(configured_provider=None, configured_model=None, request_id=None):
+def start_file(configured_provider=None, configured_model=None, request_id=None, *, started_monotonic=None):
     """Start one main-agent file run; authorization is an agent instruction."""
     # Capture the monotonic origin before any validation or preflight work.
-    started = time.monotonic()
+    started = time.monotonic() if started_monotonic is None else started_monotonic
+    if type(started) not in (int,float) or started>time.monotonic():
+        raise ContractError('RUNNER_MONOTONIC_CLOCK_CHANGED')
     if Path.cwd().resolve() != ROOT:
         raise ContractError('RUNNER_WRONG_WORKING_DIRECTORY')
     if any(v is not None and (not isinstance(v, str) or not re.fullmatch(r'[A-Za-z0-9_.:/-]{1,160}', v))
@@ -419,7 +435,8 @@ def start_file(configured_provider=None, configured_model=None, request_id=None)
     if git_preflight('status', '--porcelain'):
         raise ContractError('RUNNER_DIRTY_CHECKOUT')
     BASE.mkdir(parents=True, exist_ok=True)
-    with _file_guard(BASE/'file-start.lock', nonblocking=True):
+    with _file_guard(BASE/'start.lock', nonblocking=True):
+        _reject_other_active(BASE/'active.json')
         request_path=BASE/'file-requests'/('%s.json' % request_id) if request_id else None
         if request_path is not None and request_path.exists():
             return file_status(_read(request_path)['job_id'],_start_guard_held=True)
@@ -470,6 +487,35 @@ def start_file(configured_provider=None, configured_model=None, request_id=None)
             _transition(folder, 'FAILED', reason='RUNNER_PROCESS_START_FAILED')
             raise ContractError('RUNNER_PROCESS_START_FAILED') from None
     return file_status(key)
+
+
+def bounded_file_start(provider,model,request_id,*,started):
+    """Bound the launcher itself; its child preserves the original origin."""
+    remaining=3600-(time.monotonic()-started)
+    if remaining<=0:raise ContractError('RUN_ABSOLUTE_RUNTIME_LIMIT')
+    command=[sys.executable,'-m','researcher.openbot_runner','_file_start',
+        '--started-monotonic',repr(started)]
+    for option,value in (('--configured-provider',provider),('--configured-model',model),('--request-id',request_id)):
+        if value is not None:command.extend((option,value))
+    child=subprocess.Popen(command,cwd=ROOT,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,text=True,start_new_session=True)
+    try:
+        stdout,_stderr=child.communicate(timeout=remaining)
+    except subprocess.TimeoutExpired:
+        try:_stop_process_group(child)
+        finally:
+            if child.stdout is not None:child.stdout.close()
+            if child.stderr is not None:child.stderr.close()
+        raise ContractError('RUN_ABSOLUTE_RUNTIME_LIMIT') from None
+    try:result=json.loads(stdout)
+    except (ValueError,TypeError):raise ContractError('RUNNER_START_RESULT_INVALID') from None
+    if not isinstance(result,dict):raise ContractError('RUNNER_START_RESULT_INVALID')
+    if child.returncode:
+        reason=result.get('reason')
+        if not isinstance(reason,str) or not re.fullmatch('[A-Z0-9_; ]{1,160}',reason):
+            reason='RUNNER_START_RESULT_INVALID'
+        raise ContractError(reason)
+    return result
 
 
 def supervise_file_job(key):
@@ -540,7 +586,7 @@ def file_status(key, *, _start_guard_held=False):
             data=interrupt_unregistered()
         else:
             try:
-                with _file_guard(BASE/'file-start.lock',nonblocking=True):
+                with _file_guard(BASE/'start.lock',nonblocking=True):
                     data=interrupt_unregistered()
             except ContractError as error:
                 if str(error)!='RUNNER_ALREADY_ACTIVE':raise
@@ -1645,12 +1691,13 @@ def replay_native(key):
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action',choices=['start','status','_worker','preflight','provider-status','review-page','replay-native','reserve-review',
-        'file-start','file-status','file-submit','_file_worker','_file_supervisor'])
+        'file-start','file-status','file-submit','_file_start','_file_worker','_file_supervisor'])
     parser.add_argument('--request-id');parser.add_argument('--job-id');parser.add_argument('--include-review',action='store_true')
     parser.add_argument('--material');parser.add_argument('--packet-sha256');parser.add_argument('--page',type=int)
     parser.add_argument('--stage',choices=['DISCOVERY','SHORTLIST','REVALIDATION']);parser.add_argument('--batch-index',type=int,default=1)
     parser.add_argument('--confirm');parser.add_argument('--end-frame')
     parser.add_argument('--configured-provider');parser.add_argument('--configured-model')
+    parser.add_argument('--started-monotonic',type=float)
     args=parser.parse_args()
     try:
         if args.action=='review-page':
@@ -1668,7 +1715,13 @@ def main():
             result={**integration_preflight(config,as_of=now_utc()),'live_calls':0,
                 'live_acceptance':'PARTIAL; AUTHENTIC_MODEL_EXECUTION_NOT_YET_VERIFIED'}
         elif args.action=='replay-native':result=replay_native(args.job_id)
-        elif args.action=='file-start':result=start_file(args.configured_provider,args.configured_model,args.request_id)
+        elif args.action=='file-start':
+            result=bounded_file_start(args.configured_provider,args.configured_model,args.request_id,
+                started=_MODULE_STARTED_MONOTONIC)
+        elif args.action=='_file_start':
+            if args.started_monotonic is None:raise ContractError('RUNNER_MONOTONIC_CLOCK_CHANGED')
+            result=start_file(args.configured_provider,args.configured_model,args.request_id,
+                started_monotonic=args.started_monotonic)
         elif args.action=='file-status':result=file_status(args.job_id)
         elif args.action=='file-submit':
             result=submit_file(args.job_id,args.stage)
