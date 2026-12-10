@@ -1,0 +1,69 @@
+requirement_id,short_locator_not_replacement_text,blueprint_sections,roadmap_stage,acceptance_gates,status
+R01,Research only; separate execution,"1,6,7",I0/I5/I6,G02/G14/G15,Design addressed; original classification and outstanding acceptance preserved
+R02,Concise prioritized report,8,I5/I6,G15/G16,Design addressed; original classification and outstanding acceptance preserved
+R03,Early structures and rivals,"3,5,6,8",I3/I4/I5,G05/G09/G15/G18,Design addressed; original classification and outstanding acceptance preserved
+R04,Broad eligible Binance perpetual coverage,"3,4",I3,G06/G08/G16,Design addressed; original classification and outstanding acceptance preserved
+R05,Truthful intended vs actual coverage,"2,3,4,8",I2/I3/I6,G06/G09/G15,Design addressed; original classification and outstanding acceptance preserved
+R06,Exact 15h historical choice; short-term purpose,"3,5,8",I4/I5,G09/G15/G18,Design addressed; original classification and outstanding acceptance preserved
+R07,Context informs not veto,"3,5,6",I4/I5,G09/G14,Design addressed; original classification and outstanding acceptance preserved
+R08,Genuine AI discovery/investigation,6,I5,G11/G14/G19,Design addressed; original classification and outstanding acceptance preserved
+R09,Exactly two exchanges historical choice,"6,7",I5,G03/G14,Design addressed; original classification and outstanding acceptance preserved
+R10,Deterministic math/identity/causality/provenance/permission,"2,4,5,6",I2/I3/I4,G02/G04/G05/G07,Design addressed; original classification and outstanding acceptance preserved
+R11,"No fabricated evidence, waived objective gates or trade authorization","1,6,7,10",I0/I2/I5/I6,G02/G04/G05/G15,Design addressed; original classification and outstanding acceptance preserved
+R12,AI rivals and revision,"3,6",I4/I5,G09/G14/G19,Design addressed; original classification and outstanding acceptance preserved
+R13,Distinct methods for evaluation; not perpetual universal activation,5,I4/I7,G09/G18,Design addressed; original classification and outstanding acceptance preserved
+R14,Mechanical all-method grid potentially counterproductive,"3,5",I3/I4,G06/G09,Design addressed; original classification and outstanding acceptance preserved
+R15,"Claim-specific sufficiency, unknown not zero, no proxy","2,4,5",I2/I3/I4,G04/G06/G10/G15,Design addressed; original classification and outstanding acceptance preserved
+R16,"Decision-changing acquisition, suitable fallback","3,4,6,7",I3/I5,G10/G11,Design addressed; original classification and outstanding acceptance preserved
+R17,Qualified external-first preference and local complement,"1,4,5",I3/I4,G06/G07/G08/G10,Design addressed; original classification and outstanding acceptance preserved
+R18,Fixed 0–5 strict handoff historical choice,"8,9",I5/I6,G15,Design addressed; original classification and outstanding acceptance preserved
+R19,Conditional distinct from strict qualification,"3,8",I4/I5,G15,Design addressed; original classification and outstanding acceptance preserved
+R20,Numeric claims validated,"2,6,8",I2/I5,G04/G14/G15,Design addressed; original classification and outstanding acceptance preserved
+R21,Legacy Freqtrade/dashboard/paper optional history,"1,9",I6,G02/G10/G16,Design addressed; original classification and outstanding acceptance preserved
+R22,Model/provider flexibility beneficial,"4,6",I0/I5,G01/G07/G14,Design addressed; original classification and outstanding acceptance preserved
+R23,Universal independent model authorship attestation historical,6,I5,G14,Design addressed; original classification and outstanding acceptance preserved
+R24,No unapproved expenditure,"1,4,7",I0/I3,G02/G08,Design addressed; original classification and outstanding acceptance preserved
+R25,On-demand first; periodic optional,"1,7,9",I0/I6,G02/G16,Design addressed; original classification and outstanding acceptance preserved
+R26,Bounded recovery and exceptional partial,7,I1/I6,G03/G11/G12/G13/G16,Design addressed; original classification and outstanding acceptance preserved
+R27,No arbitrary intermediate budgets; overall max,7,I1/I3,G03/G08/G16,Design addressed; original classification and outstanding acceptance preserved
+R28,Useful research beyond indicators/tests/profit,"1,6,8",I4/I5/I7,G14/G15/G18,Design addressed; original classification and outstanding acceptance preserved
+R29,Supplementary specialist sources where necessary,"4,5",I3/I4,G10,Design addressed; original classification and outstanding acceptance preserved
+R30,Permissions/licensing/security,"1,4,6,7",I0/I3/I5,G02/G07/G08/G10,Design addressed; original classification and outstanding acceptance preserved
+R31,Evidence dependence and contradiction,"2,5,6,8",I2/I4/I5,G05/G09/G14/G15,Design addressed; original classification and outstanding acceptance preserved
+R32,No autonomous strategy/execution/guaranteed profit,"1,6,8",I0/I5,G02/G15,Design addressed; original classification and outstanding acceptance preserved
+R33,"Method structure, formulation, parameters, maturity and invalidation","3,5; analytical map",I4,G04/G05/G09/G18,Design addressed; original classification and outstanding acceptance preserved
+R34,Evidence-supported conditional future movement,"3,6,8",I4/I5/I7,G15/G18,Design addressed; original classification and outstanding acceptance preserved
+R35,Independent 4H/1H/15M,"3,4,5",I3/I4,G06/G09/G16,Design addressed; original classification and outstanding acceptance preserved
+R36,Interconnected timeframe interpretation,"3,5",I4,G05/G09/G14,Design addressed; original classification and outstanding acceptance preserved
+R37,Causal closed/developing integrity,"2,3,4,5",I2/I3/I4,G04/G05/G07,Design addressed; original classification and outstanding acceptance preserved
+R38,"Integrate methodology, TF, prospective intelligence","3,5,6,8",I4/I5,G09/G14/G15/G18,Design addressed; original classification and outstanding acceptance preserved
+R39,Minimal user-facing reporting complexity,8,I5/I6,G15,Design addressed; original classification and outstanding acceptance preserved
+R40,Claim/stage-specific qualification,"2,3,5,8",I2/I4/I5,G04/G05/G09/G15,Design addressed; original classification and outstanding acceptance preserved
+R41,Expected movement distinct from room,"3,5,8",I4/I5/I7,G15/G18,Design addressed; original classification and outstanding acceptance preserved
+R42,"Evaluate early discovery, maturity, remaining opportunity","3,5,8,10",I4/I7,G09/G18,Design addressed; original classification and outstanding acceptance preserved
+R43,Point-in-time prospective evaluation,10,I7,G17/G18,Design addressed; original classification and outstanding acceptance preserved
+R44,Shared calculations preserving meaning,"2,5; analytical map",I2/I4,G04/G09,Design addressed; original classification and outstanding acceptance preserved
+R45,Distinct lead/formation/position/validity/run/freshness durations,"3,7,8",I1/I4/I6,G03/G05/G13/G15,Design addressed; original classification and outstanding acceptance preserved
+R46,Avoid unnecessary frameworks/filters/scores,"1,2,5,6,9",I1/I4/I5/I6,G09/G11/G16,Design addressed; original classification and outstanding acceptance preserved
+R47,Broad incl quiet/contrary analytical breadth,"3,4",I3/I4,G06/G09/G16/G18,Design addressed; original classification and outstanding acceptance preserved
+R48,Owner-triggered; continuous optional,"1,7,9",I0/I1,G02/G12,Design addressed; original classification and outstanding acceptance preserved
+R49,Comprehensive; 30 acceptable/60 max,"1,7",I1/I6/I7,G03/G08/G16,Design addressed; original classification and outstanding acceptance preserved
+R50,Authorized resources and actual quota/cost/terms,"4,7",I0/I3,G02/G08,Design addressed; original classification and outstanding acceptance preserved
+R51,Efficiency/maintainability; beneficial shared work,"2,4,5,9",I1/I2/I3/I4/I6,G04/G08/G09/G16,Design addressed; original classification and outstanding acceptance preserved
+R52,Honest exceptional degradation and fresh partial,"7,8",I1/I6,G11/G12/G13/G15/G16,Design addressed; original classification and outstanding acceptance preserved
+R53,"Human oversight, output, scope/cost and read-only","1,6,7,8",I0/I5/I6,G02/G14/G15,Design addressed; original classification and outstanding acceptance preserved
+R54,Multidimensional acceptance distinct from tests,10,I7,G04–G19,Design addressed; original classification and outstanding acceptance preserved
+R55,Independent each-method correctness and complementary value,"5,10; analytical map",I4/I7,G09/G18,Design addressed; original classification and outstanding acceptance preserved
+R56,Predefine protocol outcomes thresholds samples,10,I7,G18/G19,Design addressed; original classification and outstanding acceptance preserved
+R57,Representative point-in-time incl failures,10,I7,G17/G18,Design addressed; original classification and outstanding acceptance preserved
+R58,Equivalent-information simpler controls,10,I7,G18/G19,Design addressed; original classification and outstanding acceptance preserved
+R59,Seven outcomes; complete scope and timely delivery,"7.4,8",I6/I7,G13/G15/G16,Design addressed; original classification and outstanding acceptance preserved
+R60,Simple reliable evaluation no permanent subsystem,"9,10",I7,G18/G19,Design addressed; original classification and outstanding acceptance preserved
+R61,Unresolved population/thresholds/resources/horizons/entitlement,"1,3,4,7,10",I0/I3/I7,G06/G08/G09/G13/G16/G18,Design addressed; original classification and outstanding acceptance preserved
+R62,Maximize useful free Basis; complement local,"4,5,6",I3/I4/I5,G07/G08/G10/G11,Design addressed; original classification and outstanding acceptance preserved
+R63,60-minute absolute overall no arbitrary intermediate deadline,7,I1/I6,G03/G16,Design addressed; original classification and outstanding acceptance preserved
+R64,Normal essential duties; exceptional valid partial,"3,7,8",I1/I6,G13/G15/G16,Design addressed; original classification and outstanding acceptance preserved
+R65,Joint timing/limits/freshness review,"4,7",I1/I3/I6,G03/G08/G13/G16,Design addressed; original classification and outstanding acceptance preserved
+R66,Useful free Basis and verified actual capabilities/limits,4,I3/I7,G06/G07/G08/G10,Design addressed; original classification and outstanding acceptance preserved
+R67,Investigate narrow queries/caps and methodology-aware external,"3,4,5,6",I3/I4/I5,G06/G07/G09/G11,Design addressed; original classification and outstanding acceptance preserved
+R68,Review no unauthorized external calls or spend,"1,9,10",I0,G02,Design addressed; original classification and outstanding acceptance preserved
