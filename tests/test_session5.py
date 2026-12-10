@@ -10,7 +10,7 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 import zlib
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from researcher.contracts import ContractError,Instrument,encode,digest,utc
 from researcher.core import CORE,EXPORT_SCALE,make_pack,compare_tail,oracle_value
@@ -41,6 +41,7 @@ class FakeAPI:
     def __init__(self,at=AT,*,outage=False,names=NAMES):
         self.at=at;self.outage=outage;self.names=names
         self.http=SimpleNamespace(receipts=[]);self.sample_calls=0
+        self.http.request=Mock(side_effect=ProviderError('OFFLINE_SOURCE_UNAVAILABLE'))
 
     def inventory(self):
         if self.outage:raise ProviderError('HTTP_451')
@@ -90,11 +91,22 @@ def fake_pack(engine,inventory,pack,cutoff):
         'provider_added_fillers':[]}
 
 
+def with_partition_fixture(result):
+    from researcher.screening import PartitionEngine
+    original=PartitionEngine._partitions
+    def partitions(engine,inventory,pack,cutoff,**options):
+        if not pack.supported_symbols:
+            return (yield from original(engine,inventory,pack,cutoff,**options))
+        if options.get('defer_retries'):yield 'retry',None
+        return result(engine,inventory,pack,cutoff)
+    return partitions
+
+
 class OperationalDurability(unittest.TestCase):
     def setUp(self):
         (ROOT/'work').mkdir(exist_ok=True)
         self.temp=tempfile.TemporaryDirectory(dir=ROOT/'work');self.db=Path(self.temp.name)/'research.sqlite'
-        self.engine=patch('researcher.screening.PartitionEngine.run',fake_pack);self.engine.start()
+        self.engine=patch('researcher.screening.PartitionEngine._partitions',with_partition_fixture(fake_pack));self.engine.start()
     def tearDown(self):self.engine.stop();self.temp.cleanup()
 
     def scan(self,at=AT,**kwargs):
@@ -105,7 +117,8 @@ class OperationalDurability(unittest.TestCase):
         r=self.scan()
         self.assertEqual(r['mode'],'SYNTHETIC');self.assertEqual(r['source_faults'],[])
         self.assertEqual(r['coverage']['eligible_contracts'],4)
-        self.assertEqual(len(r['packs']),2);self.assertEqual(r['costs']['targeted_kline_calls'],10)
+        self.assertEqual({p['timeframe'] for p in r['packs']},{'15m','1h','4h'})
+        self.assertEqual(r['costs']['targeted_kline_calls'],12)
         self.assertTrue(r['watches']);self.assertEqual(r['shortlist'],[])
         self.assertTrue(all(w['stage'] not in {'READY_FOR_DEEP','FAST_WITH_ROOM'} for w in r['watches']))
         self.assertEqual(sum(c['status']=='SUPPORTED' for c in r['context']['claims'][:4]),4)
@@ -117,7 +130,7 @@ class OperationalDurability(unittest.TestCase):
         self.assertEqual(result['broad_budget']['wall_budget_seconds'],2400)
         self.assertEqual(snapshots['inventory_and_initial_context']['coverage']['eligible_contracts'],4)
         packs=snapshots['basis_broad_and_causal_batches']['packs']
-        self.assertEqual(len(packs),2)
+        self.assertEqual({p['timeframe'] for p in packs},{'15m','1h','4h'})
         self.assertTrue(all(pack['measurements'] for pack in packs))
 
     def test_backward_host_clock_preserves_original_receipts_and_commits_safely(self):
@@ -197,12 +210,13 @@ class OperationalDurability(unittest.TestCase):
             r['observations']=[o for o in r['observations'] if o['instrument']['native_symbol']!='AAAUSDT']
             r['evaluated_symbols'].remove('AAAUSDT');r['failed_symbols']['AAAUSDT']='INSUFFICIENT_HISTORY'
             return r
-        with patch('researcher.screening.PartitionEngine.run',missing):r=self.scan(api=Young())
+        with patch('researcher.screening.PartitionEngine._partitions',with_partition_fixture(missing)):r=self.scan(api=Young())
         self.assertTrue(any(n['native_symbol']=='AAAUSDT' and 'C_NEW_LISTING' in n['routes'] for n in r['nominations']))
         self.assertEqual(r['shortlist'],[])
 
     def test_exhausted_broad_source_has_zero_evaluation_not_no_setup(self):
-        with patch('researcher.screening.PartitionEngine.run',side_effect=ProviderError('REQUEST_BUDGET_EXHAUSTED')):
+        blocked=Mock(side_effect=ProviderError('REQUEST_BUDGET_EXHAUSTED'))
+        with patch('researcher.screening.PartitionEngine._partitions',with_partition_fixture(blocked)):
             r=self.scan()
         self.assertEqual(r['packs'],[]);self.assertEqual(r['shortlist'],[])
         self.assertFalse(r['cache_reusable']);self.assertTrue(r['source_faults'])

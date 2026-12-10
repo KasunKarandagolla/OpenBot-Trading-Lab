@@ -210,9 +210,9 @@ class ResourcePlans(unittest.TestCase):
     def test_exact_519_core_optional_conflict_and_partitions(self):
         names=tuple(f'C{i}USDT' for i in range(519))
         plan=plan_resources(names,cap=26,qualified_packs=['CORE_1H','CORE_15M','PARTICIPATION_1H','PARTICIPATION_15M','METHOD_STRUCTURE_1H','METHOD_STRUCTURE_15M'])
-        self.assertEqual((plan['partitions'],plan['mandatory_core_calls'],plan['three_layers_calls']),(11,22,66))
+        self.assertEqual((plan['partitions'],plan['mandatory_core_calls'],plan['three_layers_calls']),(11,33,99))
         self.assertEqual(sum(r['logical_calls_planned'] for r in plan['packs']),26)
-        self.assertTrue(plan['full_core_planned']);self.assertFalse(plan['coverage_certified'])
+        self.assertFalse(plan['full_core_planned']);self.assertFalse(plan['coverage_certified'])
         self.assertEqual(sum(r['logical_calls_planned'] for r in plan['packs'] if r['pack_id'].startswith('PARTICIPATION')),4)
         self.assertTrue(any(r['not_evaluated_budget'] for r in plan['packs']))
         self.assertIsNone(plan['quota'])
@@ -224,7 +224,7 @@ class ResourcePlans(unittest.TestCase):
         p=plan_resources(names, cap=None, basis_transport_limit=None,
             qualified_packs=['CORE_1H','CORE_15M','PARTICIPATION_1H','PARTICIPATION_15M'])
         self.assertEqual(sum(r['logical_calls_planned'] for r in p['packs']),44)
-        self.assertTrue(p['full_core_planned'])
+        self.assertFalse(p['full_core_planned'])
         self.assertIsNone(p['configured_cap'])
         self.assertIsNone(p['operation_envelope']['basis_transport_ceiling_including_handshake'])
         limited=plan_resources(names, cap=None, remaining_quota=19,
@@ -503,9 +503,11 @@ class FullPipelineVariants(unittest.TestCase):
             sources.certificates=(c,)
         r=self.run_control(mutate=qualify)
         self.assertEqual(r['source_faults'],[])
-        self.assertEqual(r['coverage']['full_core_evaluated'],3)
-        self.assertTrue(r['resource_plan']['full_core_planned'])
-        self.assertTrue(all(len(p['column_ids'])==12 and p['evaluated']==3 for p in r['packs']))
+        self.assertEqual(r['coverage']['full_core_evaluated'],0)
+        self.assertFalse(r['resource_plan']['full_core_planned'])
+        self.assertTrue(all(len(p['column_ids'])==12 and p['per_formula']['close']['evaluated']==3
+                            for p in r['packs'] if p['timeframe']!='4h'))
+        self.assertTrue(next(p for p in r['packs'] if p['timeframe']=='4h')['local_complement_symbols'])
         self.assertFalse(r['coverage']['all_market_structurally_covered'])
         self.assertFalse(load_config()['session5']['full_core_enabled'])
 

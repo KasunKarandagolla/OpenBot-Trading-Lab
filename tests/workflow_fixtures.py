@@ -89,7 +89,8 @@ class ScenarioScreen:
   rules=[{'id':f'r{j}','left':{'kind':'formula','expression':c[1]},'operator':'atOrAbove',
     'right':{'kind':'constant','value':0}} for j,c in enumerate(cols)]
   rows=[{'symbol':n,'last':100,'observationTime':end-WIDTHS[tf],
-    'values':[{'ruleId':f'r{j}','left':float(values[c[0]]*EXPORT_SCALE),'right':0,'matched':True}
+    'values':[{'ruleId':f'r{j}','left':0 if c[2]=='INTEGER_EVENT_MASK' else float(values[c[0]]*EXPORT_SCALE),
+               'right':0,'matched':True}
       for j,c in enumerate(cols)]} for n in names]
   data={'exchange':'binance','market':'futures','quote':'USDT','timeframe':tf,
    'screened':len(names),'evaluated':len(names),'matched':len(names),'couldNotEvaluate':0,

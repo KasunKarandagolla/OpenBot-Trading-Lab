@@ -182,6 +182,11 @@ def displacement(previous, current, atr_previous, tick):
             "signed_progress_atr": (current.close-previous.close)/atr_previous}
 
 
+def input_availability(bars):
+    """Use actual availability when supplied, otherwise first known receipt."""
+    return max((b.available_at or b.received_at for b in bars),key=utc)
+
+
 def confirmed_swings(bars, *, left=2, right=2):
     validate_bars(bars)
     if left not in {2,3,4} or right not in {2,3,4}:
@@ -194,9 +199,13 @@ def confirmed_swings(bars, *, left=2, right=2):
             after = [getattr(b,field) for b in bars[k+1:k+right+1]]
             yes = (p>max(before) and p>=max(after)) if above else (p<min(before) and p<=min(after))
             if yes:
+                defining=bars[k-left:k+right+1]
                 out.append({"kind":kind,"price":p,"pivot_bar_id":bars[k].id,"index":k,
+                    "formed_at":iso_seconds(bars[k].open_ms//1000),
                     "known_index":k+right,"known_at":bars[k+right].end,
-                    "available_at":bars[k+right].available_at,
+                    "available_at":input_availability(defining),
+                    "availability_basis":"ACTUAL" if all(b.available_at for b in defining) else "CONSERVATIVE_KNOWN_BY",
+                    "defining_bar_ids":tuple(b.id for b in defining),
                     "id":digest(encode([kind,bars[k].id,left,right]).encode())})
     return sorted(out,key=lambda x:(x["known_index"],x["kind"]))
 
@@ -303,12 +312,15 @@ def lag_trained_beta(asset, benchmark, n=32):
 
 def selected_measurements(bars, tick):
     validate_bars(bars)
+    def swings():
+        require_count(bars,5)
+        return confirmed_swings(bars)
     result={"sample_bars":len(bars),"cutoff":bars[-1].end,"precision":"DECIMAL_SOURCE_PRICES",
             "execution_scope":"LOCAL_SELECTED_VERIFICATION_ONLY","availability":"EARLIEST_PUBLICATION_UNKNOWN"}
     calls={"atr14":lambda:wilder_atr(bars)[-1],"width16":lambda:normalized_width(bars,16,tick),"width3":lambda:normalized_width(bars,3,tick),
            "compression16_128":lambda:compression(bars,16,128,tick),"efficiency16":lambda:efficiency(bars),
            "quote_rvol32":lambda:relative_quote_volume(bars),"delta":lambda:bar_delta(bars[-1]),
-           "swings":lambda:confirmed_swings(bars),
+           "swings":swings,
            "overlap":lambda:overlap(bars[-2],bars[-1],tick)}
     for key,fn in calls.items():
         try: result[key]={"status":"COMPUTED","value":fn()}

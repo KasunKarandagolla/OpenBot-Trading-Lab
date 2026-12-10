@@ -266,13 +266,18 @@ class RecoveryContracts(unittest.TestCase):
                 SimpleNamespace(instruments=[instrument]),{},clock=lambda:bars[-1].end,max_depth=1)
 
     def test_ordinary_recovery_call_graph_investigates_more_than_two_and_is_portable(self):
-        from test_session5 import FakeAPI,FakeClient,fake_pack,AT
+        from test_session5 import FakeClient,AT
+        from workflow_fixtures import ScenarioAPI,ScenarioScreen
         from researcher.discovery import scan_market_research
         names=('BTCUSDT','ETHUSDT','AAAUSDT','BBBUSDT','CCCUSDT','DDDUSDT')
+        api=ScenarioAPI(names=names);client=FakeClient()
+        import json
+        client.tools=json.loads((ROOT/'evidence/external-first/session55/provider-schema.json')
+            .read_text(encoding='utf-8'))['tools']
         with tempfile.TemporaryDirectory(dir=ROOT/'work') as temp, \
-                patch('researcher.screening.PartitionEngine.run',fake_pack), \
+                patch('researcher.screening.BasisScreenSource',return_value=ScenarioScreen(api,client)), \
                 patch.dict('sys.modules',{'resource':None}):
-            r=scan_market_research(api=FakeAPI(names=names),client=FakeClient(),
+            r=scan_market_research(api=api,client=client,
                 clock=lambda:AT,mode='LIVE',ledger_path=Path(temp)/'test.sqlite')
         self.assertEqual(r['investigation_funnel']['actual_non_context_alt_count'],4,r['source_faults'])
         self.assertEqual(len(r['nominee_dispositions']),len(r['nominations']))

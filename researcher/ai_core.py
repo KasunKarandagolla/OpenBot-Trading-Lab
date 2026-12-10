@@ -1081,6 +1081,7 @@ class AIResearch:
         return None
 
     def discover(self, rows_by_tf, nominations, *, at, cutoffs, mode, facts, references, context, config, eligible_count=None, price_packs=None):
+        from .observations import WIDTHS
         if self.gateway is None:
             return self._run(DISCOVERY, [], at=at, mode=mode, extra={}, config=config)
         rows = {}
@@ -1091,11 +1092,14 @@ class AIResearch:
                     source_records[f.instrument.native_symbol, f.timeframe][f.id] = _projection(f, full=bool(self.model_view))
         for tf, broad in rows_by_tf.items():
             for symbol, row in broad.items():
-                if utc(row['received_at']) <= utc(at) and 0 <= (utc(at) - utc(cutoffs[tf])).total_seconds() < 7200:
+                if utc(row['received_at']) <= utc(at) and 0 <= (utc(at) - utc(cutoffs[tf])).total_seconds() < max(7200,WIDTHS[tf]):
                     values = {k:v for k,v in row['values'].items() if k != 'quote_rvol32'}
+                    providers={f.get('provider') for f in row.get('fields',{}).values()}
+                    scope=('BASIS_AND_LOCAL_PRICE_PRECURSORS' if {'basis','binance'}<=providers else
+                           'LOCAL_CLOSED_CANDLE_PRICE_PRECURSOR' if 'binance' in providers else 'BASIS_PRICE_PRECURSOR')
                     source_records[symbol, tf][row['evidence_ids'][0]] = {'values': values,
                         'source_hashes': row['source_hashes'], 'received_at': row['received_at'],
-                        'cutoff': cutoffs[tf], 'scope': 'BASIS_PRICE_PRECURSOR',
+                        'cutoff': cutoffs[tf], 'scope':scope,
                         **((price_packs or {}).get(tf, {}) if self.model_view else {})}
         for key, nomination in nominations.items():
             for r in nomination.get('remote_causal_evidence', ())[:2]:
@@ -1128,7 +1132,7 @@ class AIResearch:
             self.status['broad_coverage'].update(
                 candidates_by_lane=_counts(ordered),
                 observed_by_timeframe=dict(Counter(tf for _, tf in rows)),
-                price_by_timeframe={tf: len(rows_by_tf.get(tf, {})) for tf in ('15m', '1h')},
+                price_by_timeframe={tf: len(rows) for tf,rows in rows_by_tf.items()},
                 eligible_contracts=eligible_count,
                 nominations_without_citable_scope=sorted(set(nominations) - set(rows)))
 

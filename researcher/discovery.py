@@ -377,14 +377,15 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
     from decimal import Decimal as D
     from dataclasses import asdict,replace
     from .binance import OfficialResearchAPI
-    from .core import CORE,REVISION,make_pack
+    from .core import CORE,REVISION,make_pack,local_precursors
     from .context import benchmark_fact,build_context,matched_budget_study
     from .candidate_review import boundary_card,review_card,shortlist,formation_cards
     from .method_registry import capability_coverage
+    from .numerics import validate_bars
     from .observations import WIDTHS
     from .persistence import RunLedger
     from .query_planner import QueryPlanner,ResearchSources,decision_questions
-    from .resource_planner import plan_resources
+    from .resource_planner import DISCOVERY_TIMEFRAMES,plan_resources
     from .research import Fact,fact_id
     from .settings import ROOT,validate_config
     from .screening import BasisScreenSource,PartitionEngine,RequestBudget,closed_cutoff,safe_error
@@ -412,6 +413,8 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
     import os
     cpu_start=os.times()
     spec=config['session5'];cutoffs={tf:closed_cutoff(start,tf) for tf in ('1h','15m','4h')}
+    broad_timeframes=DISCOVERY_TIMEFRAMES if mode!='AUTHENTIC_REPLAY' else ('15m','1h')
+    partition_size=config['external_discovery']['partition_size']
     completion=config.get('session55',{})
     recovery=config.get('recovery',{}) if mode=='LIVE' else {}
     official_limit=recovery.get('official_http_limit',20)
@@ -422,9 +425,10 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
     # Initial inventory/pulse and protected OI reads precede allocation. Reserve
     # every later depth/quote phase, including a second quote after slow depth.
     history_limit=max(1,official_limit-(4+3+pending_point_reserve)) if recovery else 10
-    api=api or OfficialResearchAPI(PublicHTTP(max_requests=official_limit),
+    api=api or OfficialResearchAPI(PublicHTTP(max_requests=official_limit,runtime_remaining=runtime_remaining),
         max_sample_symbols=max(5,history_limit//2),max_sample_calls=history_limit)
-    client=client or BasisMCP(PublicHTTP(max_requests=None,live_specialists=live_scope),
+    client=client or BasisMCP(PublicHTTP(max_requests=None,live_specialists=live_scope,
+        runtime_remaining=runtime_remaining),
         qualification=True,session5=True,session6a=True,live_specialists=live_scope)
     basis_limit=getattr(client.http,'remaining',None)
     ledger=RunLedger(ledger_path or ROOT/'work/research-metadata.sqlite')
@@ -508,7 +512,11 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                     raw['source_ids']=tuple(raw['source_ids'])
                     if raw['native_symbol'] not in members or raw['native_symbol'] in quarantined:
                         terminals.append((Reference(**raw),'INVALIDATED',evaluation_time()))
-                    else:retained_obstacles.append(Reference(**raw))
+                    else:
+                        ref=Reference(**raw)
+                        if ref.kind in {'SWING_HIGH','SWING_LOW'} and not ref.dependency_ids:
+                            report['archived_swing_timing_unqualified']=report.get('archived_swing_timing_unqualified',0)+1
+                        else:retained_obstacles.append(ref)
                 references.extend(retained_obstacles)
                 pulse=api.pulse(inventory,partial=True)
                 report['source_health']=[{**{k:v for k,v in p.items() if k!='observations'},
@@ -519,8 +527,9 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                     sources.nominations,sources.selected_inputs,route_ablation,context_prioritized,implementation,ai_research is not None]).encode())
                 # Fresh official access/identity is mandatory even for unchanged
                 # bars. Reuse preserves first knowledge and original receipts.
-                previous_reusable=previous and previous.get('numeric_cache_available',True) and len(previous.get('packs',()))==2 and all(
-                    p.get('evaluated',0)>0 and not p.get('truncated_attempts') for p in previous['packs'])
+                previous_reusable=(previous and previous.get('numeric_cache_available',True)
+                    and {p['timeframe'] for p in previous.get('packs',())}==set(broad_timeframes)
+                    and previous.get('cache_reusable') is True)
                 if (ai_research is None and previous_reusable and previous.get('cache_key')==key
                         and 0<=(utc(clock())-utc(previous['completed_at_utc'])).total_seconds()<spec['cache_ttl_seconds']):
                     cached=True
@@ -608,15 +617,6 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                         ordered,report['broad_partition_policy']=broad_order(inventory.symbols,tickers,cutoffs['15m'],
                             active_watches=[w['native_symbol'] for w in previous.get('active_coin_watchlist',())] if previous else ())
                         screen_inventory=replace(inventory,instruments=tuple(members[n] for n in ordered))
-                    qualified_packs={pid for pid,p in pack_contracts().items() if p.get('timeframe') and all(
-                        pid in sources.qualified(n,p['timeframe'],cutoffs[p['timeframe']],field='packs',as_of=evaluation_time())
-                        for n in members)}
-                    report['resource_plan']=plan_resources(screen_inventory.symbols,cap=None,
-                        basis_transport_limit=basis_limit,
-                        qualified_packs=qualified_packs,samples=getattr(sources,'retained_receipts',()),fallback_qualified=True,
-                        selected_history_budget={'symbols':getattr(api,'max_sample_symbols',history_limit//2),
-                            'calls':getattr(api,'max_sample_calls',history_limit),'bars_per_call':300} if recovery else None,
-                        selected_depth_max_calls=recovery.get('targeted_depth_symbols',2))
                     basis_unavailable=None
                     report['basis_authentication']={'mode':provider_status(config)['basis_authentication_mode'],
                         'server_account_or_quota_verified':False}
@@ -624,29 +624,56 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                     except (ContractError,OSError,KeyError,TypeError,ValueError) as e:
                         basis_unavailable=safe_error(e)
                         report['source_faults'].append({'phase':'basis_connect','code':basis_unavailable})
+                    source_schema=getattr(client,'tools',{}).get('screener_run',{}).get('inputSchema')
+                    schema_hash=digest(encode(source_schema).encode()) if source_schema is not None else None
+                    legacy_schema_qualified=(mode!='LIVE' or bool(schema_hash)
+                                             and schema_hash==completion.get('screen_schema_sha256'))
+                    pack_specs=pack_contracts()
+                    def pack_members(pid):
+                        p=pack_specs[pid];tf=p['timeframe'];at=evaluation_time()
+                        contract_hash=digest(encode(p).encode())
+                        return tuple(n for n in screen_inventory.eligible_symbols if sources.qualified_pack(
+                            pid,n,tf,cutoffs[tf],as_of=at,schema_hash=schema_hash,contract_hash=contract_hash))
+                    qualified_members={pid:pack_members(pid) for pid,p in pack_specs.items()
+                        if p.get('timeframe') in broad_timeframes}
+                    qualified_packs={pid for pid,scope in qualified_members.items() if scope and set(scope)==set(members)}
+                    report['resource_plan']=plan_resources(screen_inventory.symbols,cap=None,partition_size=partition_size,
+                        basis_transport_limit=basis_limit,timeframes=broad_timeframes,
+                        qualified_packs=qualified_packs,samples=getattr(sources,'retained_receipts',()),
+                        fallback_qualified=legacy_schema_qualified,
+                        selected_history_budget={'symbols':getattr(api,'max_sample_symbols',history_limit//2),
+                            'calls':getattr(api,'max_sample_calls',history_limit),'bars_per_call':300} if recovery else None,
+                        selected_depth_max_calls=recovery.get('targeted_depth_symbols',2))
                     mark_stage('basis_handshake_and_resource_plan')
+                    point_samples=[r['elapsed_ms']/1000 for r in api.http.receipts
+                        if isinstance(r.get('elapsed_ms'),(int,float)) and r['elapsed_ms']>=0]
+                    point_reserve_seconds=(pending_point_reserve*sum(point_samples)/len(point_samples)
+                                           if point_samples else 0)
+                    def acquisition_remaining():
+                        return runtime_remaining()-point_reserve_seconds
                     budget=RequestBudget(None,retry_calls=2,
                         interval_seconds=0 if mode!='LIVE' else 1,
-                        max_elapsed_seconds=max(0,runtime_remaining()) if runtime_remaining else (120 if recovery else None))
+                        max_elapsed_seconds=max(0,acquisition_remaining()) if runtime_remaining else None,
+                        runtime_remaining=acquisition_remaining if runtime_remaining else None)
                     screen_source=sources.screen_source or BasisScreenSource(client)
                     def basis_transport_remaining():
                         return client.http.remaining
                     transport_remaining = (basis_transport_remaining if
                         getattr(client.http, 'remaining', None) is not None else None)
-                    engine=PartitionEngine(screen_source,budget,deferred_tool_recovery=True,transient_recovery=bool(recovery),
-                        unavailable_reason=basis_unavailable,anchor_first_response=bool(recovery),
-                        max_pack_seconds=None if runtime_remaining else (60 if recovery else None),transport_remaining=transport_remaining,
+                    engine=PartitionEngine(screen_source,budget,partition_size=partition_size,
+                        deferred_tool_recovery=True,transient_recovery=bool(recovery),
+                        unavailable_reason=basis_unavailable,anchor_first_response=bool(recovery) and not any(qualified_members.values()),
+                        transport_remaining=transport_remaining,
                         minimum_anchor_cutoff=previous.get('frozen_cutoffs',{}).get('15m')
                             if previous and previous.get('selected_research') else None)
                     from .remote_structure import scan_registered,BITS,oracle_masks
                     from .pack_contracts import make_remote_pack
-                    source_schema=getattr(client,'tools',{}).get('screener_run',{}).get('inputSchema')
-                    causal_enabled=(completion.get('enabled') and source_schema is not None
-                        and digest(encode(source_schema).encode())==completion['screen_schema_sha256'])
+                    causal_enabled=(completion.get('enabled') and schema_hash is not None
+                        and schema_hash==completion['screen_schema_sha256'])
                     route_stops={'HTTP_403','HTTP_451','HTTP_418','HTTP_429','ROUTE_DISABLED','PROVIDER_BUSY_COOLDOWN'}
-                    report['basis_schedule']={'phases':['PRICE_15M','PRICE_1H','CAUSAL_1H',
+                    report['basis_schedule']={'phases':['INTERLEAVED_BROAD_PRICE','CAUSAL_1H',
                         'QUALIFIED_REGISTERED','OPTIONAL_PARTICIPATION'],
-                        'physical_http_limit':basis_limit}
+                        'physical_http_limit':basis_limit,'final_point_reserve_estimate_seconds':point_reserve_seconds}
                     def scan_causal():
                         if not causal_enabled:
                             report['causal_status']='SOURCE_SCHEMA_NOT_ATTESTED; NO_CAUSAL_PROMOTION'
@@ -660,10 +687,11 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                             retry_calls=min(completion['method_recovery_requests'],ceiling)
                                 if ceiling is not None else completion['method_recovery_requests'],
                             interval_seconds=budget.interval,
-                            max_elapsed_seconds=max(0,runtime_remaining()) if runtime_remaining else (30 if recovery else None))
+                            max_elapsed_seconds=max(0,acquisition_remaining()) if runtime_remaining else None,
+                            runtime_remaining=acquisition_remaining if runtime_remaining else None)
                         method_budget.last_started=budget.last_started
                         block=basis_unavailable or (budget.stopped_reason if budget.stopped_reason in route_stops else None)
-                        method_engine=PartitionEngine(screen_source,method_budget,deferred_tool_recovery=True,
+                        method_engine=PartitionEngine(screen_source,method_budget,partition_size=partition_size,deferred_tool_recovery=True,
                             transient_recovery=bool(recovery),
                             unavailable_reason=block or ('REQUEST_BUDGET_EXHAUSTED' if ceiling == 0 else None),
                             transport_remaining=transport_remaining)
@@ -679,37 +707,138 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                         if method_budget.stopped_reason in route_stops:
                             budget.stop(method_budget.stopped_reason)
                         report['causal_budget']={**method_budget.report(),'screen_request_limit':ceiling}
+                    selected={};benchmark_ids=[]
+                    investigation_started=time.monotonic();history_costs=[]
+                    def fetch_selected(names, requested_tf=None):
+                        for n in names:
+                            if n not in members:continue
+                            if requested_tf is not None:
+                                timeframes=(requested_tf,)
+                            elif n in {'BTCUSDT','ETHUSDT'}:
+                                timeframes=('1h','15m','4h')
+                            else:
+                                timeframes=tuple(dict.fromkeys((*(
+                                    tf for tf in broad_timeframes if (n,tf) in union),*broad_timeframes)))
+                            timeframes=tuple(tf for tf in timeframes if (n,tf) not in history_status)
+                            for tf in timeframes:
+                                history_status[n,tf]={'selected':True,'attempted':False,'responded':False,
+                                    'accepted':False,'evaluation_completed':False,'status':'NOT_EVALUATED',
+                                    'cutoff':cutoffs[tf]}
+                            if n in quarantined:
+                                report['source_faults'].append({'phase':'contract_identity','symbol':n,'code':'CONTRACT_IDENTITY_CHANGED'})
+                                continue
+                            for tf in timeframes:
+                                entry=history_status[n,tf]
+                                elapsed=time.monotonic()-investigation_started
+                                estimate=sum(history_costs)/len(history_costs) if history_costs else 1
+                                defer=None
+                                if runtime_remaining and acquisition_remaining()<=estimate:
+                                    defer='ABSOLUTE_RUNTIME_LIMIT'
+                                if recovery and not defer:
+                                    if (api.sample_calls>=getattr(api,'max_sample_calls',history_limit)
+                                            or len(api.http.receipts)>=official_limit-pending_point_reserve):
+                                        defer='SELECTED_SAMPLE_BUDGET_EXHAUSTED'
+                                if defer:
+                                    entry.update(status='DEFERRED',reason=defer)
+                                    report.setdefault('investigation_deferred',[]).append({'native_symbol':n,'timeframe':tf,
+                                        'reason':defer,'elapsed_seconds':elapsed,'estimated_next_history_seconds':estimate})
+                                    continue
+                                fetched_at=time.monotonic()
+                                first_receipt=len(api.http.receipts)
+                                cache_hits=getattr(api.http,'cache_hits',0)
+                                try:
+                                    bars,source=api.klines(members[n],timeframe=tf,cutoff=cutoffs[tf])
+                                    reused=getattr(api.http,'cache_hits',0)>cache_hits
+                                    entry.update(attempted=not reused,responded=True,cache_reused=reused)
+                                    validate_bars(bars,cutoff=cutoffs[tf],require_current=True)
+                                    receipt=source['receipt']
+                                    if (bars[0].native_symbol!=n or bars[0].timeframe!=tf
+                                            or source['native_symbol']!=n or source['timeframe']!=tf
+                                            or utc(source['cutoff'])!=utc(cutoffs[tf])
+                                            or source['source_response_sha256']!=receipt['response_sha256']):
+                                        raise ContractError('ORACLE_SOURCE_IDENTITY')
+                                    run_clock.observe(receipt['received_at_utc'])
+                                    entry.update(accepted=True,status='VALIDATED',bars=len(bars),
+                                        coverage_obtained=len(bars)>=34,
+                                        source_response_sha256=source['source_response_sha256'])
+                                    selected[n,tf]=(bars,source)
+                                    if len(bars)<34:
+                                        entry.update(status='INCOMPLETE_HISTORY',reason='INSUFFICIENT_HISTORY')
+                                    if len(bars)>=17 and n in {'BTCUSDT','ETHUSDT'} and tf in {'1h','4h'}:
+                                        f=benchmark_fact(bars,members[n],as_of=evaluation_time(),mode=mode,qualification='QUALIFIED')
+                                        facts[f.id]=f;benchmark_ids.append(f.id)
+                                except (ContractError,OSError,KeyError,ValueError,TypeError) as e:
+                                    code=safe_error(e);receipts=api.http.receipts[first_receipt:]
+                                    entry.update(attempted=entry['attempted'] or bool(receipts),
+                                        responded=entry['responded'] or any(r.get('http_status') is not None for r in receipts),
+                                        status='FAILED',reason=code)
+                                    report['source_faults'].append({'phase':'targeted_history','symbol':n,'timeframe':tf,'code':code})
+                                    if code in {'ROUTE_DISABLED','SELECTED_SAMPLE_BUDGET_EXHAUSTED','REQUEST_BUDGET_EXHAUSTED'} and not entry['attempted']:
+                                        entry['status']='DEFERRED'
+                                finally:
+                                    if entry['attempted']:history_costs.append(time.monotonic()-fetched_at)
                     rows_by_tf={}
-                    for tf in ('15m','1h'):
-                        price_columns=[c for c in spec['qualified_price_columns'] if c!='quote_rvol32']
-                        pack_id='CORE_'+('1H' if tf=='1h' else '15M')
-                        if pack_id in qualified_packs:
-                            pack=make_remote_pack(pack_id,inventory.eligible_symbols)
-                            price_columns=[c[0] for c in pack.columns]
-                        else:pack=make_pack(tf,inventory.eligible_symbols,price_columns)
-                        result=engine.run(screen_inventory,pack,cutoffs[tf]);rows={}
+                    legacy_columns=tuple(c for c in spec['qualified_price_columns'] if c!='quote_rvol32')
+                    price_packs=[]
+                    for tf in broad_timeframes:
+                        pid='CORE_'+tf.upper()
+                        scope=qualified_members.get(pid,())
+                        if pid in qualified_packs or (tf=='4h' and scope):
+                            price_packs.append(make_remote_pack(pid,scope))
+                        else:
+                            scope=inventory.eligible_symbols if tf!='4h' and legacy_schema_qualified else ()
+                            price_packs.append(make_pack(tf,scope,legacy_columns))
+                    eligible=set(inventory.eligible_symbols)
+                    local_names=[n for n in screen_inventory.symbols if n in eligible
+                                 and n not in {'BTCUSDT','ETHUSDT'} and n not in quarantined][:spec['max_targeted_alt_symbols']]
+                    def reserve_unqualified_interval():
+                        if {basis_unavailable,budget.stopped_reason}&route_stops:return
+                        for n in local_names:
+                            for pack in price_packs:
+                                if not pack.supported_symbols:fetch_selected((n,),pack.timeframe)
+                    price_results=engine.run_interleaved(screen_inventory,price_packs,cutoffs,
+                        after_first_round=reserve_unqualified_interval)
+
+                    def include_observation(rows,o):
+                        n=o['instrument']['native_symbol'];field=o['measurement_id']
+                        r=rows.setdefault(n,{'values':{},'evidence_ids':[],'fields':{},
+                            'source_hashes':[],'received_at':o['received_at_utc'],'closed_close':o['source_closed_close']})
+                        r['values'][field]=o['value']
+                        r['fields'][field]={k:v for k,v in o.items() if k not in {'instrument','measurement_id','value'}}
+                        r['evidence_ids'].append(o['id'])
+                        r['received_at']=max((r['received_at'],o['received_at_utc']),key=utc)
+                        if o['source_response_hash'] not in r['source_hashes']:r['source_hashes'].append(o['source_response_hash'])
+
+                    for pack in price_packs:
+                        tf=pack.timeframe
+                        price_columns=[c[0] for c in pack.columns]
+                        result=price_results[tf];rows={}
                         if result.get('snapshot_anchor'):
-                            anchor=result['snapshot_anchor'];cutoffs.update({t:closed_cutoff(anchor['frozen_cutoff'],t) for t in cutoffs})
+                            anchor=result['snapshot_anchor']
                             report['snapshot_policy']=anchor
                             # No observation/history has been admitted before
                             # this first partition. Never rebase an existing run.
                             report['cache_key']=digest(encode([cutoffs,identity,spec,completion,recovery,mode,sources.certificates,
                                 sources.nominations,sources.selected_inputs,route_ablation,context_prioritized,implementation,ai_research is not None]).encode())
                         for o in result.pop('observations'):
-                            n=o['instrument']['native_symbol'];r=rows.setdefault(n,{'values':{},'evidence_ids':[],
-                                'source_hashes':[],'received_at':o['received_at_utc'],'closed_close':o['source_closed_close']})
-                            r['values'][o['measurement_id']]=o['value'];r['evidence_ids'].append(o['id'])
-                            if o['source_response_hash'] not in r['source_hashes']:r['source_hashes'].append(o['source_response_hash'])
+                            include_observation(rows,o)
                         for n,r in rows.items():
                             # One cited row binds every exported column to the
                             # same partition/formula/window; don't persist 15
                             # redundant random hashes per symbol per snapshot.
-                            r['evidence_ids']=[digest(encode([n,pack.formula_hash,cutoffs[tf],r['source_hashes']]).encode())]
-                        result['evidence_id_scope']='EXACT_SYMBOL_ROW; ALL_DECLARED_COLUMNS; SOURCE_HASH_AND_PACK_HASH'
+                            r['evidence_ids']=[digest(encode([n,pack.formula_hash,cutoffs[tf],
+                                sorted(r['values']),r['source_hashes']]).encode())]
+                        result['evidence_id_scope']='EXACT_SYMBOL_ROW; AVAILABLE_COLUMNS; SOURCE_HASH_AND_PACK_HASH'
                         result['measurements']=rows;result['column_ids']=price_columns
-                        result['operating_scope']='SOURCE_QUALIFIED_CORE; NOT_FULL_METHODS' if pack_id in qualified_packs else 'QUALIFIED_SAMPLED_PRICE_PRECURSORS; NOT_FULL_CORE_OR_METHODS'
-                        result['numerical_qualification']={'scope':'SELECTED_SOURCE_ORACLE; NOT_EVERY_SYMBOL_HISTORY',
+                        registered=pack.id in pack_specs
+                        result['source_id']='BASIS'
+                        result['operating_scope']=('REGISTERED_SCALAR_SCOPE; NOT_FULL_METHODS' if registered else
+                            'UNQUALIFIED_REMOTE_TIMEFRAME' if not pack.supported_symbols else
+                            'QUALIFIED_SAMPLED_PRICE_PRECURSORS; NOT_FULL_CORE_OR_METHODS')
+                        result['numerical_qualification']=({'scope':'REGISTERED_EXACT_SCOPE' if registered else 'NOT_QUALIFIED'}
+                            if tf=='4h' or registered else {'scope':'SELECTED_SOURCE_ORACLE; NOT_EVERY_SYMBOL_HISTORY',
                             'evidence':spec['qualification_evidence'],'sha256':spec['qualification_sha256']}
+                            )
                         result['requested']=len(result['requested_symbols']);result['evaluated']=len(result['evaluated_symbols'])
                         result['returned']=len(result['returned_symbols']);result['missing']=len(result['missing_symbols'])
                         result['failed']=len(result.get('requested_failed_symbols',result['failed_symbols']))
@@ -718,20 +847,46 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                         result['dispatched']=len(result.get('dispatched_symbols',result['requested_symbols']))
                         result['logical_requested']=len(result.get('logical_requested_symbols',result['requested_symbols']))
                         result['deferred']=len(result.get('deferred_symbols',()))
-                        result['not_evaluated']=len(members)-result['evaluated']
+                        result['not_evaluated']=len(eligible-set(result['evaluated_symbols']))
                         result['time_accepted']=len(result.get('time_accepted_symbols',result['evaluated_symbols']))
                         result['selected_for_current_screen_count']=len(result.get('selected_for_current_screen',inventory.symbols))
                         result['rejected_after_cutoff_count']=len(result.get('rejected_after_cutoff',()))
-                        result['per_formula']={f:{'eligible':len(members),'requested':result['requested'],
-                            'evaluated':sum(r['values'].get(f) is not None for r in rows.values()),
-                            'returned':result['returned'],'missing':result['missing'],
-                            'failed':result['failed'],'deferred':result['deferred'],
-                            'not_evaluated':len(members)-sum(r['values'].get(f) is not None for r in rows.values()),
-                            'unavailable':sum(r['values'].get(f) is None for r in rows.values()),
-                            'unavailable_symbols':[n for n,r in rows.items() if r['values'].get(f) is None],
-                            'unsupported':0,'units':next(c[2] for c in pack.columns if c[0]==f)} for f in price_columns}
+                        result['column_units']={c[0]:c[2] for c in pack.columns}
                         report['packs'].append(result);rows_by_tf[tf]=rows
-                        if rows:verified.append(('PRICE_PRECURSORS:'+tf,cutoffs[tf],tuple(rows)))
+                        if result['evaluated_symbols']:verified.append(('PRICE_PRECURSORS:'+tf,cutoffs[tf],
+                            tuple(result['evaluated_symbols'])))
+
+                    # A qualified selected candle source can answer missing scalar
+                    # questions on a protected sample, without repeating valid
+                    # Basis measurements or claiming broad provider qualification.
+                    if mode!='AUTHENTIC_REPLAY' and not ({basis_unavailable,budget.stopped_reason}&route_stops):
+                        for n in local_names:
+                            for pack in price_packs:
+                                tf=pack.timeframe;rows=rows_by_tf[tf]
+                                if pack.id in pack_specs:continue
+                                missing=tuple(f for f in legacy_columns if rows.get(n,{}).get('values',{}).get(f) is None)
+                                if not missing or (n in rows and (n,tf) not in selected):continue
+                                fetch_selected((n,),tf)
+                                if (n,tf) not in selected:continue
+                                bars,source=selected[n,tf]
+                                for o in local_precursors(bars,members[n],source,missing):
+                                    include_observation(rows,o)
+                    for result in report['packs']:
+                        tf=result['timeframe'];rows=rows_by_tf[tf]
+                        result['local_complement_symbols']=[n for n,r in rows.items() if any(
+                            o.get('provider')=='binance' and o.get('complete') for o in r['fields'].values())]
+                        result['local_complement_requests']={n:history_status[n,tf] for n in local_names
+                            if (n,tf) in history_status}
+                        if result['local_complement_symbols'] and not result['requested_symbols']:
+                            result.update(source_id='OFFICIAL_BINANCE_SELECTED_CANDLES',
+                                operating_scope='LOCAL_COMPLEMENT_SAMPLE; REMOTE_UNQUALIFIED')
+                        from .screening import field_coverage
+                        result['per_formula']=field_coverage(result,inventory.eligible_symbols)
+                        result['complete_output_symbols']=[n for n,r in rows.items() if all(
+                            r['values'].get(f) is not None for f in result['column_ids'])]
+                        result['complete_analytical_pack_symbols']=[n for n in result['complete_output_symbols']
+                            if all(rows[n]['fields'][f].get('complete') is True for f in result['column_ids'])]
+                        result['complete_instrument_evaluations']=0
                     report['basis_schedule']['core_price_before_optional'] = {
                         pack['timeframe']: {key: pack[key] for key in ('dispatched', 'evaluated', 'deferred')}
                         for pack in report['packs']}
@@ -749,16 +904,17 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                     # Optional participation faults and budget omissions cannot
                     # erase price rows or starve the second timeframe.
                     if 'quote_rvol32' in spec['qualified_price_columns']:
-                        for tf in ('15m','1h'):
-                            optional=engine.run(screen_inventory,make_pack(tf,inventory.eligible_symbols,
-                                ('quote_rvol32',)),cutoffs[tf])
+                        for tf in broad_timeframes:
+                            pid='PARTICIPATION_'+tf.upper()
+                            if qualified_members.get(pid):
+                                participation=make_remote_pack(pid,qualified_members[pid])
+                            elif tf=='4h' or not legacy_schema_qualified:continue
+                            else:participation=make_pack(tf,inventory.eligible_symbols,('quote_rvol32',))
+                            optional=engine.run(screen_inventory,participation,cutoffs[tf])
                             values=optional.pop('observations');rows=rows_by_tf[tf]
                             for o in values:
                                 n=o['instrument']['native_symbol']
-                                if n in rows:
-                                    rows[n]['values']['quote_rvol32']=o['value']
-                                    rows[n]['evidence_ids'].append(o['id'])
-                                    rows[n].setdefault('optional_source_hashes',[]).append(o['source_response_hash'])
+                                include_observation(rows,o)
                             optional['isolation']='OPTIONAL_ONLY; NEVER_INTERSECTS_PRICE_EVALUABILITY'
                             report['optional_packs'].append(optional)
                             parent=next(p for p in report['packs'] if p['timeframe']==tf)
@@ -771,14 +927,14 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                                 'unavailable':sum(o['value'] is None for o in values),'units':'QUOTE_VOLUME_RATIO',
                                 'scope':'SEPARATE_OPTIONAL_PARTICIPATION_PACK'}
                     report['broad_budget']=budget.report()
-                    report['coverage']['full_core_evaluated']=len(set.intersection(*(
-                        set(p['evaluated_symbols']) for p in report['packs']))) if all(
-                        p['operating_scope']=='SOURCE_QUALIFIED_CORE; NOT_FULL_METHODS' for p in report['packs']) else 0
+                    # Precursor coverage never certifies full instrument analysis.
+                    report['coverage']['full_core_evaluated']=0
                     mark_stage('basis_broad_and_causal_batches')
                     # Synchronized remote returns become breadth; rolling 24h
                     # tickers remain only turnover/economics/exception sources.
                     return_ids=[]
                     for n,r in rows_by_tf['1h'].items():
+                        if not r['values'].get('progress16'):continue
                         f=Fact(fact_id(n,cutoffs['1h'],'RETURN16'),members[n],'CLOSED_LOG_RETURN_16',
                             D(str(r['values']['progress16'])).ln(),'LOG_RETURN','1h',cutoffs['1h'],
                             r['received_at'],r['received_at'],r['received_at'],'BASIS_SAMPLED_QUALIFIED_PRICE',
@@ -796,13 +952,16 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                     for tf,rows in rows_by_tf.items():
                         btc=rows.get('BTCUSDT',{}).get('values',{}).get('progress16')
                         for n,r in rows.items():
+                            if any(x.get('provider')=='binance' and x.get('complete') for x in r['fields'].values()):
+                                nominate(n,tf,'C_LOCAL_SCALAR_SAMPLE',('F1','F2','F3','F8'),
+                                    'Inspect independent selected price evidence at this timeframe.')
                             v=r['values'];quiet=v.get('quiet_percentile') is not None and D(str(v['quiet_percentile']))<=D('.25')
                             if quiet:nominate(n,tf,'C_QUIET',('F2','F3','F6'),'Does historical quiet attach to a pre-known decision reference?')
                             if v.get('pressure_upper') or v.get('pressure_lower'):
                                 nominate(n,tf,'A_FIXED_WINDOW_PRESSURE_PRECURSOR',('F2','F4','F5','F6'),'Verify separated retreats and the same frozen reference chronology')
                             if v.get('displacement') is not None and D(str(v['displacement']))>=3:
                                 nominate(n,tf,'A_POST_SHOCK_PRECURSOR',('F9',),'Has this price shock stabilized or made another extreme? No liquidation assertion.')
-                            if btc is not None and abs(D(str(v['progress16']))/D(str(btc))-1)>=D('.015'):
+                            if btc and v.get('progress16') and abs(D(str(v['progress16']))/D(str(btc))-1)>=D('.015'):
                                 nominate(n,tf,'C_RELATIVE_EXCEPTION',('F8','F1'),'Does lag-trained relative evidence survive local structure and peer checks?')
                     for pid,o in registered_results:
                         if o['value'] is None or D(str(o['value']))<=0:continue
@@ -814,8 +973,9 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                         if n in members and w['identity_hash']==identity[n]:nominate(n,tf,'C_SAVED_WATCH',w['families'],'Reassess original frozen reference without inventing missed events')
                     for n,i in members.items():
                         if i.onboard_at_utc and 0<=(utc(clock())-utc(i.onboard_at_utc)).total_seconds()<=30*86400:
-                            nominate(n,'15m','C_NEW_LISTING',('F2','F3','F9'),
-                                'Which shorter-history price structure is sourceable? Missing long baseline stays UNKNOWN.')
+                            for tf in broad_timeframes:
+                                nominate(n,tf,'C_NEW_LISTING',('F2','F3','F9'),
+                                    'Which shorter-history price structure is sourceable? Missing long baseline stays UNKNOWN.')
                     for cp in report['causal_packs']:
                         for n,positive in cp['positive_observations'].items():
                             families={family for x in positive for bit,(family,side) in BITS.items() if x['qualified_mask']&bit}
@@ -879,80 +1039,6 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                             except (ContractError,KeyError,TypeError,ValueError) as e:
                                 report['source_faults'].append({'phase':'native_oi','symbol':n,'code':safe_error(e)})
                     report['nominations']=list(union.values())
-                    from .numerics import validate_bars
-                    selected={};benchmark_ids=[]
-                    investigation_started=time.monotonic();history_costs=[]
-                    def fetch_selected(names, requested_tf=None):
-                        for n in names:
-                            if n not in members:continue
-                            timeframes=('1h','15m','4h') if n in {'BTCUSDT','ETHUSDT'} else ('1h','15m')
-                            if recovery and timeframes==('1h','15m') and (n,'15m') in union and (n,'1h') not in union:
-                                timeframes=('15m','1h')
-                            if requested_tf is not None:
-                                timeframes=(requested_tf,)
-                            timeframes=tuple(tf for tf in timeframes if (n,tf) not in history_status)
-                            for tf in timeframes:
-                                history_status[n,tf]={'selected':True,'attempted':False,'responded':False,
-                                    'accepted':False,'evaluation_completed':False,'status':'NOT_EVALUATED',
-                                    'cutoff':cutoffs[tf]}
-                            if n in quarantined:
-                                report['source_faults'].append({'phase':'contract_identity','symbol':n,'code':'CONTRACT_IDENTITY_CHANGED'})
-                                continue
-                            for tf in timeframes:
-                                entry=history_status[n,tf]
-                                elapsed=time.monotonic()-investigation_started
-                                estimate=sum(history_costs)/len(history_costs) if history_costs else 1
-                                defer=None
-                                if recovery:
-                                    if (api.sample_calls>=getattr(api,'max_sample_calls',history_limit)
-                                            or len(api.http.receipts)>=official_limit-pending_point_reserve):
-                                        defer='SELECTED_SAMPLE_BUDGET_EXHAUSTED'
-                                    elif runtime_remaining and runtime_remaining()<=estimate:
-                                        defer='ABSOLUTE_RUNTIME_LIMIT'
-                                    elif not runtime_remaining and n in {'BTCUSDT','ETHUSDT'} and elapsed+estimate>=45:
-                                        defer='CONTEXT_SOURCE_COST_RESERVE_FOR_INDEPENDENT_ALT_RESEARCH'
-                                    elif not runtime_remaining and elapsed+estimate>recovery['investigation_wall_seconds']:
-                                        defer='MEASURED_INVESTIGATION_WALL_BUDGET'
-                                if defer:
-                                    entry.update(status='DEFERRED',reason=defer)
-                                    report.setdefault('investigation_deferred',[]).append({'native_symbol':n,'timeframe':tf,
-                                        'reason':defer,'elapsed_seconds':elapsed,'estimated_next_history_seconds':estimate})
-                                    continue
-                                fetched_at=time.monotonic()
-                                first_receipt=len(api.http.receipts)
-                                cache_hits=getattr(api.http,'cache_hits',0)
-                                try:
-                                    bars,source=api.klines(members[n],timeframe=tf,cutoff=cutoffs[tf])
-                                    reused=getattr(api.http,'cache_hits',0)>cache_hits
-                                    entry.update(attempted=not reused,responded=True,cache_reused=reused)
-                                    validate_bars(bars,cutoff=cutoffs[tf],require_current=True)
-                                    receipt=source['receipt']
-                                    if (bars[0].native_symbol!=n or bars[0].timeframe!=tf
-                                            or source['native_symbol']!=n or source['timeframe']!=tf
-                                            or utc(source['cutoff'])!=utc(cutoffs[tf])
-                                            or source['source_response_sha256']!=receipt['response_sha256']):
-                                        raise ContractError('ORACLE_SOURCE_IDENTITY')
-                                    run_clock.observe(receipt['received_at_utc'])
-                                    entry.update(accepted=True,status='VALIDATED',bars=len(bars),
-                                        coverage_obtained=len(bars)>=34,
-                                        source_response_sha256=source['source_response_sha256'])
-                                    if recovery and len(bars)<34:
-                                        entry.update(status='INCOMPLETE_HISTORY',reason='INSUFFICIENT_HISTORY')
-                                        continue
-                                    selected[n,tf]=(bars,source)
-                                    if n in {'BTCUSDT','ETHUSDT'} and tf in {'1h','4h'}:
-                                        f=benchmark_fact(bars,members[n],as_of=evaluation_time(),mode=mode,qualification='QUALIFIED')
-                                        facts[f.id]=f;benchmark_ids.append(f.id)
-                                except (ContractError,OSError,KeyError,ValueError,TypeError) as e:
-                                    code=safe_error(e);receipts=api.http.receipts[first_receipt:]
-                                    entry.update(attempted=entry['attempted'] or bool(receipts),
-                                        responded=entry['responded'] or any(r.get('http_status') is not None for r in receipts),
-                                        status='FAILED',reason=code)
-                                    report['source_faults'].append({'phase':'targeted_history','symbol':n,'timeframe':tf,'code':code})
-                                    if code in {'ROUTE_DISABLED','SELECTED_SAMPLE_BUDGET_EXHAUSTED','REQUEST_BUDGET_EXHAUSTED'} and not entry['attempted']:
-                                        entry['status']='DEFERRED'
-                                finally:
-                                    if entry['attempted']:history_costs.append(time.monotonic()-fetched_at)
                     fetch_selected(('BTCUSDT','ETHUSDT'))
                     context=build_context(facts,as_of=evaluation_time(),eligible_symbols=inventory.eligible_symbols,
                         eligible_known=True,benchmark_ids=benchmark_ids,return_ids=return_ids)
@@ -961,10 +1047,11 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                         guidance_started=time.monotonic()
                         ai_plans=ai_research.discover(rows_by_tf,union,at=evaluation_time(),cutoffs=cutoffs,
                             mode=mode,facts=facts,references=references,context=report['context'],config=config,
-                            eligible_count=len(members), price_packs={p['timeframe']: {
-                                'source_id': 'BASIS', 'qualification': p['operating_scope'],
+                            eligible_count=len(eligible), price_packs={p['timeframe']: {
+                                'source_id': p['source_id'], 'qualification': p['operating_scope'],
                                 'formula_version': p['formula_version'], 'formula_sha256': p['formula_sha256'],
-                                'fidelity': 'REMOTE_REPORTED_PRICE_PRECURSOR'}
+                                'fidelity': ('REMOTE_REPORTED_PRICE_PRECURSOR' if p['source_id']=='BASIS'
+                                             else 'LOCAL_CALCULATION_FROM_CLOSED_CANDLES')}
                                 for p in report['packs']})
                         investigation_started+=time.monotonic()-guidance_started
                         mark_stage('ai_opportunity_discovery')
@@ -973,13 +1060,13 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                     if recovery:
                         from .audit import investigate
                         mean_cost=sum(history_costs)/len(history_costs) if history_costs else 1
-                        remaining=(max(0,runtime_remaining()) if runtime_remaining else
-                            max(0,recovery['investigation_wall_seconds']-(time.monotonic()-investigation_started)))
+                        remaining=max(0,acquisition_remaining()) if runtime_remaining else None
                         call_left=max(0,getattr(api,'max_sample_calls',history_limit)-api.sample_calls)
                         transport_left=max(0,official_limit-len(api.http.receipts)-pending_point_reserve)
-                        feasible=min(call_left,transport_left)//2
-                        adaptive_capacity=max(0,min(feasible,int(remaining/max(.001,2*mean_cost)))-
-                            spec['max_targeted_alt_symbols'])
+                        width=len(broad_timeframes)
+                        feasible=max(0,min(call_left,transport_left))//width
+                        if remaining is not None:feasible=min(feasible,int(remaining/max(.001,width*mean_cost)))
+                        adaptive_capacity=max(0,feasible-spec['max_targeted_alt_symbols'])
                         alt,allocations,allocation_study=investigate(list(union.values()),context,cutoffs,
                             rows_by_tf,ticker_rows,protected=spec['max_targeted_alt_symbols'],
                             capacity=adaptive_capacity)
@@ -998,7 +1085,7 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                         from .ai_core import investigate_opportunities
                         # Keep the independent allocation and use its existing
                         # history ceiling. Reserve two intervals per protected name.
-                        capacity=(max(0,min(call_left,transport_left)-2*spec['max_targeted_alt_symbols'])
+                        capacity=(max(0,min(call_left,transport_left)-len(broad_timeframes)*spec['max_targeted_alt_symbols'])
                             if recovery else spec['max_targeted_alt_symbols'])
                         if versioned_view:
                             from .ai_core import reserve_opportunity_history
@@ -1019,7 +1106,12 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                     report['targeted_allocation']=allocations
                     report['not_reviewed_budget']=[{**n,'reason':'NOT_REVIEWED_BUDGET'} for n in union.values()
                         if n['native_symbol'] not in {*alt,'BTCUSDT','ETHUSDT'}]
-                    fetch_selected(control_alt)
+                    # Take the first history for each interval before adding
+                    # depth to one name. Rotate the first interval by cutoff
+                    # when the available allowance cannot cover all three.
+                    from .audit import history_schedule
+                    for n,tf in history_schedule(control_alt,union,cutoffs,broad_timeframes):
+                        fetch_selected((n,),tf)
                     mark_stage('nomination_context_and_selected_history')
                     investigated={n for n,tf in selected if n not in {'BTCUSDT','ETHUSDT'}}
                     report['investigation_funnel']={'planned_alt_symbols':alt,'actual_alt_symbols':sorted(investigated),
@@ -1031,10 +1123,10 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                         'observed_mean_history_seconds':sum(history_costs)/len(history_costs) if history_costs else None,
                         'protected_audit_budget':spec['max_targeted_alt_symbols'],
                         'operational_capacity':allocation_study.get('adaptive_operational_capacity',0),
-                        'wall_budget_seconds':recovery.get('investigation_wall_seconds'),
+                        'wall_budget_seconds':None,
                         'official_endtime_fallback':[{'native_symbol':n,'timeframe':tf,
                             'reason':'REMOTE_ROW_UNAVAILABLE_AT_FROZEN_CUTOFF','source_hash':s['source_response_sha256']}
-                            for (n,tf),(b,s) in selected.items() if n not in rows_by_tf.get(tf,{}) and tf!='4h']}
+                            for (n,tf),(b,s) in selected.items() if n not in rows_by_tf.get(tf,{})]}
                     report['nominee_dispositions']=[{'native_symbol':n,'timeframe':tf,'routes':x['routes'],
                         'disposition':'INVESTIGATED' if (n,tf) in selected else
                             'DEFERRED_BUDGET' if any(d['native_symbol']==n and d['timeframe']==tf
@@ -1074,7 +1166,7 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                         'targeted':max(4,official_limit-len(api.http.receipts)),
                         'exception':max(1,len(selected)), 'watch':max(1,len(prior_watches))})
                     for (n,tf),(bars,source) in selected.items():
-                        if tf=='4h':continue
+                        if tf not in broad_timeframes:continue
                         if (route_ablation is not None and n not in {'BTCUSDT','ETHUSDT'}
                                 and (n,tf) not in union and (n,tf) not in ai_guided_keys):continue
                         bench=selected.get(('BTCUSDT',tf))
@@ -1083,7 +1175,7 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                         report['selected_research'].append({'native_symbol':n,'timeframe':tf,'source':source,
                             'family_facts':family,'gap_lifecycles':gap_lifecycle(bars,members[n].tick_size,as_of=as_of),
                             'scope':'TARGETED_CURRENT_HISTORICAL_RECONSTRUCTION; NOT_PROSPECTIVE_DISCOVERY'})
-                        if recovery:
+                        if recovery and len(bars)>=34:
                             from .numerics import relative_quote_volume,anchored_value
                             from statistics import median
                             values={'close':bars[-1].close,'progress16':bars[-1].close/bars[-17].close,
@@ -1134,7 +1226,8 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                             if not all(i in facts for i in old_ref.source_ids):
                                 report.setdefault('watch_refresh_faults',[]).append({'watch_id':w['id'],
                                     'status':'SOURCE_COVERAGE_LOST','reason':'ORIGINAL_REFERENCE_SOURCE_OUTSIDE_SELECTED_WINDOW'})
-                            elif old_ref.id not in {r.id for r in all_swings}:all_swings.append(old_ref)
+                            elif old_ref.dependency_ids and old_ref.id not in {r.id for r in all_swings}:
+                                all_swings.append(old_ref)
                         from .engine_capabilities import analyze_selected,qualified_route_a
                         analytical_refs=all_swings
                         if recovery:
@@ -1186,10 +1279,12 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                         # first opposing obstacle; no universe history download.
                         obstacle_refs=[ledger.freeze_reference(r) for r in all_swings if r.id not in terminal_ids]
                         remote_rows=next((cp['positive_observations'].get(n,[]) for cp in report['causal_packs'] if cp['timeframe']==tf),[])
-                        native_masks=oracle_masks(bars[-299:])
+                        native_masks=oracle_masks(bars[-299:]) if remote_rows else {}
                         exported_masks={label:next((D(x['mask']) for x in remote_rows if x['column']==label),D(0))
                             for label in ('boundary_8','boundary_12','boundary_16')}
                         compared=next((cp for cp in report['causal_packs'] if cp['timeframe']==tf and n in cp['evaluated_symbols']),None)
+                        if compared is not None and not remote_rows:
+                            native_masks=oracle_masks(bars[-299:])
                         masks_match=native_masks==exported_masks
                         if compared is not None:
                             compared.setdefault('selected_independent_verifications',[]).append({'symbol':n,
@@ -1267,7 +1362,7 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                             if reason:
                                 archive.append({'card_id':c.id,'native_symbol':c.native_symbol,'family':c.primary_family,
                                     'reference_id':c.reference.id,'disposition':reason,'distance_atr':d})
-                            else:current_groups.setdefault((c.native_symbol,c.primary_family),[]).append((c,d,latest))
+                            else:current_groups.setdefault((c.native_symbol,c.timeframe,c.primary_family),[]).append((c,d,latest))
                         cards=[]
                         for group in current_groups.values():
                             group.sort(key=lambda x:(x[1],-utc(x[2]['known_at']).timestamp(),x[0].id))
@@ -1436,12 +1531,13 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                         else:report['watches'].append({**w,'stage':'UNKNOWN','last_checked':as_of,
                             'gap_status':'GAP_UNOBSERVED','next_review':'Original reference not covered by this bounded selected history; reassess current validity'})
                     report['context_order_study']=matched_budget_study(cards,context,min(len(cards),4))
-                    report['cache_reusable']=all(p['evaluated']>0 and not p['truncated_attempts'] for p in report['packs'])
+                    report['cache_reusable']=all((p['evaluated']>0 or p['complete_analytical_pack_symbols'])
+                        and not p['truncated_attempts'] for p in report['packs'])
                     report['coverage']['targeted_symbol_timeframes']=len(selected)
                     report['coverage']['targeted_causal_references']=len(cards)
                     report['coverage']['price_precursors_by_timeframe']={p['timeframe']:{
                         **{k:p[k] for k in ('requested','evaluated','returned','missing','failed','unsupported')},
-                        'eligible':len(members),'columns':len(p['column_ids']),
+                        'eligible':len(eligible),'columns':len(p['column_ids']),
                             'quiet_percentile_at_most_025':sum(r['values'].get('quiet_percentile') is not None and
                                 D(str(r['values']['quiet_percentile']))<=D('.25') for r in p['measurements'].values())}
                         for p in report['packs']}
@@ -1575,9 +1671,9 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                     timeframes={tf:history_status.get((sample['symbol'],tf),{
                         'selected':False,'attempted':False,'responded':False,'accepted':False,
                         'evaluation_completed':False,'status':'NOT_EVALUATED','cutoff':cutoffs[tf]})
-                        for tf in ('1h','15m')}
+                        for tf in broad_timeframes}
                     complete=all(entry['evaluation_completed'] for entry in timeframes.values())
-                    sample['history_review']={'required_timeframes':['1h','15m'],'timeframes':timeframes,
+                    sample['history_review']={'required_timeframes':list(broad_timeframes),'timeframes':timeframes,
                         'required_history_accepted':all(entry['accepted'] for entry in timeframes.values()),
                         'required_coverage_obtained':all(entry.get('coverage_obtained',False) for entry in timeframes.values()),
                         'structural_evaluation_completed':complete,'snapshot_reused':False,

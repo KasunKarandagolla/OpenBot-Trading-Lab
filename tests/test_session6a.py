@@ -571,12 +571,13 @@ class NamedMethodOracles(unittest.TestCase):
 
     def test_m11_contextual_ote_is_not_a_standalone_fibonacci_signal(self):
         b=flat();r=ref(b,lo=95,hi=97,known=15)
-        a={'kind':'SWING_LOW','index':3,'known_at':b[5].end,'price':D(90),'id':'SYNTHETIC_A'}
-        z={'kind':'SWING_HIGH','index':10,'known_at':b[12].end,'price':D(110),'id':'SYNTHETIC_B'}
+        a={'kind':'SWING_LOW','index':3,'known_at':b[5].end,'available_at':b[5].end,'price':D(90),'id':'SYNTHETIC_A'}
+        z={'kind':'SWING_HIGH','index':10,'known_at':b[12].end,'available_at':b[12].end,'price':D(110),'id':'SYNTHETIC_B'}
         args={'start':a,'end':z,'known_at':b[12].end,'at':b[-1].end,'zones':(r,)}
         self.assertTrue(ote(price=96,**args)['contextual_candidate'])
         self.assertFalse(ote(price=100,**args)['contextual_candidate'])
         self.assertFalse(ote(price=96,**{**args,'zones':()})['contextual_candidate'])
+        self.assertIsNone(ote(price=96,**{**args,'end':{**z,'available_at':None}})['retracement'])
         with self.assertRaises(ContractError):ote(price=96,**{**args,'known_at':b[10].end})
 
     def test_m12_preselected_crt_and_m13_predeclared_session_amd(self):
@@ -815,7 +816,7 @@ class RemotePackAndRuntimeOracles(unittest.TestCase):
         self.assertTrue(all(registered(e) for e in CORRECTIONS.values()))
 
     def test_optional_source_failure_preserves_runtime_price_coverage(self):
-        from test_session5 import FakeAPI,FakeClient,fake_pack,AT
+        from test_session5 import FakeAPI,FakeClient,fake_pack,AT,with_partition_fixture
         from researcher.discovery import scan_market_research
         import tempfile
         def optional_fault(engine,inventory,pack,cutoff):
@@ -824,10 +825,12 @@ class RemotePackAndRuntimeOracles(unittest.TestCase):
                 x['observations']=[];x['evaluated_symbols']=[];x['returned_symbols']=[]
                 x['failed_symbols']={n:'MCP_TOOL_ERROR' for n in inventory.symbols}
             return x
-        with tempfile.TemporaryDirectory(dir=ROOT/'work') as temp,patch('researcher.screening.PartitionEngine.run',optional_fault):
+        with tempfile.TemporaryDirectory(dir=ROOT/'work') as temp,patch('researcher.screening.PartitionEngine._partitions',with_partition_fixture(optional_fault)):
             output=scan_market_research(api=FakeAPI(),client=FakeClient(),ledger_path=temp+'/ledger.sqlite',clock=lambda:AT,mode='SYNTHETIC')
-        self.assertEqual([p['evaluated'] for p in output['packs']],[4,4])
-        self.assertEqual([p['per_formula']['quote_rvol32']['evaluated'] for p in output['packs']],[0,0])
+        self.assertEqual([p['evaluated'] for p in output['packs']],[4,4,0])
+        self.assertEqual([p['per_formula']['quote_rvol32']['evaluated']
+                          for p in output['packs'] if p['timeframe']!='4h'],[0,0])
+        self.assertTrue(output['packs'][-1]['local_complement_symbols'])
         self.assertEqual(len(output['optional_packs']),2)
         self.assertFalse(any('quote_rvol32' in p['column_ids'] for p in output['packs']))
 
@@ -866,10 +869,10 @@ class RemotePackAndRuntimeOracles(unittest.TestCase):
         with self.assertRaises(ContractError):qualified_route_a(bundle,{**cap,'venue':'SPOT'},native_symbol='TESTUSDT',timeframe='1h',cutoff=b[-1].end)
 
     def test_actual_scan_consumes_capability_registered_selected_analyzers(self):
-        from test_session5 import FakeAPI,FakeClient,fake_pack,AT
+        from test_session5 import FakeAPI,FakeClient,fake_pack,AT,with_partition_fixture
         from researcher.discovery import scan_market_research
         import tempfile
-        with tempfile.TemporaryDirectory(dir=ROOT/'work') as temp,patch('researcher.screening.PartitionEngine.run',fake_pack):
+        with tempfile.TemporaryDirectory(dir=ROOT/'work') as temp,patch('researcher.screening.PartitionEngine._partitions',with_partition_fixture(fake_pack)):
             output=scan_market_research(api=FakeAPI(),client=FakeClient(),ledger_path=temp+'/ledger.sqlite',clock=lambda:AT,mode='SYNTHETIC')
         self.assertTrue(output['selected_research'])
         for row in output['selected_research']:

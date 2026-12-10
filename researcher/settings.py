@@ -25,9 +25,6 @@ def validate_config(config):
         raise ContractError('AGENT_INPUT_SIZE') from None
     recovery=config.get('recovery',{})
     if recovery and (recovery.get('version')!='recovery-1'
-            or type(recovery.get('operational_alt_capacity')) is not int
-            or not 1<=recovery['operational_alt_capacity']<=28
-            or not 30<=recovery.get('investigation_wall_seconds',0)<=300
             or not 20<=recovery.get('official_http_limit',0)<=80
             or not 0<=recovery.get('targeted_depth_symbols',-1)<=12
             or recovery.get('basis_busy_resumptions')!=1):

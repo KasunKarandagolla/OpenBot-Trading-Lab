@@ -3,13 +3,14 @@ from math import ceil
 from .contracts import ContractError, digest, encode
 from .screening import partitions
 
-VERSION = 'research-resources-6b.1'
+VERSION = 'research-resources-d82.2'
+DISCOVERY_TIMEFRAMES=('15m','1h','4h')
 
 
 def plan_resources(names, *, cap=None, qualified_packs=(), partition_size=50,
                    remaining_quota=None, retry_reserve=0, samples=(),fallback_qualified=False,
                    selected_history_budget=None,selected_depth_max_calls=2,
-                   basis_transport_limit=None):
+                   basis_transport_limit=None,timeframes=DISCOVERY_TIMEFRAMES):
     if (cap is not None and (type(cap) is not int or cap < 0)
             or type(retry_reserve) is not int or retry_reserve < 0
             or cap is not None and retry_reserve > cap
@@ -24,14 +25,23 @@ def plan_resources(names, *, cap=None, qualified_packs=(), partition_size=50,
             ('METHOD_QUIET_LOCATION',False),('METHOD_TREND_CORRECTION',False)]
     # Without a declared quota, finite partition membership bounds the plan;
     # this is not a cumulative request ceiling.
-    left = max(0, allowance-retry_reserve) if allowance is not None else len(layers)*2*p
-    rows=[]
+    width=len(timeframes)
+    left = max(0, allowance-retry_reserve) if allowance is not None else len(layers)*width*p
+    rows=[];fallback=[]
     # Required breadth goes before all optional operations; TFs share capacity.
     for layer,required in layers:
-        for tf,label in [('15m','15M'),('1h','1H')]:
+        counts={tf:0 for tf in timeframes}
+        legacy={tf for tf in timeframes if fallback_qualified and tf!='4h' and layer in {'CORE','PARTICIPATION'}
+                and layer+'_'+tf.upper() not in qualified_packs}
+        for _ in parts:
+            for tf in timeframes:
+                if left and (layer+'_'+tf.upper() in qualified_packs or tf in legacy):
+                    left-=1;counts[tf]+=1
+        for tf in timeframes:
+            label=tf.upper()
             pid=layer+'_'+label; qualified=pid in qualified_packs
-            count=min(left,p) if qualified else 0
-            selected=parts[:count];left-=count
+            count=counts[tf] if qualified else 0
+            selected=parts[:count]
             rows.append({'pack_id':pid,'timeframe':tf,'required':required,
                 'eligible':n,'logical_calls_required':p,'logical_calls_planned':count,
                 'selected_partitions':[list(v) for v in selected],
@@ -42,26 +52,28 @@ def plan_resources(names, *, cap=None, qualified_packs=(), partition_size=50,
                     'FULL_BREADTH_PLANNED' if count==p else 'PARTIAL_BUDGET',
                 'consequence':'PRECURSOR_ONLY; FORMATION_REQUIRES_CAUSAL_SOURCE',
                 'warmup':'REGISTERED_PACK_300_CLOSED_BARS; EXACT_FROZEN_CUTOFF'})
-    fallback=[]
-    if fallback_qualified and not qualified_packs:
-        available=max(0,allowance-retry_reserve) if allowance is not None else 4*p
-        for layer in ('LEGACY_PRICE_PRECURSORS','LEGACY_PARTICIPATION'):
-            for tf in ('15m','1h'):
-                count=min(p,max(0,available));available-=count
-                fallback.append({'pack':layer,'timeframe':tf,'calls':count,
+            if tf in legacy:
+                count=counts[tf]
+                fallback.append({'pack':'LEGACY_PRICE_PRECURSORS' if required else 'LEGACY_PARTICIPATION',
+                    'timeframe':tf,'calls':count,
                     'partitions':[list(v) for v in parts[:count]],
                     'not_evaluated_budget':[v for part in parts[count:] for v in part],
                     'full_core_certified':False})
+            elif required and not qualified:
+                fallback.append({'pack':'LOCAL_COMPLEMENT','timeframe':tf,'calls':0,
+                    'partitions':[],'unqualified_remote_symbols':list(names),
+                    'complement':'SELECTED_EXACT_CLOSED_CANDLES','full_core_certified':False})
     measured=[r for r in samples if r.get('response_bytes') is not None and r.get('elapsed_ms') is not None]
     durations=sorted(r['elapsed_ms'] for r in measured)
     mean_bytes=sum(r['response_bytes'] for r in measured)/len(measured) if measured else None
-    calls=sum(r['logical_calls_planned'] for r in rows) or sum(r['calls'] for r in fallback)
+    calls=sum(r['logical_calls_planned'] for r in rows)+sum(r['calls'] for r in fallback)
     body={'version':VERSION,'eligible_set_hash':digest(encode(sorted(names)).encode()),
         'eligible':n,'partition_size':partition_size,'partitions':p,'packs':rows,
-        'mandatory_core_calls':2*p,'participation_extra_calls':2*p,'approach_extra_calls':2*p,
+        'mandatory_core_calls':width*p,'participation_extra_calls':width*p,'approach_extra_calls':width*p,
         'effective_degraded_plan':fallback,
-        'actual_fallback':'QUALIFIED_LEGACY_PRICE_SCALARS' if fallback else None,
-        'three_layers_calls':6*p,'configured_cap':cap,'effective_allowance':allowance,
+        'actual_fallback':('QUALIFIED_LEGACY_PRICE_SCALARS' if any(r['pack'].startswith('LEGACY_') for r in fallback)
+                           else 'SELECTED_LOCAL_COMPLEMENT' if fallback else None),
+        'three_layers_calls':3*width*p,'configured_cap':cap,'effective_allowance':allowance,
         'retry_reserve':retry_reserve,'remaining_unallocated':left if allowance is not None else None,
         'full_core_planned':all(r['status']=='FULL_BREADTH_PLANNED' for r in rows if r['required']),
         'coverage_certified':False,'quota':remaining_quota,'quota_status':'UNKNOWN' if remaining_quota is None else 'DECLARED_REMAINING',
@@ -87,7 +99,7 @@ def plan_resources(names, *, cap=None, qualified_packs=(), partition_size=50,
         'family_method_consequences':{'families':{f'F{i}':'SELECTED_CAUSAL_SOURCE_REQUIRED; CORE_ALONE_IS_NOT_FORMATION' for i in range(1,10)},
             'methods':{f'M{i:02d}':'DEFINITION_PENDING' if i in (14,15) else
                 'INDEPENDENT_SOURCE_AND_FORMATION_CERTIFICATE_REQUIRED' for i in range(1,32)}},
-        'local_recommendation':{'A':'QUALIFY_BOTH_CORE_PACKS_THEN_SERIAL_EXACT_PARTITIONS',
+        'local_recommendation':{'A':'QUALIFY_EXACT_PACKS_THEN_INTERLEAVE_TIMEFRAMES_BY_PARTITION',
             'B':'ONLY_QUALIFIED_PRICE_SCALARS_PLUS_WATCH_EXCEPTION_AUDIT; PARTIAL_COVERAGE',
             'quota_action':'MEASURE_COLD_WARM_P50_P95_429_CHARGES_AND_RIGHTS_ON_LOCAL'},
         'scheduling_enabled':False}

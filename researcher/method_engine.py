@@ -9,7 +9,7 @@ from decimal import Decimal as D
 from zoneinfo import ZoneInfo
 from .contracts import ContractError, number, symbol, utc
 from .numerics import (confirmed_swings, swing_ladder, wilder_atr, displacement,
-    anchored_value, touch_episodes, efficiency)
+    anchored_value, touch_episodes, efficiency, input_availability)
 from .structures import (Reference, stable_id, event, swing_breaks, gap_lifecycle,
     equal_level_references, swing_references)
 from .family_engine import (closed_prefix, boundary_family, balance_references,
@@ -94,9 +94,11 @@ def order_blocks(bars,tick,*,as_of,breaks=None):
             if max(b.high for b in base)-min(b.low for b in base)>D('1.5')*atr[j-1]:continue
             b=bars[k]
             from datetime import timedelta
-            if utc(bars[i].available_at or bars[i].received_at)>utc(bars[i].end)+timedelta(days=7):continue
+            dependencies=bars[:i+1]
+            if utc(input_availability(dependencies))>utc(bars[i].end)+timedelta(days=7):continue
             ref=reference(bars,i,kind='ORDER_BLOCK_CANDIDATE',lo=b.low,hi=b.high,direction=side,
-                tick=tick,origin=stable_id('OB_FULL_CANDLE_BASE4',b.id,e.id),defining=(b,bars[j],bars[i]))
+                tick=tick,origin=stable_id('OB_FULL_CANDLE_BASE4',b.id,e.id),defining=(b,bars[j],bars[i]),
+                dependencies=dependencies)
             out.append({'reference':ref,'bos_event_id':e.id,'base_bars':len(base),
                 'displacement_at':bars[j].end,'born_at':bars[i].end,
                 'lifecycle':zone_lifecycle(ref,bars,as_of=as_of),'institutional_order':None})
@@ -113,11 +115,15 @@ def ote(*,start,end,price,known_at,at,zones):
     a,b=number(start['price']),number(end['price']);amp=abs(b-a)
     if not amp:raise ContractError('ZERO_IMPULSE')
     side=1 if b>a else -1;rho=side*(b-number(price))/amp
-    confluence=[r.id for r in zones if utc(r.known_at)<=utc(at)<=utc(r.valid_until)
+    dates=(start.get('available_at'),end.get('available_at'))
+    available=max((known_at,*dates),key=utc) if all(dates) else None
+    confluence=[r.id for r in zones if utc(r.available_at)<=utc(at)<=utc(r.valid_until)
         and r.lo-r.buffer<=number(price)<=r.hi+r.buffer]
-    return {'retracement':rho,'in_ote_band':D('.62')<=rho<=D('.79'),
-        'contextual_candidate':D('.62')<=rho<=D('.79') and bool(confluence),
-        'zone_ids':confluence,'impulse_ids':(start['id'],end['id']),'independent_confirmation':False}
+    visible=available is not None and utc(available)<=utc(at)
+    return {'retracement':rho if visible else None,'in_ote_band':visible and D('.62')<=rho<=D('.79'),
+        'contextual_candidate':visible and D('.62')<=rho<=D('.79') and bool(confluence),
+        'impulse_available_at':available,
+        'zone_ids':confluence if visible else [],'impulse_ids':(start['id'],end['id']),'independent_confirmation':False}
 
 
 def crt(ref,bars,*,as_of):
@@ -376,7 +382,7 @@ def evaluate_methods(bars,tick,*,cutoff,as_of,benchmark=None,references=(),famil
     gaps=gap_lifecycle(bars,tick,as_of=as_of)
     ob=order_blocks(bars,tick,as_of=as_of,breaks=breaks) if len(bars)>=15 else []
     zones=[*refs,*(g['reference'] for g in gaps),*(o['reference'] for o in ob)]
-    results['M01']=result('M01',{'swings':swings,'ladder':swing_ladder(swings)})
+    if len(bars)>=5:results['M01']=result('M01',{'swings':swings,'ladder':swing_ladder(swings)})
     # MSS requires an opposing significant break + same-side prior sweep + displacement.
     mss=[]
     for e in breaks['events']:
@@ -386,15 +392,16 @@ def evaluate_methods(bars,tick,*,cutoff,as_of,benchmark=None,references=(),famil
         scale=wilder_atr(bars[:i])[-1]
         if not scale:continue
         dp=displacement(bars[i-1],bars[i],scale,tick)
-        sweep=any(any(x['kind']=='RECLAIM' and utc(x['known_at'])<utc(e.known_at)
-            for x in boundary_family('F4',r,bars[:i],as_of=as_of)['timeline'])
-            for r in refs if r.direction==-e.direction)
-        if sweep and dp['tr_atr_previous']>=D('1.2') and dp['body_fraction']>=D('.5'):
-            mss.append(dict(asdict(e),kind='MSS_CANDIDATE',id=stable_id(e.id,'MSS')))
-    results['M02']=result('M02',{'breaks':[dict(asdict(e),id=e.id) for e in breaks['events']],'mss':mss})
+        sweeps=[x['available_at'] for r in refs if r.direction==-e.direction
+            for x in boundary_family('F4',r,bars[:i],as_of=as_of)['timeline']
+            if x['kind']=='RECLAIM' and utc(x['known_at'])<utc(e.known_at)]
+        if sweeps and dp['tr_atr_previous']>=D('1.2') and dp['body_fraction']>=D('.5'):
+            available=max((e.available_at,input_availability(bars[:i+1]),min(sweeps,key=utc)),key=utc)
+            mss.append(dict(asdict(e),kind='MSS_CANDIDATE',id=stable_id(e.id,'MSS'),available_at=available))
+    if len(bars)>=15:results['M02']=result('M02',{'breaks':[dict(asdict(e),id=e.id) for e in breaks['events']],'mss':mss})
     results['M03']=result('M03',{'horizontal':[{'reference_id':r.id,'episodes':touch_episodes(
-        [b for b in bars if b.open_ms>=int(utc(r.known_at).timestamp()*1000)],lo=r.lo,hi=r.hi,atr=r.atr,buffer=r.buffer)}
-        for r in refs if any(b.open_ms>=int(utc(r.known_at).timestamp()*1000) for b in bars)],
+        [b for b in bars if b.open_ms>=utc(r.available_at).timestamp()*1000],lo=r.lo,hi=r.hi,atr=r.atr,buffer=r.buffer)}
+        for r in refs if any(b.open_ms>=utc(r.available_at).timestamp()*1000 for b in bars)],
         'supply_demand_full_candle_displacement_bos_candidates':ob})
     results['M04']=result('M04',equal_level_references(bars,tick,as_of=as_of))
     results['M05']=result('M05',[boundary_family('F4',r,bars,as_of=as_of) for r in refs])

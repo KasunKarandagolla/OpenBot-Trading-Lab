@@ -353,6 +353,17 @@ class ResearchSources:
                 result.update(c.get(field,()))
         return result
 
+    def qualified_pack(self, pack_id, symbol, tf, cutoff, *, as_of, schema_hash, contract_hash):
+        if pack_id not in self.qualified(symbol,tf,cutoff,field='packs',as_of=as_of):
+            return False
+        if self.mode!='LIVE':
+            return True
+        return any(pack_id in c.get('packs',()) and symbol in c['exact_contracts']
+            and tf in c['timeframes'] and utc(c['valid_from'])<=utc(cutoff)<=utc(as_of)<=utc(c['valid_until'])
+            and c.get('pack_contract_hashes',{}).get(pack_id)==contract_hash
+            and bool(schema_hash) and c.get('screen_schema_sha256')==schema_hash
+            for c in self.certificates)
+
     def questions(self,card,as_of,review=None):
         # Queries have to be independently registered and match this card.
         allowed=[]

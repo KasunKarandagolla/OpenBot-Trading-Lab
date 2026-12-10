@@ -189,10 +189,10 @@ def synthetic_6b():
             exchange_rules=({'filterType':'MIN_NOTIONAL','notional':'5'},),metadata_hash='SYNTHETIC_6B',
             identity_status='EXCHANGE_VERIFIED',trading_status='TRADING',underlying_class='CRYPTO',
             source_id='SYNTHETIC_6B',captured_at_utc=at,onboard_at_utc='2025-01-01T00:00:00+00:00'))
-        for tf in ('1h','15m','4h') if n!='CONTROLUSDT' else ('1h','15m'):
+        for tf in ('1h','15m','4h'):
             width=WIDTHS[tf];cutoff=end-end%width;series=[]
             rows=[(100,101,99,100)]*200
-            if n=='CONTROLUSDT':
+            if n=='CONTROLUSDT' and tf!='4h':
                 rows[-20]=(100,101,95,100)
                 rows[-10:]=[(100,101,99,100),(109,110,108,109),(100,101,99,100),
                     (100,101,99,100),(100,101,99,100),(100,101,99,100),

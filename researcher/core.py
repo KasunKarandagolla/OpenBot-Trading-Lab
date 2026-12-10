@@ -115,3 +115,42 @@ def make_pack(tf,names,labels):
     return RemotePack('CORE_PRECURSORS_'+tf,REVISION,tf,CORE[labels[0]].expression,
         labels[0],CORE[labels[0]].units,max(CORE[x].history for x in labels),'1e-10',tuple(names),
         columns=tuple((x,export_expression(CORE[x].expression),CORE[x].units,CORE[x].history) for x in labels))
+
+
+def local_precursors(bars, instrument, source, labels):
+    """Compute missing scalar questions from the already validated selected history."""
+    from .contracts import Evidence, Fidelity
+    from .numerics import input_availability
+    from .observations import iso_seconds
+    last=bars[-1];out=[]
+    for label in labels:
+        feature=CORE[label]
+        prefix=bars if label in {'atr_explicit','displacement','pressure_upper','pressure_lower'} else bars[-feature.history:]
+        value=None;reason=None
+        if len(prefix)<feature.history:
+            reason='INSUFFICIENT_HISTORY'
+        else:
+            try:value=oracle_value(label,prefix)
+            except ArithmeticError:pass
+            if value is None:reason='UNDEFINED_CALCULATION_INPUT'
+        receipt=source['receipt']
+        formula=digest(encode([REVISION,label,asdict(feature)]).encode())
+        known=input_availability(prefix)
+        actual=known if all(b.available_at for b in prefix) else None
+        evidence=Evidence(digest(encode([instrument.native_symbol,last.timeframe,last.end,formula,
+            receipt['response_sha256']]).encode()),instrument,label,value,feature.units,last.timeframe,
+            iso_seconds(prefix[0].open_ms//1000),last.end,last.end if actual else known,actual,
+            receipt['received_at_utc'],'binance','EXACT_OFFICIAL_CLOSED_KLINES_LOCAL_CALCULATION',
+            'BINANCE_USDM_KLINES_12_FIELDS',receipt['response_sha256'],formula,reason is None,
+            'SUPPORTED' if reason is None else 'UNKNOWN',
+            Fidelity.EXACT_REPORTED if reason is None else Fidelity.INCOMPLETE_HISTORY,
+            'CLOSED_CURRENT',reason)
+        out.append({**asdict(evidence),'source_closed_close':last.close,'formula_version':REVISION,
+            'claim_qualification':'QUALIFIED_SELECTED_INPUTS' if reason is None else 'UNAVAILABLE',
+            'required_closed_bars':feature.history,'requested_history_bars':source.get('requested_bars'),
+            'observed_history_bars':len(bars),'requested_cutoff_utc':source['cutoff'],
+            'returned_history_start_utc':iso_seconds(bars[0].open_ms//1000),
+            'returned_history_end_utc':last.end,
+            'availability_basis':'ACTUAL' if actual else 'CONSERVATIVE_RECEIPT_KNOWN_BY',
+            'dependency_first_bar_id':prefix[0].id,'dependency_last_bar_id':last.id})
+    return out

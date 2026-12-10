@@ -359,6 +359,10 @@ def contracts():
             'required_history':35,'scope':'CONFIRMED_COMPARABLE_LADDER_CONTROLLED_COUNTERLEG_PRE_RESPONSE',
             'no_event':0,'frozen_reference':'DEFENDED_PIVOT_T_MINUS_12; ATR_AT_CONFIRMATION_T_MINUS_10',
             'failure_isolation':'SEPARATE_REGISTERED_FORMATION_SUBCLASS'}
+    # Scalar capability only. No historical qualification or chronology is
+    # inherited from the shorter intervals.
+    out['CORE_4H']={**base,**core,'timeframe':'4h','required_history':159}
+    out['PARTICIPATION_4H']={**base,**optional,'timeframe':'4h','required_history':33}
     for name,needs in [('METHOD_AUCTION_VALUE',['Q_BASE_VOLUME_ANCHOR_RESET','TRUE_TAPE_FOR_PROFILE']),
                         ('RELATIONSHIP',['SYNCHRONIZED_ASSET_BENCHMARK_HISTORY','DATED_SECTOR_MEMBERSHIP']),
                         ('DERIV_SPECIALIST',['OI_MULTIPLIER_MARK','ACTUAL_FUNDING_INTERVAL','EXECUTED_FLOW_COVERAGE'])]:

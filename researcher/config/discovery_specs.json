@@ -1631,8 +1631,6 @@
   },
   "recovery": {
     "version": "recovery-1",
-    "operational_alt_capacity": 18,
-    "investigation_wall_seconds": 180,
     "official_http_limit": 80,
     "targeted_depth_symbols": 8,
     "conditional_research_enabled": true,

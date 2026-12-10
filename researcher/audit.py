@@ -25,6 +25,19 @@ def broad_order(names,tickers,seed,*,active_watches=()):
         'excluded_by_liquidity':0,'full_order_sha256':digest(encode(order).encode())}
 
 
+def history_schedule(names,nominations,cutoffs,timeframes):
+    """Rotate interval priority and cover nominated pairs before companions."""
+    turn=(int(utc(cutoffs['15m']).timestamp())//900) % len(timeframes)
+    timeframes=timeframes[turn:]+timeframes[:turn]
+    for nominated in (True,False):
+        lanes={tf:iter([n for n in names if ((n,tf) in nominations)==nominated]) for tf in timeframes}
+        while lanes:
+            for tf in tuple(lanes):
+                n=next(lanes[tf],None)
+                if n is None:del lanes[tf]
+                else:yield n,tf
+
+
 def allocate(nominations,context,cutoffs,*,limit=2):
     """One causal slot plus one protected rotating lane, same total history cap.
 

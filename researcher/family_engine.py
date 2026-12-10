@@ -10,7 +10,7 @@ from decimal import Decimal as D
 from statistics import median
 from .contracts import ContractError, utc
 from .numerics import (validate_bars, wilder_atr, true_ranges, confirmed_swings,
-    swing_ladder, touch_episodes, efficiency, compression, displacement, distance)
+    swing_ladder, touch_episodes, efficiency, compression, displacement, distance, input_availability)
 from .structures import Reference, stable_id, event, is_opposing_initiative
 from .measurements import persistent_residual, residual_series, residual_persistence, value_extension
 
@@ -34,13 +34,16 @@ def closed_prefix(bars, *, cutoff, as_of):
     return result
 
 
-def reference(bars, index, *, kind, lo, hi, direction, tick, origin, defining=()):
+def reference(bars, index, *, kind, lo, hi, direction, tick, origin, defining=(), dependencies=()):
     b=bars[index];scale=wilder_atr(bars[:index+1])[-1]
     if scale is None or scale<=0:raise ContractError('ZERO_OR_UNDEFINED_REFERENCE_ATR')
     return Reference(b.native_symbol,b.timeframe,kind,lo,hi,scale,tick,direction,
         bars[0].end if not defining else defining[0].end,b.end,
-        max((x.available_at or x.received_at for x in (*defining,b)),key=utc),
-        (utc(b.end)+timedelta(days=7)).isoformat(),tuple(x.id for x in defining) or (b.id,),origin)
+        input_availability(dependencies or (*defining,b)),
+        (utc(b.end)+timedelta(days=7)).isoformat(),tuple(x.id for x in defining) or (b.id,),origin,
+        dependency_ids=tuple(x.id for x in dependencies),
+        availability_basis=('ACTUAL' if all(x.available_at for x in dependencies) else 'CONSERVATIVE_KNOWN_BY')
+            if dependencies else None)
 
 
 def hypothesis(family, ref=None, *, state='INSUFFICIENT_HISTORY', direction=0, timeline=(), details=None):
@@ -58,10 +61,11 @@ def hypothesis(family, ref=None, *, state='INSUFFICIENT_HISTORY', direction=0, t
         'scope':'SELECTED_RECONSTRUCTION_NOT_PROSPECTIVE_NOMINATION','formula_version':VERSION}
 
 
-def transition(timeline, ref, bar, kind, stage):
+def transition(timeline, ref, bar, kind, stage, *, available_by=None):
     if timeline and timeline[-1]['stage']==stage and timeline[-1]['kind']==kind:return
     e=event(ref,bar,kind)
-    timeline.append({**asdict(e),'id':e.id,'stage':stage})
+    timeline.append({**asdict(e),'id':e.id,'stage':stage,
+                     'available_at':max((e.available_at,available_by or e.available_at),key=utc)})
 
 
 def boundary_family(family, ref, bars, *, as_of, balance=False, observation_timeframe=None):
@@ -172,6 +176,9 @@ def continuation(bars,tick,*,latest=False):
     if len(bars)<20:return hypothesis('F1')
     swings=confirmed_swings(bars);tl=[];expired=0
     for s in reversed(swings) if latest else swings:
+        k=s['known_index']
+        if k<14:continue
+        dependencies=bars[:k+1]
         known=[p for p in swings if p['known_index']<=s['known_index']]
         ladder=swing_ladder(known)
         side=1 if ladder=='HH_HL' else -1 if ladder=='LH_LL' else 0
@@ -180,27 +187,28 @@ def continuation(bars,tick,*,latest=False):
         if not starts:continue
         start=starts[-1];amplitude=side*(s['price']-start['price'])
         if amplitude<=2*tick:continue
-        k=s['known_index']
-        if k<14:continue  # An early pivot can precede the first defined ATR.
-        scale=wilder_atr(bars[:k+1])[-1]
+        scale=wilder_atr(dependencies)[-1]
         if not scale:continue
-        if utc(bars[k].available_at or bars[k].received_at)>utc(bars[k].end)+timedelta(days=7):
+        if utc(input_availability(dependencies))>utc(bars[k].end)+timedelta(days=7):
             expired+=1;continue
         r=reference(bars,k,kind=start['kind'],lo=start['price'],hi=start['price'],direction=-side,
-            tick=tick,origin=stable_id('F1',s['id'],start['id']),defining=(bars[start['index']],bars[s['index']]))
+            tick=tick,origin=stable_id('F1',s['id'],start['id']),defining=(bars[start['index']],bars[s['index']]),
+            dependencies=dependencies)
         if amplitude<D('1.2')*r.atr:continue
         impulse=bars[start['index']:s['index']+1];tl=[];pullback=[];prior=None;approached=False
+        available=r.available_at
         for b in bars[k+1:]:
-            if utc(b.end)>utc(r.valid_until):transition(tl,r,b,'EXPIRED','INVALIDATED');break
+            available=max((available,input_availability((b,))),key=utc)
+            if utc(b.end)>utc(r.valid_until):transition(tl,r,b,'EXPIRED','INVALIDATED',available_by=available);break
             if side*(b.close-start['price'])<-r.buffer:
-                transition(tl,r,b,'DEFENDED_SWING_FAILURE','INVALIDATED');break
+                transition(tl,r,b,'DEFENDED_SWING_FAILURE','INVALIDATED',available_by=available);break
             pullback.append(b);rho=side*(s['price']-b.close)/amplitude
             controlled=D('.15')<=rho<=D('.70') and median(x.high-x.low for x in pullback)<=median(x.high-x.low for x in impulse)
-            if controlled and not tl:transition(tl,r,b,'CONTROLLED_COUNTERLEG','EARLY')
+            if controlled and not tl:transition(tl,r,b,'CONTROLLED_COUNTERLEG','EARLY',available_by=available)
             if controlled and distance(b.close,r.lo,r.hi,r.atr)<=D('2.5'):approached=True
             if controlled and approached and tl:
                 if prior and side*(b.close-prior.close)>0:
-                    transition(tl,r,b,'DEFENDED_RESPONSE','DEVELOPING')
+                    transition(tl,r,b,'DEFENDED_RESPONSE','DEVELOPING',available_by=available)
             prior=b
         if tl:return hypothesis('F1',r,state='COMPUTED',direction=side,timeline=tl,
             details={'ladder':ladder,'impulse_start':start['price'],'impulse_end':s['price'],

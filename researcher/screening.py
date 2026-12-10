@@ -121,7 +121,7 @@ class RequestBudget:
     """
     def __init__(self, max_calls=None, *, retry_calls=2, interval_seconds=1,
                  max_response_bytes=8 * 1024 * 1024, clock=time.monotonic, sleeper=time.sleep,
-                 max_elapsed_seconds=None):
+                 max_elapsed_seconds=None,runtime_remaining=None):
         if (max_calls is not None and (type(max_calls) is not int or max_calls < 1)
                 or type(retry_calls) is not int or not 0 <= retry_calls <= 40
                 or max_calls is not None and retry_calls > max_calls or not 0 <= interval_seconds <= 10
@@ -135,12 +135,19 @@ class RequestBudget:
         self.stopped_reason = None
         self.started=self.clock() if max_elapsed_seconds is not None else None
         self.max_elapsed_seconds=max_elapsed_seconds
+        self.runtime_remaining=runtime_remaining
+
+    def remaining_seconds(self):
+        if self.runtime_remaining is not None:return self.runtime_remaining()
+        if self.started is not None:return self.max_elapsed_seconds-(self.clock()-self.started)
+        return None
 
     def capacity_for(self, count=1):
         return self.max_calls is None or self.calls + count <= self.max_calls
 
     def acquire(self, recovery=False):
-        if self.max_elapsed_seconds is not None and self.clock()-self.started>=self.max_elapsed_seconds:
+        remaining=self.remaining_seconds()
+        if remaining is not None and remaining<=0:
             self.stopped_reason='SCREEN_WALL_BUDGET_EXHAUSTED'
         if self.stopped_reason:
             raise ProviderError(self.stopped_reason)
@@ -152,7 +159,8 @@ class RequestBudget:
         if self.last_started is not None:
             delay = self.interval - (self.clock() - self.last_started)
             if delay > 0:
-                if self.started is not None and self.clock()+delay-self.started>=self.max_elapsed_seconds:
+                remaining=self.remaining_seconds()
+                if remaining is not None and delay>=remaining:
                     self.stopped_reason='SCREEN_WALL_BUDGET_EXHAUSTED'
                     raise ProviderError(self.stopped_reason)
                 self.sleeper(delay)
@@ -194,6 +202,8 @@ def normalize_screen(names, data, metadata, *, pack, instruments, cutoff):
         return normalize_columns(names,data,metadata,pack=pack,instruments=instruments,cutoff=cutoff)
     if not isinstance(data, dict):
         raise ContractError("SCREEN_SCHEMA")
+    if "lookback" in data and (type(data["lookback"]) is not int or data["lookback"] != 300):
+        raise ContractError("SCREEN_HISTORY_SCOPE_MISMATCH")
     rules = data.get("rules")
     if (not isinstance(rules, list) or len(rules) != 1 or not isinstance(rules[0], dict)
             or not isinstance(rules[0].get("left"), dict) or not isinstance(rules[0].get("right"), dict)
@@ -221,6 +231,12 @@ def normalize_screen(names, data, metadata, *, pack, instruments, cutoff):
     observed, valid, failed, cutoffs = [], [], dict(receipt.failed_symbols), {}
     width = WIDTHS[pack.timeframe]
     for name in receipt.evaluated_symbols:
+        instrument=instruments[name]
+        if (instrument.native_symbol!=name or instrument.venue!="BINANCE_USDM"
+                or instrument.quote not in (None,"USDT") or instrument.settlement not in (None,"USDT")
+                or instrument.contract_type not in (None,"PERPETUAL")):
+            failed[name]="SCREEN_INSTRUMENT_MISMATCH"
+            continue
         row = rows[name]
         end = receipt.source_cutoffs[name]
         reason = None
@@ -235,11 +251,27 @@ def normalize_screen(names, data, metadata, *, pack, instruments, cutoff):
             if reason:
                 failed[name] = reason
                 continue
+            if "units" in row["values"][0] and row["values"][0]["units"] != pack.units:
+                failed[name] = "MEASUREMENT_UNIT_MISMATCH"
+                continue
+            returned_bars = row.get("closedBars")
+            if "closedBars" in row and (type(returned_bars) is not int or not 0 <= returned_bars <= 300):
+                failed[name] = "INVALID_RETURNED_HISTORY"
+                continue
+            if returned_bars is not None and returned_bars < pack.required_closed_bars:
+                failed[name] = "INSUFFICIENT_HISTORY"
+                continue
+            listing=instrument.onboard_at_utc
+            if listing:
+                earliest=closed_cutoff(listing,pack.timeframe)
+                if (utc(end)-utc(earliest)).total_seconds()<width*pack.required_closed_bars:
+                    failed[name]="INSUFFICIENT_HISTORY_SINCE_LISTING"
+                    continue
             start = (utc(end) - timedelta(seconds=width)).isoformat()
             # Output timestamp covers last closed bar. The 3-bar input history
             # is requested but not individually attested by screener_run.
             evidence = Evidence(id=digest((metadata["response_sha256"] + pack.formula_hash + name).encode()),
-                instrument=instruments[name], measurement_id=pack.column_id, value=value, units=pack.units,
+                instrument=instrument, measurement_id=pack.column_id, value=value, units=pack.units,
                 timeframe=pack.timeframe, window_start_utc=start, window_end_utc=end,
                 known_at_utc=metadata["received_at_utc"], available_at_utc=None,
                 received_at_utc=metadata["received_at_utc"], provider="basis",
@@ -251,7 +283,9 @@ def normalize_screen(names, data, metadata, *, pack, instruments, cutoff):
                 "implementation_feasibility": "NATIVE_REMOTE", "claim_qualification": "UNVERIFIED",
                 "independent_source_accuracy": "UNVERIFIED", "history_status": "UNVERIFIED_PROVIDER_LOOKBACK",
                 "required_closed_bars": pack.required_closed_bars, "requested_history_bars": 300,
-                "observed_history_bars": None, "precision_absolute": pack.precision_absolute,
+                "observed_history_bars": returned_bars, "precision_absolute": pack.precision_absolute,
+                "requested_cutoff_utc":cutoff,"returned_history_start_utc":None,
+                "returned_history_end_utc":None,"availability_basis":"CONSERVATIVE_RECEIPT_KNOWN_BY",
                 "window_semantics": "LAST_OUTPUT_BAR; INPUT_HISTORY_NOT_ATTESTED",
                 "strategy_predicate": False})
             observed[-1]['source_closed_close']=row.get('last')
@@ -259,15 +293,18 @@ def normalize_screen(names, data, metadata, *, pack, instruments, cutoff):
             cutoffs[name] = end
         except (ContractError, KeyError, TypeError, ValueError):
             failed[name] = "INVALID_READING_SEMANTICS"
-    receipt = replace(receipt, evaluated_symbols=tuple(valid), failed_symbols=failed, source_cutoffs=cutoffs)
+    field_returned=tuple(n for n in receipt.returned_symbols if isinstance(rows[n].get('values'),list)
+        and any(isinstance(r,dict) and r.get('ruleId')==rules[0]['id'] for r in rows[n]['values']))
+    receipt = replace(receipt, evaluated_symbols=tuple(valid), failed_symbols=failed, source_cutoffs=cutoffs,
+                      field_returned_symbols={pack.column_id:field_returned})
     return receipt, observed
 
 
 def normalize_columns(names,data,metadata,*,pack,instruments,cutoff):
     """Export compatible finite columns, reusing the scalar source validator.
 
-    Missing/undefined columns invalidate that row's complete pack. No OR
-    fallback can turn an unavailable input into a false detector result.
+    Keep valid columns even when a neighbor is missing. The receipt's
+    evaluated identities still describe complete scalar output rows.
     """
     if (not isinstance(data,dict) or not isinstance(data.get('rules'),list)
             or len(data['rules'])!=len(pack.columns) or not isinstance(data.get('results'),list)):
@@ -275,9 +312,13 @@ def normalize_columns(names,data,metadata,*,pack,instruments,cutoff):
     from .core import CORE, EXPORT_SCALE, export_expression
     from .pack_contracts import VERSION as ANALYTICAL_PACK_VERSION
     closes=[j for j,c in enumerate(pack.columns) if c[0]=='close' and c[1]==export_expression(CORE['close'].expression)]
-    receipts=[];observed=[]
+    if any(not isinstance(r,dict) or not isinstance(r.get('id'),str) for r in data['rules']):
+        raise ContractError('SCREEN_SCHEMA')
+    rule_ids=[r['id'] for r in data['rules']]
+    if len(set(rule_ids))!=len(rule_ids):raise ContractError('SCREEN_SCHEMA')
+    receipts=[];observed=[];field_failures={}
     for j,(label,expression,units,history) in enumerate(pack.columns):
-        rows=[]
+        rows=[];missing={}
         for row in data['results']:
             if isinstance(row,dict) and row.get('symbol') not in names:
                 # Fillers are never admitted observations. Their unavailable
@@ -289,18 +330,26 @@ def normalize_columns(names,data,metadata,*,pack,instruments,cutoff):
                 raise ContractError('SCREEN_SCHEMA')
             readings=row.get('values')
             projected_row={**row,'values':[]}
-            if isinstance(readings,list) and len(readings)==len(pack.columns):
+            if isinstance(readings,list):
+                readings=[r for r in readings if isinstance(r,dict)]
+                by_id={r.get('ruleId'):r for r in readings if isinstance(r.get('ruleId'),str)}
+                value=by_id.get(rule_ids[j])
+                if value is None or value.get('left') is None:
+                    missing[row.get('symbol')]='MEASUREMENT_UNAVAILABLE'
+                if len(by_id)!=len(readings):
+                    value=None
                 try:
-                    if closes:
-                        close=number(readings[closes[0]]['left'],positive=True)/EXPORT_SCALE
+                    close_reading=by_id.get(rule_ids[closes[0]]) if closes else None
+                    if close_reading and close_reading.get('left') is not None:
+                        close=number(close_reading['left'],positive=True)/EXPORT_SCALE
                         if abs(close-number(row['last']))>D('0.0000500001'):
                             raise ContractError('SOURCE_PRICE_MISMATCH')
                         projected_row['last']=close
-                    if units=='INTEGER_EVENT_MASK':
-                        mask=number(readings[j]['left'])
+                    if value is not None and units=='INTEGER_EVENT_MASK':
+                        mask=number(value['left'])
                         if mask!=int(mask) or not 0<=mask<=63:
                             raise ContractError('INVALID_READING_SEMANTICS')
-                    projected_row['values']=[readings[j]]
+                    if value is not None:projected_row['values']=[value]
                 except (ContractError,KeyError,TypeError):
                     pass  # Retain the returned identity and let scalar validation reject the row.
             rows.append(projected_row)
@@ -328,13 +377,24 @@ def normalize_columns(names,data,metadata,*,pack,instruments,cutoff):
                         'export_scale':EXPORT_SCALE,'verdict':'UNKNOWN' if value is None else 'SUPPORTED',
                         'null_reason':column.null if value is None else None,'production_qualified':False})
                 values=decoded
+        failures=dict(receipt.failed_symbols)
+        for name,reason in missing.items():
+            if failures.get(name)=='INVALID_SCALAR_OR_CLOCK' and not receipt.truncated:
+                failures[name]=reason
+        for o in values:
+            if o['value'] is None:
+                failures[o['instrument']['native_symbol']]=o['null_reason']
+        field_failures[label]=failures
         receipts.append(receipt);observed.extend(values)
-    valid=set.intersection(*(set(r.evaluated_symbols) for r in receipts))
+    valid=set(names)-set().union(*(set(f) for f in field_failures.values()))
     errors={n:reason for r in receipts for n,reason in r.failed_symbols.items()}
     receipt=replace(receipts[0],evaluated_symbols=tuple(n for n in names if n in valid),
                     failed_symbols={n:errors.get(n,'INCOMPLETE_CORE_ROW') for n in names if n not in valid},
-                    source_cutoffs={n:at for n,at in receipts[0].source_cutoffs.items() if n in valid})
-    return receipt,[o for o in observed if o['instrument']['native_symbol'] in valid]
+                    source_cutoffs={n:t for r in receipts for n,t in r.source_cutoffs.items()},
+                    field_failures=field_failures,
+                    field_returned_symbols={label:r.field_returned_symbols[label]
+                                           for label,r in zip(field_failures,receipts)})
+    return receipt,observed
 
 
 def calculation_report(receipt, pack, *, provider_counts=None):
@@ -347,6 +407,46 @@ def calculation_report(receipt, pack, *, provider_counts=None):
         "missing_symbols": [n for n in receipt.requested_symbols if n not in receipt.returned_symbols],
         "provider_aggregate_counts_including_fillers": provider_counts,
         "zero_opportunities_established": False}
+
+
+def field_coverage(result, eligible):
+    """Reconcile scalar coverage against exact eligible identities."""
+    requested=set(result['requested_symbols'])
+    returned=set(result['returned_symbols'])
+    rows=result['measurements']
+    output={}
+    for label,units in result['column_units'].items():
+        faults={};field_returned=set()
+        for batch in result.get('calculation_coverage',()):
+            faults.update(batch.get('failed_symbols',{}))
+            faults.update(batch.get('field_failures',{}).get(label,{}))
+        for batch in result.get('attempts',()):
+            field_returned.update(batch.get('field_returned_symbols',{}).get(label,()))
+        observed={n for n,r in rows.items() if label in r['values']}
+        valid={n for n in observed if rows[n]['values'][label] is not None}
+        states={}
+        for n in eligible:
+            if n in valid:continue
+            if n in observed:
+                field=rows[n]['fields'][label]
+                states[n]=field.get('fault_code') or field.get('null_reason') or 'MEASUREMENT_UNAVAILABLE'
+            else:
+                states[n]=faults.get(n) or result.get('not_evaluated_reasons',{}).get(n) or 'NOT_ASSESSED'
+        unavailable={'MEASUREMENT_UNAVAILABLE','INSUFFICIENT_HISTORY','INSUFFICIENT_HISTORY_SINCE_LISTING','ZERO_QUOTE_VOLUME_BASELINE',
+                     'ZERO_BASELINE_UNKNOWN','ZERO_PATH_UNKNOWN','ZERO_PRIOR_ATR_UNKNOWN',
+                     'UNDEFINED_CALCULATION_INPUT'}
+        local={n for n in observed if rows[n]['fields'][label].get('provider')=='binance'}
+        output[label]={'eligible':len(eligible),'requested':len(requested|local),
+            'returned':len(observed | field_returned),'returned_symbols':sorted(observed | field_returned),
+            'evaluated':len(valid),'valid_symbols':sorted(valid),
+            'local_complement_symbols':sorted(local),'missing':len(requested-returned),
+            'unavailable_symbols':sorted(n for n in states if states[n] in unavailable),
+            'unavailable':sum(reason in unavailable for reason in states.values()),
+            'failed':sum(n in requested and reason not in unavailable for n,reason in states.items()),
+            'unsupported':sum(reason=='UNVERIFIED_PROVIDER_SYMBOL_SCOPE' for reason in states.values()),
+            'unassessed_symbols':sorted(set(eligible)-requested-observed),
+            'not_evaluated':len(states),'missing_reasons':states,'units':units}
+    return output
 
 
 class PartitionEngine:
@@ -364,7 +464,44 @@ class PartitionEngine:
         self.transport_remaining=transport_remaining
 
     def run(self, inventory, pack, cutoff):
+        work=self._partitions(inventory,pack,cutoff)
+        while True:
+            try:next(work)
+            except StopIteration as done:return done.value
+
+    def run_interleaved(self, inventory, packs, cutoffs, *, after_first_round=None):
+        """Advance one mandatory partition per timeframe before retry work."""
+        work=[];retries=[]
+        results={}
+        for pack in packs:
+            tf=pack.timeframe
+            lane=self._partitions(inventory,pack,cutoffs[tf],defer_retries=True)
+            try:
+                phase,anchor=next(lane)
+                if anchor:cutoffs.update({t:closed_cutoff(anchor['frozen_cutoff'],t) for t in cutoffs})
+                (work if phase=='primary' else retries).append((tf,lane))
+            except StopIteration as done:
+                results[tf]=done.value
+        if after_first_round is not None:after_first_round()
+        while work:
+            pending=[]
+            for tf,lane in work:
+                try:
+                    phase,_=next(lane)
+                    (pending if phase=='primary' else retries).append((tf,lane))
+                except StopIteration as done:results[tf]=done.value
+            work=pending
+        for tf,lane in retries:
+            while True:
+                try:next(lane)
+                except StopIteration as done:
+                    results[tf]=done.value
+                    break
+        return results
+
+    def _partitions(self, inventory, pack, cutoff, *, defer_retries=False):
         planned_cutoff=cutoff;anchor=None
+        anchor_first,self.anchor_first_response=self.anchor_first_response,False
         pack_started=self.budget.clock()
         instruments = {i.native_symbol: i for i in inventory.instruments}
         supported = tuple(n for n in inventory.symbols if n in pack.supported_symbols)
@@ -374,7 +511,7 @@ class PartitionEngine:
         def execute(names, recovery=False):
             nonlocal cutoff,anchor
             metadata, data, acquired, sent = {}, None, False, False
-            provider_matches = []
+            provider_matches = [];provider_nonmatches=[]
             try:
                 if self.unavailable_reason:raise ProviderError(self.unavailable_reason)
                 if self.transport_remaining is not None and self.transport_remaining()<=0:
@@ -392,8 +529,9 @@ class PartitionEngine:
                 deadlines = []
                 if self.max_pack_seconds is not None:
                     deadlines.append(pack_started + self.max_pack_seconds)
-                if self.budget.started is not None:
-                    deadlines.append(self.budget.started + self.budget.max_elapsed_seconds)
+                remaining=self.budget.remaining_seconds()
+                if remaining is not None:
+                    deadlines.append(self.budget.clock()+remaining)
                 try:
                     if isinstance(previous_timeout, (int, float)) and deadlines:
                         remaining = min(deadlines) - self.budget.clock()
@@ -407,7 +545,7 @@ class PartitionEngine:
                 dispatched.extend(names);sent=True
                 self.budget.record(metadata)
                 candidate=cutoff
-                if self.anchor_first_response and anchor is None and isinstance(data,dict):
+                if anchor_first and anchor is None and isinstance(data,dict):
                     # screener_run has no historical as_of query. Establish the
                     # snapshot ONCE from its first valid closed partition, after
                     # inventory/connection latency. Later partitions can never
@@ -434,7 +572,11 @@ class PartitionEngine:
                                     and value.get('matched') is True
                                     for value, rule_id in zip(readings, rule_ids))):
                         provider_matches.append(row['symbol'])
-                if self.anchor_first_response and anchor is None and values:
+                    elif (row.get('symbol') in names and isinstance(readings,list)
+                          and any(isinstance(value,dict) and value.get('ruleId') in rule_ids
+                                  and value.get('matched') is False for value in readings)):
+                        provider_nonmatches.append(row['symbol'])
+                if anchor_first and anchor is None and values:
                     cutoff=candidate
                     anchor={'policy':'FIRST_VALID_CLOSED_REMOTE_PARTITION_THEN_IMMUTABLE',
                         'planning_cutoff':planned_cutoff,'frozen_cutoff':cutoff,
@@ -457,28 +599,37 @@ class PartitionEngine:
             counts = ({key: data[key] if type(data.get(key)) is int and data[key] >= 0 else None
                        for key in ["screened", "evaluated", "matched", "returned", "couldNotEvaluate"]}
                       if isinstance(data, dict) else None)
-            row_times = {}
+            row_times = {};returned_rows=[]
             if isinstance(data, dict) and isinstance(data.get("results"), list):
                 for row in data["results"]:
+                    if isinstance(row,dict) and isinstance(row.get('symbol'),str):
+                        returned_rows.append(row['symbol'])
                     if isinstance(row, dict) and row.get("symbol") in names and type(row.get("observationTime")) is int:
                         row_times[row["symbol"]] = row["observationTime"]
             attempts.append({**calculation_report(receipt, pack, provider_counts=counts),
                 'matched_symbols': provider_matches,
+                'explicit_unmatched_symbols':provider_nonmatches,
                 "dispatched": sent, "provider_reported_bar_open_seconds": row_times,
                 "received_at_utc":metadata.get('received_at_utc'),
+                "reported_returned_symbols":sorted(set(returned_rows)&set(names)),
+                "duplicate_requested_symbols":sorted(n for n in set(returned_rows)&set(names)
+                                                     if returned_rows.count(n)>1),
                 "provider_as_of":data.get('evidence',{}).get('asOfUtc') if isinstance(data,dict) else None,
                 "recovery":recovery})
             if (self.transient_recovery and not recovery and receipt.provider_error in
                     {'PROVIDER_BUSY_COOLDOWN','PROVIDER_PENDING_EMPTY_202','NETWORK_OR_TLS_FAILURE','HTTP_502','HTTP_503','HTTP_504'}
                     and self.budget.retries<self.budget.retry_limit and self.budget.capacity_for()):
+                if defer_retries and receipt.provider_error!='PROVIDER_BUSY_COOLDOWN':
+                    pending.append((names,receipt))
+                    return
                 if receipt.provider_error!='PROVIDER_BUSY_COOLDOWN':
                     resumed=True
                 elif isinstance(self.source,BasisScreenSource):
                     now=self.budget.clock()
                     limits=[60]
                     if self.max_pack_seconds is not None:limits.append(pack_started+self.max_pack_seconds-now)
-                    if self.budget.started is not None:limits.append(
-                        self.budget.started+self.budget.max_elapsed_seconds-now)
+                    remaining=self.budget.remaining_seconds()
+                    if remaining is not None:limits.append(remaining)
                     resumed=self.source.resume_after_busy(max_wait=max(0,min(limits)))
                 else:
                     resumed=bool(getattr(self.source,'resume_after_busy',lambda:False)())
@@ -496,10 +647,15 @@ class PartitionEngine:
             missing=tuple(n for n in names if receipt.failed_symbols.get(n)=='MISSING_ID_NO_EVALUATION_PROOF')
             if self.transient_recovery and not recovery and missing and not receipt.provider_error and not receipt.truncated:
                 effective.append(replace(receipt,requested_symbols=tuple(n for n in names if n not in missing),
-                    failed_symbols={n:r for n,r in receipt.failed_symbols.items() if n not in missing}))
+                    failed_symbols={n:r for n,r in receipt.failed_symbols.items() if n not in missing},
+                    field_failures={k:{n:r for n,r in f.items() if n not in missing}
+                                    for k,f in receipt.field_failures.items()}))
                 observations.extend(values)
                 pending.append((missing,replace(receipt,requested_symbols=missing,evaluated_symbols=(),
-                    returned_symbols=(),recognized_symbols=(),failed_symbols={n:'MISSING_ID_NO_EVALUATION_PROOF' for n in missing},source_cutoffs={})))
+                    returned_symbols=(),recognized_symbols=(),failed_symbols={n:'MISSING_ID_NO_EVALUATION_PROOF' for n in missing},source_cutoffs={},
+                    field_returned_symbols={},
+                    field_failures={k:{n:r for n,r in f.items() if n in missing}
+                                    for k,f in receipt.field_failures.items()})))
                 return
             # Tool failure or truncation gets finite smaller partitions. A known
             # denial, sparse function or missing ID never triggers an open loop.
@@ -507,6 +663,9 @@ class PartitionEngine:
             if (retryable and len(names) > 1 and not self.budget.stopped_reason
                     and self.budget.retries + 2 <= self.budget.retry_limit
                     and self.budget.capacity_for(2)):
+                if defer_retries and not recovery:
+                    pending.append((names,receipt))
+                    return
                 split = len(names) // 2
                 execute(names[:split], True)
                 execute(names[split:], True)
@@ -516,20 +675,32 @@ class PartitionEngine:
 
         for part in partitions(supported, self.partition_size):
             execute(part)
+            yield 'primary',anchor
+        if defer_retries:yield 'retry',None
         # Retry distinct transient-fault partitions after healthy work, rather
         # than spending both recovery credits on the first failing half-group.
         # Truncation still needs finite bisection. Never retry denials or clocks.
         for names,receipt in pending:
             if (not self.budget.stopped_reason and self.budget.retries<self.budget.retry_limit
-                    and self.budget.capacity_for()):execute(names,True)
+                    and self.budget.capacity_for()):
+                if defer_retries and receipt.truncated:
+                    if (len(names)<=1 or self.budget.retries+2>self.budget.retry_limit
+                            or not self.budget.capacity_for(2)):
+                        effective.append(receipt)
+                    else:
+                        split=len(names)//2
+                        execute(names[:split],True)
+                        execute(names[split:],True)
+                else:execute(names,True)
             else:effective.append(receipt)
-        self.anchor_first_response=False
+            yield 'retry',None
         evaluated = tuple(n for r in effective for n in r.evaluated_symbols)
         failures = {n: reason for r in effective for n, reason in r.failed_symbols.items()}
         failures.update({n: "UNVERIFIED_PROVIDER_SYMBOL_SCOPE" for n in unsupported})
         if set(evaluated) | set(failures) != set(inventory.symbols) or set(evaluated) & set(failures):
             raise ContractError("EFFECTIVE_PARTITION_ACCOUNTING")
-        requested=set(dispatched);returned={n for r in effective for n in r.returned_symbols}
+        requested=set(dispatched)
+        returned={n for a in attempts for n in a['reported_returned_symbols']}
         deferred={n:failures[n] for n in failures if n not in requested and n not in unsupported}
         rejected={n:reason for n,reason in failures.items() if n in requested}
         return {
@@ -555,8 +726,12 @@ class PartitionEngine:
             "missing_after_request":sorted(requested-returned),
             "rejected_after_cutoff":sorted(n for n,v in rejected.items() if v=='AFTER_FROZEN_CUTOFF'),
             "recognized_symbols": sorted({n for r in effective for n in r.recognized_symbols}),
-            "returned_symbols": sorted({n for r in effective for n in r.returned_symbols}),
+            "returned_symbols":sorted(returned),
+            "response_validated_symbols":sorted({n for r in effective for n in r.returned_symbols}),
+            "duplicate_requested_symbols":sorted({n for a in attempts for n in a['duplicate_requested_symbols']}),
+            "truncated_symbols":sorted({n for a in attempts if a['truncated'] for n in a['requested_symbols']}),
             "matched_symbols": sorted({n for a in attempts for n in a['matched_symbols']}),
+            "explicit_unmatched_symbols":sorted({n for a in attempts for n in a['explicit_unmatched_symbols']}),
             "missing_symbols": sorted(requested-returned),
             "provider_added_fillers": sorted({n for a in attempts for n in a["filler_symbols"]}),
             "truncated_attempts": sum(a["truncated"] for a in attempts),
@@ -576,7 +751,7 @@ def safe_error(error):
     allowed = {
         'REVALIDATION_CLOCK_REGRESSION', 'REVALIDATION_CUTOFF_CHANGED_DURING_FETCH',
         'OBSTACLE_IDENTITY_MISMATCH',
-        'SCREEN_WALL_BUDGET_EXHAUSTED',
+        'SCREEN_WALL_BUDGET_EXHAUSTED','RUN_ABSOLUTE_RUNTIME_LIMIT',
         'PACK_TIME_SLICE_DEFERRED',
         'PROVIDER_PENDING_EMPTY_202',
         'PROVIDER_BUSY_COOLDOWN',
@@ -590,6 +765,8 @@ def safe_error(error):
         'LIVE_SOURCE_QUALIFICATION_REQUIRED','RESOURCE_PLAN_CONTRACT','NO_SAVED_RESEARCH_REPORT',
         'LOCAL_ONLY_ANALYTICAL_PROBE','EXACT_ELIGIBLE_CONTRACT_REQUIRED',
         'CUTOFF_AFTER_EVALUATION','SOURCE_NOT_AVAILABLE_AT_EVALUATION',
+        'MEASUREMENT_UNIT_MISMATCH','INVALID_RETURNED_HISTORY','MEASUREMENT_UNAVAILABLE',
+        'SCREEN_HISTORY_SCOPE_MISMATCH','SCREEN_INSTRUMENT_MISMATCH',
         'ZERO_OR_UNDEFINED_REFERENCE_ATR','BALANCE_BASELINE_WINDOW',
         'TAPE_SCOPE_OR_PROVENANCE','EXECUTED_TAPE_SEQUENCE_REQUIRED','TRADE_TICK_ALIGNMENT',
         'STRICT_TAPE_SCHEMA_REQUIRED','SOURCE_CAPABILITY_REQUIRED_COMPLETE_EXECUTED_TAPE',

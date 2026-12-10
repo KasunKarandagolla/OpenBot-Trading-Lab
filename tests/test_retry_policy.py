@@ -1,6 +1,7 @@
 """Deterministic bounded retry policy checks; no provider network calls."""
 from datetime import datetime, timezone
 from decimal import Decimal
+import json
 import unittest
 from unittest.mock import patch
 
@@ -29,12 +30,14 @@ class RetryPolicy(unittest.TestCase):
         self.assertIsNone(bounded_retry_delay(ProviderError('HTTP_403'),1))
 
     def test_klines_retries_the_same_closed_query_after_retry_after(self):
+        end=int(datetime(2026,12,8,tzinfo=timezone.utc).timestamp()*1000)
+        body=json.dumps([[end-3600000,"100","102","99","101","10",end-1,"1010",10,"4","404","0"]]).encode()
         class ScriptedHTTP:
             receipts=[]
             def __init__(self):
                 self.calls=[]
                 self.results=[ProviderError('HTTP_503',{'retry_after':'2','response_sha256':'a'*64}),
-                    Response(b'[]',{}, {'received_at_utc':'2026-12-08T00:00:02Z','response_sha256':'b'*64})]
+                    Response(body,{}, {'received_at_utc':'2026-12-08T00:00:02Z','response_sha256':'b'*64})]
             def request(self,endpoint,**kwargs):
                 self.calls.append((endpoint,kwargs))
                 result=self.results.pop(0)
@@ -42,10 +45,11 @@ class RetryPolicy(unittest.TestCase):
                 return result
         http=ScriptedHTTP();sleeps=[]
         api=OfficialResearchAPI(http=http,retry_sleeper=sleeps.append)
-        with patch('researcher.binance.parse_klines',return_value=[]):
-            bars,metadata=api.klines(verified_instrument(),timeframe='1h',
-                cutoff='2026-12-08T00:00:00Z',bars=10)
-        self.assertEqual(bars,[])
+        bars,metadata=api.klines(verified_instrument(),timeframe='1h',
+            cutoff='2026-12-08T00:00:00Z',bars=10)
+        self.assertEqual(len(bars),1)
+        self.assertEqual(metadata['returned_start_utc'],'2026-12-07T23:00:00+00:00')
+        self.assertEqual(metadata['returned_end_utc'],'2026-12-08T00:00:00+00:00')
         self.assertEqual(len(http.calls),2)
         self.assertEqual(http.calls[0],http.calls[1])
         self.assertEqual(sleeps,[2.0])

@@ -227,9 +227,9 @@ class OperatingAcceptance(unittest.TestCase):
         self.assertIn('OUTSIDE_SELECTED_HISTORY',picked[0]['research_room']['reason'])
 
     def test_changed_analyzer_revision_invalidates_a_same_cutoff_cache(self):
-        from test_session5 import FakeAPI,FakeClient,fake_pack,AT
+        from test_session5 import FakeAPI,FakeClient,fake_pack,AT,with_partition_fixture
         from researcher.discovery import scan_market_research
-        with tempfile.TemporaryDirectory(dir=ROOT/'work') as tmp,patch('researcher.screening.PartitionEngine.run',fake_pack):
+        with tempfile.TemporaryDirectory(dir=ROOT/'work') as tmp,patch('researcher.screening.PartitionEngine._partitions',with_partition_fixture(fake_pack)):
             path=Path(tmp)/'version.sqlite'
             with patch('researcher.discovery.implementation_revision',return_value='a'*64):
                 scan_market_research(api=FakeAPI(),client=FakeClient(),clock=lambda:AT,ledger_path=path)

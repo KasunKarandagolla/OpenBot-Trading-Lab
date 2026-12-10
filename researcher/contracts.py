@@ -232,6 +232,8 @@ class ScanBatchReceipt:
     quota_usage: dict = field(default_factory=lambda: {"charged_units": None})
     provider_error: str | None = None
     source_hash: str | None = None
+    field_failures: dict[str, dict[str, str]] = field(default_factory=dict)
+    field_returned_symbols: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
     def __post_init__(self):
         for names in (self.requested_symbols, self.evaluated_symbols, self.returned_symbols,
@@ -246,6 +248,8 @@ class ScanBatchReceipt:
                 or not set(self.recognized_symbols) <= requested
                 or not set(self.returned_symbols) <= requested
                 or not set(self.source_cutoffs) <= requested):
+            raise ContractError("COVERAGE_SET_ACCOUNTING")
+        if any(not set(names) <= requested for names in (*self.field_failures.values(),*self.field_returned_symbols.values())):
             raise ContractError("COVERAGE_SET_ACCOUNTING")
         if self.provider_error and evaluated:
             raise ContractError("ERROR_CANNOT_CERTIFY_EVALUATION")

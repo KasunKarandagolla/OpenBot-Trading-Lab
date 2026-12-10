@@ -48,13 +48,19 @@ class OfficialResearchAPI:
         self.sample_symbols=set()
         self.sample_calls=0
 
+    def _wait_to_retry(self,delay):
+        remaining=getattr(self.http.http,'runtime_remaining',None)
+        if delay is None or (remaining is not None and remaining()<=delay):
+            return False
+        self.retry_sleeper(delay)
+        return True
+
     def inventory(self):
         source=OfficialBinanceInventory(self.http,access_denial=self.access_denial)
         try:return source.load(now_utc())
         except ProviderError as error:
             delay=bounded_retry_delay(error,1)
-            if delay is None:raise
-            self.retry_sleeper(delay)
+            if not self._wait_to_retry(delay):raise
             return source.load(now_utc())
 
     def pulse(self,inventory,*,partial=False,kinds=('ticker','book','premium')):
@@ -94,10 +100,9 @@ class OfficialResearchAPI:
             # Transient failures back off; long Retry-After values defer the
             # retry rather than being shortened. Denials/rate limits never retry.
             delay=bounded_retry_delay(error,1)
-            if delay is None or self.sample_calls>=self.max_sample_calls:
+            if self.sample_calls>=self.max_sample_calls or not self._wait_to_retry(delay):
                 raise
             self.sample_calls+=1
-            self.retry_sleeper(delay)
             response=self.http.request('binance_klines',query=query)
             response.receipt['selected_history_recovery_of']=error.receipt.get('response_sha256')
             response.receipt['selected_history_recovery_reason']=str(error)
@@ -110,7 +115,9 @@ class OfficialResearchAPI:
             from .observations import WIDTHS
             if data[0].end_ms<=int(utc(instrument.onboard_at_utc).timestamp()*1000):
                 raise ContractError('HISTORY_BEFORE_CURRENT_CONTRACT_LISTING')
+        from .observations import iso_seconds
         return data,{"requested_bars":bars,"returned_bars":len(data),"native_symbol":instrument.native_symbol,
             "timeframe":timeframe,"cutoff":cutoff,"source_response_sha256":digest(response.body),
+            "returned_start_utc":iso_seconds(data[0].open_ms//1000),"returned_end_utc":data[-1].end,
             "receipt":response.receipt,"closed_bar_semantics":"OPEN_MS; CLOSE_INCLUSIVE_END_MINUS_1MS",
             "units":"BASE_ASSET_AND_USDT_QUOTE","earliest_publication":"UNKNOWN"}

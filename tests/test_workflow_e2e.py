@@ -26,6 +26,8 @@ class IntegratedScenarioClient(FakeClient):
         super().__init__()
         self.clock = clock
         self.http.remaining = None
+        schema=json.loads((ROOT/'evidence/external-first/session55/provider-schema.json').read_text(encoding='utf-8'))
+        self.tools=schema['tools']
         self.calls = []
         self.observations = []
 

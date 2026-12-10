@@ -95,11 +95,12 @@ def bounded_retry_delay(error, attempt, *, max_wait=MAX_TRANSIENT_RETRY_WAIT_SEC
 
 class PublicHTTP:
     def __init__(self, *, max_requests=8, timeout=25, opener=None, specialist_qualification=False,
-                 live_specialists=None):
+                 live_specialists=None,runtime_remaining=None):
         if (max_requests is not None and (type(max_requests) is not int or not 1 <= max_requests <= 80)) or not 1 <= timeout <= 35:
             raise ContractError("BOUNDED_HTTP_REQUIRED")
         self.remaining = max_requests
         self.timeout = timeout
+        self.runtime_remaining=runtime_remaining
         self.opener = opener or urllib.request.build_opener(NoRedirect())
         self.stopped = set()
         self.receipts = []
@@ -115,6 +116,8 @@ class PublicHTTP:
             raise ProviderError("BOUNDED_HTTP_REQUIRED")
         if self.remaining is not None and self.remaining <= 0:
             raise ProviderError("REQUEST_BUDGET_EXHAUSTED")
+        if self.runtime_remaining is not None and self.runtime_remaining()<=0:
+            raise ProviderError("RUN_ABSOLUTE_RUNTIME_LIMIT",{'request_dispatched':False})
         if (endpoint == "basis") != (payload is not None):
             raise ProviderError("PUBLIC_METHOD_REJECTED")
         if endpoint == "binance_klines":
@@ -151,8 +154,6 @@ class PublicHTTP:
                 elif (name not in MCP_READ_TOOLS
                         and not (self.specialist_qualification and name in MCP_SPECIALIST_PROBES)):
                     raise ProviderError("MCP_TOOL_NOT_ALLOWED")
-        if self.remaining is not None:
-            self.remaining -= 1
         allowed_headers = {"Accept", "Content-Type", "MCP-Protocol-Version", "Mcp-Session-Id"}
         if set(headers or {}) - allowed_headers:
             raise ProviderError("AUTH_OR_HEADER_REJECTED")
@@ -177,7 +178,16 @@ class PublicHTTP:
         started_at_utc = now_utc()
         started = time.monotonic()
         try:
-            response = self.opener.open(req, timeout=self.timeout)
+            timeout=self.timeout
+            if self.runtime_remaining is not None:
+                remaining=self.runtime_remaining()
+                if remaining<=0:
+                    raise ProviderError("RUN_ABSOLUTE_RUNTIME_LIMIT",{'request_dispatched':False})
+                timeout=min(timeout,remaining)
+            if self.remaining is not None:self.remaining-=1
+            response = self.opener.open(req, timeout=timeout)
+        except ProviderError:
+            raise
         except urllib.error.HTTPError as error:
             response = error
         except (OSError, ValueError):

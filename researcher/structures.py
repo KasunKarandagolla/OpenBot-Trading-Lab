@@ -3,7 +3,7 @@
 Trial predicates implement blueprint §§7–9 formation facts. No readiness,
 profitability, hidden liquidity, institution or order-execution claims.
 """
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, replace
 from decimal import Decimal as D
 import json
 import sqlite3
@@ -11,7 +11,7 @@ from pathlib import Path
 from functools import cached_property
 from .contracts import ContractError, digest, encode, symbol, utc
 from .numerics import (validate_bars, confirmed_swings, swing_ladder, wilder_atr,
-                       displacement, efficiency, compression, distance)
+                       displacement, efficiency, compression, distance, input_availability)
 
 VERSION="causal-trial-3.0.0"
 REFERENCE_KINDS={"SWING_HIGH","SWING_LOW","RANGE_TOP","RANGE_BOTTOM","DAILY_HIGH","DAILY_LOW",
@@ -43,6 +43,8 @@ class Reference:
     source_ids: tuple[str,...]
     origin: str
     fidelity: str="OBSERVABLE_PRICE_GEOMETRY"
+    dependency_ids: tuple[str,...]=()
+    availability_basis: str | None=None
 
     def __post_init__(self):
         from .contracts import number
@@ -58,7 +60,7 @@ class Reference:
     @cached_property
     def id(self):
         identity=asdict(self)
-        for field in ('available_at','atr','tick'):
+        for field in ('available_at','atr','tick','dependency_ids','availability_basis'):
             identity.pop(field)  # Reuse original frozen scale on later retrieval.
         return stable_id(VERSION,identity)
 
@@ -131,11 +133,16 @@ def boundary_events(ref,bars,*,as_of):
     reclaim=None;opposing=None;initiative=None;break_bar=None;branch=None;holds=0;last=None
     support={"F2":[],"F4":[],"F5":[],"F6":[],"NULL":[]}
     contradiction={k:[] for k in support}
+    available=ref.available_at
     def emit(b,kind):
-        e=event(ref,b,kind);events.append(e);return e.id
+        e=replace(event(ref,b,kind),available_at=available)
+        events.append(e);return e.id
     for b in bars:
         # No event may use a reference that was confirmed during this candle.
         if utc(ref.known_at).timestamp()*1000>b.open_ms:continue
+        # Retrospective state depends on intervening bars even when they
+        # produced no event marker of their own.
+        available=max((available,input_availability((b,))),key=utc)
         if utc(b.end)>utc(ref.valid_until):
             emit(b,"EXPIRED");active=False;break
         upper=ref.direction==1
@@ -214,12 +221,16 @@ def swing_references(bars,tick,*,as_of,ttl_seconds=7*86400):
         k=s["known_index"]
         if atr[k] is None or atr[k]<=0:continue
         b=bars[k];p=bars[s["index"]]
-        available=b.available_at or b.received_at
+        # Wilder ATR at k uses the seed and every TR since the start.
+        dependencies=bars[:k+1]
+        available=input_availability(dependencies)
         expires=(utc(b.end)+timedelta(seconds=ttl_seconds)).isoformat()
         if utc(available)>utc(expires):continue
         refs.append(Reference(b.native_symbol,b.timeframe,s["kind"],s["price"],s["price"],atr[k],tick,
             1 if s["kind"]=="SWING_HIGH" else -1,iso_seconds(p.open_ms//1000),b.end,
-            available,expires,(s["pivot_bar_id"],b.id),s["id"]))
+            available,expires,(s["pivot_bar_id"],b.id),s["id"],
+            dependency_ids=tuple(x.id for x in dependencies),
+            availability_basis="ACTUAL" if all(x.available_at for x in dependencies) else "CONSERVATIVE_KNOWN_BY"))
     return refs
 
 
@@ -247,13 +258,18 @@ def equal_level_references(bars,tick,*,as_of):
                 else max(b.high for b in between)-max(first['price'],second['price']))
             if retreat<D('.5')*scale:continue
             confirmation=bars[second['known_index']];until=(utc(confirmation.end)+timedelta(days=7)).isoformat()
-            available=confirmation.available_at or confirmation.received_at
+            # Earlier ATR seed, both pivot windows and the intervening
+            # retreat are all necessary to the cluster.
+            dependencies=bars[:second['known_index']+1]
+            available=input_availability(dependencies)
             if utc(available)>utc(until):continue
             result.append(Reference(confirmation.native_symbol,confirmation.timeframe,second['kind'],
                 min(first['price'],second['price']),max(first['price'],second['price']),scale,tick,
                 1 if high else -1,iso_seconds(bars[first['index']].open_ms//1000),confirmation.end,
                 available,until,(first['pivot_bar_id'],bars[first['known_index']].id,second['pivot_bar_id'],confirmation.id),
-                'EQH_EQL:'+stable_id(first['id'],second['id']),fidelity='INFERRED_LIQUIDITY_PRICE_GEOMETRY'))
+                'EQH_EQL:'+stable_id(first['id'],second['id']),fidelity='INFERRED_LIQUIDITY_PRICE_GEOMETRY',
+                dependency_ids=tuple(b.id for b in dependencies),
+                availability_basis="ACTUAL" if all(b.available_at for b in dependencies) else "CONSERVATIVE_KNOWN_BY"))
             break
     return result
 
@@ -264,11 +280,11 @@ def swing_breaks(bars,tick,*,as_of):
     events=[];trend="UNKNOWN"
     swings=confirmed_swings(bars) if bars else []
     for b in bars:
-        known=[s for s in swings if utc(s["known_at"]).timestamp()*1000<=b.open_ms]
+        known=[s for s in swings if utc(s["available_at"]).timestamp()*1000<=b.open_ms]
         ladder=swing_ladder(known)
         if ladder in {"HH_HL","LH_LL"}:trend=ladder
         for r in refs:
-            if (utc(r.known_at).timestamp()*1000>b.open_ms or utc(r.valid_until)<utc(b.end)
+            if (utc(r.available_at).timestamp()*1000>b.open_ms or utc(r.valid_until)<utc(b.end)
                     or any(e.reference_id==r.id for e in events)):continue
             broken=b.close>r.hi+r.buffer if r.direction==1 else b.close<r.lo-r.buffer
             if broken:
@@ -347,6 +363,8 @@ def formation_candidates(bars,tick,*,as_of):
                     and all(direction*(b.close-start["price"])>0 for b in pullback)) if rho is not None else False
                 result.append({"family":"F1","status":"PARTIAL_FORMATION","ladder":ladder,
                     "retracement":rho,"controlled_range_predicate":controlled,"impulse_known_at":end["known_at"],
+                    "impulse_available_at":max((start['available_at'],end['available_at']),key=utc),
+                    "available_at":input_availability(bars),
                     "unknowns":["DEFENDED_ZONE_RESPONSE","FIRST_OPPOSING_OBSTACLE","ECONOMICS"],"production_enabled":False})
     try:
         before=compression(bars[:-1],tick=tick)
@@ -388,6 +406,9 @@ def selected_family_facts(bars,tick,*,as_of,benchmark=None):
             retained=bool(bars[i+1:]) and all(direction*(b.close-bars[i].open)>0 for b in bars[i+1:])
             expansions.append({'quiet_known_at':bars[i-1].end,'displacement_known_at':bars[i].end,
                 'retention_known_at':last.end if retained else None,'direction':direction,
+                'quiet_available_at':input_availability(bars[max(0,i-159):i]),
+                'displacement_available_at':input_availability(bars[:i+1]),
+                'retention_available_at':input_availability(bars) if retained else None,
                 'quiet_percentile':quiet['past_percentile'],'displacement':dp,
                 'retained':retained,'source_ids':[b.id for b in bars[i-1:]]})
     result.append({'family':'F3','status':'TARGETED_CHRONOLOGICAL_WATCH','expansions':expansions,
@@ -511,6 +532,13 @@ class ResearchLedger:
         raw['source_ids']=tuple(raw['source_ids'])
         frozen=Reference(**raw)
         if frozen.id!=ref.id:raise ContractError('IMMUTABLE_LEDGER_CONFLICT')
+        if ref.dependency_ids and not frozen.dependency_ids:
+            # Legacy timing is archive evidence only. Keep its original
+            # frozen scale, but use the measured dependency time now.
+            later=max((frozen.available_at,ref.available_at),key=utc)
+            return replace(ref,available_at=later,atr=frozen.atr,tick=frozen.tick,
+                availability_basis=ref.availability_basis if utc(later)==utc(ref.available_at)
+                    else 'CONSERVATIVE_KNOWN_BY')
         return frozen
 
     def _immutable(self,table,key,columns,values,body):
@@ -520,6 +548,13 @@ class ResearchLedger:
                 old,new=json.loads(row[0]),json.loads(body)
                 if table in {'reference','event'}:
                     earlier,later=old.pop('available_at'),new.pop('available_at')
+                    if table=='reference':
+                        old_deps=old.pop('dependency_ids',[])
+                        new_deps=new.pop('dependency_ids',[])
+                        old.pop('availability_basis',None)
+                        new.pop('availability_basis',None)
+                        if old_deps and old_deps!=new_deps:
+                            raise ContractError("IMMUTABLE_LEDGER_CONFLICT")
                     if old==new and utc(later)>=utc(earlier):
                         return  # Preserve first recorded availability, never rewrite it.
                 raise ContractError("IMMUTABLE_LEDGER_CONFLICT")
