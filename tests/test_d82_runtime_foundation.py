@@ -1,0 +1,259 @@
+"""Offline checks of the incremental ordinary-runner runtime protections."""
+import os
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from researcher import openbot_runner as runner
+from researcher.settings import ROOT
+from researcher.contracts import ContractError
+from researcher.persistence import RunLedger
+
+
+class RuntimeFoundation(unittest.TestCase):
+    def test_blocked_worker_is_killed_at_original_deadline(self):
+        child = subprocess.Popen([sys.executable, '-c',
+            'import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)'],
+            start_new_session=True)
+        try:
+            started = time.monotonic()
+            self.assertFalse(runner._wait_for_worker(child, started + 0.25))
+            self.assertIsNotNone(child.poll())
+            self.assertLess(time.monotonic() - started, 3)
+        finally:
+            if child.poll() is None:
+                runner._stop_process_group(child)
+
+    def test_startup_lock_wait_is_bounded_by_run_deadline(self):
+        import fcntl
+        work=ROOT/'work';work.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=work) as tmp:
+            path=Path(tmp)/'state.lock'
+            with path.open('ab') as held:
+                fcntl.flock(held,fcntl.LOCK_EX)
+                started=time.monotonic()
+                with self.assertRaisesRegex(ContractError,'RUN_ABSOLUTE_RUNTIME_LIMIT'):
+                    with runner._file_guard(path,deadline=started+0.2):
+                        self.fail('contended lock acquired')
+                self.assertLess(time.monotonic()-started,3)
+
+    def test_process_identity_requires_matching_creation_token(self):
+        with patch.object(runner, '_process_token', return_value='original'):
+            self.assertTrue(runner._verified_process({'pid':123, 'start_token':'original'}))
+            for record in ({'pid':123}, {'pid':123,'start_token':'reused'}, {'pid':True,'start_token':'original'}):
+                self.assertFalse(runner._verified_process(record))
+        with patch.object(runner, '_process_token', return_value=None):
+            self.assertFalse(runner._verified_process({'pid':123,'start_token':'original'}))
+        with patch.object(runner.os, 'kill'), patch.object(runner, '_process_token', return_value=None):
+            self.assertEqual(runner._process_state({'pid':123,'start_token':'original'}), 'UNKNOWN')
+
+    def test_interrupted_reservation_without_process_does_not_spawn_a_worker(self):
+        work=ROOT/'work'
+        work.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=work) as tmp, patch.object(runner,'BASE',Path(tmp)):
+            job='20261201T000000Z-'+'a'*32
+            folder=runner._job(job)
+            runner._write(folder/'state.json', {'job_id':job,'state':'STARTING',
+                'review_transport':runner.FILE_TRANSPORT,'supervisor_required':True,
+                'trade_authorization':False})
+            state=runner.file_status(job)
+            self.assertEqual(state['state'],'INTERRUPTED')
+            self.assertIn('NO_AUTOMATIC_REPLAY',state['reason'])
+            self.assertFalse((folder/'worker-process.json').exists())
+
+    def test_expired_checkpoint_cannot_restore_success(self):
+        from researcher.file_transport import BOOT_ID
+        job='20261201T000000Z-'+'b'*32
+        data={'state':'INTERRUPTED','supervisor_required':True,
+              'runtime':{'started_monotonic':100,'absolute_runtime_seconds':60,'monotonic_boot_id':BOOT_ID}}
+        with patch.object(runner.time,'monotonic',return_value=160):
+            self.assertEqual(runner._recover_completion_checkpoint(Path('.'),job,data),data)
+
+    def test_boot_change_interrupts_existing_run_without_renewal(self):
+        work=ROOT/'work';work.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=work) as tmp, patch.object(runner,'BASE',Path(tmp)), \
+                patch('researcher.file_transport.BOOT_ID','current-boot'):
+            job='20261201T000000Z-'+'1'*32;folder=runner._job(job)
+            runner._write(folder/'state.json',{'job_id':job,'state':'SCANNING',
+                'review_transport':runner.FILE_TRANSPORT,'supervisor_required':True,
+                'runtime':{'started_monotonic':100,'absolute_runtime_seconds':60,
+                           'monotonic_boot_id':'previous-boot'}})
+            result=runner.file_status(job)
+            self.assertEqual(result['state'],'INTERRUPTED')
+            self.assertIn('MONOTONIC_CLOCK_CHANGED',result['reason'])
+            self.assertIsNone(result['runtime']['remaining_seconds'])
+
+    def test_submit_after_overall_deadline_cannot_create_accepted_evidence(self):
+        from researcher.file_transport import BOOT_ID
+        work=ROOT/'work';work.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=work) as tmp, patch.object(runner,'BASE',Path(tmp)):
+            job='20261201T000000Z-'+'2'*32;folder=runner._job(job)
+            runner._write(folder/'state.json',{'job_id':job,'state':'FILE_REVIEW_READY','ai_stage':'DISCOVERY',
+                'review_transport':runner.FILE_TRANSPORT,'supervisor_required':True,
+                'runtime':{'started_monotonic':time.monotonic()-60,'absolute_runtime_seconds':60,
+                           'monotonic_boot_id':BOOT_ID}})
+            with self.assertRaisesRegex(ContractError,'RUN_ABSOLUTE_RUNTIME_LIMIT'):
+                runner.submit_file(job,'DISCOVERY')
+            self.assertFalse((folder/'review'/'discovery'/'accepted.json').exists())
+
+    def test_terminal_completion_after_deadline_is_interrupted(self):
+        from researcher.file_transport import BOOT_ID
+        work=ROOT/'work';work.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=work) as tmp, patch.object(runner,'BASE',Path(tmp)):
+            job='20261201T000000Z-'+'3'*32;folder=runner._job(job)
+            runner._write(folder/'state.json',{'job_id':job,'state':'SCANNING',
+                'review_transport':runner.FILE_TRANSPORT,'supervisor_required':True,
+                'runtime':{'started_monotonic':time.monotonic()-60,'absolute_runtime_seconds':60,
+                           'monotonic_boot_id':BOOT_ID}})
+            result=runner._transition(folder,'COMPLETED',report_path='unverified')
+            self.assertEqual(result['state'],'INTERRUPTED')
+            self.assertNotIn('report_path',result)
+
+    def test_supervisor_cancels_blocked_worker_and_keeps_existing_evidence(self):
+        from researcher.file_transport import BOOT_ID
+        work=ROOT/'work'
+        work.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=work) as tmp, patch.object(runner,'BASE',Path(tmp)):
+            job='20261201T000000Z-'+'c'*32
+            folder=runner._job(job)
+            runner._write(folder/'state.json', {'job_id':job,'state':'STARTING',
+                'review_transport':runner.FILE_TRANSPORT,'supervisor_required':True,
+                'runtime':{'started_monotonic':time.monotonic()-0.7,
+                    'absolute_runtime_seconds':1,'monotonic_boot_id':BOOT_ID}})
+            runner._write(folder/'process.json',runner._process_record(os.getpid()))
+            evidence=folder/'accepted.json'
+            evidence.write_text('committed evidence',encoding='utf-8')
+            popen=subprocess.Popen
+            def blocked(_argv, **kwargs):
+                return popen([sys.executable,'-c','import time; time.sleep(30)'],**kwargs)
+            with patch.object(runner.subprocess,'Popen',side_effect=blocked):
+                runner.supervise_file_job(job)
+            state=runner._read(folder/'state.json')
+            self.assertEqual(state['state'],'INTERRUPTED')
+            self.assertIn('RUN_ABSOLUTE_RUNTIME_LIMIT',state['reason'])
+            self.assertEqual(evidence.read_text(encoding='utf-8'),'committed evidence')
+
+    def test_worker_dies_when_supervisor_process_dies(self):
+        work=ROOT/'work';work.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=work) as tmp:
+            marker=Path(tmp)/'worker-survived';ready=Path(tmp)/'worker-ready'
+            worker=("import pathlib,sys,time; pathlib.Path(sys.argv[2]).write_text('ready'); "
+                "time.sleep(1.5); pathlib.Path(sys.argv[1]).write_text('alive')")
+            parent=("import os,pathlib,subprocess,sys,time; from researcher.openbot_runner import _parent_death_guard; "
+                "pid=os.getpid(); subprocess.Popen([sys.executable,'-c',sys.argv[1],sys.argv[2],sys.argv[3]], "
+                "preexec_fn=lambda:_parent_death_guard(pid),stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL); "
+                "deadline=time.monotonic()+5; "
+                "exec('while not pathlib.Path(sys.argv[3]).exists() and time.monotonic()<deadline:\\n time.sleep(.02)'); "
+                "os._exit(0 if pathlib.Path(sys.argv[3]).exists() else 1)")
+            supervisor=subprocess.Popen([sys.executable,'-c',parent,worker,str(marker),str(ready)],cwd=ROOT)
+            self.assertEqual(supervisor.wait(timeout=8),0)
+            self.assertTrue(ready.exists())
+            time.sleep(1.8)
+            self.assertFalse(marker.exists())
+
+    def test_scan_reserves_writer_without_holding_sqlite_write_transaction(self):
+        work=ROOT/'work'
+        work.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=work) as tmp:
+            path=Path(tmp)/'metadata.sqlite'
+            first=RunLedger(path)
+            second=RunLedger(path)
+            try:
+                with first.writer('2026-01-01T00:00:00Z',defer_writes=True):
+                    with sqlite3.connect(path,timeout=0.1) as probe:
+                        probe.execute('BEGIN IMMEDIATE')
+                        probe.rollback()
+                    with self.assertRaisesRegex(ContractError,'RESEARCH_WRITER_BUSY'):
+                        with second.writer('2026-01-01T00:00:00Z',defer_writes=True):
+                            self.fail('concurrent writer admitted')
+            finally:
+                first.close();second.close()
+
+    def test_publication_receipt_is_required_and_never_claims_delivery(self):
+        from researcher.file_transport import BOOT_ID
+        from researcher.contracts import encode
+        work=ROOT/'work';work.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=work) as tmp, patch.object(runner,'BASE',Path(tmp)):
+            job='20261201T000000Z-'+'e'*32;folder=runner._job(job);commit='a'*40
+            state={'job_id':job,'state':'INTERRUPTED','commit':commit,'supervisor_required':True,
+                'review_transport':runner.FILE_TRANSPORT,'trade_authorization':False,
+                'runtime':{'started_monotonic':time.monotonic(),
+                    'absolute_runtime_seconds':60,'monotonic_boot_id':BOOT_ID}}
+            runner._write(folder/'state.json',state)
+            report={'job_id':job,'trade_authorization':False,
+                'ai_research':{'state':'AI_RESEARCH_COMPLETE'},'point_reconciliation':{'source_faults':[]}}
+            (folder/'report.json').write_text(encode(report),encoding='utf-8')
+            with patch.object(runner,'_write',side_effect=OSError('disk failure')):
+                with self.assertRaises(OSError):
+                    runner._write_completion_checkpoint(folder,job,commit,'COMPLETED',publication_receipt=True)
+            self.assertFalse((folder/'completion.json').exists())
+            self.assertEqual(runner.file_status(job)['delivery_status'],'NOT_VERIFIED')
+            runner._write_completion_checkpoint(folder,job,commit,'COMPLETED',publication_receipt=True)
+            status=runner.file_status(job)
+            self.assertEqual(status['publication_status'],'LOCALLY_VERIFIED')
+            self.assertEqual(status['delivery_status'],'NOT_VERIFIED')
+            (folder/'report.json').write_text('{}',encoding='utf-8')
+            self.assertEqual(runner.file_status(job)['publication_status'],'NOT_VERIFIED')
+            self.assertEqual(runner.file_status(job)['delivery_status'],'NOT_VERIFIED')
+
+    def test_accepted_observation_checkpoint_survives_later_scan_failure(self):
+        work=ROOT/'work';work.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=work) as tmp, patch.object(runner,'BASE',Path(tmp)):
+            job='20261201T000000Z-'+'f'*32;folder=runner._job(job)
+            runner._write(folder/'state.json',{'job_id':job,'state':'STARTING',
+                'review_transport':runner.FILE_TRANSPORT,'commit':'a'*40,
+                'authorization':'fixture','provider_model':{},'trade_authorization':False})
+            def scan(**kwargs):
+                kwargs['checkpoint']('basis_broad_and_causal_batches',{'packs':[{'fixture':'observed'}]})
+                raise ContractError('TEST_INTERRUPTION')
+            with patch('researcher.discovery.scan_market_research',side_effect=scan):
+                status=runner.run_file_job(job)
+            self.assertEqual(status['state'],'FAILED')
+            evidence=folder/'checkpoints'/'basis_broad_and_causal_batches.json'
+            self.assertIn('observed',evidence.read_text(encoding='utf-8'))
+            self.assertEqual(status['last_durable_evidence_checkpoint']['sha256'],runner.digest(evidence.read_bytes()))
+
+    def test_preflight_consumes_runtime_and_duplicate_active_start_reuses_job(self):
+        work = ROOT / 'work'
+        work.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=work) as tmp:
+            base = Path(tmp)
+            clock = [100.0]
+            calls = []
+            class Child:
+                pid = 123
+            def git(argv, **kwargs):
+                calls.append(kwargs['timeout'])
+                clock[0] += 5
+                return 'a' * 40 if argv[-1] == 'HEAD' else ''
+            with patch.object(runner, 'BASE', base), patch.object(runner.Path, 'cwd', return_value=ROOT), \
+                    patch.object(runner.time, 'monotonic', side_effect=lambda:clock[0]), \
+                    patch('researcher.settings.load_config', return_value={'ai_core':{'absolute_runtime_seconds':60}}), \
+                    patch.object(runner.subprocess, 'check_output', side_effect=git), \
+                    patch.object(runner.subprocess, 'Popen', return_value=Child()) as spawn, \
+                    patch.object(runner, '_process_record', return_value={'pid':123,'start_token':'token'}), \
+                    patch.object(runner, '_process_state', return_value='ALIVE'):
+                request_id='d'*32
+                first=runner.start_file(request_id=request_id)
+                state=runner._read(runner._job(first['job_id'])/'state.json')
+                self.assertEqual(state['runtime']['started_monotonic'], 100)
+                self.assertEqual(first['runtime']['remaining_seconds'], 50)
+                self.assertEqual(calls[:2], [60, 55])
+                second=runner.start_file(request_id=request_id)
+                self.assertEqual(second['job_id'], first['job_id'])
+                runner._transition(runner._job(first['job_id']),'INTERRUPTED',reason='TEST_INTERRUPTION')
+                retry=runner.start_file(request_id=request_id)
+                self.assertEqual(retry['job_id'],first['job_id'])
+                self.assertEqual(retry['state'],'INTERRUPTED')
+                with self.assertRaisesRegex(ContractError,'RUNNER_REQUEST_ID_REQUIRED_FOR_NEW_RUN'):
+                    runner.start_file()
+                self.assertEqual(spawn.call_count, 1)
+
+
+if __name__ == '__main__':
+    unittest.main()

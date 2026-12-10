@@ -78,26 +78,26 @@ class RunLedger(ResearchLedger):
             raise ContractError('RESEARCH_DB_CORRUPT_OR_BUSY') from None
 
     @contextmanager
-    def writer(self,at):
-        # One process owns the write lock throughout a scan. A crash rolls
-        # back its unfinished transaction; the durable RUNNING attempt remains
-        # and is marked INTERRUPTED by the next lock owner.
+    def writer(self,at,*,defer_writes=False):
+        # A crash releases the process guard. The durable RUNNING attempt is
+        # marked INTERRUPTED by the next owner; the final batch stays atomic.
         attempt=uuid.uuid4().hex
-        try:
-            self.db.execute('BEGIN IMMEDIATE')
-            self.db.execute("UPDATE run_attempt SET status='INTERRUPTED' WHERE status='RUNNING'")
-            self.db.execute('INSERT INTO run_attempt VALUES(?,?,?,NULL)',(attempt,at,'RUNNING'))
-            self.db.commit()
-            self.db.execute('BEGIN IMMEDIATE')
-        except sqlite3.OperationalError:
-            self.db.rollback()
-            raise ContractError('RESEARCH_WRITER_BUSY') from None
-        try:
-            yield attempt
-            self.db.commit()
-        except BaseException:
-            self.db.rollback()
-            raise
+        with self.writer_guard():
+            try:
+                self.db.execute('BEGIN IMMEDIATE')
+                self.db.execute("UPDATE run_attempt SET status='INTERRUPTED' WHERE status='RUNNING'")
+                self.db.execute('INSERT INTO run_attempt VALUES(?,?,?,NULL)',(attempt,at,'RUNNING'))
+                self.db.commit()
+                if not defer_writes:self.db.execute('BEGIN IMMEDIATE')
+            except sqlite3.OperationalError:
+                self.db.rollback()
+                raise ContractError('RESEARCH_WRITER_BUSY') from None
+            try:
+                yield attempt
+                self.db.commit()
+            except BaseException:
+                self.db.rollback()
+                raise
 
     def cached(self,key,depth=0):
         if depth>2:raise ContractError('RESEARCH_SNAPSHOT_CORRUPT')
@@ -137,6 +137,9 @@ class RunLedger(ResearchLedger):
 
     def finish(self,attempt,key,report,*,bundles=(),verified=(),terminals=(),crash_hook=None):
         """All references, watches, receipts/output and cutoffs commit together."""
+        if not self.db.in_transaction:
+            try:self.db.execute('BEGIN IMMEDIATE')
+            except sqlite3.OperationalError:raise ContractError('RESEARCH_WRITER_BUSY') from None
         old=self.cached(key)
         # Historical snapshots retain source receipts, coverage, nominations,
         # frozen references and output hashes. Only ONE current scalar export

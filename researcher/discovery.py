@@ -311,37 +311,38 @@ def scan_live(*, qualification=False, api=None, client=None, config=None, ledger
             ledger_path=ledger_path or ROOT/'work/research-metadata.sqlite'
             ledger=ResearchLedger(ledger_path)
             try:
-                for name in sample:
-                    for tf in ('1h','15m'):
-                        try:
-                            bars,source=api.klines(members[name],timeframe=tf,cutoff=cutoffs[tf])
-                            sample_report={'source':source,'measurements':selected_measurements(bars,members[name].tick_size),
-                                'formation_candidates':formation_candidates(bars,members[name].tick_size,as_of=source['receipt']['received_at_utc']),
-                                'boundary_reconstructions':[],'gaps':gap_lifecycle(bars,members[name].tick_size,as_of=source['receipt']['received_at_utc']),
-                                'swing_breaks':swing_breaks(bars,members[name].tick_size,as_of=source['receipt']['received_at_utc'])}
-                            refs=swing_references(bars,members[name].tick_size,as_of=source['receipt']['received_at_utc'])
-                            for ref in refs[-4:]:
-                                ref=ledger.freeze_reference(ref)
-                                causal=boundary_events(ref,bars,as_of=source['receipt']['received_at_utc'])
-                                ledger.record(ref,causal['events'],hypotheses=causal['hypotheses'],cutoff=source['receipt']['received_at_utc'])
-                                sample_report['boundary_reconstructions'].append({'reference':ref,**causal})
-                            report['selected_samples'].append(sample_report)
-                            labels=(['close','high','low','volume','width','prior_high','prior_low','lag','median','quantile','atr','buy_volume','delta']
-                                    if name=='BTCUSDT' else ['close','volume','width','atr'] if name=='ETHUSDT'
-                                    else ['close','volume','width'])
-                            oracle=verify_sample(client,bars,members[name],labels=labels)
-                            report['oracles'].append(oracle)
-                            if oracle['all_blueprint_formula_checks_passed']:
-                                report['coverage']['targeted_verified']+=1
-                        except (ContractError,KeyError,TypeError,ValueError,IndexError) as error:
-                            report['source_faults'].append({'phase':'selected_sample_or_oracle','symbol':name,'timeframe':tf,
-                                'code':safe_error(error),'failure_class':type(error).__name__})
-                            if isinstance(error,ProviderError) and str(error) in {'HTTP_403','HTTP_418','HTTP_429','HTTP_451','ROUTE_DISABLED','REQUEST_BUDGET_EXHAUSTED'}:
-                                raise
-                report['event_ledger']=ledger.counts()
-                from pathlib import Path
-                report['event_ledger']['disk_bytes']=Path(ledger_path).stat().st_size
-                report['event_ledger']['storage']='work/research-metadata.sqlite'
+                with ledger.writer_guard():
+                    for name in sample:
+                        for tf in ('1h','15m'):
+                            try:
+                                bars,source=api.klines(members[name],timeframe=tf,cutoff=cutoffs[tf])
+                                sample_report={'source':source,'measurements':selected_measurements(bars,members[name].tick_size),
+                                    'formation_candidates':formation_candidates(bars,members[name].tick_size,as_of=source['receipt']['received_at_utc']),
+                                    'boundary_reconstructions':[],'gaps':gap_lifecycle(bars,members[name].tick_size,as_of=source['receipt']['received_at_utc']),
+                                    'swing_breaks':swing_breaks(bars,members[name].tick_size,as_of=source['receipt']['received_at_utc'])}
+                                refs=swing_references(bars,members[name].tick_size,as_of=source['receipt']['received_at_utc'])
+                                for ref in refs[-4:]:
+                                    ref=ledger.freeze_reference(ref)
+                                    causal=boundary_events(ref,bars,as_of=source['receipt']['received_at_utc'])
+                                    ledger.record(ref,causal['events'],hypotheses=causal['hypotheses'],cutoff=source['receipt']['received_at_utc'])
+                                    sample_report['boundary_reconstructions'].append({'reference':ref,**causal})
+                                report['selected_samples'].append(sample_report)
+                                labels=(['close','high','low','volume','width','prior_high','prior_low','lag','median','quantile','atr','buy_volume','delta']
+                                        if name=='BTCUSDT' else ['close','volume','width','atr'] if name=='ETHUSDT'
+                                        else ['close','volume','width'])
+                                oracle=verify_sample(client,bars,members[name],labels=labels)
+                                report['oracles'].append(oracle)
+                                if oracle['all_blueprint_formula_checks_passed']:
+                                    report['coverage']['targeted_verified']+=1
+                            except (ContractError,KeyError,TypeError,ValueError,IndexError) as error:
+                                report['source_faults'].append({'phase':'selected_sample_or_oracle','symbol':name,'timeframe':tf,
+                                    'code':safe_error(error),'failure_class':type(error).__name__})
+                                if isinstance(error,ProviderError) and str(error) in {'HTTP_403','HTTP_418','HTTP_429','HTTP_451','ROUTE_DISABLED','REQUEST_BUDGET_EXHAUSTED'}:
+                                    raise
+                    report['event_ledger']=ledger.counts()
+                    from pathlib import Path
+                    report['event_ledger']['disk_bytes']=Path(ledger_path).stat().st_size
+                    report['event_ledger']['storage']='work/research-metadata.sqlite'
             finally:ledger.close()
         verified_pairs=[{'native_symbol':o['native_symbol'],'timeframe':o['timeframe']}
                         for o in report['oracles'] if o['all_blueprint_formula_checks_passed']]
@@ -364,7 +365,7 @@ def scan_live(*, qualification=False, api=None, client=None, config=None, ledger
 
 def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clock=now_utc,
                          mode='LIVE',crash_hook=None,sources=None,context_prioritized=True,route_ablation=None,
-                         native_review_dir=None,native_audit_config=None,native_wait_seconds=0,native_max_cards=4,progress=None,native_progress=None,job_id=None,native_identity=None,ai_research=None,offline_graph=None,live_specialists=None):
+                         native_review_dir=None,native_audit_config=None,native_wait_seconds=0,native_max_cards=4,progress=None,native_progress=None,job_id=None,native_identity=None,ai_research=None,offline_graph=None,live_specialists=None,checkpoint=None,runtime_remaining=None):
     """One on-demand read-only path: live sources → remote packs → saved research.
 
     Historical price precursors nominate questions independently. The protected
@@ -464,6 +465,9 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
         active_phase=name
         current=time.monotonic();stage_times[name]=round(current-stage_started,6);stage_started=current
         if progress:progress(name,stage_times[name])
+        if checkpoint and name in {'inventory_and_initial_context','basis_broad_and_causal_batches'}:
+            checkpoint(name,{k:report.get(k) for k in ('inventory','identity_quarantine','coverage',
+                'frozen_cutoffs','planning_cutoffs','packs','causal_packs','source_faults')})
     bundles=[];verified=[];terminals=[];facts={};cards=[];references=[];reviews=[];cached=False;history_status={}
     run_clock=_RunClock(start,report)
     def evaluation_time(*, native=False):
@@ -471,7 +475,7 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
         run_clock.observe_receipts('BASIS',client.http.receipts)
         return run_clock.sample(clock(),native=native)
     try:
-        with ledger.writer(start) as attempt:
+        with ledger.writer(start,defer_writes=True) as attempt:
             previous=ledger.latest();prior_watches={w['id']:w for w in previous['watches']} if previous else {}
             prior_active_coins=previous.get('active_coin_watchlist',()) if previous else ()
             report['consumed_obstacles']=[x for x in previous.get('consumed_obstacles',())
@@ -622,7 +626,8 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                         report['source_faults'].append({'phase':'basis_connect','code':basis_unavailable})
                     mark_stage('basis_handshake_and_resource_plan')
                     budget=RequestBudget(None,retry_calls=2,
-                        interval_seconds=0 if mode!='LIVE' else 1,max_elapsed_seconds=120 if recovery else None)
+                        interval_seconds=0 if mode!='LIVE' else 1,
+                        max_elapsed_seconds=max(0,runtime_remaining()) if runtime_remaining else (120 if recovery else None))
                     screen_source=sources.screen_source or BasisScreenSource(client)
                     def basis_transport_remaining():
                         return client.http.remaining
@@ -630,7 +635,7 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                         getattr(client.http, 'remaining', None) is not None else None)
                     engine=PartitionEngine(screen_source,budget,deferred_tool_recovery=True,transient_recovery=bool(recovery),
                         unavailable_reason=basis_unavailable,anchor_first_response=bool(recovery),
-                        max_pack_seconds=60 if recovery else None,transport_remaining=transport_remaining,
+                        max_pack_seconds=None if runtime_remaining else (60 if recovery else None),transport_remaining=transport_remaining,
                         minimum_anchor_cutoff=previous.get('frozen_cutoffs',{}).get('15m')
                             if previous and previous.get('selected_research') else None)
                     from .remote_structure import scan_registered,BITS,oracle_masks
@@ -654,7 +659,8 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                         method_budget=RequestBudget(max(1,ceiling) if ceiling is not None else None,
                             retry_calls=min(completion['method_recovery_requests'],ceiling)
                                 if ceiling is not None else completion['method_recovery_requests'],
-                            interval_seconds=budget.interval,max_elapsed_seconds=30 if recovery else None)
+                            interval_seconds=budget.interval,
+                            max_elapsed_seconds=max(0,runtime_remaining()) if runtime_remaining else (30 if recovery else None))
                         method_budget.last_started=budget.last_started
                         block=basis_unavailable or (budget.stopped_reason if budget.stopped_reason in route_stops else None)
                         method_engine=PartitionEngine(screen_source,method_budget,deferred_tool_recovery=True,
@@ -901,9 +907,11 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                                     if (api.sample_calls>=getattr(api,'max_sample_calls',history_limit)
                                             or len(api.http.receipts)>=official_limit-pending_point_reserve):
                                         defer='SELECTED_SAMPLE_BUDGET_EXHAUSTED'
-                                    elif n in {'BTCUSDT','ETHUSDT'} and elapsed+estimate>=45:
+                                    elif runtime_remaining and runtime_remaining()<=estimate:
+                                        defer='ABSOLUTE_RUNTIME_LIMIT'
+                                    elif not runtime_remaining and n in {'BTCUSDT','ETHUSDT'} and elapsed+estimate>=45:
                                         defer='CONTEXT_SOURCE_COST_RESERVE_FOR_INDEPENDENT_ALT_RESEARCH'
-                                    elif elapsed+estimate>recovery['investigation_wall_seconds']:
+                                    elif not runtime_remaining and elapsed+estimate>recovery['investigation_wall_seconds']:
                                         defer='MEASURED_INVESTIGATION_WALL_BUDGET'
                                 if defer:
                                     entry.update(status='DEFERRED',reason=defer)
@@ -965,7 +973,8 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                     if recovery:
                         from .audit import investigate
                         mean_cost=sum(history_costs)/len(history_costs) if history_costs else 1
-                        remaining=max(0,recovery['investigation_wall_seconds']-(time.monotonic()-investigation_started))
+                        remaining=(max(0,runtime_remaining()) if runtime_remaining else
+                            max(0,recovery['investigation_wall_seconds']-(time.monotonic()-investigation_started)))
                         call_left=max(0,getattr(api,'max_sample_calls',history_limit)-api.sample_calls)
                         transport_left=max(0,official_limit-len(api.http.receipts)-pending_point_reserve)
                         feasible=min(call_left,transport_left)//2

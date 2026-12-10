@@ -110,6 +110,16 @@ class OperationalDurability(unittest.TestCase):
         self.assertTrue(all(w['stage'] not in {'READY_FOR_DEEP','FAST_WITH_ROOM'} for w in r['watches']))
         self.assertEqual(sum(c['status']=='SUPPORTED' for c in r['context']['claims'][:4]),4)
 
+    def test_shared_remaining_runtime_and_intermediate_observation_checkpoints(self):
+        snapshots={}
+        result=self.scan(runtime_remaining=lambda:2400,
+            checkpoint=lambda stage,evidence:snapshots.setdefault(stage,copy.deepcopy(evidence)))
+        self.assertEqual(result['broad_budget']['wall_budget_seconds'],2400)
+        self.assertEqual(snapshots['inventory_and_initial_context']['coverage']['eligible_contracts'],4)
+        packs=snapshots['basis_broad_and_causal_batches']['packs']
+        self.assertEqual(len(packs),2)
+        self.assertTrue(all(pack['measurements'] for pack in packs))
+
     def test_backward_host_clock_preserves_original_receipts_and_commits_safely(self):
         ahead=(utc(AT)+timedelta(seconds=10)).isoformat()
         r=self.scan(api=FakeAPI(ahead))

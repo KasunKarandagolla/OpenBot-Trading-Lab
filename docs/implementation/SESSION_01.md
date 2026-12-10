@@ -1,25 +1,35 @@
-# Session 01 — baseline established; implementation incomplete
+# Session 01 — implementation and verification status
 
-Status: I0 partially established; I1 not implemented. This is not an acceptance submission. No live market research, model invocation, trading, or paid operation was performed.
+Status: **partial; not operationally accepted**. The ordinary file path has an incremental runtime, ownership, persistence and publication foundation. I0/I1 and gates G01–G03/G12–G13 are not signed off. No live market research, model invocation, trading or paid operation was performed.
 
-## Baseline and provenance
+## Baseline and scope
 
-The exact reviewed source commit `5439edcd02788c4a1c3e51657cbf8b3b69e551a7` was found in the local shared repository. Its parent is `f9a2706fd6933bc6faaea73b77aeec2f37d6e250`, the accessible research branch tip. The recovered commit was pushed as the initial `codex/d82-market-researcher` head, preserving it as the rollback point. The original checkout had no uncommitted changes. An isolated worktree was created, and `docs/consultation/` was copied from pinned documentation commit `ec57737390cd9f551ea9cc66be7bec6a2a8cc03f` without merging its source history.
+The exact reviewed commit `5439edcd02788c4a1c3e51657cbf8b3b69e551a7` was recovered from the shared local repository. Its parent is `f9a2706fd6933bc6faaea73b77aeec2f37d6e250`, the accessible research branch tip. It was pushed first as the initial `codex/d82-market-researcher` head and is the rollback point. The original checkout was clean. The implementation worktree contains the exact `docs/consultation` tree from `ec57737390cd9f551ea9cc66be7bec6a2a8cc03f`; no documentation-branch source history was merged.
 
-## Findings and unfinished work
+## Implemented foundation
 
-No runtime source changes were made. The ordinary file runner starts its existing timer after Git/config preflight, has incomplete missing-worker handling, and lacks an independent worker cancellation boundary. Its PID check can accept an absent process-start token. The direct scan CLI is another path requiring consideration. The existing scan holds a SQLite write transaction over long-running work. Existing completion checkpoints do not by themselves establish the requested invocation-to-owner-delivery guarantee. These are open findings, not verified fixes. A change that treats an unverified PID as dead without also preventing an orphan from continuing could admit duplicate research.
+- The file launcher records the monotonic start before its configuration and Git preflight, bounds Git calls by the remaining allowance, rejects a configured maximum over 3,600 seconds, and passes remaining time into file AI and acquisition work. The fixed file reasoning and processing cutoffs no longer reject an otherwise timely file run. UTC remains separate for market observations.
+- A durable reservation precedes spawn. The file supervisor verifies its process creation token, starts a worker which registers its own identity, kills the worker process group at the deadline, and arranges for the worker to die if its supervisor dies. Missing startup records are interrupted under the startup and state locks. Unknown process identity fails closed. A changed boot interrupts the run. A supplied `--request-id` identifies retries even after interruption; an unkeyed new run after a terminal job is rejected rather than guessed.
+- The scan uses an advisory writer guard while acquisition runs, with short SQLite transactions for attempt registration and the final atomic batch. Inventory and broad observations are atomically checkpointed; accepted file-review evidence remains in its existing durable files.
+- Supervised file runs create a local publication receipt and hash-bound completion marker. Status checks the report hash and explicitly says `delivery_status: NOT_VERIFIED`. A failed or damaged publication is not reported as verified delivery. This receipt proves local file accessibility only, not owner receipt.
 
-The coherent deadline, durable ownership and cancellation, short durable checkpoints, authoritative publication and delivery receipt remain to be implemented and verified. No deviation from the blueprint is proposed; the requested work is unfinished. Model/transport qualification, installed deployment identity, resource terms and operational delivery remain unverified.
+## Verification
 
-## Offline checks
+All commands below ran offline in the isolated worktree using WSL Ubuntu and Python 3. Simulated evidence and bounded child processes were used; no 60-minute wait or live provider request was made.
 
-Run from the isolated worktree in WSL Ubuntu with Python 3:
+- `python3 -m unittest discover -s tests -p test_d82_runtime_foundation.py` — 14 passed: includes startup allowance, duplicate keyed retry, missing records, PID creation token, boot change, blocked worker and supervisor death, lock timeout, SQLite writer exclusion, checkpoint preservation and publication failure.
+- `python3 -m unittest discover -s tests -p test_ai_core.py` — 25 passed, including the file allowance past 20 minutes.
+- `python3 -m unittest discover -s tests -p test_file_transport.py` — 34 passed, including the existing monotonic/UTC timing corrections.
+- `PYTHONPATH=tests python3 -m unittest test_session5.OperationalDurability` — 14 passed; after the new checkpoint test was added, `PYTHONPATH=tests python3 -m unittest test_session5.OperationalDurability.test_shared_remaining_runtime_and_intermediate_observation_checkpoints` passed separately. The crash-in-final-commit and atomic outer transaction tests also passed separately.
+- `python3 -m unittest discover -s tests -p test_openbot_runner.py` — 16 passed; `test_runner_startup_recovery.py` — 6 passed; `test_live_specialist_activation.py` — 18 passed; `test_retry_policy.py` — 3 passed. These are offline fixtures, not proof of a live deployment.
+- `git merge-base --is-ancestor f9a2706fd6933bc6faaea73b77aeec2f37d6e250 5439edcd02788c4a1c3e51657cbf8b3b69e551a7` succeeded. The staged consultation directory's Git tree matches the pinned documentation tree.
 
-- `python3 -m unittest discover -s tests -p test_runner_startup_recovery.py` — passed: 6 tests. These exercise the native runner, not proof of ordinary file/direct-path protection.
-- `python3 -m unittest discover -s tests -p test_file_transport.py` — passed: 34 tests, including existing file-exchange timing behavior. This is regression evidence for the baseline, not verification of I1.
-- `git merge-base --is-ancestor f9a2706fd6933bc6faaea73b77aeec2f37d6e250 5439edcd02788c4a1c3e51657cbf8b3b69e551a7` — succeeded.
+## Remaining gaps and gate coverage
 
-## Gate coverage
+- **G01 partial:** the source and rollback are pinned, but the effective deployed source, installed skill, model, transport, provider rights and resource terms are not qualified.
+- **G02 open:** this session authorized implementation and offline tests, not live research, paid operations or trading; full operational policy qualification has not been demonstrated.
+- **G03 partial:** the file worker has a parent deadline and tested cancellation, but module import and some launcher filesystem/config operations precede the supervisor and could block. No measured finalization reserve, owner-delivery deadline, host-failure guarantee or representative end-to-end operational timing has been established. Transport and filesystem blocking cannot be claimed universally bounded from these fixtures.
+- **G12 partial:** keyed file invocations have durable retry protection and process-identity checks. Unkeyed callers must supply a new stable request ID to start after a terminal job; the caller's owner-turn identity is not independently attested. Legacy native and direct CLI entry points retain separate ownership mechanisms and have not been consolidated or given equivalent supervision. Hard-kill behavior for independently detached descendants and abrupt host failure remains unverified.
+- **G13 partial:** immutable local report, receipt and checkpoint checks are present; a verified owner-access/delivery receipt and full final freshness reconciliation are not implemented. A local `COMPLETED` research state is not evidence of successful owner delivery.
 
-G01 is partial: source and rollback established; deployed configuration, effective skills, transport and model remain unqualified. G02: separate authorization for this implementation was provided; no runtime access was authorized by this work, and full policy verification remains open. G03 and G12 remain open: the required runtime and ordinary-path ownership protections were not implemented. G13 remains open: publication and delivery foundation and later freshness reconciliation are not established. No operational or empirical acceptance is claimed.
+Compatibility deviation: an unkeyed file-start after a terminal job is rejected; callers need a stable request ID from the first invocation. The installed skill has not been updated or verified. Other items above are incomplete implementation or verification, not proposed architectural changes. Do not treat this branch as ready for live use or begin I2 on the basis of these tests. Independent review is required.

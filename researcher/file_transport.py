@@ -56,11 +56,18 @@ def _folder(directory, stage):
 
 
 @contextmanager
-def _guard(folder):
+def _guard(folder, *, deadline=None):
     import fcntl
     folder.mkdir(parents=True, exist_ok=True)
     with (folder / '.lock').open('ab') as stream:
-        fcntl.flock(stream, fcntl.LOCK_EX)
+        while True:
+            try:
+                fcntl.flock(stream, fcntl.LOCK_EX | (fcntl.LOCK_NB if deadline is not None else 0))
+                break
+            except BlockingIOError:
+                remaining=deadline-time.monotonic()
+                if remaining<=0:raise ContractError('RUN_ABSOLUTE_RUNTIME_LIMIT') from None
+                time.sleep(min(0.05,remaining))
         try:
             yield
         finally:
@@ -278,7 +285,7 @@ def _stage_inputs(folder, stage):
 
 
 def _accept_locked(folder, stage, ready, request, raw, draft_mtime, *,
-                   accepted_by, timeliness=None):
+                   accepted_by, timeliness=None, absolute_deadline=None):
     """Validate once and publish the single accepted reply."""
     from .ai_core import validate
     try:
@@ -314,6 +321,8 @@ def _accept_locked(folder, stage, ready, request, raw, draft_mtime, *,
         'draft_mtime_unix': draft_mtime, 'deadline_unix': ready['deadline_unix'],
         'accepted_by': accepted_by,
         'timeliness': timeliness or {'basis': 'LEGACY_WALL_MTIME'}}
+    if absolute_deadline is not None and time.monotonic()>=absolute_deadline:
+        raise ContractError('RUN_ABSOLUTE_RUNTIME_LIMIT')
     _publish(folder / 'accepted.json', (encode(accepted_record, compact=True) + '\n').encode())
     _submission(folder, stage, 'ACCEPTED')
     return {'stage': stage, 'status': 'ACCEPTED', 'sha256': digest(raw),
@@ -360,10 +369,12 @@ def publish(directory, request, evidence, wait_seconds):
     return ready
 
 
-def submit(directory, stage):
+def submit(directory, stage, *, absolute_deadline=None):
     """Validate a fixed draft and atomically accept at most one reply."""
     folder = _folder(directory, stage)
-    with _guard(folder):
+    with _guard(folder,deadline=absolute_deadline):
+        if absolute_deadline is not None and time.monotonic()>=absolute_deadline:
+            raise ContractError('RUN_ABSOLUTE_RUNTIME_LIMIT')
         try:
             ready, _, _, raw, request = _stage_inputs(folder, stage)
         except ContractError as error:
@@ -404,7 +415,7 @@ def submit(directory, stage):
             else:
                 raise ContractError('FILE_STAGE_CLOCK_UNCERTAINTY')
             return _accept_locked(folder, stage, ready, request, raw, draft_mtime,
-                                  accepted_by='submit', timeliness=timeliness)
+                                  accepted_by='submit', timeliness=timeliness,absolute_deadline=absolute_deadline)
         except ContractError as error:
             # A delayed submit must not poison a draft the worker observed as
             # timely.  Only a provable timeout or a validation error is final.

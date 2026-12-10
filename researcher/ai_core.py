@@ -89,7 +89,7 @@ class Limits:
     file_stage_seconds: int = 900
 
     def __post_init__(self):
-        maximum = (2, 2 * (MAX_EVIDENCE_PAGES + 1), MAX_BRIEF_BYTES, 100, 12, 12, 1200, 7200, 600)
+        maximum = (2, 2 * (MAX_EVIDENCE_PAGES + 1), MAX_BRIEF_BYTES, 100, 12, 12, 1200, 3600, 600)
         values = asdict(self)
         file_bytes = values.pop('file_max_input_bytes')
         file_rows = values.pop('file_max_broad_rows')
@@ -849,6 +849,8 @@ class AIResearch:
         return max(0, monotonic() - self._start_revalidation_clock())
 
     def _revalidation_remaining(self):
+        if self.transport == FILE_TRANSPORT:
+            return self._absolute_remaining()
         return max(0, int(self.limits.file_stage_seconds - self._revalidation_elapsed()))
 
     def _elapsed(self):
@@ -858,11 +860,15 @@ class AIResearch:
         return max(0, elapsed)
 
     def _request_wait(self, remaining):
-        # File reasoning has a separate stage allowance; its wait does not
-        # spend the processing deadline shared with targeted investigation.
+        # File reasoning shares the invocation-to-delivery allowance.
         if self.transport == FILE_TRANSPORT:
-            return self.limits.file_stage_seconds
+            return self._absolute_remaining()
         return max(1, min(self.limits.freshness_seconds, remaining))
+
+    def _processing_remaining(self):
+        if self.transport == FILE_TRANSPORT:
+            return self._absolute_remaining()
+        return max(0, int(self.limits.deadline_seconds - self._elapsed()))
 
     def _run(self, stage, evidence, *, at, mode, extra, config):
         self._start_clock()
@@ -899,7 +905,7 @@ class AIResearch:
             detail.update(status='AI_REVALIDATION_INCOMPLETE', reason='REVALIDATION_STAGE_DEADLINE_EXHAUSTED')
         elif not revalidation and (self.status['model_tasks'] >= self.limits.max_native_tasks
                 or self.status['provider_attempts'] >= self.limits.max_provider_attempts
-                or self._elapsed() >= self.limits.deadline_seconds):
+                or self._processing_remaining() <= 0):
             detail.update(status='AI_PROVIDER_UNAVAILABLE', reason='NATIVE_TASK_OR_TIME_BUDGET_EXHAUSTED')
         else:
             try:
@@ -965,7 +971,7 @@ class AIResearch:
                     remaining = self._revalidation_remaining()
                 else:
                     self.status['model_tasks'] += 1
-                    remaining = max(0, int(self.limits.deadline_seconds - self._elapsed()))
+                    remaining = self._processing_remaining()
                 detail['stage_budget_seconds'] = remaining
                 if remaining <= 0:
                     raise ContractError('REVALIDATION_STAGE_DEADLINE_EXHAUSTED' if revalidation
@@ -1906,7 +1912,7 @@ def reserve_opportunity_history(research, hypotheses, *, capacity, selected, fet
         origin = research.discovery_rows[hypothesis['row_id']]
         key = origin['native_symbol'], origin['timeframe']
         if key not in allocated and key not in selected:
-            if len(allocated) >= capacity or research._elapsed() >= research.limits.deadline_seconds:
+            if len(allocated) >= capacity or research._processing_remaining() <= 0:
                 deferred.add(key)
                 continue
             allocated.add(key)
@@ -2358,7 +2364,7 @@ def investigate_opportunities(research, hypotheses, *, capacity, fetch_selected,
         origin = research.discovery_rows[hypothesis['row_id']]
         name, tf, cutoff = (origin[k] for k in ('native_symbol', 'timeframe', 'cutoff'))
         key = name, tf
-        within_time = (research.started is not None and research._elapsed() < research.limits.deadline_seconds)
+        within_time = (research.started is not None and research._processing_remaining() > 0)
         closed = hypothesis['question'] == 'VERIFY_METHOD_SEQUENCE'
         new_history = closed and key not in selected and key not in history
         if not within_time or (new_history and (key in deferred or

@@ -444,6 +444,7 @@ class ResearchLedger:
     transaction rolls back the entire batch on any causal/identity violation.
     """
     def __init__(self,path=":memory:"):
+        self.path=str(path)
         if str(path)!=":memory:":
             from .settings import ROOT
             p=Path(path).absolute()
@@ -463,6 +464,28 @@ class ResearchLedger:
         self.db.commit()
 
     def close(self):self.db.close()
+
+    def writer_guard(self):
+        """Coordinate ledger writers without holding a SQLite write transaction."""
+        from contextlib import contextmanager
+        @contextmanager
+        def guard():
+            if str(self.path)==':memory:':
+                yield
+                return
+            import os
+            try:import fcntl
+            except ImportError:raise ContractError('RESEARCH_WRITER_LOCK_UNSUPPORTED') from None
+            lock_path=Path(str(self.path)+'.writer.lock')
+            flags=os.O_RDWR|os.O_CREAT|getattr(os,'O_NOFOLLOW',0)
+            fd=os.open(lock_path,flags,0o600)
+            try:
+                try:fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                except BlockingIOError:raise ContractError('RESEARCH_WRITER_BUSY') from None
+                try:yield
+                finally:fcntl.flock(fd,fcntl.LOCK_UN)
+            finally:os.close(fd)
+        return guard()
 
     def transaction(self):
         """Savepoints compose with an outer atomic run transaction."""

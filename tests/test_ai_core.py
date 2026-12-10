@@ -96,7 +96,7 @@ class AICore(unittest.TestCase):
         for value in (0, 1201, True, '900'):
             with self.subTest(file_stage_seconds=value), self.assertRaisesRegex(ContractError, 'AGENT_INPUT_SIZE'):
                 Limits(file_stage_seconds=value)
-        for value in (0, 7201, True, '3600'):
+        for value in (0, 3601, 7201, True, '3600'):
             with self.subTest(absolute_runtime_seconds=value), self.assertRaisesRegex(ContractError, 'AGENT_INPUT_SIZE'):
                 Limits(absolute_runtime_seconds=value)
 
@@ -105,10 +105,19 @@ class AICore(unittest.TestCase):
         from researcher.ai_core import FILE_TRANSPORT
         file_research = AIResearch(gateway=lambda request, budget: None, transport=FILE_TRANSPORT,
             model_view=ai_view.VIEW, limits=Limits(deadline_seconds=1200, file_stage_seconds=900))
-        self.assertEqual(file_research._request_wait(1200), 900)
-        self.assertEqual(file_research._request_wait(300), 900)
+        with patch('researcher.ai_core.monotonic', return_value=100):
+            self.assertEqual(file_research._request_wait(1200), 3600)
+            self.assertEqual(file_research._request_wait(300), 3600)
         native = AIResearch(gateway=lambda request, budget: None)
         self.assertEqual(native._request_wait(1200), 600)
+
+    def test_file_investigation_uses_absolute_remaining_past_twenty_minutes(self):
+        from researcher.ai_core import FILE_TRANSPORT
+        from researcher import ai_view
+        with patch('researcher.ai_core.monotonic', return_value=1600):
+            research=AIResearch(transport=FILE_TRANSPORT,model_view=ai_view.VIEW,absolute_started=100)
+            self.assertEqual(research._processing_remaining(),2100)
+            self.assertEqual(research._revalidation_remaining(),2100)
 
     def test_file_reasoning_time_does_not_starve_second_stage(self):
         from researcher import ai_view
@@ -130,10 +139,10 @@ class AICore(unittest.TestCase):
              patch('researcher.ai_core.file_brief', return_value='evidence'):
             research._run(DISCOVERY, [], at='2026-01-20T12:00:00Z',
                           mode='SYNTHETIC', extra={}, config={})
-            now[0] += 400  # Investigation, counted against the processing limit.
+            now[0] += 400  # Investigation consumes the same absolute allowance.
             research._run(FINAL, [], at='2026-01-20T12:00:00Z',
                           mode='SYNTHETIC', extra={}, config={})
-            self.assertEqual(budgets, [900, 120])
+            self.assertEqual(budgets, [1300, 120])
             self.assertEqual(research._elapsed(), 400)
             self.assertEqual(research.status['file_interactive_seconds'], 1560)
             self.assertEqual(research.status['state'], 'AI_WORKFLOW_ABSOLUTE_RUNTIME_LIMIT')

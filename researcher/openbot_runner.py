@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sqlite3
 import sys
@@ -62,7 +63,7 @@ def _write(path,value):
     finally:temp.unlink(missing_ok=True)
 
 
-def _write_completion_checkpoint(folder,job_id,commit,state):
+def _write_completion_checkpoint(folder,job_id,commit,state,*,publication_receipt=False):
     if state not in {'COMPLETED','PARTIAL','FAILED'}:
         raise ContractError('RUNNER_COMPLETION_CHECKPOINT_INVALID')
     target=under_work(folder/'report.json')
@@ -72,14 +73,47 @@ def _write_completion_checkpoint(folder,job_id,commit,state):
     with target.open('rb') as stream:
         for chunk in iter(lambda:stream.read(1024*1024),b''):
             checksum.update(chunk)
+    report_hash=checksum.hexdigest()
+    if publication_receipt:
+        # This confirms local publication only; owner delivery requires its own proof.
+        report=json.loads(target.read_text(encoding='utf-8'))
+        if (not isinstance(report,dict) or report.get('job_id')!=job_id
+                or report.get('trade_authorization') is not False):
+            raise ContractError('RUNNER_COMPLETION_CHECKPOINT_INVALID')
+        _write(folder/'publication.json',{'schema_version':'openbot.file-publication.v1',
+            'job_id':job_id,'commit':commit,'report_sha256':report_hash,
+            'publication_status':'LOCALLY_VERIFIED','delivery_status':'NOT_VERIFIED',
+            'published_at_utc':now_utc()})
     _write(folder/'completion.json',{'schema_version':'openbot.file-completion.v1',
-        'job_id':job_id,'commit':commit,'state':state,'report_sha256':checksum.hexdigest(),
+        'job_id':job_id,'commit':commit,'state':state,'report_sha256':report_hash,
         'trade_authorization':False,'written_at_utc':now_utc()})
+
+
+def _valid_publication_receipt(folder,job_id,commit,expected_hash):
+    try:
+        receipt=_read(folder/'publication.json')
+        return (set(receipt)=={'schema_version','job_id','commit','report_sha256','publication_status',
+                    'delivery_status','published_at_utc'}
+            and receipt.get('schema_version')=='openbot.file-publication.v1'
+            and receipt.get('job_id')==job_id and receipt.get('commit')==commit
+            and receipt.get('report_sha256')==expected_hash
+            and receipt.get('publication_status')=='LOCALLY_VERIFIED'
+            and receipt.get('delivery_status')=='NOT_VERIFIED')
+    except (ContractError,OSError,ValueError,TypeError):
+        return False
 
 
 def _recover_completion_checkpoint(folder,job_id,data):
     if data.get('state') in {'COMPLETED','PARTIAL','FAILED'}:return data
     if data.get('state') not in {'STARTING','SCANNING','FILE_REVIEW_ACCEPTED','INTERRUPTED'}:return data
+    if data.get('supervisor_required'):
+        from .file_transport import BOOT_ID
+        runtime=data.get('runtime',{})
+        if (not BOOT_ID or runtime.get('monotonic_boot_id')!=BOOT_ID
+                or type(runtime.get('started_monotonic')) not in (int,float)
+                or type(runtime.get('absolute_runtime_seconds')) is not int
+                or time.monotonic() >= runtime['started_monotonic']+runtime['absolute_runtime_seconds']):
+            return data
     checkpoint=folder/'completion.json';target=folder/'report.json'
     if not checkpoint.is_file() or not target.is_file():return data
     try:
@@ -100,6 +134,8 @@ def _recover_completion_checkpoint(folder,job_id,data):
             for chunk in iter(lambda:stream.read(1024*1024),b''):
                 checksum.update(chunk)
         if checksum.hexdigest()!=marker['report_sha256']:return data
+        if data.get('supervisor_required') and not _valid_publication_receipt(
+                folder,job_id,data.get('commit'),marker['report_sha256']):return data
         report=json.loads(target.read_text(encoding='utf-8'))
         if (not isinstance(report,dict) or report.get('job_id')!=job_id
                 or report.get('trade_authorization') is not False):
@@ -117,6 +153,13 @@ def _recover_completion_checkpoint(folder,job_id,data):
     with _file_guard(folder/'state.lock'):
         latest=_read(folder/'state.json')
         if latest.get('state') in {'COMPLETED','PARTIAL','FAILED'}:return latest
+        if latest.get('supervisor_required'):
+            from .file_transport import BOOT_ID
+            latest_runtime=latest.get('runtime',{})
+            started=latest_runtime.get('started_monotonic');limit=latest_runtime.get('absolute_runtime_seconds')
+            if (not BOOT_ID or latest_runtime.get('monotonic_boot_id')!=BOOT_ID
+                    or type(started) not in (int,float) or type(limit) is not int
+                    or time.monotonic()>=started+limit):return latest
         at=now_utc()
         latest.setdefault('lifecycle',[]).append({'state':expected,'at_utc':at,
             'recovery':'VERIFIED_FINAL_REPORT_CHECKPOINT'})
@@ -135,6 +178,15 @@ def _transition(folder,state,**fields):
 def _transition_locked(folder,state,**fields):
     data=_read(folder/'state.json');at=now_utc()
     state=state or data['state']
+    if state in {'COMPLETED','PARTIAL'} and data.get('supervisor_required'):
+        from .file_transport import BOOT_ID
+        runtime=data.get('runtime',{})
+        started=runtime.get('started_monotonic');limit=runtime.get('absolute_runtime_seconds')
+        if (not BOOT_ID or runtime.get('monotonic_boot_id')!=BOOT_ID
+                or type(started) not in (int,float) or type(limit) is not int
+                or time.monotonic()>=started+limit):
+            state='INTERRUPTED'
+            fields={'reason':'RUN_ABSOLUTE_RUNTIME_LIMIT; NO_AUTOMATIC_REPLAY'}
     # A stale status/progress reader cannot overwrite a terminal worker result.
     delivery=(state=='FINAL_DELIVERED' and data['state'] in {'COMPLETED','PARTIAL'})
     delivery_timeout=(state==data['state'] and state in {'COMPLETED','PARTIAL'}
@@ -152,7 +204,7 @@ def _transition_locked(folder,state,**fields):
 
 
 @contextmanager
-def _file_guard(path, *, nonblocking=False):
+def _file_guard(path, *, nonblocking=False, deadline=None):
     # The approved runner executes in WSL/POSIX. OS ownership releases this
     # guard on a crash; an abandoned exclusive-create file must not block forever.
     try:import fcntl
@@ -160,8 +212,15 @@ def _file_guard(path, *, nonblocking=False):
     path=under_work(path)
     path.parent.mkdir(parents=True,exist_ok=True)
     with path.open('ab') as stream:
-        try:fcntl.flock(stream,fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0))
-        except BlockingIOError:raise ContractError('RUNNER_ALREADY_ACTIVE') from None
+        while True:
+            try:
+                fcntl.flock(stream,fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking or deadline is not None else 0))
+                break
+            except BlockingIOError:
+                if nonblocking:raise ContractError('RUNNER_ALREADY_ACTIVE') from None
+                remaining=deadline-time.monotonic()
+                if remaining<=0:raise ContractError('RUN_ABSOLUTE_RUNTIME_LIMIT') from None
+                time.sleep(min(0.05,remaining))
         try:yield
         finally:fcntl.flock(stream,fcntl.LOCK_UN)
 
@@ -180,6 +239,55 @@ def _process_alive(record):
     except ProcessLookupError:return False
     token=_process_token(record['pid'])
     return not (record.get('start_token') and token and record['start_token']!=token)
+
+
+def _verified_process(record):
+    """Require a creation token; PID existence by itself proves nothing."""
+    if not isinstance(record,dict) or type(record.get('pid')) is not int:
+        return False
+    token=record.get('start_token')
+    return isinstance(token,str) and bool(token) and _process_token(record['pid'])==token
+
+
+def _process_state(record):
+    """Distinguish a known-dead process from an uninspectable live PID."""
+    if not isinstance(record,dict) or type(record.get('pid')) is not int or record['pid']<=0:
+        return 'UNKNOWN'
+    try:os.kill(record['pid'],0)
+    except ProcessLookupError:return 'DEAD'
+    except (PermissionError,OSError):return 'UNKNOWN'
+    expected=record.get('start_token');actual=_process_token(record['pid'])
+    if not isinstance(expected,str) or not expected or not actual:return 'UNKNOWN'
+    return 'ALIVE' if expected==actual else 'DEAD'
+
+
+def _stop_process_group(child):
+    try:os.killpg(child.pid,signal.SIGKILL)
+    except ProcessLookupError:pass
+    child.wait()
+
+
+def _wait_for_worker(child, deadline):
+    """Enforce the original monotonic deadline even when a worker is blocked."""
+    remaining=deadline-time.monotonic()
+    if remaining > 0:
+        try:
+            child.wait(timeout=remaining)
+            return True
+        except subprocess.TimeoutExpired:
+            pass
+    _stop_process_group(child)
+    return False
+
+
+def _parent_death_guard(parent_pid):
+    # The ordinary runner is Linux/WSL-only. A worker must die if its detached
+    # supervisor disappears, including a supervisor killed before registration.
+    import ctypes
+    if os.getppid()!=parent_pid or ctypes.CDLL(None, use_errno=True).prctl(1,signal.SIGKILL,0,0,0)!=0:
+        os._exit(127)
+    if os.getppid()!=parent_pid:
+        os._exit(127)
 
 
 def _owner_proof(identity,config,*,expected_commit=None):
@@ -282,33 +390,63 @@ def start(request_id):
     return result
 
 
-def start_file(configured_provider=None, configured_model=None):
+def start_file(configured_provider=None, configured_model=None, request_id=None):
     """Start one main-agent file run; authorization is an agent instruction."""
+    # Capture the monotonic origin before any validation or preflight work.
+    started = time.monotonic()
     if Path.cwd().resolve() != ROOT:
         raise ContractError('RUNNER_WRONG_WORKING_DIRECTORY')
     if any(v is not None and (not isinstance(v, str) or not re.fullmatch(r'[A-Za-z0-9_.:/-]{1,160}', v))
            for v in (configured_provider, configured_model)):
         raise ContractError('RUNNER_CONFIGURATION_INVALID')
-    sha = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
-    if subprocess.check_output(['git', 'status', '--porcelain'], cwd=ROOT, text=True):
-        raise ContractError('RUNNER_DIRTY_CHECKOUT')
+    if request_id is not None and (not isinstance(request_id,str) or not re.fullmatch('[0-9a-f]{32}',request_id)):
+        raise ContractError('RUNNER_REQUEST_INVALID')
     from .ai_core import Limits
     from .file_transport import BOOT_ID
     from .settings import load_config
     limits = Limits(**load_config().get('ai_core', {}))
+    if not BOOT_ID:
+        raise ContractError('RUNNER_MONOTONIC_CLOCK_UNAVAILABLE')
+    def git_preflight(*args):
+        remaining = limits.absolute_runtime_seconds - (time.monotonic() - started)
+        if remaining <= 0:
+            raise ContractError('RUN_ABSOLUTE_RUNTIME_LIMIT')
+        try:
+            return subprocess.check_output(['git', *args], cwd=ROOT, text=True, timeout=remaining)
+        except subprocess.TimeoutExpired:
+            raise ContractError('RUN_ABSOLUTE_RUNTIME_LIMIT') from None
+    sha = git_preflight('rev-parse', 'HEAD').strip()
+    if git_preflight('status', '--porcelain'):
+        raise ContractError('RUNNER_DIRTY_CHECKOUT')
     BASE.mkdir(parents=True, exist_ok=True)
     with _file_guard(BASE/'file-start.lock', nonblocking=True):
+        request_path=BASE/'file-requests'/('%s.json' % request_id) if request_id else None
+        if request_path is not None and request_path.exists():
+            return file_status(_read(request_path)['job_id'],_start_guard_held=True)
         active = BASE/'file-active.json'
         if active.exists():
             old = _read(active)['job_id']
-            if file_status(old)['state'] not in FINAL:
-                return file_status(old)
+            prior=file_status(old,_start_guard_held=True)
+            old_state=_read(_job(old)/'state.json')
+            if request_id is not None and old_state.get('request_id')==request_id:
+                _write(request_path,{'job_id':old,'request_id':request_id})
+                return prior
+            if prior['state'] not in FINAL:
+                return prior
+            if request_id is None:
+                # An unkeyed retry cannot be distinguished from a new owner
+                # request once the previous run is terminal. Fail closed.
+                raise ContractError('RUNNER_REQUEST_ID_REQUIRED_FOR_NEW_RUN')
+        if time.monotonic() - started >= limits.absolute_runtime_seconds:
+            raise ContractError('RUN_ABSOLUTE_RUNTIME_LIMIT')
         key = utc(now_utc()).strftime('%Y%m%dT%H%M%SZ') + '-' + uuid.uuid4().hex
         folder = _job(key)
         initial = {'schema_version':'openbot.research-job.v1', 'job_id':key,
             'state':'STARTING', 'created_at_utc':now_utc(), 'updated_at_utc':now_utc(),
             'commit':sha, 'review_transport':FILE_TRANSPORT, 'trade_authorization':False,
-            'runtime':{'started_monotonic':time.monotonic(),'monotonic_boot_id':BOOT_ID,
+            'request_id':request_id,
+            'supervisor_required':True,
+            'runtime':{'started_monotonic':started,'monotonic_boot_id':BOOT_ID,
                 'absolute_runtime_seconds':limits.absolute_runtime_seconds},
             'authorization':'OWNER_REQUEST_REQUIRED; NOT_INDEPENDENTLY_ATTESTED',
             'provider_model':{'provider':configured_provider, 'model':configured_model,
@@ -316,29 +454,118 @@ def start_file(configured_provider=None, configured_model=None):
             'lifecycle':[{'state':'OWNER_REQUEST_REQUIRED','at_utc':now_utc()}]}
         _write(folder/'state.json', initial)
         _write(active, {'job_id':key})
+        if request_path is not None:
+            _write(request_path,{'job_id':key,'request_id':request_id})
         try:
             with (folder/'worker.log').open('x', encoding='utf-8') as log:
                 child = subprocess.Popen([sys.executable, '-m', 'researcher.openbot_runner',
-                    '_file_worker', '--job-id', key], cwd=ROOT, stdin=subprocess.DEVNULL,
+                    '_file_supervisor', '--job-id', key], cwd=ROOT, stdin=subprocess.DEVNULL,
                     stdout=log, stderr=log, start_new_session=True)
-            _write(folder/'process.json', _process_record(child.pid))
+            record=_process_record(child.pid)
+            if not record['start_token']:
+                child.kill();child.wait()
+                raise OSError('supervisor identity unavailable')
+            _write(folder/'process.json', record)
         except OSError:
             _transition(folder, 'FAILED', reason='RUNNER_PROCESS_START_FAILED')
             raise ContractError('RUNNER_PROCESS_START_FAILED') from None
     return file_status(key)
 
 
-def file_status(key):
+def supervise_file_job(key):
+    """Supervise one reserved worker without renewing its original deadline."""
+    from .file_transport import BOOT_ID
+    folder=_job(key)
+    state=_read(folder/'state.json')
+    runtime=state.get('runtime',{})
+    started=runtime.get('started_monotonic');limit=runtime.get('absolute_runtime_seconds')
+    if (not BOOT_ID or runtime.get('monotonic_boot_id')!=BOOT_ID
+            or type(started) not in (int,float) or type(limit) is not int or not 0 < limit <= 3600):
+        _transition(folder,'INTERRUPTED',reason='RUNNER_MONOTONIC_CLOCK_CHANGED; NO_AUTOMATIC_REPLAY')
+        return
+    deadline=started+limit
+    # The launcher publishes our identity. If it dies before publication, no
+    # worker is started. A status observer may safely interrupt the reservation.
+    while time.monotonic()<deadline:
+        if (folder/'process.json').exists():
+            record=_read(folder/'process.json')
+            if record.get('pid')!=os.getpid() or not _verified_process(record):
+                raise ContractError('RUNNER_SUPERVISOR_IDENTITY_INVALID')
+            break
+        if _read(folder/'state.json').get('state')!='STARTING':
+            return
+        time.sleep(min(0.05,max(0,deadline-time.monotonic())))
+    else:
+        _transition(folder,'INTERRUPTED',reason='RUN_ABSOLUTE_RUNTIME_LIMIT; NO_AUTOMATIC_REPLAY')
+        return
+    with _file_guard(folder/'state.lock',deadline=deadline):
+        if _read(folder/'state.json').get('state')!='STARTING':return
+        if time.monotonic()>=deadline:
+            _transition_locked(folder,'INTERRUPTED',reason='RUN_ABSOLUTE_RUNTIME_LIMIT; NO_AUTOMATIC_REPLAY')
+            return
+        parent=os.getpid()
+        child=subprocess.Popen([sys.executable,'-m','researcher.openbot_runner','_file_worker','--job-id',key],
+            cwd=ROOT,stdin=subprocess.DEVNULL,start_new_session=True,
+            preexec_fn=lambda:_parent_death_guard(parent))
+    completed=_wait_for_worker(child,deadline)
+    if not completed:
+        _transition(folder,'INTERRUPTED',reason='RUN_ABSOLUTE_RUNTIME_LIMIT; NO_AUTOMATIC_REPLAY')
+    else:
+        state=_read(folder/'state.json')
+        if state.get('state') not in FINAL:
+            _transition(folder,'INTERRUPTED',reason='RUNNER_WORKER_ENDED; NO_AUTOMATIC_REPLAY')
+
+
+def file_status(key, *, _start_guard_held=False):
     folder = _job(key)
     data = _read(folder/'state.json')
     if data.get('review_transport') != FILE_TRANSPORT:
         raise ContractError('FILE_STAGE_INVALID')
     data = _recover_completion_checkpoint(folder,key,data)
-    if data['state'] not in FINAL and (folder/'process.json').exists() and not _process_alive(_read(folder/'process.json')):
-        data = _transition(folder, 'INTERRUPTED', reason='RUNNER_PROCESS_ENDED; NO_AUTOMATIC_REPLAY')
+    if data['state'] not in FINAL and data.get('supervisor_required'):
+        from .file_transport import BOOT_ID
+        origin=data.get('runtime',{}).get('monotonic_boot_id')
+        if BOOT_ID and origin and BOOT_ID!=origin:
+            data=_transition(folder,'INTERRUPTED',reason='RUNNER_MONOTONIC_CLOCK_CHANGED; NO_AUTOMATIC_REPLAY')
+    if data['state'] not in FINAL and data.get('supervisor_required') and not (folder/'process.json').exists():
+        def interrupt_unregistered():
+            with _file_guard(folder/'state.lock'):
+                latest=_read(folder/'state.json')
+                if (latest.get('state')=='STARTING' and not (folder/'process.json').exists()
+                        and not (folder/'worker-process.json').exists()):
+                    return _transition_locked(folder,'INTERRUPTED',
+                        reason='RUNNER_START_PUBLICATION_INTERRUPTED; NO_AUTOMATIC_REPLAY')
+                return latest
+        if _start_guard_held:
+            data=interrupt_unregistered()
+        else:
+            try:
+                with _file_guard(BASE/'file-start.lock',nonblocking=True):
+                    data=interrupt_unregistered()
+            except ContractError as error:
+                if str(error)!='RUNNER_ALREADY_ACTIVE':raise
+    if data['state'] not in FINAL and (folder/'process.json').exists():
+        record=_read(folder/'process.json')
+        dead=(_process_state(record)=='DEAD') if data.get('supervisor_required') else not _process_alive(record)
+        if dead:
+            worker=folder/'worker-process.json'
+            if not worker.exists() or _process_state(_read(worker))=='DEAD':
+                data = _transition(folder, 'INTERRUPTED', reason='RUNNER_PROCESS_ENDED; NO_AUTOMATIC_REPLAY')
     result = {k:data[k] for k in ('job_id','state','stage','ai_stage','reason','commit','trade_authorization',
         'authorization','provider_model','report_path','last_successful_checkpoint',
-        'report_recovery','runtime_elapsed_seconds','runtime_remaining_seconds') if k in data}
+        'last_durable_evidence_checkpoint','report_recovery','runtime_elapsed_seconds','runtime_remaining_seconds') if k in data}
+    if data.get('supervisor_required'):
+        result['delivery_status']='NOT_VERIFIED'
+        result['publication_status']='NOT_VERIFIED'
+        try:
+            marker=_read(folder/'completion.json')
+            target=under_work(folder/'report.json')
+            if (target.stat().st_size<=128*1024*1024
+                    and digest(target.read_bytes())==marker.get('report_sha256')
+                    and _valid_publication_receipt(folder,key,data.get('commit'),marker.get('report_sha256'))):
+                result['publication_status']='LOCALLY_VERIFIED'
+        except (ContractError,OSError,ValueError,TypeError):
+            pass
     runtime=data.get('runtime')
     if isinstance(runtime,dict):
         from .file_transport import BOOT_ID
@@ -457,6 +684,14 @@ def run_file_job(key):
         state = _read(folder/'state.json')
         if state.get('review_transport') != FILE_TRANSPORT or state['state'] != 'STARTING':
             raise ContractError('FILE_STAGE_ORDER')
+        if state.get('supervisor_required'):
+            supervisor=_read(folder/'process.json')
+            if supervisor.get('pid')!=os.getppid() or not _verified_process(supervisor):
+                raise ContractError('RUNNER_SUPERVISOR_IDENTITY_INVALID')
+            record=_process_record(os.getpid())
+            if not record['start_token']:
+                raise ContractError('RUNNER_WORKER_IDENTITY_INVALID')
+            _write(folder/'worker-process.json',record)
         _transition_locked(folder, 'SCANNING')
     try:
         from .ai_core import research_with_files
@@ -498,22 +733,40 @@ def run_file_job(key):
             _transition(folder, state, **fields)
             if remaining is not None and remaining<=0:
                 raise ContractError('RUN_ABSOLUTE_RUNTIME_LIMIT')
+        def checkpoint(stage,evidence):
+            remaining=runtime_remaining()
+            if remaining is not None and remaining<=0:
+                raise ContractError('RUN_ABSOLUTE_RUNTIME_LIMIT')
+            if stage not in {'inventory_and_initial_context','basis_broad_and_causal_batches'}:
+                raise ContractError('RUNNER_CHECKPOINT_INVALID')
+            target=folder/'checkpoints'/(stage+'.json')
+            write_report(target,sanitize({'schema_version':'openbot.evidence-checkpoint.v1',
+                'job_id':key,'stage':stage,'captured_at_utc':now_utc(),
+                'trade_authorization':False,'evidence':evidence}))
+            _transition(folder,None,last_durable_evidence_checkpoint={'stage':stage,
+                'sha256':digest(target.read_bytes())})
         research = research_with_files(folder/'review', clock=now_utc, progress=file_progress,
             provider_model=state.get('provider_model'),
             absolute_started=runtime.get('started_monotonic') if runtime.get('monotonic_boot_id')==BOOT_ID else None)
         report = scan_market_research(ledger_path=BASE/'research.sqlite', progress=progress,
                                       job_id=key, clock=now_utc, ai_research=research,
-                                      live_specialists=live_specialist_scope())
+                                      live_specialists=live_specialist_scope(),checkpoint=checkpoint,
+                                      runtime_remaining=runtime_remaining if state.get('supervisor_required') else None)
         report['file_orchestration'] = {'job_id':key, 'commit':state['commit'],
             'owner_authorization_status':state['authorization'], 'provider_model':state['provider_model'],
             'provenance':'FILE_SUBMISSION; MODEL_AUTHORSHIP_NOT_INDEPENDENTLY_VERIFIED',
             'host_permissions':'NOT_ENFORCED_BY_FILE_TRANSPORT', 'trade_authorization':False}
         target = folder/'report.json'
+        if runtime_remaining() is not None and runtime_remaining()<=0:
+            raise ContractError('RUN_ABSOLUTE_RUNTIME_LIMIT')
         write_report(target, sanitize(report))
         complete = report.get('ai_research', {}).get('state') == 'AI_RESEARCH_COMPLETE'
         complete = complete and not bool(report.get('point_reconciliation',{}).get('source_faults'))
         final_state='COMPLETED' if complete else 'PARTIAL'
-        _write_completion_checkpoint(folder,key,state['commit'],final_state)
+        _write_completion_checkpoint(folder,key,state['commit'],final_state,
+            publication_receipt=bool(state.get('supervisor_required')))
+        if runtime_remaining() is not None and runtime_remaining()<=0:
+            raise ContractError('RUN_ABSOLUTE_RUNTIME_LIMIT')
         _transition(folder, final_state, report_path=str(target))
     except ResearchExecutionFailure as error:
         diagnostic=error.diagnostic
@@ -539,7 +792,8 @@ def run_file_job(key):
             partial['conditional_research_candidates']=[]
             partial=sanitize(partial)
             write_report(target,partial);written=True
-            _write_completion_checkpoint(folder,key,state['commit'],'FAILED')
+            _write_completion_checkpoint(folder,key,state['commit'],'FAILED',
+                publication_receipt=bool(state.get('supervisor_required')))
             artifact=export_job(folder,partial,load_config())
         except (ContractError,OSError,ValueError,TypeError,KeyError,sqlite3.Error):
             pass
@@ -560,11 +814,30 @@ def run_file_job(key):
                 'state':'FAILED', 'reason':code, 'failure_diagnostic':diagnostic,
                 'trade_authorization':False, 'shortlist':[],
                 'coverage':'INCOMPLETE', 'model_execution_observed':False}))
-            _write_completion_checkpoint(folder,key,state['commit'],'FAILED')
+            _write_completion_checkpoint(folder,key,state['commit'],'FAILED',
+                publication_receipt=bool(state.get('supervisor_required')))
             _transition(folder, 'FAILED', reason=code, report_path=str(target),failure_diagnostic=diagnostic)
         except (ContractError, OSError, ValueError, TypeError):
             _transition(folder, 'FAILED', reason=code,failure_diagnostic=diagnostic)
     return file_status(key)
+
+
+def submit_file(key,stage):
+    from .file_transport import BOOT_ID,submit
+    folder=_job(key)
+    state=_read(folder/'state.json')
+    deadline=None
+    if state.get('supervisor_required'):
+        runtime=state.get('runtime',{})
+        started=runtime.get('started_monotonic');limit=runtime.get('absolute_runtime_seconds')
+        if (not BOOT_ID or runtime.get('monotonic_boot_id')!=BOOT_ID
+                or type(started) not in (int,float) or type(limit) is not int or not 0 < limit <= 3600):
+            raise ContractError('RUNNER_MONOTONIC_CLOCK_CHANGED')
+        deadline=started+limit
+        if state.get('state')!='FILE_REVIEW_READY' or state.get('ai_stage')!=stage:
+            raise ContractError('FILE_STAGE_ORDER')
+        if time.monotonic()>=deadline:raise ContractError('RUN_ABSOLUTE_RUNTIME_LIMIT')
+    return submit(folder/'review',stage,absolute_deadline=deadline)
 
 
 def recorded_launch_matches(item,request_id,root,host_os):
@@ -1372,7 +1645,7 @@ def replay_native(key):
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action',choices=['start','status','_worker','preflight','provider-status','review-page','replay-native','reserve-review',
-        'file-start','file-status','file-submit','_file_worker'])
+        'file-start','file-status','file-submit','_file_worker','_file_supervisor'])
     parser.add_argument('--request-id');parser.add_argument('--job-id');parser.add_argument('--include-review',action='store_true')
     parser.add_argument('--material');parser.add_argument('--packet-sha256');parser.add_argument('--page',type=int)
     parser.add_argument('--stage',choices=['DISCOVERY','SHORTLIST','REVALIDATION']);parser.add_argument('--batch-index',type=int,default=1)
@@ -1395,12 +1668,14 @@ def main():
             result={**integration_preflight(config,as_of=now_utc()),'live_calls':0,
                 'live_acceptance':'PARTIAL; AUTHENTIC_MODEL_EXECUTION_NOT_YET_VERIFIED'}
         elif args.action=='replay-native':result=replay_native(args.job_id)
-        elif args.action=='file-start':result=start_file(args.configured_provider,args.configured_model)
+        elif args.action=='file-start':result=start_file(args.configured_provider,args.configured_model,args.request_id)
         elif args.action=='file-status':result=file_status(args.job_id)
         elif args.action=='file-submit':
-            from .file_transport import submit
-            result=submit(_job(args.job_id)/'review',args.stage)
+            result=submit_file(args.job_id,args.stage)
         elif args.action=='_file_worker':result=run_file_job(args.job_id)
+        elif args.action=='_file_supervisor':
+            supervise_file_job(args.job_id)
+            return 0
         elif args.action=='start':result=start(args.request_id)
         elif args.action=='status':result=status(args.job_id,args.include_review)
         elif args.action=='reserve-review':result=reserve_review(args.job_id,args.material,args.confirm,args.end_frame)
