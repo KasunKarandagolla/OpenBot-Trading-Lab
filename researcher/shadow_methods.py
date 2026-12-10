@@ -82,7 +82,7 @@ def _range_effort(baseline, low, high):
     return latest, comparisons, history
 
 
-def wyckoff_shadow(bars,tick,*,cutoff,as_of):
+def wyckoff_shadow(bars,tick,*,cutoff,as_of,measured_balance=()):
     """First predeclared 32-bar balance; later observations cannot select it."""
     try:
         bars=closed_prefix(bars,cutoff=cutoff,as_of=as_of)
@@ -94,8 +94,21 @@ def wyckoff_shadow(bars,tick,*,cutoff,as_of):
     if len(bars)<32:
         return _result('M32','UNKNOWN',reason='INSUFFICIENT_CLOSED_RANGE_HISTORY',events=[])
     tick=number(tick,positive=True)
-    baseline=bars[:32]
-    refs=balance_references(baseline,tick,window=32,baseline_end=32)
+    baseline_end=32
+    refs=balance_references(bars,tick,window=32,baseline_end=baseline_end)
+    selection='FIXED_FIRST_32_BAR_BALANCE_TRIAL'
+    if len(measured_balance)==2:
+        bounds=sorted(measured_balance,key=lambda r:r.direction)
+        end=next((i for i,bar in enumerate(bars,1) if utc(bar.end)==utc(bounds[0].known_at)),0)
+        if (end>=32 and bounds[0].kind=='RANGE_BOTTOM' and bounds[1].kind=='RANGE_TOP'
+                and utc(bounds[1].known_at)==utc(bounds[0].known_at)
+                and all(r.native_symbol==bars[0].native_symbol and r.timeframe==bars[0].timeframe
+                    and tuple(r.source_ids)==tuple(bar.id for bar in bars[end-32:end]) for r in bounds)
+                and any(bar.open_ms>=max(utc(r.available_at) for r in bounds).timestamp()*1000 for bar in bars[end:])):
+            refs=bounds
+            baseline_end=end
+            selection='CURRENT_MEASURED_BALANCE_TRIAL'
+    baseline=bars[baseline_end-32:baseline_end]
     if len(refs)!=2:
         return _result('M32','RANGE_CANDIDATE',reason='NO_ESTABLISHED_SEPARATED_TWO_SIDED_BALANCE',events=[])
     low,high=refs
@@ -106,7 +119,7 @@ def wyckoff_shadow(bars,tick,*,cutoff,as_of):
     reference_ids=(low.id,high.id)
     events=[];state='ESTABLISHED_BALANCE';attempt=None;attempt_bar=None;response=None;retest=None;final_response=None
     holds_up=holds_down=0
-    for bar in bars[32:]:
+    for bar in bars[baseline_end:]:
         if utc(known).timestamp()*1000>bar.open_ms:continue
         if utc(bar.end)>min(utc(low.valid_until),utc(high.valid_until)):
             state='EXPIRED';break
@@ -152,7 +165,7 @@ def wyckoff_shadow(bars,tick,*,cutoff,as_of):
         effort_result_history_by_edge=effort_history,
         rivals=['F2_BREAKOUT','F4_FAILED_BREAK','F6_ROTATION','NULL'],
         next_question='VERIFY_LATER_ACCEPTANCE_OR_RESPONSE',
-        limitations=['FIXED_FIRST_32_BAR_BALANCE_TRIAL','NO_INSTITUTIONAL_INTENT','NO_ROOM_OR_FRICTION_GATE'])
+        limitations=[selection,'NO_INSTITUTIONAL_INTENT','NO_ROOM_OR_FRICTION_GATE'])
 
 
 def crt_tbs_shadow(parent,children,*,selection_known_at,cutoff,as_of,tick,atr_ref,source_complete=False,max_reclaim_bars=3):
@@ -167,6 +180,9 @@ def crt_tbs_shadow(parent,children,*,selection_known_at,cutoff,as_of,tick,atr_re
     if utc(cutoff)>utc(as_of):raise ContractError('CUTOFF_AFTER_EVALUATION')
     if utc(parent.received_at) > utc(as_of):
         return _result('M33','SOURCE_GAP',reason='PARENT_NOT_RECEIVED_AT_EVALUATION',events=[])
+    selected_parent_end=int(utc(selection_known_at).timestamp()//14400)*14400*1000
+    if parent.end_ms!=selected_parent_end:
+        return _result('M33','UNKNOWN',reason='PARENT_IS_NOT_LATEST_COMPLETED_AT_SELECTION',events=[])
     if utc(parent.received_at) > utc(selection_known_at):
         return _result('M33','UNKNOWN',reason='PARENT_NOT_RECEIVED_AT_SELECTION',events=[])
     if not utc(parent.end)<=utc(parent.available_at or parent.received_at)<=utc(selection_known_at)<=utc(as_of):
@@ -194,8 +210,7 @@ def crt_tbs_shadow(parent,children,*,selection_known_at,cutoff,as_of,tick,atr_re
     response=None; rebreak=None; rebreak_holds=0; last_hold=None
     for bar in eligible:
         if bar.open_ms >= parent.end_ms+24*3600*1000:
-            if broken and not reclaimed:state='EXPIRED'
-            break
+            state='EXPIRED';break
         if broken is None:
             side=1 if bar.close>parent.high+out else -1 if bar.close<parent.low-out else 0
             if side:
@@ -237,6 +252,8 @@ def crt_tbs_shadow(parent,children,*,selection_known_at,cutoff,as_of,tick,atr_re
             span=bar.high-bar.low
             if response is None and span>=D('1.2')*atr_ref and span>0 and abs(bar.close-bar.open)/span>=D('.5') and side*(bar.close-bar.open)<0:
                 response=bar;state='RESPONSE_CANDIDATE';events.append(_event(state,bar,[ref_id]))
+    if utc(cutoff).timestamp()*1000>=parent.end_ms+24*3600*1000 and state not in {'ACCEPTED_OUTSIDE','RECLAIM_FAILED'}:
+        state='EXPIRED'
     return _result('M33',state,parent_reference_id=ref_id,parent_bar_id=parent.id,
         parent_known_at=selection_known_at,parent_available_at=parent.available_at or parent.received_at,
         parent_source_id=parent.source_hash,events=events,rivals=['F2_ACCEPTED_BREAKOUT','F4_FAILED_BREAK','F6_ROTATION','NULL'],
@@ -246,8 +263,8 @@ def crt_tbs_shadow(parent,children,*,selection_known_at,cutoff,as_of,tick,atr_re
 
 def supplied_crt_tbs_shadow(data, *, cutoff, as_of, tick):
     """Keep an invalid optional offline input from breaking baseline research."""
-    required={'children','selection_known_at','atr_ref'}
-    optional={'parent','parent_bars','source_complete','max_reclaim_bars'}
+    required={'children','selection_known_at'}
+    optional={'parent','parent_bars','source_complete','max_reclaim_bars','atr_ref'}
     if (not isinstance(data,dict) or not required <= data.keys() or
             data.keys()-required-optional or ('parent' in data)==('parent_bars' in data) or
             ('parent' in data and not isinstance(data['parent'],Bar)) or
@@ -267,8 +284,13 @@ def supplied_crt_tbs_shadow(data, *, cutoff, as_of, tick):
             selected=select_crt_parent(parents,selection_known_at=supplied['selection_known_at'],
                 cutoff=cutoff,as_of=as_of,tick=tick,native_symbol=supplied['children'][0].native_symbol,
                 source_complete=supplied.get('source_complete',False))
+            scale=selected['reference'].atr
+            if 'atr_ref' in supplied and number(supplied['atr_ref'],positive=True)!=scale:
+                raise ContractError('CRT_PARENT_ATR_DOES_NOT_MATCH_FROZEN_PARENT_HISTORY')
+            supplied['atr_ref']=scale
             supplied['selection_known_at']=selected['selection_known_at']
             supplied['parent']=next(bar for bar in parents if bar.id==selected['parent_bar_id'])
+        if 'atr_ref' not in supplied:raise ContractError('CRT_PARENT_SCALE_REQUIRED')
         return crt_tbs_shadow(**supplied,cutoff=cutoff,as_of=as_of,tick=tick)
     except ContractError as error:
         return _result('M33','SOURCE_GAP',reason=str(error),events=[])

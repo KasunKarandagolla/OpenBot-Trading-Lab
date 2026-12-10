@@ -236,7 +236,7 @@ class LiveInvestigationIntegrationTests(unittest.TestCase):
         return SimpleNamespace(question_limit=6, discovery_rows=rows(),
             status={'investigations': [], 'state': 'TEST'}, started=1.0,
             limits=SimpleNamespace(deadline_seconds=1200), model_view=False,
-            _elapsed=lambda: 0)
+            _elapsed=lambda: 0, _processing_remaining=lambda: 1200)
 
     def _run(self, client):
         from researcher.ai_core import investigate_opportunities

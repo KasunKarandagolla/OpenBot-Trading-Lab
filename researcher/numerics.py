@@ -202,7 +202,8 @@ def confirmed_swings(bars, *, left=2, right=2):
                 defining=bars[k-left:k+right+1]
                 out.append({"kind":kind,"price":p,"pivot_bar_id":bars[k].id,"index":k,
                     "formed_at":iso_seconds(bars[k].open_ms//1000),
-                    "known_index":k+right,"known_at":bars[k+right].end,
+                    "known_index":k+right,"known_at":bars[k+right].end,"native_symbol":bars[k].native_symbol,
+                    "timeframe":bars[k].timeframe,
                     "available_at":input_availability(defining),
                     "availability_basis":"ACTUAL" if all(b.available_at for b in defining) else "CONSERVATIVE_KNOWN_BY",
                     "defining_bar_ids":tuple(b.id for b in defining),

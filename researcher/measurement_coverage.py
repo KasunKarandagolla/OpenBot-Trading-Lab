@@ -35,7 +35,9 @@ def selected(bars,tick,methods,refs,benchmark):
     tr = true_ranges(bars)[-1]
     record('VOL1', 'COMPUTED' if tr is not None else 'NOT_AVAILABLE', tr,
            'PREVIOUS_CLOSE_REQUIRED' if tr is None else None)
-    record('LVL2','COMPUTED' if refs else 'NO_EVENT_IN_COMPLETE_WINDOW',[r.id for r in refs])
+    eligible=[r for r in refs if r.availability_basis!='ARCHIVED_SCALE_UNVERIFIED']
+    record('LVL2','COMPUTED' if eligible else 'SOURCE_UNQUALIFIED' if refs else 'NO_EVENT_IN_COMPLETE_WINDOW',
+        [r.id for r in eligible],'ARCHIVED_SCALE_OR_DEPENDENCY_PROOF_UNAVAILABLE' if refs and not eligible else None)
     try:record('PATH3','COMPUTED',displacement(bars[-2],bars[-1],wilder_atr(bars)[-2],tick))
     except (ContractError,IndexError):record('PATH3','NOT_EVALUATED',reason='INSUFFICIENT_OR_ZERO_ATR')
     for mid,method in {'LVL4':'M03','LVL5':'M02','FLOW2':'M21','VALUE1':'M19','VALUE2':'M20',

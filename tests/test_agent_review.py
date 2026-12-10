@@ -222,7 +222,13 @@ class NativeReviewContract(unittest.TestCase):
             result=scan_market_research(api=api,client=client,sources=sources,clock=lambda:at,
                 mode='SYNTHETIC',ledger_path=Path(tmp)/'research.sqlite',native_review_dir=Path(tmp)/'exchange',native_max_cards=1)
             self.assertEqual(result['consultant']['status'],'AWAITING_NATIVE_APP_RESPONSE')
-            self.assertEqual(len(result['shortlist']),2);self.assertEqual(result['llm_calls'],0)
+            control_api,control_client,control_sources,control_at,_=synthetic_6b()
+            control=scan_market_research(api=control_api,client=control_client,sources=control_sources,
+                clock=lambda:control_at,mode='SYNTHETIC',ledger_path=Path(tmp)/'control.sqlite')
+            self.assertTrue(control['shortlist'])
+            self.assertEqual([r['card_id'] for r in result['shortlist']],
+                [r['card_id'] for r in control['shortlist']])
+            self.assertEqual(result['llm_calls'],0)
             self.assertFalse(result['trade_authorization']);self.assertEqual(result['new_orders_created'],0)
             self.assertTrue((Path(tmp)/'exchange'/result['consultant']['request_file']).is_file())
             self.assertEqual(result['consultant']['cards'],1)

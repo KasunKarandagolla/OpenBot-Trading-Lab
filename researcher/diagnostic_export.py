@@ -20,9 +20,10 @@ def sanitize(value):
     if isinstance(value,(list,tuple)):return [sanitize(v) for v in value]
     if isinstance(value,str):
         # These artifacts contain research evidence, never machine-local paths.
-        value=re.sub(r'(?i)(?:(?<![\w])[a-z]:[\\/]|/mnt/[a-z]/|/home/|/Users/)[^\s"<>]+','<PRIVATE_PATH>',value)
-        value=re.sub(r'(?i)(bearer\s+)[^\s]+',r'\1<REDACTED>',value)
-        return value
+        if '/' in value or '\\' in value:
+            value=re.sub(r'(?i)(?:(?<![\w])[a-z]:[\\/]|/mnt/[a-z]/|/home/|/Users/)[^\s"<>]+','<PRIVATE_PATH>',value)
+        if 'bearer' in value.lower():
+            value=re.sub(r'(?i)(bearer\s+)[^\s]+',r'\1<REDACTED>',value)
     return value
 
 
@@ -62,7 +63,16 @@ def export_job(folder,report,config):
             'nominee_dispositions','not_reviewed_budget','source_faults','costs','measurement_coverage')},
         'candidates.json':{k:report.get(k) for k in ('conditional_research_candidates','shortlist','active_coin_watchlist',
             'watch_counts','candidate_consideration','conditional_research_export','handoff_export','targeted_samples')}}
-    entries={name:(encode(sanitize(value))+'\n').encode() for name,value in values.items()}
+    research_export=report.get('conditional_research_export') or {}
+    if research_export.get('schema_version')=='openbot.research-handoff.v2':
+        # The fixed ZIP entries remain navigation points into the single
+        # canonical, hashed report rather than copies of large sections.
+        for name in ('coverage.json','candidates.json'):
+            values[name]={'entry':'report.json','fields':list(values[name])}
+        values['candidates.json']['conditional_research_export_sha256']=research_export['payload_sha256']
+        values['native.json']={'entry':'report.json','fields':{
+            'review':'consultant','decision_delta':'native_control_comparison','ai_research':'ai_research'}}
+    entries={name:(encode(sanitize(value),compact=True)+'\n').encode() for name,value in values.items()}
     entries['SHA256SUMS.json']=(encode({k:digest(v) for k,v in entries.items()})+'\n').encode()
     if sum(map(len,entries.values()))>100*1024*1024:raise ContractError('DIAGNOSTIC_EXPORT_SIZE')
     import io

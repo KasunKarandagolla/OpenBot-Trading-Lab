@@ -439,7 +439,7 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
         'source_health':[],'packs':[],'optional_packs':[],'nominations':[],'selected_research':[],'planner':[],
         'causal_packs':[],'specialist_observations':[],'economic_observations':[],
         'llm_status':completion.get('llm_status','LLM_DISABLED_NO_APPROVED_PROVIDER'),
-        'research_shortlist_version':'openbot.research-shortlist.6b.1',
+        'research_shortlist_version':'openbot.research-shortlist.d82.1',
         'offline_source_provenance':getattr(sources,'provenance',{}),
         'synthetic_route_ablation':route_ablation,
         'live_specialist_scope':sorted(live_scope),
@@ -571,16 +571,23 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                         report['empty_shortlist_reason']=refreshed['empty_shortlist_reason']
                         report['reuse']['admission_revalidated_from_frozen_export']=True
                         report['reuse']['closed_history_replayed']=False
-                    if recovery and report.get('conditional_research_export',{}).get('research_handoffs'):
+                    research_export=report.get('conditional_research_export',{})
+                    if recovery and research_export.get('research_handoffs'):
                         from .handoff import decode_export
                         from .admission_facts import refresh_selected
-                        saved=decode_export(report['conditional_research_export'])
-                        cards=[c for c,own,refs in saved]
-                        facts={i:f for c,own,refs in saved for i,f in own.items()}
-                        references=list({r.id:r for c,own,refs in saved for r in refs}.values())
-                        cards,depths,point_faults,at=refresh_selected(cards,facts,references,api,inventory,
-                            completion['economics'],clock=evaluation_time,max_depth=recovery['targeted_depth_symbols'])
-                        report['source_faults'].extend(point_faults)
+                        saved=decode_export(research_export)
+                        strict_cards={c.id:c for c in cards}
+                        research_cards=[c for c,_,_ in saved if c.id not in strict_cards]
+                        for _,own,_ in saved:
+                            for i,f in own.items():facts.setdefault(i,f)
+                        references=list({r.id:r for r in [*references,*(r for _,_,refs in saved for r in refs)]}.values())
+                        at=evaluation_time()
+                        if not same_source_admission and research_cards:
+                            research_cards,depths,point_faults,at=refresh_selected(
+                                research_cards,facts,references,api,inventory,completion['economics'],
+                                clock=evaluation_time,max_depth=recovery['targeted_depth_symbols'])
+                            report['source_faults'].extend(point_faults)
+                        cards=[*strict_cards.values(),*research_cards]
                         reviews=[review_card(c,facts,[r for r in references if r.native_symbol==c.native_symbol],as_of=at) for c in cards]
                         report['reuse']['conditional_research_revalidated']=True
                 else:
@@ -1166,14 +1173,22 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                         'targeted':max(4,official_limit-len(api.http.receipts)),
                         'exception':max(1,len(selected)), 'watch':max(1,len(prior_watches))})
                     for (n,tf),(bars,source) in selected.items():
+                        # Cite actual selected bars. They were first available
+                        # to this researcher at retrieval, never backdated.
+                        for b in bars:
+                            facts[b.id]=Fact(b.id,members[n],'SELECTED_CLOSED_BAR',{'close':b.close},'USDT_PER_BASE',tf,
+                                b.end,b.end,b.available_at or b.received_at,b.received_at,'OFFICIAL_BINANCE_SELECTED',b.source_hash,
+                                'EXACT_REPORTED',True,'QUALIFIED',mode,300*WIDTHS[tf])
+                    for (n,tf),(bars,source) in selected.items():
                         if tf not in broad_timeframes:continue
                         if (route_ablation is not None and n not in {'BTCUSDT','ETHUSDT'}
                                 and (n,tf) not in union and (n,tf) not in ai_guided_keys):continue
-                        bench=selected.get(('BTCUSDT',tf))
+                        benchmark_name='ETHUSDT' if n=='BTCUSDT' else 'BTCUSDT'
+                        bench=selected.get((benchmark_name,tf))
                         family=selected_family_facts(bars,members[n].tick_size,as_of=as_of,
-                            benchmark=bench[0] if bench and len(bench[0])==len(bars) else None)
+                            benchmark=bench[0] if benchmark_name=='BTCUSDT' and bench and len(bench[0])==len(bars) else None)
                         report['selected_research'].append({'native_symbol':n,'timeframe':tf,'source':source,
-                            'family_facts':family,'gap_lifecycles':gap_lifecycle(bars,members[n].tick_size,as_of=as_of),
+                            'family_facts':family,
                             'scope':'TARGETED_CURRENT_HISTORICAL_RECONSTRUCTION; NOT_PROSPECTIVE_DISCOVERY'})
                         if recovery and len(bars)>=34:
                             from .numerics import relative_quote_volume,anchored_value
@@ -1207,21 +1222,15 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                                     (b.base_volume for b in session),D(0)) if session and sum((b.base_volume for b in session),D(0))>0 else None,
                                 'independent_remote_checks':checks,'source_hash':source['source_response_sha256'],
                                 'qualification':'SELECTED_TIMESTAMPED_ARITHMETIC; NOT_COMPLETE_METHOD_QUALIFICATION'}
-                        # Cite actual selected bars. They were first available
-                        # to this researcher at retrieval, never backdated.
-                        for b in bars:
-                            facts[b.id]=Fact(b.id,members[n],'SELECTED_CLOSED_BAR',{'close':b.close},'USDT_PER_BASE',tf,
-                                b.end,b.end,b.received_at,b.received_at,'OFFICIAL_BINANCE_SELECTED',b.source_hash,
-                                'EXACT_REPORTED',True,'QUALIFIED',mode,300*WIDTHS[tf])
                         terminal_ids={r[0] for r in ledger.db.execute('SELECT reference_id FROM lifecycle WHERE at<=?',(as_of,))}
                         all_swings=swing_references(bars,members[n].tick_size,as_of=as_of)
                         # Reopen the original watch even when a rolling selected
                         # pivot list would no longer propose it from scratch.
                         for w in prior_watches.values():
                             if w['native_symbol']!=n or w['timeframe']!=tf or w['id'] in terminal_ids:continue
-                            raw={k:v for k,v in w['reference'].items() if k!='id'}
+                            raw={k:v for k,v in w['reference'].items() if k not in {'id','calculation_dependency_count'}}
                             for field in ('lo','hi','atr','tick'):raw[field]=D(str(raw[field]))
-                            raw['source_ids']=tuple(raw['source_ids']);old_ref=Reference(**raw)
+                            raw['source_ids']=tuple(raw['source_ids']);old_ref=ledger.freeze_reference(Reference(**raw))
                             if utc(old_ref.valid_until)<utc(as_of):continue
                             if not all(i in facts for i in old_ref.source_ids):
                                 report.setdefault('watch_refresh_faults',[]).append({'watch_id':w['id'],
@@ -1229,29 +1238,19 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                             elif old_ref.dependency_ids and old_ref.id not in {r.id for r in all_swings}:
                                 all_swings.append(old_ref)
                         from .engine_capabilities import analyze_selected,qualified_route_a
-                        analytical_refs=all_swings
-                        if recovery:
-                            live_refs=[r for r in all_swings if utc(r.valid_until)>=utc(as_of) and
-                                max(r.lo-bars[-1].close,bars[-1].close-r.hi,D(0))<=4*r.atr]
-                            # Current research investigates current decision
-                            # zones. Every other reference remains in the archive
-                            # and first-obstacle search, with a named disposition.
-                            analytical_refs=sorted(live_refs,key=lambda r:(
-                                max(r.lo-bars[-1].close,bars[-1].close-r.hi,D(0))/r.atr,
-                                -utc(r.known_at).timestamp(),r.id))
-                            allowance=len(analytical_refs)
-                            report.setdefault('reference_investigation_dispositions',[]).append({
-                                'native_symbol':n,'timeframe':tf,'available_references':len(all_swings),
-                                'current_references_evaluated':[r.id for r in analytical_refs],
-                                'archive_only_outside_current_radius':[r.id for r in all_swings if r not in live_refs],
-                                'deferred_reference_budget':[r.id for r in live_refs if r not in analytical_refs],
-                                'scope':'CURRENT_RESEARCH_ALLOCATION; ALL_FROZEN_REFERENCES_RETAINED_AS_OBSTACLES',
-                                'allowance_from_measured_source_cost':allowance})
+                        from .family_engine import VERSION as family_version
+                        # Resolve frozen scale before any reducer uses the reference.
+                        all_swings=[ledger.freeze_reference(r) for r in all_swings]
+                        analytical_refs=[r for r in all_swings if r.id not in terminal_ids and utc(r.valid_until)>=utc(as_of)]
                         try:
+                            source_inputs=dict(sources.inputs_for(n,tf,cutoffs[tf],as_of))
+                            if tf=='1h':
+                                source_inputs['breadth']=next(asdict(claim) for claim in context.claims
+                                    if claim.name=='BREADTH_1H_16')
                             report['selected_research'][-1]['analytical_engine']=analyze_selected(
                                 bars,members[n].tick_size,cutoff=cutoffs[tf],as_of=as_of,
                                 benchmark=bench[0] if bench and len(bench[0])==len(bars) else None,
-                                references=analytical_refs,inputs=sources.inputs_for(n,tf,cutoffs[tf],as_of),
+                                references=analytical_refs,inputs=source_inputs,
                                 current_episodes=bool(recovery))
                         except ContractError as error:
                             code=safe_error(error)
@@ -1259,6 +1258,7 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                             report['selected_research'].pop()
                             report['source_faults'].append({'phase':'selected_structure','symbol':n,'timeframe':tf,'code':code})
                             continue
+                        report['selected_research'][-1]['gap_lifecycle_method']='M08'
                         completed=sorted({h['family'] for h in report['selected_research'][-1]['analytical_engine']['families']
                             if h['status'] in {'COMPUTED','NO_EVENT_IN_COMPLETE_WINDOW'}})
                         history_status[n,tf].update(evaluation_completed=bool(completed),
@@ -1277,7 +1277,7 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                             native_symbol=n,timeframe=tf,cutoff=cutoffs[tf])
                         # Wider selected reference metadata supplies the actual
                         # first opposing obstacle; no universe history download.
-                        obstacle_refs=[ledger.freeze_reference(r) for r in all_swings if r.id not in terminal_ids]
+                        obstacle_refs=[r for r in all_swings if r.id not in terminal_ids]
                         remote_rows=next((cp['positive_observations'].get(n,[]) for cp in report['causal_packs'] if cp['timeframe']==tf),[])
                         native_masks=oracle_masks(bars[-299:]) if remote_rows else {}
                         exported_masks={label:next((D(x['mask']) for x in remote_rows if x['column']==label),D(0))
@@ -1295,8 +1295,14 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                                 compared['qualified_method_predicates_evaluated']=0
                         remote_ages={x['pivot_age'] for x in remote_rows if x['qualified_mask']}
                         remote_refs=[r for r in all_swings if any(utc(r.created_at).timestamp()*1000==bars[-1-age].open_ms for age in remote_ages)]
-                        proposed=[*(analytical_refs[-4:] if recovery else all_swings[-4:]),*remote_refs,
-                            *equal_level_references(bars,members[n].tick_size,as_of=as_of)[-2:]]
+                        proposed=[r for r in equal_level_references(bars,members[n].tick_size,as_of=as_of)
+                            if utc(r.valid_until)>=utc(as_of)]
+                        # The older retrospective boundary stream retains its scoped mask
+                        # verification and supplies historical context where a current
+                        # family reducer had no time-local event.
+                        interpreted_ids={h['reference_id'] for h in
+                            report['selected_research'][-1]['analytical_engine']['families'] if h['timeline']}
+                        proposed.extend(r for r in remote_refs if r.id not in interpreted_ids)
                         refs=list({r.id:ledger.freeze_reference(r) for r in proposed if r.id not in terminal_ids}.values())
                         references.extend(r for r in [*obstacle_refs,*refs] if r.id not in {v.id for v in references})
                         for r in obstacle_refs:
@@ -1304,7 +1310,7 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                         new_cards,new_refs,new_bundles=formation_cards(
                             report['selected_research'][-1]['analytical_engine'],members[n],facts,
                             cutoff=cutoffs[tf],as_of=as_of,mode=mode,
-                            qualified_families=sources.qualified(n,tf,cutoffs[tf],as_of=as_of),
+                            qualified_families=sources.qualified(n,tf,cutoffs[tf],as_of=as_of,formula_version=family_version),
                             origins=tuple(union.get((n,tf),{}).get('routes',())) or ('C_SELECTED_FORMATION',),
                             initiator_methods=tuple([union[n,tf]['specialist_source']['specialist_method']]) if
                                 (n,tf) in union and 'specialist_source' in union[n,tf] else (),
@@ -1321,6 +1327,8 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                         for ref in refs:
                             result=boundary_events(ref,bars,as_of=as_of)
                             bundles.append((ref,result['events'],result['hypotheses']))
+                            if not result['hypotheses'] or not result['events']:
+                                continue
                             primary=max((h for h in result['hypotheses'] if h['family'] in {'F2','F4','F5'}),
                                 key=lambda h:(h['current_formation_verdict']=='SUPPORTED',len(h['supporting_ids']),h['family']))['family']
                             fid=fact_id(ref.id,cutoffs[tf],'CAUSAL')
@@ -1346,35 +1354,6 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                             cards.append(card)
                     # The same bounded planner runs for every interpreted card.
                     # A query must document alternative dispositions before I/O.
-                    if recovery:
-                        archive=[];current_groups={}
-                        for c in cards:
-                            primary=next(h for h in c.hypotheses if h.family==c.primary_family)
-                            latest=(c.formation['families'][c.primary_family]['timeline'][-1] if c.formation else
-                                c.events[-1] if c.events else None)
-                            bars=selected[c.native_symbol,c.timeframe][0]
-                            d=max(c.reference.lo-bars[-1].close,bars[-1].close-c.reference.hi,D(0))/c.reference.atr
-                            reason=('REFERENCE_EXPIRED' if utc(c.reference.valid_until)<utc(as_of) else
-                                'PRIMARY_CAUSAL_CONTRADICTION' if primary.contradicting_ids else
-                                'NO_CURRENT_SUPPORTING_EVENT' if not primary.supporting_ids or not latest else
-                                'HISTORICAL_EVENT_OUTSIDE_RESEARCH_HORIZON' if (utc(as_of)-utc(latest['known_at'])).total_seconds()>54000 else
-                                'OUTSIDE_CURRENT_REFERENCE_RADIUS' if d>4 else None)
-                            if reason:
-                                archive.append({'card_id':c.id,'native_symbol':c.native_symbol,'family':c.primary_family,
-                                    'reference_id':c.reference.id,'disposition':reason,'distance_atr':d})
-                            else:current_groups.setdefault((c.native_symbol,c.timeframe,c.primary_family),[]).append((c,d,latest))
-                        cards=[]
-                        for group in current_groups.values():
-                            group.sort(key=lambda x:(x[1],-utc(x[2]['known_at']).timestamp(),x[0].id))
-                            # One primary case per family/coin; independent TF
-                            # and reference alternatives remain in the ledger.
-                            cards.append(group[0][0])
-                            archive.extend({'card_id':c.id,'native_symbol':c.native_symbol,'family':c.primary_family,
-                                'reference_id':c.reference.id,'disposition':'ALTERNATIVE_SAME_FAMILY_REFERENCE',
-                                'distance_atr':d} for c,d,latest in group[1:])
-                        report['historical_case_dispositions']=archive
-                        report['investigation_funnel']['current_interpreted_card_count']=len(cards)
-                        report['investigation_funnel']['archived_or_alternative_card_count']=len(archive)
                     from .context import investigation_order
                     cards=investigation_order(cards,context,prioritized=context_prioritized)
                     report['context_questions']={'actual_order':'CONTEXT_PRIORITY' if context_prioritized else 'NEUTRAL',
@@ -1461,8 +1440,7 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                                 client=(client if live_scope else None),as_of=as_of,
                                 deferred=deferred_ai_history)
                         from .candidate_review import conditional_research
-                        conditional,_=conditional_research(reviews,cards,facts,references,as_of=as_of,
-                            max_count=len(cards),deduplicate=False)
+                        conditional,_=conditional_research(reviews,cards,facts,references,as_of=as_of)
                         shortlist_reviews=list(reviews)
                         shortlist_cards=list(cards)
                         shortlist_conditional=list(conditional)
@@ -1522,7 +1500,7 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                             utc(w['reference']['valid_until'])<utc(as_of) else None)
                         if reason:
                             report['invalidations'].append({'watch_id':w['id'],'reason':reason,'last_viable_reference':w['reference']})
-                            raw={k:v for k,v in w['reference'].items() if k!='id'}
+                            raw={k:v for k,v in w['reference'].items() if k not in {'id','calculation_dependency_count'}}
                             for k in ('lo','hi','atr','tick'):raw[k]=D(str(raw[k]))
                             raw['source_ids']=tuple(raw['source_ids'])
                             ref=Reference(**raw)
@@ -1531,7 +1509,9 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                         else:report['watches'].append({**w,'stage':'UNKNOWN','last_checked':as_of,
                             'gap_status':'GAP_UNOBSERVED','next_review':'Original reference not covered by this bounded selected history; reassess current validity'})
                     report['context_order_study']=matched_budget_study(cards,context,min(len(cards),4))
-                    report['cache_reusable']=all((p['evaluated']>0 or p['complete_analytical_pack_symbols'])
+                    report['cache_reusable']=all(
+                        (p['evaluated']>0 or p['complete_analytical_pack_symbols'] or
+                         p.get('operating_scope')=='LOCAL_COMPLEMENT_SAMPLE; REMOTE_UNQUALIFIED')
                         and not p['truncated_attempts'] for p in report['packs'])
                     report['coverage']['targeted_symbol_timeframes']=len(selected)
                     report['coverage']['targeted_causal_references']=len(cards)
@@ -1627,17 +1607,12 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                             {'value_sha256':digest(encode(m['value']).encode())} for m in analytical['methods']]
                         analytical['families']=[{k:v for k,v in h.items() if k not in {'timeline','reference'}} |
                             {'ordered_event_ids':[e['id'] for e in h['timeline']]} for h in analytical['families']]
-                    def compact_disposition(row):
-                        return {k:v for k,v in row.items() if k not in {'formation_contract','source_coverage','events'}} | {
-                            'ordered_event_ids':[e['id'] for e in row.get('events',())],
-                            'last_event':{k:v for k,v in row['events'][-1].items() if k in
-                                {'id','kind','known_at','available_at','source_ids'}} if row.get('events') else None,
-                            'source_hashes':sorted({v['response_hash'] for v in row.get('source_coverage',{}).values()}),
-                            'source_graph':'ATOMIC_RESEARCH_LEDGER; ORIGINAL_SELECTED_SOURCE_HASHES'}
+                    from .structures import reference_summary
                     for field in ('invalidations','near_misses','late'):
                         report[field]=[compact_disposition(r) for r in report.get(field,())]
                     for w in report['watches']:
                         if 'review' in w:w['review']=compact_disposition(w['review'])
+                        w['reference']=reference_summary(w['reference'])
             except (ContractError,KeyError,TypeError,ValueError,IndexError) as e:
                 report['source_faults'].append({'phase':'scan','code':safe_error(e)})
                 report['cache_reusable']=False
@@ -1728,14 +1703,18 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                     'semantics':'ACTIVE_CURRENT_COIN_HYPOTHESES_SEPARATE_FROM_REFERENCE_ARCHIVE'}
                 candidates,dispositions=conditional_research(current_reviews,cards,facts,references,
                     as_of=report['completed_at_utc']) if recovery.get('conditional_research_enabled') and not report.get('clock_anomalies') else ([],[])
+                # Preserve the deterministic research contract even when the
+                # current model workflow has only reviewed a subset.
+                all_viable=candidates
+                report['research_hypotheses']=[research_hypothesis_summary(row) for row in candidates]
+                report['conditional_research_export']=make_export(
+                    {**report,'shortlist':all_viable},cards,facts,references,shared_evidence=True)
                 from .candidate_review import apply_native_research_advice
                 candidates,dispositions,native_comparison=apply_native_research_advice(candidates,dispositions,
                     report.get('consultant',{}),as_of=report['completed_at_utc'])
                 report['native_control_comparison']=native_comparison
-                report['conditional_research_candidates']=candidates
+                report['conditional_research_candidates']=[compact_disposition(row) for row in candidates]
                 report['conditional_research_dispositions']=dispositions
-                all_viable,_=conditional_research(current_reviews,cards,facts,references,
-                    as_of=report['completed_at_utc'],max_count=len(cards),deduplicate=False)
                 ranked={c['card_id']:c.get('rank') for c in candidates}
                 reviewed_ids=set(report.get('consultant',{}).get('reviewed_card_ids',[]))
                 current_reviewed=set(native_comparison.get('current_advice_card_ids',()))
@@ -1759,10 +1738,9 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                     'as_of':r['research_as_of'],'valid_until':r['valid_until'],'trade_authorization':False}
                     for r in all_viable]
 
-                report['conditional_research_policy']={'owner_approved':True,'blueprint_sections':['1.1','11.3','11.4'],
+                report['conditional_research_policy']={'owner_approved':True,'blueprint_sections':['D82 2.1','D82 3.4','D82 3.8'],
                     'strict_ready_gates_changed':False,'full_method_qualification_changed':False,
                     'trade_authorization':False,'deep_analyst_connected':False}
-                report['conditional_research_export']=make_export({**report,'shortlist':candidates},cards,facts,references)
                 report['coverage']['price_observed_symbols']=sorted({n for p in report['packs'] for n in p['evaluated_symbols']})
                 report['coverage']['observed_symbols']=sorted({n for p in [*report['packs'],*report['causal_packs']]
                     for n in p['evaluated_symbols']})
@@ -1789,7 +1767,7 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                 current_reviews=[review_card(c,facts,[r for r in references if r.native_symbol==c.native_symbol],
                     as_of=final_as_of) for c in cards]
                 eligible_conditional,_=conditional_research(current_reviews,cards,facts,references,
-                    as_of=final_as_of,max_count=len(cards),deduplicate=False)
+                    as_of=final_as_of)
                 eligible_conditional=[r for r in eligible_conditional if r['reference']['timeframe'] not in {
                     p['timeframe'] for p in report['causal_packs'] if p['qualification']=='REVOKED_SELECTED_ORACLE_MISMATCH'}]
                 control=[r['card_id'] for r in [*report['shortlist'],*report.get('conditional_research_candidates',[])]]
@@ -1932,7 +1910,8 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                 ai_dispositions={r['card_id']:r for r in ai_research.status['reconciliation']}
                 final_rank={cid:index+1 for index,cid in enumerate(final_ids)}
                 for candidate in report.get('candidate_consideration',[]):
-                    row=ai_dispositions[candidate['card_id']]
+                    row=ai_dispositions.get(candidate['card_id'])
+                    if row is None:continue
                     historical=row['disposition']=='HISTORICAL_REVIEW_ONLY'
                     provisional=(ai_research.status['state']=='AI_RESEARCH_PARTIAL'
                         and 'reasoning' in row)
@@ -1950,8 +1929,6 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                 report['consultant']['status']=ai_research.status['state']
                 if failed:
                     report['consultant']['first_error']={'stage':'AI_REASONING','code':failed['reason']}
-                report['conditional_research_export']=make_export(
-                    {**report,'shortlist':report['conditional_research_candidates']},cards,facts,references)
             attach_research_outcomes(report)
             if not cached or cards:report['handoff_export']=make_export(report,cards,facts,references)
             elif not report['shortlist']:
@@ -2015,21 +1992,20 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                 offline_graph.update(facts=facts, references=references, cards=cards,
                                      reviews=reviews, ledger_bundles=merged_bundles)
             report['run_id']=report['run_key'];report['as_of_utc']=report['completed_at_utc']
-            report['parameter_versions']={'interpretation':'6b.1','resource_plan':'6b.1','family_engine':'6a.1',
+            report['parameter_versions']={'interpretation':'d82.1','resource_plan':'6b.1','family_engine':'d82.1',
                 'recovery':recovery.get('version'),'current_episode_selection':bool(recovery)}
             body={'schema_version':report['research_shortlist_version'],'run_id':report['run_id'],
                 'as_of_utc':report['as_of_utc'],'mode':report['evidence_mode'],'job_id':job_id,
                 'source_revisions':{'inventory':report.get('inventory',{}).get('content_sha256'),
                     'capability':report['capability_revision'],'manifest_sha256':digest(MANIFEST.read_bytes()),
                     'source_provenance':report['offline_source_provenance']},'parameter_versions':report['parameter_versions'],
-                **{k:report.get(k) for k in ('shortlist','near_misses','invalidations','late',
-                    'not_reviewed_budget','context','research_coverage','route_coverage','resource_plan',
-                    'source_faults','clock_anomalies','time_gaps','question_audit','consumed_obstacles','costs')},
-                **{k:report.get(k) for k in ('conditional_research_candidates','conditional_research_policy',
-                    'active_coin_watchlist','watch_counts','investigation_funnel','nominee_dispositions','invalidation_counts','ai_research',
-                    'research_outcomes','admission_reachability','ai_market_view')},
-                'research_advice':report['consultant'],
-                'watches':[{k:v for k,v in w.items() if k!='review'} for w in report['watches']],
+                'shortlist':report['shortlist'],'conditional_research_policy':report.get('conditional_research_policy'),
+                'report_sections':{k:k for k in ('near_misses','invalidations','late','not_reviewed_budget',
+                    'context','research_coverage','route_coverage','resource_plan','source_faults','clock_anomalies',
+                    'time_gaps','question_audit','consumed_obstacles','costs','conditional_research_candidates',
+                    'active_coin_watchlist','watch_counts','investigation_funnel','nominee_dispositions',
+                    'invalidation_counts','ai_research','research_outcomes','admission_reachability','ai_market_view',
+                    'watches','research_hypotheses','consultant') if k in report},
                 'trade_authorization':False,'new_orders_created':0}
             report['research_shortlist']={**body,'payload_sha256':digest(encode(body).encode())}
             persistence_started=time.monotonic()
@@ -2087,6 +2063,37 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
         report['trade_authorization']=False
         raise ResearchExecutionFailure(report,diagnostic) from error
     finally:ledger.close()
+
+
+def compact_disposition(row):
+    from .structures import reference_summary
+    omit={'formation_contract','source_coverage','events','calculation_dependency_ids'}
+    summary={k:v for k,v in row.items() if k not in omit}
+    if 'reference' in row:summary['reference']=reference_summary(row['reference'])
+    events=row.get('events',())
+    summary.update(ordered_event_ids=[e['id'] for e in events],
+        last_event={k:v for k,v in events[-1].items() if k in
+            {'id','kind','known_at','available_at','source_ids'}} if events else None,
+        source_hashes=sorted({v['response_hash'] for v in row.get('source_coverage',{}).values()}),
+        source_graph='ATOMIC_RESEARCH_LEDGER; ORIGINAL_SELECTED_SOURCE_HASHES')
+    return summary
+
+
+def research_hypothesis_summary(row):
+    from .structures import reference_summary
+    # The export retains the full typed evidence graph under the same card ID.
+    requested=('card_id','instrument','scope','mode','stage','strict_admission_stage','primary_family',
+        'method_ids','reference','side_hypothesis','formation_maturity','chronology_scope','valid_until',
+        'event_window','event_age_seconds','distance_atr_at_verification','distance_price_scope',
+        'supporting_evidence_ids','invalidating_event_ids','shared_evidence_roots','strongest_rival',
+        'null_rival','decision_changing_questions','invalidating_evidence','first_knowing_time',
+        'research_room','economics','research_as_of','source_qualification','missing_evidence',
+        'current_price','current_spread_bps','independent_confirmation_count','trade_authorization')
+    summary={key:row[key] for key in requested}
+    summary['reference']=reference_summary(summary['reference'])
+    summary['supporting_event_ids']=next(h['supporting_ids'] for h in row['hypotheses']
+        if h['family']==row['primary_family'])
+    return summary
 
 
 def attach_research_outcomes(report):
@@ -2358,7 +2365,9 @@ def research_summary(report):
         observed=[e['kind'] for e in r.get('events',()) if e['id'] in supporting]
         if observed:lines.append('  Observed sequence: '+' → '.join(observed[-3:]))
         lines.append(f"#{r.get('rank','?')} {r['instrument']} {r['side_hypothesis']} {ref['timeframe']} / {r['primary_family']} — CONDITIONAL_RESEARCH_ONLY")
-        lines.append(f"  Zone {ref['lo']}–{ref['hi']}; distance {number(r['distance_atr_at_verification']):.2f} ATR; {room['status']}"+
+        distance=r.get('distance_atr_at_verification')
+        distance_text=f'{number(distance):.2f} ATR' if distance is not None else 'unknown'
+        lines.append(f"  Zone {ref['lo']}–{ref['hi']}; distance {distance_text}; {room['status']}"+
             (f" ({number(room['room_bps']):.1f} bps to {room['level']})" if room.get('room_bps') is not None else f": {room['reason']}"))
         rival=r['strongest_rival'];rival=rival.get('family','UNKNOWN') if isinstance(rival,dict) else rival
         questions={'SOURCE_GAP':'Resolve the named missing inputs before strengthening this thesis',
@@ -2368,7 +2377,10 @@ def research_summary(report):
         lines.append(f"  Methods: {', '.join(r['method_ids'])}; reasoning: {r.get('reasoning_status','DETERMINISTIC_ONLY')}; valid until: {r.get('valid_until','UNKNOWN')}")
         lines.append(f"  Rival: {rival}; next: {questions.get(r['analyst_question'],r['analyst_question'])}")
         if r.get('current_price'):
-            lines.append(f"  Price {r['current_price']['value']} at {r['current_price']['source_time']}; spread {number(r['current_spread_bps']['value']):.2f} bps.")
+            point=r['current_price']
+            lines.append(f"  Price {point['value']} at {point['source_time']}.")
+        if r.get('current_spread_bps'):
+            lines.append(f"  Observed spread {number(r['current_spread_bps']['value']):.2f} bps.")
         event_ids=set(r.get('necessary_sequence_event_ids',()))
         events=[e for e in r.get('events',()) if not event_ids or e['id'] in event_ids]
         if events:lines.append('  Sequence: '+' → '.join(e['kind']+'@'+e['known_at'] for e in events[-3:]))
@@ -2394,7 +2406,9 @@ def watch_summary(report):
     lines=[f"Active watch coins — as of {report['completed_at_utc']}; trade_authorization=false"]
     for w in report.get('active_coin_watchlist',()):
         p=w['primary'];ref=p['reference']
-        lines.append(f"#{w['rank']} {w['native_symbol']} {p['side_hypothesis']} {ref['timeframe']} {p['primary_family']} / {p['stage']}; {number(p['distance_atr_at_verification']):.2f} ATR from {ref['lo']}–{ref['hi']}; next: {p['trigger_to_investigate']}")
+        distance=p.get('distance_atr_at_verification')
+        distance_text=f'{number(distance):.2f} ATR' if distance is not None else 'distance unknown'
+        lines.append(f"#{w['rank']} {w['native_symbol']} {p['side_hypothesis']} {ref['timeframe']} {p['primary_family']} / {p['stage']}; {distance_text} from {ref['lo']}–{ref['hi']}; next: {p['trigger_to_investigate']}")
     lines.append(f"{len(report.get('active_coin_watchlist',()))} active unique coins; {len(report['watches'])} archived reference records.")
     return '\n'.join(lines)
 

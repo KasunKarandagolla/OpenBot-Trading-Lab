@@ -5,7 +5,6 @@
     "external_first": true,
     "context_policy": "ADVISORY_NON_VETO",
     "trade_authorization": false,
-    "max_shortlist": 5,
     "scheduling_enabled": false,
     "whole_market_history_enabled": false
   },

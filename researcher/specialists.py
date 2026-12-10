@@ -202,7 +202,7 @@ def profile_nodes(profile, *, separation=3):
         for k in sorted(selected):
             result.append({'id':digest(encode([profile['id'],kind,k,'MEAN3',separation]).encode()),
                 'kind':kind,'bin':k,'profile_id':profile['id'],'smoothing':'MEAN3_NO_EDGE_PADDING',
-                'minimum_separation':separation,'known_at':profile['known_at']})
+                'minimum_separation':separation,'known_at':profile['known_at'],'available_at':profile['available_at']})
     return result
 
 
@@ -214,7 +214,11 @@ def first_profile_revisit(profile, later):
         raise ContractError('NAKED_POC_CONTIGUOUS_HISTORY_REQUIRED')
     lo, hi = profile['poc_interval']
     hit = next((t for t in later.trades if lo <= t.price < hi), None)
-    return {'profile_id':profile['id'],'status':'FIRST_REVISIT' if hit else 'NAKED_THROUGH_COMPLETE_WINDOW',
+    available=utc(profile['available_at'])
+    preknown_hit=hit is not None and available<=utc(hit.at)
+    status=('FIRST_REVISIT' if preknown_hit else 'HISTORICAL_FIRST_REVISIT_BEFORE_PROFILE_AVAILABLE') if hit else (
+        'NAKED_THROUGH_COMPLETE_WINDOW' if available<=utc(later.end) else 'HISTORICAL_NO_REVISIT_BEFORE_PROFILE_AVAILABLE')
+    return {'profile_id':profile['id'],'status':status,'profile_available_before_revisit':preknown_hit if hit else None,
             'first_trade_id':hit.id if hit else None,'known_at':hit.at if hit else later.end,
             'available_at': max(profile['available_at'], later.available_at, key=utc),
             'received_at': max(profile['received_at'], later.received_at, key=utc),
@@ -430,6 +434,7 @@ def aggression_attempts(attempts, response, *, direction, lo, hi, max_progress, 
     absorption=all(r['aggression']>=minimum_aggression and r['progress']<=max_progress for r in rows) and later_response
     exhaustion=all(b['aggression']<a['aggression'] and b['progress']<a['progress'] for a,b in zip(rows,rows[1:]))
     return {'absorption_candidate':absorption,'exhaustion_candidate':exhaustion,
+            'directional_exhaustion_response':exhaustion and later_response,
             'later_opposing_response':later_response,'attempts':rows,'institutional_identity':None,
             'response_tape_id':response.id,'response_source_hash':response.source_hash,
             'available_at':max((t.available_at for t in all_tapes),key=utc),
@@ -555,17 +560,22 @@ def derivatives_observation(data, *, instrument, received_at, source_hash):
             ratios[key] = number(data[key], positive=True)
     basis = number(data.get('basisPercent')) if data.get('basisPercent') is not None else None
     taker = number(data.get('takerDelta')) if data.get('takerDelta') is not None else None
+    current=number(funding['current']) if funding.get('current') is not None else None
+    percent=number(funding['currentPercent']) if funding.get('currentPercent') is not None else None
+    settled=number(funding['lastSettledRate']) if funding.get('lastSettledRate') is not None else None
+    annual=number(funding['annualisedPercent']) if funding.get('annualisedPercent') is not None else None
     return {'as_of': data['asOfUtc'], 'fetched_at_ms': fetched,
         'open_interest': oi, 'open_interest_notional': notional,
-        'open_interest_units': units, 'open_interest_trend': trend_summary,
-        'funding': {'current': funding.get('current'),
-                    'current_percent': funding.get('currentPercent'),
-                    'annualised_percent': funding.get('annualisedPercent'),
-                    'last_settled_rate': funding.get('lastSettledRate'),
-                    'interval_hours': interval, 'next_funding_time': next_at,
+        'open_interest_units': units, 'open_interest_notional_units':'USDT',
+        'open_interest_trend': trend_summary,
+        'funding': {'current':current,'current_units':'FRACTION','current_kind':'PROVIDER_REPORTED_CURRENT',
+                    'current_percent':percent,'annualised_percent':annual,
+                    'last_settled_rate':settled,'last_settled_units':'FRACTION','last_settled_at':None,
+                    'interval_hours':interval,'interval_seconds':interval*3600,'next_funding_time':next_at,
                     'history_summary': funding.get('history')
                         if isinstance(funding.get('history'), dict) else None},
-        'basis_percent': basis, 'taker_delta': taker, **ratios,
+        'basis_percent':basis,'provider_basis_fraction':basis/100 if basis is not None else None,
+        'aligned_mark_index_basis':None,'taker_delta':taker,**ratios,
         'scope': 'PROVIDER_REPORTED_DERIVATIVES_POINT; NO_DATED_OI_SERIES; '
                  'NO_ALIGNED_MARK_INDEX_PAIR; RATIO_POPULATION_AND_WINDOW_UNVERIFIED',
         'source_operation': 'market_derivatives'}
@@ -644,20 +654,27 @@ def relationships_observation(data, *, instruments, benchmark, received_at, sour
         'source_operation': 'market_relationships'}
 
 
-def liquidations(rows, *, native_symbol, venue, start, end, coverage, source_hash):
+def liquidations(rows, *, native_symbol, venue, start, end, coverage, source_hash, available_at=None):
     symbol(native_symbol)
     if coverage not in {'COMPLETE','SAMPLED','MODELED'} or not source_hash or utc(start)>=utc(end):
         raise ContractError('LIQUIDATION_COVERAGE_REQUIRED')
+    if available_at is not None and utc(available_at)<utc(end):
+        raise ContractError('LIQUIDATION_AVAILABLE_BEFORE_WINDOW_END')
     if coverage=='MODELED':
         return {'classification':'MODELED_CLUSTERS_NOT_OBSERVED','observed_notional_usdt':None,'coverage':coverage}
-    total=D(0);ids=set()
+    total=D(0);ids=set();observed=[];by_side={'BUY':D(0),'SELL':D(0),'UNSPECIFIED':D(0)}
     for r in rows:
         if (r['native_symbol']!=native_symbol or r['venue']!=venue
                 or not isinstance(r['id'],str) or not r['id'] or r['id'] in ids
                 or not utc(start)<=utc(r['at'])<utc(end) or r['kind']!='OBSERVED_FORCED_EXECUTION'):
             raise ContractError('FORCED_ORDER_IDENTITY_OR_WINDOW')
-        total+=number(r['price'],positive=True)*number(r['base'],positive=True);ids.add(r['id'])
+        notional=number(r['price'],positive=True)*number(r['base'],positive=True)
+        side=r.get('side');by_side[side if side in {'BUY','SELL'} else 'UNSPECIFIED']+=notional
+        total+=notional;ids.add(r['id'])
+        observed.append((r['id'],r['at']))
     return {'classification':'OBSERVED_FORCED_EXECUTIONS','observed_notional_usdt':total,
             'coverage':coverage,'notional_units':'USDT','source_hash':source_hash,
-            'market_total_estimate':None,'known_at':end,'window_start':start,
+            'market_total_estimate':None,'known_at':end,'available_at':available_at,'window_start':start,
+            'observed_events':sorted(observed,key=lambda item:(utc(item[1]),item[0])),
+            'observed_notional_by_execution_side_usdt':by_side,
             'native_symbol':native_symbol,'venue':venue}

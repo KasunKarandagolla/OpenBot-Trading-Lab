@@ -53,7 +53,11 @@ class IntegratedControl(unittest.TestCase):
         r=self.result
         self.assertEqual(r['source_faults'],[])
         self.assertTrue(0<len(r['shortlist'])<=5)
-        self.assertTrue(all(p['evaluated']==3 for p in r['packs']))
+        packs={p['timeframe']:p for p in r['packs']}
+        self.assertEqual([packs[tf]['evaluated'] for tf in ('15m','1h')],[3,3])
+        self.assertEqual(packs['4h']['evaluated'],0)
+        self.assertTrue(packs['4h']['local_complement_symbols'])
+        self.assertEqual(packs['4h']['operating_scope'],'LOCAL_COMPLEMENT_SAMPLE; REMOTE_UNQUALIFIED')
         self.assertTrue(all(c['primary_family']=='F4' and c['formation_contract'] for c in r['shortlist']))
         for c in r['shortlist']:
             self.assertEqual(c['stage'],'CONDITIONAL_FOR_DEEP')

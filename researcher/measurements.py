@@ -41,6 +41,8 @@ def value_extension(bars, *, anchor_ms, anchor_known_at, atr_ref, baseline=16):
             'z_close_residual': residuals[-1]/sigma if sigma and residuals[-1] is not None else None,
             'sigma_past_close_residual': sigma, 'baseline': baseline,
             'band_kind': 'PAST_BAR_CLOSE_RESIDUAL_POPULATION_SIGMA',
+            'residual_metric':'CURRENT_CLOSE_MINUS_VWAP_DIVIDED_BY_PAST_RESIDUAL_SIGMA',
+            'numerator_centered_on_past_mean':False,
             'trade_weighted_variance': None, 'evaluation_excluded': True}
 
 
@@ -150,7 +152,7 @@ def funding_basis(row):
     rate = number(row['rate'])/(100 if row['units'] == 'PERCENT' else 1)
     return {'rate_fraction': rate, 'rate_kind': row['rate_kind'],
         'interval_seconds': row['interval_seconds'], 'settlement_at': row['settlement_at'],
-        'basis_fraction': number(row['mark'], positive=True)/number(row['index'], positive=True)-1,
+        'basis_at':row['mark_at'],'basis_fraction': number(row['mark'], positive=True)/number(row['index'], positive=True)-1,
         'settled_carry': rate if row['rate_kind'] == 'SETTLED' else None}
 
 

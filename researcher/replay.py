@@ -206,7 +206,9 @@ def synthetic_6b():
                 'receipt':{'received_at_utc':at,'response_sha256':digest(encode(series).encode())}}
             samples[n,tf]=(series,source)
     api=ReplayAPI(at=at,mode='SYNTHETIC',instruments=instruments,samples=samples,inventory_hash='SYNTHETIC_6B')
+    from .family_engine import VERSION as family_version
     certificate={'mode':'SYNTHETIC','venue':'BINANCE_USDM','authorized_read_only':True,'rights_verified':True,
+        'formula_version':family_version,
         'oracle_receipt_hash':'SYNTHETIC_OFFLINE_CONTROL_6B','source_id':'SYNTHETIC_6B',
         'exact_contracts':['CONTROLUSDT'],'timeframes':['1h','15m'],'families':[f'F{i}' for i in range(1,10)],
         'methods':[],'packs':[],'formation_causality_verified':True,

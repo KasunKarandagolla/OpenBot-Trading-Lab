@@ -251,7 +251,7 @@ class CausalSequences(unittest.TestCase):
         kinds=[e['kind'] for e in g['events']]
         self.assertLess(kinds.index('ZONE_ACCEPTED_THROUGH'),kinds.index('IFVG_OPPOSITE_SIDE_RETEST'))
         born=gap_lifecycle(b,D('.1'),as_of=b[2].end)[0]
-        self.assertEqual(born['status'],'BORN')
+        self.assertEqual(born['status'],'ACTIVE')
 
     def test_late_receipt_cannot_create_a_gap_at_an_earlier_evaluation(self):
         b = bars_from([(99, 100, 98, 99), (100, 108, 99, 107), (106, 109, 105, 108)])
@@ -260,14 +260,14 @@ class CausalSequences(unittest.TestCase):
             with self.subTest(available=available):
                 source = [*b[:-1], replace(b[-1], available_at=available, received_at=receipt)]
                 self.assertEqual(gap_lifecycle(source, D('.1'), as_of=b[-1].end), [])
-                self.assertEqual(gap_lifecycle(source, D('.1'), as_of=receipt)[0]['status'], 'BORN')
+                self.assertEqual(gap_lifecycle(source, D('.1'), as_of=receipt)[0]['status'], 'ACTIVE')
 
     def test_fvg_retains_raw_gap_when_prior_atr_is_zero(self):
         b = bars_from([(100, 100, 100, 100)] * 15
                       + [(100, 110, 100, 109), (109, 112, 108, 111)])
         gap, = gap_lifecycle(b, D('.1'), as_of=b[-1].end)
         self.assertEqual((gap['reference'].lo, gap['reference'].hi), (D(100), D(108)))
-        self.assertEqual(gap['status'], 'BORN')
+        self.assertEqual(gap['status'], 'ACTIVE')
         self.assertFalse(gap['meaningful_displacement_subclass'])
 
     def test_fvg_no_gap_is_not_born(self):

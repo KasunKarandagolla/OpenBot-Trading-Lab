@@ -193,7 +193,7 @@ def revalidate_shortlist(research, cards, reviews, decisions, facts, references,
                 [r for r in references if r.native_symbol == card.native_symbol], as_of=as_of)
                 for card in current_cards]
             current_conditional, _ = conditional_research(current_reviews, current_cards,
-                facts, references, as_of=as_of, max_count=len(current_cards), deduplicate=False)
+                facts, references, as_of=as_of)
             return {'required': True, 'status': 'PARTIAL',
                     'reason': 'REVALIDATION_PARTIAL_EVIDENCE_UNAVAILABLE',
                     'affected_card_ids': [card.id for card in affected],
@@ -212,7 +212,7 @@ def revalidate_shortlist(research, cards, reviews, decisions, facts, references,
         [r for r in references if r.native_symbol == card.native_symbol], as_of=as_of)
         for card in refreshed_cards]
     refreshed_conditional, _ = conditional_research(refreshed_reviews, refreshed_cards,
-        facts, references, as_of=as_of, max_count=len(refreshed_cards), deduplicate=False)
+        facts, references, as_of=as_of)
     revalidation_decisions = research.revalidate(refreshed_cards, refreshed_reviews, facts,
         at=as_of, mode=mode, context=context, config=config,
         conditional=refreshed_conditional)
@@ -281,7 +281,7 @@ def revalidate_shortlist(research, cards, reviews, decisions, facts, references,
         [r for r in references if r.native_symbol == card.native_symbol], as_of=accepted_as_of)
         for card in current_cards]
     final_conditional, _ = conditional_research(final_reviews, current_cards, facts, references,
-        as_of=accepted_as_of, max_count=len(current_cards), deduplicate=False)
+        as_of=accepted_as_of)
     status = 'COMPLETE' if not unresolved else 'PARTIAL'
     reason = None
     if unresolved:

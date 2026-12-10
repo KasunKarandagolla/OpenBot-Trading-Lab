@@ -330,6 +330,8 @@ class ResearchSources:
                 and v.get('environment')=='CODEX_LOCAL' and v.get('formation_checks')
                 and all(x.get('passed') is True and x.get('source_hash') and x.get('known_at') for x in v['formation_checks'])
                 and v.get('point_in_time_causality_passed') is True and v.get('source_coverage_verified') is True]
+            if c.get('formula_version'):
+                formation=[v for v in formation if v.get('formula_version')==c['formula_version']]
             if not numeric or not formation:raise ContractError('LIVE_SOURCE_QUALIFICATION_REQUIRED')
             for pid in c.get('packs',()):
                 spec=contracts()[pid]
@@ -344,12 +346,13 @@ class ResearchSources:
                 raise ContractError('LIVE_SOURCE_QUALIFICATION_REQUIRED')
         return cls(mode=mode,certificates=certificates)
 
-    def qualified(self, symbol, tf, cutoff, *, field='families', as_of=None):
+    def qualified(self, symbol, tf, cutoff, *, field='families', as_of=None, formula_version=None):
         result=set()
         for c in self.certificates:
             if (symbol in c['exact_contracts'] and tf in c['timeframes']
                     and utc(c['valid_from'])<=utc(cutoff)<=utc(c['valid_until'])
-                    and (as_of is None or utc(as_of)<=utc(c['valid_until']))):
+                    and (as_of is None or utc(as_of)<=utc(c['valid_until']))
+                    and (formula_version is None or c.get('formula_version')==formula_version)):
                 result.update(c.get(field,()))
         return result
 
@@ -439,7 +442,8 @@ class ResearchSources:
                     self.method_observations[(*key, mid, fam)] = fact
                 self.normalized_inputs.setdefault(key,{})[mid]=e.payload
                 if mid=='M28' and result['value']['classification']=='OBSERVED_FORCED_EXECUTIONS':
-                    self.normalized_inputs[key]['observed_liquidation']=result['value']
+                    self.normalized_inputs[key]['observed_liquidation']={**result['value'],
+                        'available_at':e.available_at,'received_at':e.received_at}
                 if mid=='M17':
                     profile=result['value']
                     self.normalized_inputs.setdefault(key,{}).setdefault('true_profiles',[]).append(profile)

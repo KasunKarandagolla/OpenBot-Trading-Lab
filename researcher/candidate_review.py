@@ -8,7 +8,7 @@ from decimal import Decimal as D
 from functools import lru_cache,cached_property
 from .contracts import ContractError, utc, number
 from .research import cited, fact_id
-from .structures import Reference
+from .structures import Reference, reference_summary
 
 
 @lru_cache(maxsize=1)
@@ -174,14 +174,20 @@ def formation_cards(bundle, instrument, facts, *, cutoff, as_of, mode,
     cards=[];refs=[];bundles=[]
     for rid,hs in sorted(groups.items()):
         raw=dict(hs[0]['reference']);raw['source_ids']=tuple(raw['source_ids'])
-        r=freeze(Reference(**raw));refs.append(r)
+        calculated=Reference(**raw);r=freeze(calculated)
+        if r.atr!=calculated.atr or r.tick!=calculated.tick or utc(r.available_at)>utc(calculated.available_at):
+            # Reducers must use the same immutable numbers and chronology as
+            # the card. An unmatched prior seed remains archived evidence.
+            continue
+        if not set(r.source_ids)<=facts.keys():continue
+        refs.append(r)
         # Family states are independent. An invalidated rival cannot invalidate
         # a surviving primary. Keep every event and its original chronology.
         events={e['id']:{k:v for k,v in e.items() if k!='stage'} for h in hs for e in h['timeline']}
         ordered=tuple(sorted(events.values(),key=lambda e:(utc(e['known_at']),utc(e['occurred_from']),e['id'])))
         fams={h['family']:h for h in hs}
-        start=max((r.known_at,min((e['occurred_from'] for e in ordered),key=utc)),key=utc)
         for h in hs:
+            start=max((r.known_at,h['timeline'][0]['occurred_from']),key=utc)
             fam=h['family'];side='BULLISH' if h['direction']==1 else 'BEARISH' if h['direction']==-1 else 'UNDETERMINED'
             hys=[]
             for f in (fam,*h['rivals']):
@@ -207,7 +213,7 @@ def formation_cards(bundle, instrument, facts, *, cutoff, as_of, mode,
                 facts[fid].response_hash,'SYNCHRONIZED_REMOTE_RECONSTRUCTION',True,
                 'QUALIFIED' if qualified else 'TRIAL',mode,7200)
             mids=tuple(dict.fromkeys((*FAMILY_METHODS[fam],*initiator_methods)))
-            formation={'version':'interpretation-6b.1','families':fams,
+            formation={'version':'interpretation-d82.1','families':fams,
                 'primary':fam,'methods':{m:{'status':methods[m]['status'],'reason':methods[m]['reason'],
                     'version':methods[m]['version'],'role':'APPLICABLE_INTERPRETER; NOT_INDEPENDENT_CONFIRMATION'} for m in mids},
                 'necessary_source_ids':list(r.source_ids),
@@ -228,23 +234,18 @@ def _one(card, facts, measurement, as_of, units, *, qualified=True):
         and facts[i].usable(as_of=as_of,native_symbol=card.native_symbol,units=units,qualified=qualified)]
     if measurement in {'SPREAD_BPS','DEPTH_USDT_WITHIN_ROOM','RESEARCH_PRICE'}:
         rows=[f for f in rows if (utc(as_of)-utc(f.window_end)).total_seconds()<=30]
+    if measurement=='STRUCTURAL_CUTOFF_PRICE':
+        rows=[f for f in rows if f.timeframe==card.timeframe and utc(f.window_end)==utc(card.cutoff)]
     if len(rows)>1:raise ContractError('AMBIGUOUS_RESEARCH_FACT')
     return rows[0] if rows else None
 
 
-def remaining_room(card, facts, references, *, as_of):
-    origin=_one(card,facts,'DECISION_PRICE',as_of,'USDT_PER_BASE',qualified=False)
-    current=_one(card,facts,'RESEARCH_PRICE',as_of,'USDT_PER_BASE')
-    side=next(h.direction for h in card.hypotheses if h.family==card.primary_family)
-    direction=1 if side=='BULLISH' else -1 if side=='BEARISH' else 0
-    if not origin or not current or not direction:
-        return {'status':'ROOM_UNKNOWN','reason':'FRESH_PRICE_OR_FROZEN_DECISION_PRICE_UNAVAILABLE','evidence_ids':[]}
-    if utc(origin.available_at)>utc(card.window_start) or utc(origin.window_end)>utc(card.window_start):
-        return {'status':'ROOM_UNKNOWN','reason':'DECISION_PRICE_NOT_PREKNOWN','evidence_ids':[origin.id]}
+def first_opposing_obstacle(card,references,origin,direction):
+    """Frozen first obstacle using only knowledge available at initiation."""
     choices=[]
     for r in references:
         if r.id==card.reference.id:continue
-        if r.native_symbol!=card.native_symbol:raise ContractError('OBSTACLE_IDENTITY_MISMATCH')
+        if r.native_symbol!=card.native_symbol or r.availability_basis=='ARCHIVED_SCALE_UNVERIFIED':continue
         opposing_kinds=({'SWING_HIGH','RANGE_TOP','DAILY_HIGH','WEEKLY_HIGH','EQH_POOL_INFERRED'} if direction==1
             else {'SWING_LOW','RANGE_BOTTOM','DAILY_LOW','WEEKLY_LOW','EQL_POOL_INFERRED'})
         profile_edge=r.kind=='TRUE_VA_EDGE' and r.direction==direction
@@ -255,28 +256,50 @@ def remaining_room(card, facts, references, *, as_of):
         if (utc(r.known_at)>utc(card.window_start) or utc(r.available_at)>utc(card.window_start)
                 or utc(r.valid_until)<utc(card.window_start)):continue
         edge=r.lo if direction==1 else r.hi
-        if direction*(edge-number(origin.value))>0:
-            choices.append((direction*(edge-number(origin.value)),r.id,edge,r))
-    if not choices:return {'status':'ROOM_UNKNOWN','reason':'NO_PREKNOWN_OPPOSING_OBSTACLE','evidence_ids':[origin.id,current.id]}
-    _,rid,edge,r=min(choices,key=lambda x:(x[0],x[1]))
+        if direction*(edge-origin)>0:
+            choices.append((direction*(edge-origin),r.id,edge,r))
+    return min(choices,key=lambda x:(x[0],x[1])) if choices else None
+
+
+def remaining_room(card, facts, references, *, as_of):
+    origin=_one(card,facts,'DECISION_PRICE',as_of,'USDT_PER_BASE',qualified=False)
+    current=_one(card,facts,'RESEARCH_PRICE',as_of,'USDT_PER_BASE')
+    closed=_one(card,facts,'STRUCTURAL_CUTOFF_PRICE',as_of,'USDT_PER_BASE')
+    price=current or closed
+    side=next(h.direction for h in card.hypotheses if h.family==card.primary_family)
+    direction=1 if side=='BULLISH' else -1 if side=='BEARISH' else 0
+    if not origin or not price or not direction:
+        return {'status':'ROOM_UNKNOWN','reason':'FRESH_PRICE_OR_FROZEN_DECISION_PRICE_UNAVAILABLE','evidence_ids':[]}
+    if utc(origin.available_at)>utc(card.window_start) or utc(origin.window_end)>utc(card.window_start):
+        return {'status':'ROOM_UNKNOWN','reason':'DECISION_PRICE_NOT_PREKNOWN','evidence_ids':[origin.id]}
+    obstacle=first_opposing_obstacle(card,references,number(origin.value),direction)
+    if obstacle is None:
+        return {'status':'ROOM_UNKNOWN','reason':'NO_PREKNOWN_OPPOSING_OBSTACLE','evidence_ids':[origin.id,price.id]}
+    _,rid,edge,r=obstacle
     if not all(i in facts for i in r.source_ids):
         return {'status':'ROOM_UNKNOWN','reason':'FIRST_FROZEN_OBSTACLE_SOURCE_OUTSIDE_SELECTED_HISTORY',
-            'first_obstacle_id':rid,'obstacle_known_at':r.known_at,'obstacle_available_at':r.available_at,
-            'evidence_ids':[origin.id,current.id],'missing_source_ids':[i for i in r.source_ids if i not in facts]}
-    gross=max(D(0),direction*(edge-number(current.value)))
+            'first_obstacle_id':rid,'level':edge,'obstacle_known_at':r.known_at,'obstacle_available_at':r.available_at,
+            'evidence_ids':[origin.id,price.id],'missing_source_ids':[i for i in r.source_ids if i not in facts]}
+    gross=max(D(0),direction*(edge-number(price.value)))
     lifecycle=[facts[i] for i in card.evidence_ids if i in facts and facts[i].measurement=='OBSTACLE_LIFECYCLE'
         and isinstance(facts[i].value,dict) and facts[i].value.get('reference_id')==rid
         and facts[i].usable(as_of=as_of,native_symbol=card.native_symbol,qualified=True)
         and utc(facts[i].value['after'])<=utc(card.window_start)]
     consumed=any(f.value.get('consumed') is True for f in lifecycle)
     expired=utc(r.valid_until)<utc(as_of)
+    cross_unverified=r.timeframe!=card.timeframe and not lifecycle
+    if cross_unverified:
+        return {'status':'ROOM_UNKNOWN','reason':'CROSS_TIMEFRAME_LIFECYCLE_UNVERIFIED',
+            'first_obstacle_id':rid,'level':edge,'evidence_ids':[origin.id,price.id,*r.source_ids]}
     return {'status':'ROOM_EXHAUSTED' if gross==0 or consumed else 'ROOM_UNKNOWN' if expired else 'ROOM_OBSERVED',
         'reason':'FIRST_PREKNOWN_OBSTACLE_EXPIRED; FARTHER_OBSTACLE_NOT_SUBSTITUTED' if expired and not consumed else None,
         'first_obstacle_id':rid,
         'obstacle_known_at':r.known_at,'obstacle_available_at':r.available_at,'gross_room':gross,
-        'units':'USDT_PER_BASE','room_bps':gross/number(current.value,positive=True)*10000,
-        'evidence_ids':[origin.id,current.id,*r.source_ids,*(f.id for f in lifecycle)],
+        'units':'USDT_PER_BASE','room_bps':gross/number(price.value,positive=True)*10000,
+        'evidence_ids':[origin.id,price.id,*r.source_ids,*(f.id for f in lifecycle)],
         'consumed_since_initiation':consumed,
+        'price_scope':'CURRENT_POINT' if current else 'LATEST_CLOSED_CUTOFF',
+        'level':edge,
         'interpretation':'RESEARCH_GEOMETRY; NO_EXECUTABLE_TARGET_OR_PROFIT_ESTIMATE'}
 
 
@@ -289,6 +312,8 @@ def economics(card, facts, room, *, as_of):
     vals={k:number(f.value) for k,f in found.items() if k!='HORIZON_RELEVANT'}
     if min(vals.values())<0 or vals['DEPTH_USDT_WITHIN_ROOM']==0:
         return {'status':'ECONOMICS_UNFAVORABLE','reason':'NEGATIVE_FRICTION_OR_NO_OBSERVED_DEPTH','evidence_ids':[f.id for f in found.values()]}
+    # The declared strict cost scenario retains its original interval. General
+    # research publishes the economic result as context regardless of status.
     if found['HORIZON_RELEVANT'].value is not True or not 0<vals['HORIZON_SECONDS']<=15*3600:
         return {'status':'HORIZON_UNCERTAIN','evidence_ids':[f.id for f in found.values()]}
     friction=sum((vals[k] for k in ('SPREAD_BPS','ROUND_TRIP_FEE_BPS','SLIPPAGE_BOUND_BPS','FUNDING_BOUND_BPS')),D(0))
@@ -308,7 +333,6 @@ def economics(card, facts, room, *, as_of):
 def _sequence(card):
     if card.formation:
         h=card.formation['families'][card.primary_family]
-        kinds=[e['kind'] for e in h['timeline']]
         paths={
             'F1':('CONTROLLED_COUNTERLEG','DEFENDED_RESPONSE'),
             'F2':('SEPARATED_PRESSURE','BUFFERED_OUTSIDE_CLOSE','LATER_OUTSIDE_ACCEPTANCE'),
@@ -345,8 +369,11 @@ def review_card(card, facts, references, *, as_of):
     if any(utc(e['available_at'])>utc(as_of) for e in card.events):raise ContractError('EVENT_NOT_AVAILABLE')
     # All raw event/reference source citations must resolve in the evidence graph.
     raw_ids=set(card.reference.source_ids)|{i for e in card.events for i in e['source_ids']}
+    dependencies=set(card.reference.dependency_ids)
+    missing_dependencies=dependencies-facts.keys()
     if not all(i in facts for i in raw_ids):raise ContractError('HYPOTHESIS_UNKNOWN_EVIDENCE')
     primary=next(h for h in card.hypotheses if h.family==card.primary_family)
+    active_events=[e for e in card.events if e['id'] in primary.supporting_ids]
     complete,sequence_ids=_sequence(card)
     room=remaining_room(card,facts,references,as_of=as_of)
     eco=economics(card,facts,room,as_of=as_of)
@@ -367,9 +394,12 @@ def review_card(card, facts, references, *, as_of):
         stage='INVALIDATED';reason='CAUSAL_PREMISE_CONTRADICTED'
     elif expired:
         stage='INVALIDATED';reason='REFERENCE_EXPIRED'
+    elif card.reference.availability_basis=='ARCHIVED_SCALE_UNVERIFIED' or missing_dependencies:
+        stage='UNKNOWN';reason='FROZEN_CALCULATION_DEPENDENCIES_UNAVAILABLE'
+    elif formation and formation['stage']=='UNKNOWN':stage='UNKNOWN';reason='FORMULATION_EVIDENCE_INCOMPLETE'
     elif formation and formation['stage']=='LATE':stage='LATE';reason='FORMATION_REACHED_PRIOR_VALUE_OR_EXHAUSTED'
     elif room['status']=='ROOM_EXHAUSTED':stage='LATE';reason='FIRST_PREKNOWN_OBSTACLE_CONSUMED'
-    elif not cited(card.evidence_ids,facts,as_of=as_of,native_symbol=card.native_symbol):
+    elif not cited((*necessary,*raw_ids),facts,as_of=as_of,native_symbol=card.native_symbol):
         stage='UNKNOWN';reason='MISSING_STALE_OR_INCOMPLETE_SOURCE'
     elif complete and current and primary.verdict=='SUPPORTED' and card.qualification=='QUALIFIED' and significance and significance.value in {'HIGH','MED'} and room['status']=='ROOM_OBSERVED' and eco['status']=='ECONOMICS_FAVORABLE_FOR_RESEARCH':
         stage='READY_FOR_DEEP';reason='NECESSARY_PRESENT_STAGE_FACTS_VERIFIED'
@@ -394,8 +424,12 @@ def review_card(card, facts, references, *, as_of):
     current_price=_one(card,facts,'RESEARCH_PRICE',as_of,'USDT_PER_BASE')
     closed_prices=[facts[i] for i in raw_ids if facts[i].measurement=='SELECTED_CLOSED_BAR'
         and isinstance(facts[i].value,dict) and 'close' in facts[i].value]
-    price_fact=current_price or (max(closed_prices,key=lambda f:utc(f.window_end)) if closed_prices else None)
-    price=number(price_fact.value if current_price else price_fact.value['close']) if price_fact else None
+    close_at_cutoff=_one(card,facts,'STRUCTURAL_CUTOFF_PRICE',as_of,'USDT_PER_BASE')
+    price_fact=current_price or close_at_cutoff or (max(closed_prices,key=lambda f:utc(f.window_end)) if closed_prices else None)
+    price=None
+    if price_fact:
+        value=price_fact.value['close'] if price_fact.measurement=='SELECTED_CLOSED_BAR' else price_fact.value
+        price=number(value)
     distance_atr=(max(card.reference.lo-price,price-card.reference.hi,D(0))/card.reference.atr
         if price is not None and card.reference.atr>0 else None)
     if stage=='APPROACHING_DECISION' and (distance_atr is None or distance_atr>1):
@@ -427,6 +461,15 @@ def review_card(card, facts, references, *, as_of):
         'missing_necessary_inputs':missing,'room':room,'economics':eco,
         'historical_significance':significance.value if significance else 'UNKNOWN',
         'evidence_clusters':clusters,'independent_confirmation_count':None,
+        'shared_evidence_roots':sorted(raw_ids),
+        'calculation_dependency_ids':sorted(dependencies),'unavailable_dependency_ids':sorted(missing_dependencies),
+        'event_age_seconds':int((utc(as_of)-utc(active_events[-1]['known_at'])).total_seconds()) if active_events else None,
+        'formation_maturity':('INVALIDATED' if stage=='INVALIDATED' and not expired else
+            'HISTORICAL' if stage in {'INVALIDATED','LATE'} else 'UNKNOWN' if stage=='UNKNOWN' else
+            'CONFIRMED' if complete else 'DEVELOPING' if stage in {'DEVELOPING','APPROACHING_DECISION'} else stage),
+        'chronology_scope':('RETROSPECTIVE_RECONSTRUCTION' if any(
+            utc(card.reference.available_at)>utc(e['occurred_from']) and utc(e['known_at'])!=utc(card.reference.known_at)
+            for e in card.events if e['id'] in primary.supporting_ids) else 'AVAILABLE_AT_EVENT_SCOPE'),
         'contradiction_load':len(primary.contradicting_ids),'mode':card.mode,
         'source_coverage':{i:{'source_id':facts[i].source_id,'response_hash':facts[i].response_hash,
             'known_at':facts[i].known_at,'available_at':facts[i].available_at,'window_end':facts[i].window_end,
@@ -510,163 +553,88 @@ def shortlist(reviews, *, coverage, max_count=5, not_reviewed=()):
         'new_orders_created':0,'empty_shortlist_reason':None if selected else 'NO_QUALIFIED_HANDOFF_WITHIN_OBSERVED_COVERAGE; NOT_A_NO_OPPORTUNITIES_CLAIM'}
 
 
+def _research_order(row):
+    distance=row.get('distance_atr_at_verification')
+    events=row.get('events',())
+    return (row['room']['status']!='ROOM_OBSERVED',row.get('formation_maturity')!='CONFIRMED',
+        distance is None,distance if distance is not None else D(0),
+        -utc(events[-1]['known_at']).timestamp() if events else 0,row['card_id'])
+
+
 def active_coin_watches(reviews,*,as_of):
-    """Current coin hypotheses, distinct from the immutable reference archive."""
+    """Group current hypotheses for presentation without dropping alternatives."""
     by={}
-    for r in reviews:
-        if r['stage'] not in {'EARLY','DEVELOPING','APPROACHING_DECISION','READY_FOR_DEEP','CONDITIONAL_FOR_DEEP','FAST_WITH_ROOM'}:continue
-        d=r.get('distance_atr_at_verification')
-        if d is None or d>D('2.5') or utc(r['expiry'])<utc(as_of):continue
-        if not r.get('events'):continue
-        latest=max(r['events'],key=lambda e:utc(e['known_at']))
-        if not 0<=(utc(as_of)-utc(latest['known_at'])).total_seconds()<=54000:continue
-        by.setdefault(r['instrument'],[]).append(r)
+    for row in reviews:
+        if row['stage'] in {'EARLY','DEVELOPING','APPROACHING_DECISION','READY_FOR_DEEP',
+                'CONDITIONAL_FOR_DEEP','FAST_WITH_ROOM'} and row['events'] and utc(row['expiry'])>=utc(as_of):
+            by.setdefault(row['instrument'],[]).append(row)
+    def case(row):
+        result={k:row[k] for k in ('card_id','primary_family','side_hypothesis','stage','reference',
+            'distance_atr_at_verification','supporting_evidence_ids','strongest_rival',
+            'trigger_to_investigate','invalidating_evidence','event_window','missing_necessary_inputs')}
+        result['reference']=reference_summary(result['reference'])
+        return result
     result=[]
     for name,rows in by.items():
-        rows.sort(key=lambda r:(r['historical_significance'] not in {'MED','HIGH'},
-            r['stage']!='APPROACHING_DECISION',r['distance_atr_at_verification'],
-            -utc(max(r['events'],key=lambda e:utc(e['known_at']))['known_at']).timestamp(),r['card_id']))
-        distinct=[]
-        for r in rows:
-            ref=r['reference'];mid=(number(ref['lo'])+number(ref['hi']))/2
-            if any(abs(mid-(number(x['reference']['lo'])+number(x['reference']['hi']))/2)<=
-                    max(2*number(ref['tick']),2*number(x['reference']['tick']),
-                        D('.15')*min(number(ref['atr']),number(x['reference']['atr']))) for x in distinct):continue
-            distinct.append(r)
-        primary=distinct[0]
-        def case(r):
-            result={k:r[k] for k in ('card_id','primary_family','side_hypothesis','stage','reference',
-                'distance_atr_at_verification','supporting_evidence_ids','strongest_rival',
-                'trigger_to_investigate','invalidating_evidence','event_window','missing_necessary_inputs')}
-            h=(r.get('formation_contract') or {}).get('families',{}).get(r['primary_family'],{})
-            phase=h.get('details',{}).get('current_response')
-            if r['primary_family']=='F9':
-                result.update(observed_shock_side=r['side_hypothesis'],phase=phase,
-                    attention_scope='POST_SHOCK_OBSERVATION; WIDE_SHOCK_RANGE_IS_NOT_A_DIRECTIONAL_TRIGGER')
-                if phase=='RECOVERY_AGAINST_SHOCK':result['side_hypothesis']='UNDETERMINED'
-            return result
-        result.append({'native_symbol':name,'primary':case(primary),'alternatives':[case(r) for r in distinct[1:4]],
-            'attention':'NEAR_NOW' if primary['distance_atr_at_verification']<=1 else 'DEVELOPING',
-            'source_scope':primary['distance_price_scope'],'as_of':as_of,
-            'reference_records':len(rows),'deduplicated_zones':len(distinct),
-            'timeframe_relationships':sorted({r['reference']['timeframe'] for r in rows}),
+        rows.sort(key=_research_order)
+        primary=rows[0];dist=primary['distance_atr_at_verification']
+        result.append({'native_symbol':name,'primary':case(primary),'alternatives':[case(row) for row in rows[1:]],
+            'attention':'NEAR_NOW' if dist is not None and dist<=1 else 'DEVELOPING',
+            'source_scope':primary['distance_price_scope'],'as_of':as_of,'reference_records':len(rows),
+            'timeframe_relationships':sorted({row['reference']['timeframe'] for row in rows}),
             'trade_authorization':False})
-    result.sort(key=lambda w:(w['attention']!='NEAR_NOW',w['primary']['distance_atr_at_verification'],w['native_symbol']))
-    for rank,w in enumerate(result,1):w['rank']=rank
+    result.sort(key=lambda row:_research_order(by[row['native_symbol']][0]))
+    for rank,row in enumerate(result,1):row['rank']=rank
     return result
 
 
-def conditional_research(reviews,cards,facts,references,*,as_of,max_count=5,deduplicate=True):
-    """Owner-approved research handoffs, independently labeled from READY.
-
-    Blueprint §§1.1, 11.3/11.4 permit developing research and documented cost
-    assumptions. This does not qualify full methods, backdate availability, or
-    weaken review_card. Unknown present price/identity/causality never passes.
-    """
-    from .observations import WIDTHS
+def conditional_research(reviews,cards,facts,references,*,as_of):
+    """Publish independent current structural questions with their actual coverage."""
+    from .screening import closed_cutoff
     by_card={c.id:c for c in cards};eligible=[];decisions=[]
-    for r in reviews:
-        c=by_card[r['card_id']];reason=None
-        own=[facts[i] for i in c.evidence_ids if i in facts]
-        price=_one(c,facts,'RESEARCH_PRICE',as_of,'USDT_PER_BASE')
-        spread=_one(c,facts,'SPREAD_BPS',as_of,'BPS')
-        primary=next(h for h in c.hypotheses if h.family==c.primary_family)
-        latest=(c.formation['families'][c.primary_family]['timeline'][-1] if c.formation else
-            c.events[-1] if c.events else None)
-        d=r.get('distance_atr_at_verification')
-        if c.native_symbol in {'BTCUSDT','ETHUSDT'}:reason='CONTEXT_ONLY'
-        elif r['stage'] in {'INVALIDATED','LATE','UNKNOWN','PREMATURE'}:reason='INVALID_LATE_OR_SOURCE_UNASSESSABLE'
-        elif not price or not spread:reason='FRESH_CURRENT_PRICE_OR_SPREAD_SOURCE_GAP'
-        elif not latest or not 0<=(utc(as_of)-utc(latest['known_at'])).total_seconds()<=min(54000,3*WIDTHS[c.timeframe]):reason='NO_RECENT_STRUCTURAL_EVENT'
-        elif primary.contradicting_ids:reason='CONTRADICTORY_PRIMARY_CAUSAL_CASE'
-        elif not primary.supporting_ids:reason='NO_SUPPORTING_STRUCTURAL_EVENT'
-        elif r['historical_significance'] not in {'MED','HIGH'}:reason='REFERENCE_SIGNIFICANCE_UNVERIFIED'
-        elif d is None or d>D('2.5'):reason='DECISION_ZONE_DISTANT_OR_UNKNOWN'
-        elif not c.invalidating_evidence or not r['strongest_rival']:reason='RIVAL_OR_INVALIDATION_MISSING'
-        family_state=c.formation['families'][c.primary_family] if c.formation else None
-        primary_events=family_state['timeline'] if family_state else c.events
-        if not reason and c.primary_family=='F5' and not any(
-                e['kind'] in {'REVERSAL_FAILED_REBREAK_SAME_REFERENCE','REBREAK_SAME_REFERENCE'} for e in primary_events):
-            reason='F5_FAILURE_NOT_OBSERVED; WATCH_RECLAIM_RIVAL'
-        if not reason and c.primary_family=='F9':
-            response=family_state.get('details',{}).get('current_response') if family_state else None
-            reclaim=[e for e in primary_events if e['kind']=='SHOCK_MIDPOINT_RECLAIM']
-            resume=[e for e in primary_events if e['kind'] in {'SHOCK_DIRECTION_REACCEPTED','RENEWED_EXTREME_SECOND_LEG'}]
-            if response=='RECOVERY_AGAINST_SHOCK' or (reclaim and (not resume or
-                    utc(reclaim[-1]['known_at'])>=utc(resume[-1]['known_at']))):
-                reason='F9_ADVERSE_RECOVERY; NEW_DIRECTIONAL_STRUCTURE_REQUIRED'
-        raw_ids=set(c.reference.source_ids)|{i for e in c.events for i in e['source_ids']}
-        if not reason and not cited(raw_ids,facts,as_of=as_of,native_symbol=c.native_symbol,qualified=True):
+    for row in reviews:
+        card=by_card[row['card_id']]
+        primary=next(h for h in card.hypotheses if h.family==card.primary_family)
+        raw_ids=set(card.reference.source_ids)|{i for e in card.events for i in e['source_ids']}
+        reason=None
+        if row['stage'] in {'INVALIDATED','LATE','UNKNOWN','PREMATURE'}:
+            reason=row['reason_code']
+        elif utc(card.cutoff)!=utc(closed_cutoff(as_of,card.timeframe)):
+            reason='STALE_STRUCTURAL_CUTOFF'
+        elif primary.contradicting_ids or not primary.supporting_ids:
+            reason='CONTRADICTED_OR_NO_SUPPORTING_STRUCTURAL_EVENT'
+        elif not cited(raw_ids,facts,as_of=as_of,native_symbol=card.native_symbol,qualified=True):
             reason='RAW_STRUCTURE_SOURCE_UNQUALIFIED_OR_STALE'
-        room={'status':'ROOM_UNKNOWN','reason':'NO_INDEPENDENT_PREKNOWN_OPPOSING_OBSTACLE',
-            'scope':'CURRENT_RESEARCH_RECONSTRUCTION; ORIGINAL_RECEIPT_AVAILABILITY_RETAINED'}
-        if not reason:
-            direction=1 if primary.direction=='BULLISH' else -1 if primary.direction=='BEARISH' else 0
-            origin=(c.reference.lo+c.reference.hi)/2;choices=[]
-            kinds={'SWING_HIGH','RANGE_TOP','DAILY_HIGH','WEEKLY_HIGH','EQH_POOL_INFERRED'} if direction==1 else {
-                'SWING_LOW','RANGE_BOTTOM','DAILY_LOW','WEEKLY_LOW','EQL_POOL_INFERRED'}
-            for ref in references:
-                if ref.native_symbol!=c.native_symbol or ref.id==c.reference.id or ref.kind not in kinds:continue
-                # Market confirmation must precede initiation. Retrieval remains
-                # later and is explicitly not prospective prior knowledge.
-                if utc(ref.known_at)>utc(c.window_start) or utc(ref.available_at)>utc(as_of):continue
-                edge=ref.lo if direction==1 else ref.hi
-                if direction*(edge-origin)>0:
-                    choices.append((direction*(edge-origin),ref.id,edge,ref))
-            if not direction:reason='DIRECTION_UNDETERMINED'
-            elif choices:
-                _,rid,edge,ref=min(choices,key=lambda v:(v[0],v[1]))
-                source_complete=all(i in facts for i in ref.source_ids)
-                lifecycles=[f for f in own if f.measurement=='OBSTACLE_LIFECYCLE' and isinstance(f.value,dict)
-                    and f.value.get('reference_id')==rid and f.usable(as_of=as_of,native_symbol=c.native_symbol)]
-                consumed=any(f.value.get('consumed') is True for f in lifecycles)
-                gross=direction*(edge-number(price.value))
-                room.update(status='ROOM_EXHAUSTED' if consumed or gross<=0 else 'ROOM_OBSERVED',
-                    reason='FIRST_OPPOSING_OBSTACLE_CONSUMED' if consumed else None,
-                    first_obstacle_id=rid,level=edge,room_bps=max(D(0),gross/number(price.value)*10000),
-                    obstacle_known_at=ref.known_at,obstacle_available_at=ref.available_at,
-                    evidence_ids=[price.id,*(i for i in ref.source_ids if i in facts)])
-                if consumed or gross<=0:reason='FIRST_OPPOSING_OBSTACLE_CONSUMED'
-                elif not source_complete:
-                    room.update(status='ROOM_UNKNOWN',reason='FIRST_FROZEN_OBSTACLE_SOURCE_OUTSIDE_SELECTED_HISTORY',
-                        missing_source_ids=[i for i in ref.source_ids if i not in facts])
-                    if d>1 or len(primary.supporting_ids)<2:reason='NEAREST_OBSTACLE_SOURCE_GAP'
-                elif utc(ref.valid_until)<utc(as_of) or ref.timeframe!=c.timeframe and not lifecycles:
-                    room.update(status='ROOM_UNKNOWN',reason='NEAREST_OBSTACLE_EXPIRED_OR_CROSS_TIMEFRAME_LIFECYCLE_UNVERIFIED')
-                    if d>1 or len(primary.supporting_ids)<2:reason='NEAREST_OBSTACLE_LIFECYCLE_UNVERIFIED'
-                elif room['room_bps']<=number(spread.value)+c.reference.buffer/number(price.value)*10000:
-                    reason='OBSERVED_SPREAD_AND_RESOLUTION_EXHAUST_ROOM'
-            elif d>1 or len(primary.supporting_ids)<2:reason='ROOM_UNKNOWN_WITH_INSUFFICIENT_NEAR_CURRENT_STRUCTURE'
+        elif card.primary_family=='F5' and not any(e['id'] in primary.supporting_ids and
+                e['kind'] in {'REBREAK_SAME_REFERENCE','REVERSAL_FAILED_REBREAK_SAME_REFERENCE'} for e in card.events):
+            reason='F5_FAILURE_NOT_OBSERVED; WATCH_RECLAIM_RIVAL'
+        elif card.primary_family=='F3' and row['chronology_scope']=='RETROSPECTIVE_RECONSTRUCTION' and primary.direction=='UNDETERMINED':
+            reason='HISTORICAL_QUIET_CONDITION; PROSPECTIVE_REFERENCE_NOT_AVAILABLE'
         if reason:
-            decisions.append({'card_id':c.id,'native_symbol':c.native_symbol,'disposition':reason});continue
-        gaps=list(dict.fromkeys([*r['missing_necessary_inputs'],*r['economics'].get('missing',()),
-            'ACCOUNT_FEE_TIER_AND_FUTURE_EXECUTION_COSTS','POTENTIAL_EVENT_WITHIN_15H_NOT_PREDICTED',
-            *(['DATED_SECTOR_MEMBERSHIP; PRICE_RELATIVE_BRANCH_ONLY'] if c.primary_family=='F8' else []),
-            *(['FIRST_INDEPENDENT_OPPOSING_OBSTACLE',room['reason']] if room['status']=='ROOM_UNKNOWN' else [])]))
-        from datetime import timedelta
-        valid_until=min((utc(c.reference.valid_until),utc(price.window_end)+timedelta(seconds=30),
-            utc(spread.window_end)+timedelta(seconds=30))).isoformat()
-        item={**r,'stage':'CONDITIONAL_RESEARCH_ONLY','valid_until':valid_until,'strict_admission_stage':r['stage'],
-            'reason_code':'CURRENT_STRUCTURAL_RESEARCH_WITH_EXPLICIT_ANALYST_QUESTIONS',
+            decisions.append({'card_id':card.id,'native_symbol':card.native_symbol,'disposition':reason})
+            continue
+        price=_one(card,facts,'RESEARCH_PRICE',as_of,'USDT_PER_BASE')
+        spread=_one(card,facts,'SPREAD_BPS',as_of,'BPS')
+        room=row['room'];eco=row['economics']
+        gaps=list(dict.fromkeys([*row['missing_necessary_inputs'],*eco.get('missing',()),
+            *([room['reason']] if room.get('reason') else [])]))
+        eligible.append({**row,'stage':'CONDITIONAL_RESEARCH_ONLY','valid_until':card.reference.valid_until,
+            'strict_admission_stage':row['stage'],'reason_code':'CURRENT_STRUCTURAL_RESEARCH',
             'research_room':room,'missing_evidence':gaps,'research_as_of':as_of,
-            'source_age_seconds':int((utc(as_of)-utc(c.cutoff)).total_seconds()),
-            'source_qualification':'SELECTED_SOURCE_BACKED_TRIAL; FULL_METHOD_PRODUCTION_UNQUALIFIED',
-            'first_knowing_time':max((facts[i].received_at for i in raw_ids),key=utc),
-            'current_price':{'value':price.value,'evidence_id':price.id,'source_time':price.window_end,'received_at':price.received_at},
-            'current_spread_bps':{'value':spread.value,'evidence_id':spread.id,'source_time':spread.window_end},
+            'source_age_seconds':int((utc(as_of)-utc(card.cutoff)).total_seconds()),
+            'source_qualification':'SELECTED_SOURCE_BACKED_RESEARCH',
+            'decision_changing_questions':[primary.next_discriminator,*(
+                [room['reason']] if room['status']=='ROOM_UNKNOWN' and room.get('reason') else [])],
+            'first_knowing_time':max((*(facts[i].available_at for i in raw_ids),
+                *(e['available_at'] for e in card.events),card.reference.available_at),key=utc),
+            'current_price':{'value':price.value,'evidence_id':price.id,'source_time':price.window_end,
+                'received_at':price.received_at} if price else None,
+            'current_spread_bps':{'value':spread.value,'evidence_id':spread.id,
+                'source_time':spread.window_end} if spread else None,
             'prospective_historical_discovery':False,'trade_authorization':False,
-            'analyst_question':('Verify the nearest independently confirmed opposing obstacle before any urgent handoff'
-                if room['status']=='ROOM_UNKNOWN' else 'Verify room survives actual fee tier, relevant-price liquidity and the next closed response'),
-            'execution_authorization':'NONE; NO_DEEP_ANALYST_CONNECTION'}
-        eligible.append(item)
-    eligible.sort(key=lambda r:(r['research_room']['status']!='ROOM_OBSERVED',r['distance_atr_at_verification'],
-        r['source_age_seconds'],r['card_id']))
-    picked=[];seen=set()
-    for row in eligible:
-        if deduplicate and row['instrument'] in seen or len(picked)>=max_count:
-            decisions.append({'card_id':row['card_id'],'native_symbol':row['instrument'],'disposition':'ALTERNATIVE_CASE_OR_RESEARCH_CAPACITY'});continue
-        picked.append(row);seen.add(row['instrument'])
-    return picked,decisions
+            'analyst_question':primary.next_discriminator,'execution_authorization':'NONE'})
+    eligible.sort(key=_research_order)
+    return eligible,decisions
 
 
 def refresh_cached_watches(watches,pulse,*,as_of):
@@ -675,17 +643,27 @@ def refresh_cached_watches(watches,pulse,*,as_of):
     books={o['native_symbol']:o for p in pulse if p['kind']=='book' for o in p['observations']}
     kept=[];gaps=[]
     for old in watches:
-        n=old['native_symbol'];b=books.get(n);p=old['primary'];ref=p['reference']
-        if not b or not 0<=(utc(as_of)-utc(b['source_time_utc'])).total_seconds()<=30:
-            gaps.append({'native_symbol':n,'disposition':'SOURCE_GAP','reason':'CACHED_WATCH_FRESH_BOOK_UNAVAILABLE'});continue
-        if utc(ref['valid_until'])<utc(as_of):continue
-        price=(number(b['values']['bid'])+number(b['values']['ask']))/2
-        d=distance(price,number(ref['lo']),number(ref['hi']),number(ref['atr']))
-        if d>D('2.5'):continue
-        kept.append({**old,'as_of':as_of,'primary':{**p,'distance_atr_at_verification':d},
-            'source_scope':'FRESH_TOP_OF_BOOK; UNCHANGED_CLOSED_STRUCTURE_CACHE',
-            'attention':'NEAR_NOW' if d<=1 else 'DEVELOPING'})
-    kept.sort(key=lambda w:(w['attention']!='NEAR_NOW',w['primary']['distance_atr_at_verification'],w['native_symbol']))
+        n=old['native_symbol'];book=books.get(n)
+        usable=book and 0<=(utc(as_of)-utc(book['source_time_utc'])).total_seconds()<=30
+        if not usable:
+            gaps.append({'native_symbol':n,'disposition':'SOURCE_GAP','reason':'CACHED_WATCH_FRESH_BOOK_UNAVAILABLE'})
+        cases=[case for case in [old['primary'],*old.get('alternatives',())]
+            if utc(case['reference']['valid_until'])>=utc(as_of)]
+        for i,case in enumerate(cases):
+            if usable:
+                ref=case['reference']
+                price=(number(book['values']['bid'])+number(book['values']['ask']))/2
+                d=distance(price,number(ref['lo']),number(ref['hi']),number(ref['atr']))
+                cases[i]={**case,'distance_atr_at_verification':d}
+        if not cases:continue
+        d=cases[0]['distance_atr_at_verification']
+        d=number(d) if d is not None else None
+        cases[0]={**cases[0],'distance_atr_at_verification':d}
+        kept.append({**old,'as_of':as_of,'primary':cases[0],'alternatives':cases[1:],
+            'source_scope':'FRESH_TOP_OF_BOOK; UNCHANGED_CLOSED_STRUCTURE_CACHE' if usable else old['source_scope'],
+            'attention':'NEAR_NOW' if d is not None and d<=1 else 'DEVELOPING'})
+    kept.sort(key=lambda w:(w['attention']!='NEAR_NOW',w['primary']['distance_atr_at_verification'] is None,
+        w['primary']['distance_atr_at_verification'] or D(0),w['native_symbol']))
     for rank,w in enumerate(kept,1):w['rank']=rank
     return kept,gaps
 
@@ -696,7 +674,7 @@ def native_review_selection(reviews,cards,facts,references,*,as_of,max_cards=Non
     This uses the same current sources and policy as final admission. Watch
     distance alone cannot silently substitute convenient model-test cards.
     """
-    finalists,_=conditional_research(reviews,cards,facts,references,as_of=as_of,max_count=len(cards),deduplicate=False)
+    finalists,_=conditional_research(reviews,cards,facts,references,as_of=as_of)
     if type(watch_limit) is not int or watch_limit<0:raise ContractError('AGENT_INPUT_SIZE')
     # Strict finalists also require interpretation even when the conditional
     # research branch has different source requirements.
@@ -707,7 +685,7 @@ def native_review_selection(reviews,cards,facts,references,*,as_of,max_cards=Non
     by={c.id:c for c in cards}
     exceptions=[r['card_id'] for r in finalists if any(s in by[r['card_id']].origins
         for s in ('C_RELATIVE_EXCEPTION','C_QUIET','C_STRATIFIED_AUDIT','C_UNOBSERVED_STRATIFIED_SOURCE_RECOVERY'))]
-    fallback=[w['primary']['card_id'] for w in active if w['native_symbol'] not in {'BTCUSDT','ETHUSDT'}]
+    fallback=[w['primary']['card_id'] for w in active]
     if max_cards is not None and max_cards>1 and exceptions and exceptions[0] not in wanted:
         wanted=wanted[:max_cards-1]+[exceptions[0]]
     selected_watches=[];deferred_watches=[]
@@ -766,14 +744,15 @@ def apply_native_research_advice(candidates,dispositions,consultant,*,as_of):
         r={**r,'reasoning_status':'NATIVE_REVIEWED' if a else 'DETERMINISTIC_ONLY',
             'native_review_coverage_complete':coverage_complete}
         picked.append(r)
+    control_order={cid:index for index,cid in enumerate(control)}
     picked.sort(key=lambda r:({'INVESTIGATE':0,'WATCH':1,'UNKNOWN':2}.get(
-        advice.get(r['card_id'],{}).get('priority'),1),control.index(r['card_id'])))
+        advice.get(r['card_id'],{}).get('priority'),1),control_order[r['card_id']]))
     for rank,r in enumerate(picked,1):
         r['rank']=rank
         r['ranking_basis']={'research_room':r['research_room']['status'],
             'distance_atr':r['distance_atr_at_verification'],'source_age_seconds':r['source_age_seconds'],
             'ordering':'NATIVE_QUESTION_PRIORITY_WHEN_VALID; OBSERVED_ROOM_THEN_PROXIMITY_THEN_FRESHNESS',
-            'compared_with':[x['instrument'] for x in picked[rank:]],'calibrated_predictive_score':False}
+            'lower_ranked_case_count':len(picked)-rank,'calibrated_predictive_score':False}
     return picked,decisions,{'as_of':as_of,'identical_source_deterministic_control':control,
         'native_assisted_card_ids':[r['card_id'] for r in picked if r['card_id'] in advice],
         'output_card_ids':[r['card_id'] for r in picked],'linked_decisions':links,

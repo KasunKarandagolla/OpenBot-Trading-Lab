@@ -33,7 +33,7 @@ def validate_config(config):
         raise ContractError("CONFIG_VERSION")
     if config.get("policy") != {
         "external_first": True, "context_policy": "ADVISORY_NON_VETO", "trade_authorization": False,
-        "max_shortlist": 5, "scheduling_enabled": False, "whole_market_history_enabled": False,
+        "scheduling_enabled": False, "whole_market_history_enabled": False,
     }:
         raise ContractError("RESEARCH_BOUNDARY_CHANGED")
     live_specialist_scope(config)

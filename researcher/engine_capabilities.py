@@ -69,7 +69,11 @@ def analyze_selected(bars,tick,*,cutoff,as_of,benchmark=None,references=(),input
         liquidation=inputs.get('observed_liquidation'),current_episodes=current_episodes)
     methods=evaluate_methods(bars,tick,cutoff=cutoff,as_of=as_of,benchmark=benchmark,
         references=references,families=families,inputs=inputs)
-    shadow=[wyckoff_shadow(bars,tick,cutoff=cutoff,as_of=as_of)]
+    from .structures import Reference
+    balance=tuple(Reference(**h['reference']) for h in families if current_episodes
+        and h['family']=='F6' and h.get('reference') and h['details'].get('balance_established')
+        and h['reference']['kind'] in {'RANGE_BOTTOM','RANGE_TOP'})
+    shadow=[wyckoff_shadow(bars,tick,cutoff=cutoff,as_of=as_of,measured_balance=balance)]
     if 'M33' in inputs:
         shadow.append(supplied_crt_tbs_shadow(inputs['M33'],cutoff=cutoff,as_of=as_of,tick=tick))
     else:
@@ -85,15 +89,16 @@ def analyze_selected(bars,tick,*,cutoff,as_of,benchmark=None,references=(),input
 
 def qualified_route_a(bundle,capability,*,native_symbol,timeframe,cutoff):
     """Exact source-qualified adapter. Offline results cannot nominate via A."""
+    from .family_engine import VERSION
     if not capability or capability.get('production_enabled') is not True:return []
     if (capability.get('qualification')!='QUALIFIED' or capability.get('venue')!='BINANCE_USDM'
             or native_symbol not in capability.get('exact_contracts',())
             or timeframe not in capability.get('timeframes',()) or cutoff!=capability.get('cutoff')
-            or capability.get('formula_version')!='families-6a.1'
+            or capability.get('formula_version')!=VERSION
             or not capability.get('source_oracle_receipt_hash')):
         raise ContractError('UNQUALIFIED_ANALYTICAL_ROUTE_A')
     return [{'route':'REMOTE_STRUCTURE','family':h['family'],'reference_id':h['reference_id'],
         'native_symbol':native_symbol,'stage':h['stage'],'evidence_ids':[e['id'] for e in h['timeline']],
         'source_oracle_receipt_hash':capability['source_oracle_receipt_hash']}
         for h in bundle['families'] if h['family'] in capability.get('families',())
-        and h['stage'] in {'EARLY','DEVELOPING','APPROACHING_DECISION'} and h['reference_id']]
+        and h['stage'] in {'EARLY','DEVELOPING','APPROACHING_DECISION','CONFIRMED'} and h['reference_id']]

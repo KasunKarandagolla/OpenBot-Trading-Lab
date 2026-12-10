@@ -138,12 +138,13 @@ class RecoveryContracts(unittest.TestCase):
         self.assertFalse(picked[0]['trade_authorization'])
         self.assertNotIn(r['stage'],{'READY_FOR_DEEP','FAST_WITH_ROOM','CONDITIONAL_FOR_DEEP'})
 
-    def test_unknown_current_price_never_becomes_conditional_research(self):
+    def test_unknown_current_quote_remains_unknown_in_structural_research(self):
         c,f,refs,b=case(qualification='TRIAL',current=100)
         f.pop('RESEARCH_PRICE');c=replace(c,evidence_ids=tuple(i for i in c.evidence_ids if i in f))
         r=review_card(c,f,refs,as_of=b[-1].end)
         picked,why=conditional_research([r],[c],f,refs,as_of=b[-1].end)
-        self.assertFalse(picked);self.assertIn('SOURCE_GAP',why[0]['disposition'])
+        self.assertTrue(picked,why);self.assertIsNone(picked[0]['current_price'])
+        self.assertEqual(picked[0]['research_room']['status'],'ROOM_UNKNOWN')
 
     def test_cross_timeframe_obstacle_without_lifecycle_stays_unknown(self):
         c,f,refs,b=case(qualification='TRIAL',current=100)
@@ -164,14 +165,16 @@ class RecoveryContracts(unittest.TestCase):
         self.assertEqual(r['invalidating_event_ids'],[event_id])
         self.assertFalse(conditional_research([r],[c],f,refs,as_of=b[-1].end)[0])
 
-    def test_far_and_cross_tf_duplicate_watch_are_not_extra_active_coins(self):
+    def test_far_watch_and_cross_timeframe_alternative_remain_visible(self):
         c,f,refs,b=case(qualification='TRIAL',current=100)
         r=review_card(c,f,refs,as_of=b[-1].end)
         duplicate=copy.deepcopy(r);duplicate['card_id']='other';duplicate['reference']['timeframe']='15m'
         far=copy.deepcopy(r);far['instrument']='FARUSDT';far['distance_atr_at_verification']=20
         rows=active_coin_watches([r,duplicate,far],as_of=b[-1].end)
-        self.assertEqual(len(rows),1);self.assertEqual(rows[0]['deduplicated_zones'],1)
-        self.assertEqual(rows[0]['timeframe_relationships'],['15m','1h'])
+        self.assertEqual({row['native_symbol'] for row in rows},{c.native_symbol,'FARUSDT'})
+        group=next(row for row in rows if row['native_symbol']==c.native_symbol)
+        self.assertEqual(len(group['alternatives']),1)
+        self.assertEqual(group['timeframe_relationships'],['15m','1h'])
 
     def test_source_gap_depth_does_not_erase_independent_scenario_answers(self):
         c,f,refs,b=case();source={'receipt':{'received_at_utc':b[-1].end},'source_response_sha256':'fixture'}

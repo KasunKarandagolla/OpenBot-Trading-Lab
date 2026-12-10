@@ -14,7 +14,7 @@ from .numerics import (validate_bars, wilder_atr, true_ranges, confirmed_swings,
 from .structures import Reference, stable_id, event, is_opposing_initiative
 from .measurements import persistent_residual, residual_series, residual_persistence, value_extension
 
-VERSION = 'families-6a.1'
+VERSION = 'families-d82.1'
 RIVALS = {'F1':('F7','F4','NULL'),'F2':('F4','F5','F6','NULL'),
     'F3':('F4','F9','NULL'),'F4':('F2','F5','F6','NULL'),
     'F5':('F4','F2','NULL'),'F6':('F2','F4','F7','NULL'),
@@ -37,13 +37,14 @@ def closed_prefix(bars, *, cutoff, as_of):
 def reference(bars, index, *, kind, lo, hi, direction, tick, origin, defining=(), dependencies=()):
     b=bars[index];scale=wilder_atr(bars[:index+1])[-1]
     if scale is None or scale<=0:raise ContractError('ZERO_OR_UNDEFINED_REFERENCE_ATR')
+    dependencies=dependencies or bars[:index+1]
     return Reference(b.native_symbol,b.timeframe,kind,lo,hi,scale,tick,direction,
         bars[0].end if not defining else defining[0].end,b.end,
-        input_availability(dependencies or (*defining,b)),
+        input_availability(dependencies),
         (utc(b.end)+timedelta(days=7)).isoformat(),tuple(x.id for x in defining) or (b.id,),origin,
         dependency_ids=tuple(x.id for x in dependencies),
         availability_basis=('ACTUAL' if all(x.available_at for x in dependencies) else 'CONSERVATIVE_KNOWN_BY')
-            if dependencies else None)
+            )
 
 
 def hypothesis(family, ref=None, *, state='INSUFFICIENT_HISTORY', direction=0, timeline=(), details=None):
@@ -63,48 +64,62 @@ def hypothesis(family, ref=None, *, state='INSUFFICIENT_HISTORY', direction=0, t
 
 def transition(timeline, ref, bar, kind, stage, *, available_by=None):
     if timeline and timeline[-1]['stage']==stage and timeline[-1]['kind']==kind:return
+    if timeline:available_by=max((timeline[-1]['available_at'],available_by or ref.available_at),key=utc)
     e=event(ref,bar,kind)
     timeline.append({**asdict(e),'id':e.id,'stage':stage,
                      'available_at':max((e.available_at,available_by or e.available_at),key=utc)})
 
 
-def boundary_family(family, ref, bars, *, as_of, balance=False, observation_timeframe=None):
-    if family not in {'F2','F4','F5','F6'}:raise ContractError('BOUNDARY_FAMILY_REQUIRED')
+def _boundary_observations(ref,bars,as_of,observation_timeframe,reconstruct):
+    """Once per frozen reference: closed geometry and cumulative input availability."""
     observed_by=utc(as_of)
-    if utc(ref.available_at)>observed_by:return hypothesis(family,ref,state='SOURCE_UNKNOWN')
-    timeframe = observation_timeframe or ref.timeframe
+    timeframe=observation_timeframe or ref.timeframe
     if any(b.native_symbol!=ref.native_symbol or b.timeframe!=timeframe for b in bars
            if utc(b.end)<=observed_by and utc(b.received_at)<=observed_by):
         raise ContractError('REFERENCE_BAR_IDENTITY')
-    direction=ref.direction if family in {'F2','F5'} else -ref.direction
-    tl=[];touches=0;armed=True;excursion=None;reclaim=None;opposing=None;initiative=None;broken=None;holds=0;pressure_seen=False
-    previous=None;first_distance=None;last_touch=None;retreats=[];unavailable=False
     # A reference can be identified at a bar close but published later. Do
     # not use its final bounds to classify an event whose bar began before
     # those bounds were actually available, including fractional timestamps.
-    reference_start=max(utc(ref.known_at),utc(ref.available_at)).timestamp()*1000
+    reference_start=utc(ref.known_at if reconstruct else ref.available_at).timestamp()*1000
     expiry_ms=utc(ref.valid_until).timestamp()*1000
     observation_ms=observed_by.timestamp()*1000
-    eligible_bars=0
-    for b in bars:
-        if b.open_ms<reference_start:continue
-        if b.end_ms>observation_ms:
-            break
-        if max(utc(b.available_at or b.received_at),utc(b.received_at))>observed_by:
-            unavailable=True;break
-        eligible_bars+=1
-        if previous and previous.end_ms!=b.open_ms:raise ContractError('MISSING_OR_MISALIGNED_BARS')
-        if b.end_ms>expiry_ms:transition(tl,ref,b,'EXPIRED','INVALIDATED');break
-        side=ref.direction;level=ref.hi if side==1 else ref.lo
-        c=side*(b.close-level);ext=side*((b.high if side==1 else b.low)-level)
-        outside=c>ref.buffer;inside=c<-ref.buffer
-        touched=b.high>=ref.lo-ref.buffer and b.low<=ref.hi+ref.buffer
-        dist=distance(b.close,ref.lo,ref.hi,ref.atr)
+    rows=[];available=ref.available_at
+    side=ref.direction;level=ref.hi if side==1 else ref.lo
+    for bar in bars:
+        if bar.open_ms<reference_start:continue
+        if bar.end_ms>observation_ms:break
+        if utc(bar.received_at)>observed_by:return rows,True
+        if rows and rows[-1][0].end_ms!=bar.open_ms:raise ContractError('MISSING_OR_MISALIGNED_BARS')
+        available=max((available,input_availability((bar,))),key=utc)
+        expired=bar.end_ms>expiry_ms
+        close=side*(bar.close-level)
+        excursion=side*((bar.high if side==1 else bar.low)-level)
+        touch=bar.high>=ref.lo-ref.buffer and bar.low<=ref.hi+ref.buffer
+        rows.append((bar,available,expired,close>ref.buffer,close<-ref.buffer,
+            excursion,touch,distance(bar.close,ref.lo,ref.hi,ref.atr)))
+        if expired:break
+    return rows,False
+
+
+def boundary_family(family, ref, bars, *, as_of, balance=False, observation_timeframe=None, reconstruct=False, observations=None):
+    if family not in {'F2','F4','F5','F6'}:raise ContractError('BOUNDARY_FAMILY_REQUIRED')
+    if utc(ref.available_at)>utc(as_of) or ref.availability_basis=='ARCHIVED_SCALE_UNVERIFIED':
+        return hypothesis(family,ref,state='SOURCE_UNKNOWN',details={'reason':'REFERENCE_DEPENDENCIES_UNPROVED_OR_UNAVAILABLE'})
+    direction=ref.direction if family in {'F2','F5'} else -ref.direction
+    tl=[];touches=0;armed=True;excursion=None;reclaim=None;opposing=None;initiative=None;broken=None;holds=0;pressure_seen=False
+    previous=None;first_distance=None;last_touch=None;retreats=[]
+    if observations is None:
+        observations=_boundary_observations(ref,bars,as_of,observation_timeframe,reconstruct)
+    rows,unavailable=observations
+    for b,available,expired,outside,inside,ext,touched,dist in rows:
+        if expired:
+            transition(tl,ref,b,'EXPIRED','INVALIDATED',available_by=available);break
+        side=ref.direction
         if first_distance is None:first_distance=dist
         if first_distance>dist and dist<=D('2.5') and not tl and family in {'F2','F4'}:
-            transition(tl,ref,b,'APPROACH','EARLY')
+            transition(tl,ref,b,'APPROACH','EARLY',available_by=available)
         if family=='F6' and balance and dist<=D('1') and not tl:
-            transition(tl,ref,b,'BALANCE_EDGE_APPROACH','EARLY')
+            transition(tl,ref,b,'BALANCE_EDGE_APPROACH','EARLY',available_by=available)
         if touched and armed:
             touches+=1;armed=False
             if last_touch is not None:retreats.append(abs(b.close-last_touch.close))
@@ -113,49 +128,52 @@ def boundary_family(family, ref, bars, *, as_of, balance=False, observation_time
             armed=True
         if family=='F2' and touches>=2 and not excursion and not outside:
             pressure_seen=True
-            transition(tl,ref,b,'SEPARATED_PRESSURE','APPROACHING_DECISION')
-        if ext>ref.buffer and excursion is None:excursion=b
+            transition(tl,ref,b,'SEPARATED_PRESSURE','APPROACHING_DECISION',available_by=available)
+        if ext>ref.buffer and excursion is None:
+            excursion=b
+            if family in {'F4','F5'}:transition(tl,ref,b,'WICK_EXCURSION','EARLY',available_by=available)
         if excursion is not None and inside and reclaim is None:
             reclaim=b;holds=0;broken=None
-            if family=='F2':transition(tl,ref,b,'RECLAIM_DISCONFIRMS_STRAIGHT_BREAK','INVALIDATED');break
-            if family in {'F4','F5'}:transition(tl,ref,b,'RECLAIM','DEVELOPING')
-            if family=='F6' and balance:transition(tl,ref,b,'EDGE_REJECTION','DEVELOPING')
+            if family=='F2':transition(tl,ref,b,'RECLAIM_DISCONFIRMS_STRAIGHT_BREAK','INVALIDATED',available_by=available);break
+            if family in {'F4','F5'}:transition(tl,ref,b,'RECLAIM','DEVELOPING',available_by=available)
+            if family=='F6' and balance:transition(tl,ref,b,'EDGE_REJECTION','DEVELOPING',available_by=available)
         elif reclaim is not None and b.open_ms>reclaim.open_ms and inside:
             progress=side*(reclaim.close-b.close)
             if progress>=D('.25')*ref.atr:
                 if opposing is None:
                     opposing=b
-                    if family=='F5':transition(tl,ref,b,'OPPOSING_REVERSAL_ATTEMPT','DEVELOPING')
-                    if family=='F6' and balance:transition(tl,ref,b,'ROTATION','DEVELOPING')
+                    if family=='F5':transition(tl,ref,b,'OPPOSING_REVERSAL_ATTEMPT','DEVELOPING',available_by=available)
+                    if family=='F6' and balance:transition(tl,ref,b,'ROTATION','DEVELOPING',available_by=available)
                 if family=='F4' and initiative is None and previous and is_opposing_initiative(ref,previous,b):
                     initiative=b
-                    transition(tl,ref,b,'OPPOSING_INITIATIVE','DEVELOPING')
+                    transition(tl,ref,b,'OPPOSING_INITIATIVE','CONFIRMED',available_by=available)
         # F6 can reject an ordinary edge visit without requiring a sweep.
         if family=='F6' and balance and touches and inside and previous and side*(previous.close-b.close)>D('.25')*ref.atr:
-            transition(tl,ref,b,'ROTATION','DEVELOPING')
+            transition(tl,ref,b,'ROTATION','DEVELOPING',available_by=available)
         eligible=(reclaim is None and pressure_seen) if family=='F2' else (
             opposing is not None and b.open_ms>opposing.open_ms) if family=='F5' else True
         if outside and broken is None and eligible:
             broken=b;holds=0
-            if family=='F2':transition(tl,ref,b,'BUFFERED_OUTSIDE_CLOSE','DEVELOPING')
-            if family=='F5':transition(tl,ref,b,'REVERSAL_FAILED_REBREAK_SAME_REFERENCE','DEVELOPING')
+            if family=='F2':transition(tl,ref,b,'BUFFERED_OUTSIDE_CLOSE','DEVELOPING',available_by=available)
+            if family=='F5':transition(tl,ref,b,'REVERSAL_FAILED_REBREAK_SAME_REFERENCE','DEVELOPING',available_by=available)
         elif broken is not None and b.open_ms>broken.open_ms:
             if outside:
                 holds+=1
                 if holds==2:
                     transition(tl,ref,b,'LATER_OUTSIDE_ACCEPTANCE',
-                        'DEVELOPING' if family in {'F2','F5'} else 'INVALIDATED')
+                        'CONFIRMED' if family in {'F2','F5'} else 'INVALIDATED',available_by=available)
                     if family in {'F4','F6'}:break
             else:
                 if holds>=2 and family in {'F2','F5'}:
-                    transition(tl,ref,b,'ACCEPTANCE_FAILED','INVALIDATED');break
+                    transition(tl,ref,b,'ACCEPTANCE_FAILED','INVALIDATED',available_by=available);break
                 broken=None;holds=0
         previous=b
-    unobserved_start=not tl and eligible_bars==0
+    unobserved_start=not rows
     result=hypothesis(family,ref,state='INCOMPLETE_HISTORY' if unavailable or unobserved_start else
         'COMPUTED' if tl else 'NO_EVENT_IN_COMPLETE_WINDOW',
         direction=direction,timeline=tl,details={'touch_episodes':touches,'retreat_changes':retreats,
         'same_original_reference':True,'balance_established':balance,'observed_stops':False,
+        'chronology_scope':'RETROSPECTIVE_RECONSTRUCTION' if reconstruct else 'POST_REFERENCE_AVAILABILITY',
         'acceptance_verified':any(e['kind']=='LATER_OUTSIDE_ACCEPTANCE' for e in tl),
         'opposing_initiative_verified':initiative is not None})
     if unavailable:
@@ -197,7 +215,9 @@ def continuation(bars,tick,*,latest=False):
         if amplitude<D('1.2')*r.atr:continue
         impulse=bars[start['index']:s['index']+1];tl=[];pullback=[];prior=None;approached=False
         available=r.available_at
+        time_local=False
         for b in bars[k+1:]:
+            if b.open_ms>=utc(r.available_at).timestamp()*1000:time_local=True
             available=max((available,input_availability((b,))),key=utc)
             if utc(b.end)>utc(r.valid_until):transition(tl,r,b,'EXPIRED','INVALIDATED',available_by=available);break
             if side*(b.close-start['price'])<-r.buffer:
@@ -211,7 +231,7 @@ def continuation(bars,tick,*,latest=False):
                     transition(tl,r,b,'DEFENDED_RESPONSE','DEVELOPING',available_by=available)
             prior=b
         if tl:return hypothesis('F1',r,state='COMPUTED',direction=side,timeline=tl,
-            details={'ladder':ladder,'impulse_start':start['price'],'impulse_end':s['price'],
+            details={'ladder':ladder,'has_post_availability_bar':time_local,'impulse_start':start['price'],'impulse_end':s['price'],
             'impulse_known_at':s['known_at'],'retracement':rho if pullback else None,
             'pullback_impulse_duration_ratio':D(len(pullback))/len(impulse),
             'pullback_impulse_range_ratio':median(b.high-b.low for b in pullback)/median(b.high-b.low for b in impulse)
@@ -229,25 +249,31 @@ def compression_family(bars,tick,refs,*,latest=False):
         q=compression(bars[:i],tick=tick)
         if q['past_percentile']>D('.2'):continue
         b=bars[i-1]
-        candidates=[r for r in refs if utc(r.known_at)<utc(b.end) and utc(b.end)<=utc(r.valid_until)
+        candidates=[r for r in refs if r.availability_basis!='ARCHIVED_SCALE_UNVERIFIED'
+                    and utc(r.known_at).timestamp()*1000<=b.open_ms and utc(b.end)<=utc(r.valid_until)
                     and distance(b.close,r.lo,r.hi,r.atr)<=D('2.5')]
         if not candidates:continue
-        r=min(candidates,key=lambda r:distance(b.close,r.lo,r.hi,r.atr));tl=[]
-        transition(tl,r,b,'QUIET_AT_KNOWN_DECISION','EARLY');expanded=None;side=0
+        r=min(candidates,key=lambda r:(utc(r.available_at).timestamp()*1000>b.open_ms,
+            distance(b.close,r.lo,r.hi,r.atr),r.id));tl=[]
+        available=max((r.available_at,input_availability(bars[:i])),key=utc)
+        transition(tl,r,b,'QUIET_AT_KNOWN_DECISION','EARLY',available_by=available);expanded=None;side=0
         for j in range(i,len(bars)):
             later=bars[j]
-            if utc(later.end)>utc(r.valid_until):transition(tl,r,later,'EXPIRED','INVALIDATED');break
+            available=max((available,input_availability((later,))),key=utc)
+            if utc(later.end)>utc(r.valid_until):transition(tl,r,later,'EXPIRED','INVALIDATED',available_by=available);break
             if expanded is None:
                 atr=wilder_atr(bars[:j])[-1]
                 if not atr:continue
                 dp=displacement(bars[j-1],later,atr,tick)
                 if dp['tr_atr_previous']>=D('1.2') and dp['body_fraction']>=D('.5') and (dp['close_location']>=D('.75') or dp['close_location']<=D('.25')):
                     side=1 if later.close>later.open else -1;expanded=later
-                    transition(tl,r,later,'FIRST_DISPLACEMENT','DEVELOPING')
+                    transition(tl,r,later,'FIRST_DISPLACEMENT','DEVELOPING',available_by=available)
             elif side*(later.close-expanded.open)<=0:
-                transition(tl,r,later,'EXPANSION_FAILED','INVALIDATED');break
-            else:transition(tl,r,later,'RETAINED_PROGRESS','DEVELOPING')
-        return hypothesis('F3',r,state='COMPUTED',direction=side,timeline=tl,details={'past_only_quiet_percentile':q['past_percentile']})
+                transition(tl,r,later,'EXPANSION_FAILED','INVALIDATED',available_by=available);break
+            else:transition(tl,r,later,'RETAINED_PROGRESS','CONFIRMED',available_by=available)
+        return hypothesis('F3',r,state='COMPUTED',direction=side,timeline=tl,details={
+            'past_only_quiet_percentile':q['past_percentile'],
+            'reference_available_at_formation':utc(r.available_at).timestamp()*1000<=b.open_ms})
     return hypothesis('F3',state='NO_EVENT_IN_COMPLETE_WINDOW')
 
 
@@ -262,7 +288,7 @@ def balance_references(bars,tick,*,window=32,baseline_end=None):
     lo=min(b.low for b in base);hi=max(b.high for b in base);buffer=max(2*tick,D('.15')*atr)
     if hi-lo<2*atr:return ()
     if min(len(touch_episodes(base,lo=p,hi=p,atr=atr,buffer=buffer)) for p in (lo,hi))<2:return ()
-    if utc(base[-1].available_at or base[-1].received_at)>utc(base[-1].end)+timedelta(days=7):return ()
+    if utc(input_availability(bars[:end]))>utc(base[-1].end)+timedelta(days=7):return ()
     return tuple(reference(bars,end-1,kind=kind,lo=p,hi=p,direction=side,tick=tick,
         origin=stable_id('BALANCE',tuple(b.id for b in base),side),defining=tuple(base))
         for p,kind,side in [(lo,'RANGE_BOTTOM',-1),(hi,'RANGE_TOP',1)])
@@ -283,10 +309,14 @@ def profile_rotation(profile,bars,tick,*,as_of):
     if not scale:return [hypothesis('F6',state='SOURCE_UNKNOWN')]
     result=[]
     for edge,side in [(profile['val'],-1),(profile['vah'],1)]:
+        dependencies=bars[:k+1]
+        available=max((profile['available_at'],input_availability(dependencies)),key=utc)
+        expiry=utc(profile['window_end'])+timedelta(days=7)
+        if utc(available)>expiry:return [hypothesis('F6',state='STALE',details={'profile_id':profile['id']})]
         r=Reference(bars[0].native_symbol,bars[0].timeframe,'TRUE_VA_EDGE',edge,edge,scale,tick,side,
-            profile['window_start'],profile['window_end'],profile['available_at'],
-            (utc(profile['window_end'])+timedelta(days=7)).isoformat(),(profile['id'],),
-            stable_id('TRUE_PROFILE_EDGE',profile['id'],side),fidelity='TRUE_EXECUTED_PRICE_BIN_PROFILE')
+            profile['window_start'],profile['window_end'],available,expiry.isoformat(),(profile['id'],),
+            stable_id('TRUE_PROFILE_EDGE',profile['id'],side),fidelity='TRUE_EXECUTED_PRICE_BIN_PROFILE',
+            dependency_ids=tuple(x.id for x in dependencies),availability_basis='CONSERVATIVE_KNOWN_BY')
         h=boundary_family('F6',r,bars,as_of=as_of,balance=True)
         h['details'].update({'true_profile':True,'profile_id':profile['id'],
             'profile_window':(profile['window_start'],profile['window_end']),
@@ -296,7 +326,6 @@ def profile_rotation(profile,bars,tick,*,as_of):
 
 
 def value_reversion(bars,tick,balance,*,anchor_ms=None,anchor_known_at=None,latest=False):
-    if not balance:return hypothesis('F7',state='SOURCE_UNKNOWN',details={'reason':'MEASURED_BALANCE_REQUIRED'})
     # The anchor is declared by UTC, never selected using the later extension.
     from .observations import iso_seconds
     event_anchor=anchor_ms is not None
@@ -307,60 +336,78 @@ def value_reversion(bars,tick,balance,*,anchor_ms=None,anchor_known_at=None,late
     session=[b for b in bars if start<=b.open_ms and (event_anchor or b.open_ms<start+86400000)]
     if not session or session[0].open_ms!=start:
         return hypothesis('F7',state='INSUFFICIENT_HISTORY',details={'reason':'COMPLETE_UTC_SESSION_REQUIRED'})
-    for i in (range(len(session)-1,16,-1) if latest else range(17,len(session))):
-        if int(utc(balance[0].known_at).timestamp()*1000)>session[i-1].open_ms:continue
+    if len(session)<17:
+        return hypothesis('F7',state='INSUFFICIENT_HISTORY',details={
+            'reason':'ANCHOR_CANNOT_SUPPLY_17_CLOSED_BARS' if not event_anchor and bars[0].timeframe=='4h'
+                else 'ANCHOR_BASELINE_INCOMPLETE','anchor_ms':start})
+    if not balance:return hypothesis('F7',state='SOURCE_UNKNOWN',details={'reason':'MEASURED_BALANCE_REQUIRED'})
+    early=None
+    for i in (range(len(session),16,-1) if latest else range(17,len(session)+1)):
+        if any(utc(r.available_at).timestamp()*1000>session[i-1].open_ms or utc(r.valid_until)<utc(session[i-1].end)
+               for r in balance):continue
         atr=wilder_atr(session[:i])[-1]
         if not atr:continue
         value=value_extension(session[:i],anchor_ms=start,anchor_known_at=anchor_known_at,atr_ref=atr)
         ext=value['distance_atr']
         if ext is None or abs(ext)<1:continue
         side=-1 if ext>0 else 1;mean=value['vwap_whole_bars'];b=session[i-1]
+        if utc(input_availability(session[:i]))>utc(b.end)+timedelta(days=7):continue
         r=reference(session,i-1,kind='EVENT_VWAP_ANCHOR' if event_anchor else 'SESSION_VWAP_ANCHOR',
             lo=mean,hi=mean,direction=side,tick=tick,
             origin=stable_id('EVENT_ANCHOR' if event_anchor else 'UTC_SESSION',start,anchor_known_at,b.id),
             defining=tuple(session[:i]));tl=[]
-        transition(tl,r,b,'CONDITIONAL_VALUE_EXTENSION','EARLY');prior=b
+        available=max((r.available_at,*(x.available_at for x in balance)),key=utc)
+        transition(tl,r,b,'CONDITIONAL_VALUE_EXTENSION','EARLY',available_by=available);prior=b
         for later in session[i:]:
+            available=max((available,input_availability((later,))),key=utc)
             if side*(later.close-prior.close)>0 and side*(later.close-b.close)>0:
-                transition(tl,r,later,'FAILED_FURTHER_PROGRESS_RETURN','DEVELOPING')
+                transition(tl,r,later,'FAILED_FURTHER_PROGRESS_RETURN','CONFIRMED',available_by=available)
             if side*(later.close-b.close)<-r.atr:
-                transition(tl,r,later,'ACCEPTED_EXTENSION_REPRICING','INVALIDATED');break
+                transition(tl,r,later,'ACCEPTED_EXTENSION_REPRICING','INVALIDATED',available_by=available);break
             if side*(later.close-mean)>=0:
-                transition(tl,r,later,'PRIOR_VALUE_REACHED','LATE');break
+                transition(tl,r,later,'PRIOR_VALUE_REACHED','LATE',available_by=available);break
             prior=later
-        return hypothesis('F7',r,state='COMPUTED',direction=side,timeline=tl,
-            details={**value,'anchor_ms':start,'anchor_known_at':anchor_known_at})
-    return hypothesis('F7',state='NO_EVENT_IN_COMPLETE_WINDOW')
+        outcome=hypothesis('F7',r,state='COMPUTED',direction=side,timeline=tl,
+            details={**value,'anchor_ms':start,'anchor_known_at':anchor_known_at,'balance_reference_ids':[x.id for x in balance]})
+        if not latest or outcome['stage']=='CONFIRMED':return outcome
+        if early is None:early=outcome
+    return early or hypothesis('F7',state='NO_EVENT_IN_COMPLETE_WINDOW')
 
 
 def relative_family(bars,benchmark,refs,*,latest=False):
     if benchmark is None:return hypothesis('F8',state='SOURCE_CAPABILITY_REQUIRED')
     if len(bars)<36:return hypothesis('F8')
-    rows=residual_series(bars,benchmark)
+    try:rows=residual_series(bars,benchmark)
+    except ContractError as error:
+        if str(error) not in {'INCOHERENT_TEMPORAL_JOIN','MISSING_OR_MISALIGNED_BARS'}:raise
+        return hypothesis('F8',state='SOURCE_UNKNOWN',details={'reason':str(error)})
     for i in (range(len(bars),35,-1) if latest else range(36,len(bars)+1)):
         rel=residual_persistence(rows[i-3:i])
         side=rel['direction']
         if not side:continue
         b=bars[i-1]
-        known=[r for r in refs if utc(r.known_at).timestamp()*1000<=b.open_ms and utc(r.valid_until)>=utc(b.end)
+        known=[r for r in refs if r.availability_basis!='ARCHIVED_SCALE_UNVERIFIED'
+               and utc(r.available_at).timestamp()*1000<=b.open_ms and utc(r.valid_until)>=utc(b.end)
                and distance(b.close,r.lo,r.hi,r.atr)<=D('2.5')]
         if not known:continue
         r=min(known,key=lambda r:distance(b.close,r.lo,r.hi,r.atr));tl=[]
-        transition(tl,r,b,'PERSISTENT_RESIDUAL_AT_LOCAL_DECISION','EARLY')
+        available=input_availability([*bars[:i],*benchmark[:i]])
+        transition(tl,r,b,'PERSISTENT_RESIDUAL_AT_LOCAL_DECISION','EARLY',available_by=available)
         for j in range(i,len(bars)):
             later=bars[j]
             if utc(later.end)>utc(r.valid_until):transition(tl,r,later,'EXPIRED','INVALIDATED');break
+            available=max((available,input_availability((bars[j],benchmark[j]))),key=utc)
             rj=residual_persistence(rows[j-2:j+1])
             if rj['direction']==-side:
-                transition(tl,r,later,'OPPOSING_PERSISTENT_RESIDUAL','INVALIDATED');break
+                transition(tl,r,later,'OPPOSING_PERSISTENT_RESIDUAL','INVALIDATED',available_by=available);break
             level=r.hi if side==1 else r.lo
             if side*(later.close-level)>r.buffer:
-                transition(tl,r,later,'LOCAL_STRUCTURAL_CONSEQUENCE','DEVELOPING')
+                transition(tl,r,later,'LOCAL_STRUCTURAL_CONSEQUENCE','DEVELOPING',available_by=available)
         return hypothesis('F8',r,state='COMPUTED',direction=side,timeline=tl,details=rel)
     return hypothesis('F8',state='NO_EVENT_IN_COMPLETE_WINDOW')
 
 
-def shock_family(bars,tick,*,liquidation=None,latest=False):
+def shock_family(bars,tick,*,liquidation=None,latest=False,as_of=None):
     if len(bars)<35:return hypothesis('F9')
     atr=wilder_atr(bars);trs=true_ranges(bars)
     expired=0
@@ -370,24 +417,41 @@ def shock_family(bars,tick,*,liquidation=None,latest=False):
         past=[trs[j]/atr[j-1] for j in range(max(15,i-32),i) if atr[j-1]]
         if len(past)<16 or sum(x<trs[i]/atr[i-1] for x in past)/len(past)<D('.9'):continue
         b=bars[i];side=1 if b.close>=b.open else -1
-        if utc(b.available_at or b.received_at)>utc(b.end)+timedelta(days=7):
+        if utc(input_availability(bars[:i+1]))>utc(b.end)+timedelta(days=7):
             expired+=1;continue
         r=reference(bars,i,kind='SHOCK_BOUNDARY',lo=b.low,hi=b.high,direction=side,tick=tick,
             origin=stable_id('SHOCK',b.id),defining=(b,));tl=[]
         transition(tl,r,b,'POST_SHOCK','EARLY');stable=0;prior=b
+        extreme=b.high if side==1 else b.low
+        phase='POST_SHOCK';available=r.available_at
         for later in bars[i+1:]:
             if utc(later.end)>utc(r.valid_until):transition(tl,r,later,'EXPIRED','INVALIDATED');break
-            new_extreme=later.high>b.high if side==1 else later.low<b.low
-            if new_extreme:
-                transition(tl,r,later,'RENEWED_EXTREME_SECOND_LEG','DEVELOPING');stable=0
-            elif later.high-later.low<b.high-b.low:
-                stable+=1
-                if stable==2:transition(tl,r,later,'STABILIZATION_CANDIDATE','DEVELOPING')
+            available=max((available,input_availability((later,))),key=utc)
+            price=later.high if side==1 else later.low
+            new_extreme=side*(price-extreme)>0
             midpoint=(b.open+b.close)/2
-            if side*(later.close-midpoint)<0<=side*(prior.close-midpoint):
-                transition(tl,r,later,'SHOCK_MIDPOINT_RECLAIM','DEVELOPING')
-            elif side*(prior.close-midpoint)<0<=side*(later.close-midpoint):
-                transition(tl,r,later,'SHOCK_DIRECTION_REACCEPTED','DEVELOPING')
+            recovered=side*(later.close-midpoint)<0
+            was_recovered=side*(prior.close-midpoint)<0
+            if new_extreme:
+                was_stable=stable>=2 and not recovered and not was_recovered
+                extreme=price;stable=0
+                kind='RENEWED_EXTREME_SECOND_LEG' if was_stable else 'SHOCK_EXTENSION_BEFORE_STABILIZATION'
+                phase='SECOND_LEG' if was_stable else 'EXTENDING'
+                transition(tl,r,later,kind,'DEVELOPING',available_by=available)
+            elif recovered!=was_recovered or later.high-later.low>=b.high-b.low:
+                if stable:
+                    transition(tl,r,later,'STABILIZATION_RESET','DEVELOPING',available_by=available)
+                stable=0
+                phase='RECOVERY_AGAINST_SHOCK' if recovered else 'POST_SHOCK'
+            else:
+                stable+=1
+                if stable==2:
+                    phase='STABILIZING_AFTER_RECOVERY' if recovered else 'STABILIZING'
+                    transition(tl,r,later,'STABILIZATION_CANDIDATE','DEVELOPING',available_by=available)
+            if recovered and not was_recovered:
+                transition(tl,r,later,'SHOCK_MIDPOINT_RECLAIM','DEVELOPING',available_by=available)
+            elif was_recovered and not recovered:
+                transition(tl,r,later,'SHOCK_DIRECTION_REACCEPTED','DEVELOPING',available_by=available)
             prior=later
         observed=False
         if liquidation and liquidation.get('classification')=='OBSERVED_FORCED_EXECUTIONS':
@@ -396,13 +460,18 @@ def shock_family(bars,tick,*,liquidation=None,latest=False):
             observed=(liquidation['coverage'] in {'COMPLETE','SAMPLED'}
                 and utc(liquidation['window_start']).timestamp()*1000<=b.open_ms
                 and utc(b.end)<=utc(liquidation['known_at'])<=utc(bars[-1].end)
-                and liquidation['observed_notional_usdt']>0)
-        return hypothesis('F9',r,state='COMPUTED',direction=side,timeline=tl,
+                and liquidation.get('available_at') is not None
+                and utc(liquidation['available_at'])<=utc(as_of or bars[-1].received_at)
+                and any(b.open_ms<=utc(at).timestamp()*1000<b.end_ms
+                    for _,at in liquidation.get('observed_events',())))
+        response_side=0 if side*(bars[-1].close-(b.open+b.close)/2)<0 else side
+        return hypothesis('F9',r,state='COMPUTED',direction=response_side,timeline=tl,
             details={'classification':'POST_SHOCK_WITH_OBSERVED_LIQUIDATIONS' if observed else 'POST_SHOCK',
                 'confirmed_liquidation':False,'observed_liquidation_coverage':liquidation['coverage'] if observed else None,
                 'causal_liquidation_cascade':None,'tr_atr_previous':trs[i]/atr[i-1],
                 'shock_candle_midpoint':(b.open+b.close)/2,
                 'current_response':'RECOVERY_AGAINST_SHOCK' if side*(bars[-1].close-(b.open+b.close)/2)<0 else 'SHOCK_SIDE_RETAINED',
+                'observed_shock_direction':side,'stabilization_phase':phase,'consecutive_stable_bars':stable,
                 'repeated_unchanged_stabilization_is_not_a_new_event':True})
     return hypothesis('F9',state='STALE' if expired else 'NO_EVENT_IN_COMPLETE_WINDOW',
         details={'expired_before_first_available':expired})
@@ -416,7 +485,7 @@ def evaluate_families(bars,tick,*,cutoff,as_of,benchmark=None,references=(),prof
     if benchmark is not None:
         benchmark=closed_prefix(benchmark,cutoff=cutoff,as_of=as_of)
         # Even a missing/short benchmark must not veto the independent families.
-        if len(benchmark)!=len(bars):benchmark=None
+        if len(benchmark)!=len(bars) or benchmark[0].native_symbol==bars[0].native_symbol:benchmark=None
     refs=tuple(r for r in references if utc(r.known_at)<=utc(cutoff) and utc(r.available_at)<=utc(as_of))
     if any(r.native_symbol!=bars[0].native_symbol or r.timeframe!=bars[0].timeframe for r in refs):
         raise ContractError('REFERENCE_BAR_IDENTITY')
@@ -427,11 +496,19 @@ def evaluate_families(bars,tick,*,cutoff,as_of,benchmark=None,references=(),prof
             if found:balance=found;break
     result=[continuation(bars,tick,latest=current_episodes),compression_family(bars,tick,refs,latest=current_episodes),
             value_reversion(bars,tick,balance,latest=current_episodes,**(event_anchor or {})),relative_family(bars,benchmark,refs,latest=current_episodes),
-            shock_family(bars,tick,liquidation=liquidation,latest=current_episodes)]
-    for profile in profiles:result.extend(profile_rotation(profile,bars,tick,as_of=as_of))
-    for f in ('F2','F4','F5','F6'):
-        candidates=balance if f=='F6' else refs
-        if candidates:
-            result.extend(boundary_family(f,r,bars,as_of=as_of,balance=f=='F6') for r in candidates)
-        else:result.append(hypothesis(f,state='SOURCE_UNKNOWN',details={'reason':'PREKNOWN_MEANINGFUL_REFERENCE_REQUIRED'}))
+            shock_family(bars,tick,liquidation=liquidation,latest=current_episodes,as_of=as_of)]
+    for profile in profiles:
+        try:
+            if utc(profile['window_end'])>utc(cutoff):raise ContractError('PROFILE_WINDOW_AFTER_CUTOFF')
+            result.extend(profile_rotation(profile,bars,tick,as_of=as_of))
+        except ContractError as error:
+            result.append(hypothesis('F6',state='SOURCE_UNKNOWN',details={'profile_reason':str(error)}))
+    for candidates,group in ((refs,('F2','F4','F5')),(balance,('F6',))):
+        if not candidates:
+            result.extend(hypothesis(f,state='SOURCE_UNKNOWN',
+                details={'reason':'PREKNOWN_MEANINGFUL_REFERENCE_REQUIRED'}) for f in group)
+        for ref in candidates:
+            observations=_boundary_observations(ref,bars,as_of,None,current_episodes)
+            result.extend(boundary_family(f,ref,bars,as_of=as_of,balance=f=='F6',
+                reconstruct=current_episodes,observations=observations) for f in group)
     return sorted(result,key=lambda h:(h['family'],h['id']))

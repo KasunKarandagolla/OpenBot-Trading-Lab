@@ -298,8 +298,12 @@ class FamilyChronologyOracles(unittest.TestCase):
         row={'id':'SYNTHETIC_FORCE','native_symbol':'TESTUSDT','venue':'BINANCE_USDM',
             'kind':'OBSERVED_FORCED_EXECUTION','at':iso_seconds(START+40*3600+5),'price':110,'base':2}
         args={'native_symbol':'TESTUSDT','venue':'BINANCE_USDM','start':start,'end':end,'coverage':'SAMPLED','source_hash':'SYNTHETIC'}
-        observed=liquidations([row],**args)
+        unreceived=liquidations([row],**args)
+        self.assertEqual(shock_family(b,TICK,liquidation=unreceived)['details']['classification'],'POST_SHOCK')
+        observed=liquidations([row],**args,available_at=b[41].end)
         x=shock_family(b,TICK,liquidation=observed)
+        self.assertEqual(shock_family(b,TICK,liquidation=observed,as_of=end)['details']['classification'],'POST_SHOCK')
+        with self.assertRaises(ContractError):liquidations([row],**args,available_at=start)
         self.assertEqual(x['details']['classification'],'POST_SHOCK_WITH_OBSERVED_LIQUIDATIONS')
         self.assertEqual(x['details']['observed_liquidation_coverage'],'SAMPLED')
         modeled=liquidations([],**{**args,'coverage':'MODELED'})
@@ -570,10 +574,12 @@ class NamedMethodOracles(unittest.TestCase):
         self.assertEqual(gap_lifecycle(overlap,TICK,as_of=overlap[-1].end),[])
 
     def test_m11_contextual_ote_is_not_a_standalone_fibonacci_signal(self):
-        b=flat();r=ref(b,lo=95,hi=97,known=15)
+        b=flat();r=ref(b,lo=95,hi=97,known=15,kind='ORDER_BLOCK_CANDIDATE')
         a={'kind':'SWING_LOW','index':3,'known_at':b[5].end,'available_at':b[5].end,'price':D(90),'id':'SYNTHETIC_A'}
         z={'kind':'SWING_HIGH','index':10,'known_at':b[12].end,'available_at':b[12].end,'price':D(110),'id':'SYNTHETIC_B'}
-        args={'start':a,'end':z,'known_at':b[12].end,'at':b[-1].end,'zones':(r,)}
+        scope={'native_symbol':r.native_symbol,'timeframe':r.timeframe}
+        args={'start':{**a,**scope},'end':{**z,**scope},'known_at':b[12].end,'at':b[-1].end,
+              'zones':(r,),'zone_states':{r.id:zone_lifecycle(r,b,as_of=b[-1].end)}}
         self.assertTrue(ote(price=96,**args)['contextual_candidate'])
         self.assertFalse(ote(price=100,**args)['contextual_candidate'])
         self.assertFalse(ote(price=96,**{**args,'zones':()})['contextual_candidate'])
@@ -612,7 +618,8 @@ class NamedMethodOracles(unittest.TestCase):
                                                                as_of=at, inputs={'M12': parent})}
         self.assertEqual(methods['M12']['status'], 'INCOMPLETE_HISTORY')
         self.assertIsNone(methods['M12']['value'])
-        self.assertEqual(methods['M01']['status'], 'COMPUTED')
+        self.assertEqual(methods['M01']['status'], 'INSUFFICIENT_HISTORY')
+        self.assertEqual(methods['M03']['status'], 'COMPUTED')
 
     def test_m12_selects_latest_received_parent_without_child_hindsight(self):
         from datetime import timedelta
@@ -638,7 +645,8 @@ class NamedMethodOracles(unittest.TestCase):
         missing={m['method_id']:m for m in evaluate_methods(child[1:],TICK,cutoff=child[-1].end,
                  as_of=child[-1].end,inputs={'M12':{'parent_bars':parent_bars,**options}})}
         self.assertEqual(missing['M12']['reason'],'INCOMPLETE_CRT_CHILD_WINDOW')
-        self.assertEqual(missing['M01']['status'],'COMPUTED')
+        self.assertEqual(missing['M01']['status'],'INSUFFICIENT_HISTORY')
+        self.assertEqual(missing['M03']['status'],'COMPUTED')
         future=bars([(100,103,99,102)],tf='4h',start=parent_bars[-1].end_ms//1000)
         self.assertEqual(selected,select_crt_parent(parent_bars+future,**options,cutoff=child[-1].end,
                          as_of=child[-1].end,tick=TICK,native_symbol='TESTUSDT'))
@@ -863,7 +871,7 @@ class RemotePackAndRuntimeOracles(unittest.TestCase):
         self.assertEqual(qualified_route_a(bundle,None,native_symbol='TESTUSDT',timeframe='1h',cutoff=b[-1].end),[])
         cap={'production_enabled':True,'qualification':'QUALIFIED','venue':'BINANCE_USDM',
             'exact_contracts':['TESTUSDT'],'timeframes':['1h'],'cutoff':b[-1].end,
-            'formula_version':'families-6a.1','source_oracle_receipt_hash':'SYNTHETIC_QUALIFICATION_CONTRACT_TEST_ONLY','families':['F2']}
+            'formula_version':'families-d82.1','source_oracle_receipt_hash':'SYNTHETIC_QUALIFICATION_CONTRACT_TEST_ONLY','families':['F2']}
         nominated=qualified_route_a(bundle,cap,native_symbol='TESTUSDT',timeframe='1h',cutoff=b[-1].end)
         self.assertEqual(nominated[0]['family'],'F2')
         with self.assertRaises(ContractError):qualified_route_a(bundle,{**cap,'venue':'SPOT'},native_symbol='TESTUSDT',timeframe='1h',cutoff=b[-1].end)

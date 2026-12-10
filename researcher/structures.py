@@ -3,7 +3,7 @@
 Trial predicates implement blueprint §§7–9 formation facts. No readiness,
 profitability, hidden liquidity, institution or order-execution claims.
 """
-from dataclasses import dataclass, asdict, replace
+from dataclasses import dataclass, asdict, fields, replace
 from decimal import Decimal as D
 import json
 import sqlite3
@@ -59,14 +59,20 @@ class Reference:
 
     @cached_property
     def id(self):
-        identity=asdict(self)
-        for field in ('available_at','atr','tick','dependency_ids','availability_basis'):
-            identity.pop(field)  # Reuse original frozen scale on later retrieval.
+        # Reuse original frozen identity across scale and availability revisions.
+        excluded={'available_at','atr','tick','dependency_ids','availability_basis'}
+        identity={field.name:getattr(self,field.name) for field in fields(self) if field.name not in excluded}
         return stable_id(VERSION,identity)
 
     @cached_property
     def buffer(self):
         return max(2*self.tick,D("0.15")*self.atr)
+
+
+def reference_summary(ref):
+    fields={k:v for k,v in ref.items() if k!='dependency_ids'}
+    if 'dependency_ids' in ref:fields['calculation_dependency_count']=len(ref['dependency_ids'])
+    return fields
 
 
 @dataclass(frozen=True)
@@ -274,71 +280,148 @@ def equal_level_references(bars,tick,*,as_of):
     return result
 
 
+def swing_significance(bars,index,kind,atr):
+    """Comparable two-sided pivot prominence on its own frozen scale."""
+    if index<2 or index+2>=len(bars) or not atr:return None
+    left,right=bars[index-2:index],bars[index+1:index+3]
+    pivot=bars[index]
+    if kind=='SWING_HIGH':
+        leg=pivot.high-max(min(b.low for b in left),min(b.low for b in right))
+    elif kind=='SWING_LOW':
+        leg=min(max(b.high for b in left),max(b.high for b in right))-pivot.low
+    else:return None
+    return leg/atr
+
+
 def swing_breaks(bars,tick,*,as_of):
     bars=visible_bars(bars,as_of)
     refs=swing_references(bars,tick,as_of=as_of)
-    events=[];trend="UNKNOWN"
+    events=[];broken={};scale=wilder_atr(bars) if len(bars)>=15 else ()
     swings=confirmed_swings(bars) if bars else []
+    by_pivot={r.origin:r for r in refs}
+    comparable=[];ladder='UNKNOWN'
+    if scale:
+        for swing in swings:
+            k=max(14,swing['known_index'])
+            prominence=swing_significance(bars,swing['index'],swing['kind'],scale[k])
+            if prominence is not None and prominence>=1:
+                comparable.append((swing,input_availability(bars[:k+1])))
     for b in bars:
-        known=[s for s in swings if utc(s["available_at"]).timestamp()*1000<=b.open_ms]
-        ladder=swing_ladder(known)
-        if ladder in {"HH_HL","LH_LL"}:trend=ladder
-        for r in refs:
-            if (utc(r.available_at).timestamp()*1000>b.open_ms or utc(r.valid_until)<utc(b.end)
-                    or any(e.reference_id==r.id for e in events)):continue
-            broken=b.close>r.hi+r.buffer if r.direction==1 else b.close<r.lo-r.buffer
-            if broken:
-                opposing=(trend=="HH_HL" and r.direction==-1 or trend=="LH_LL" and r.direction==1)
-                kind="CHOCH_CANDIDATE" if opposing else "BOS" if trend!="UNKNOWN" else "SWING_BREAK_UNCLASSIFIED"
-                events.append(event(r,b,kind,evidence="PREKNOWN_SWING_BREAK; MSS_REQUIRES_CONTEXT"))
-    return {"references":refs,"events":events}
+        preknown=[s for s,available in comparable if utc(available).timestamp()*1000<=b.open_ms]
+        ladder=swing_ladder(preknown)
+        # Freeze the most recent comparable upper and lower structural swings.
+        active={s['kind']:by_pivot[s['id']] for s in preknown if s['id'] in by_pivot
+            and utc(by_pivot[s['id']].valid_until)>=utc(b.end)}
+        for r in active.values():
+            if r.id in broken:continue
+            outside=b.close>r.hi+r.buffer if r.direction==1 else b.close<r.lo-r.buffer
+            if outside:
+                opposing=(ladder=='HH_HL' and r.direction==-1 or ladder=='LH_LL' and r.direction==1)
+                kind='CHOCH_CANDIDATE' if opposing else 'BOS' if ladder in {'HH_HL','LH_LL'} else 'SWING_BREAK_UNCLASSIFIED'
+                e=event(r,b,kind,evidence='PREKNOWN_COMPARABLE_SWING; CLOSE_BREAK_BEFORE_ACCEPTANCE')
+                events.append(e);broken[r.id]=e
+    lifecycles={r.id:boundary_events(r,bars,as_of=as_of)['events']
+        for r in refs if r.id in broken}
+    return {'references':refs,'events':events,'lifecycles':lifecycles,'comparable_ladder':ladder,
+        'comparable_pivot_ids':[s['id'] for s,_ in comparable]}
+
+
+def zone_lifecycle(ref,bars,*,as_of):
+    """Walk one frozen zone. Separate active geometry from retrospective visits."""
+    if any(b.native_symbol!=ref.native_symbol or b.timeframe!=ref.timeframe for b in bars):
+        raise ContractError('REFERENCE_BAR_IDENTITY')
+    if utc(ref.available_at)>utc(as_of):
+        return {'status':'SOURCE_UNKNOWN','events':[],'reference_id':ref.id,'active':False}
+    events=[];count=0;breach=None;flipped=False;fraction=D(0);visits=0;armed=True
+    state='ACTIVE';touch_bar=None;response=False;inputs_available=ref.available_at
+    covered=[];cumulative=D(0)
+    gap=ref.kind=='FVG_CANDIDATE'
+    def emit(bar,kind):
+        events.append(replace(event(ref,bar,kind),available_at=inputs_available))
+    for b in bars:
+        if b.open_ms<utc(ref.known_at).timestamp()*1000:continue
+        if utc(b.end)>utc(as_of) or utc(b.received_at)>utc(as_of):break
+        inputs_available=max((inputs_available,input_availability((b,))),key=utc)
+        if utc(b.end)>utc(ref.valid_until):
+            emit(b,'EXPIRED');state='EXPIRED';break
+        touched=b.high>=ref.lo and b.low<=ref.hi
+        through=b.close<ref.lo-ref.buffer if ref.direction==1 else b.close>ref.hi+ref.buffer
+        if breach is None and touched:
+            if armed:
+                visits+=1;armed=False;touch_bar=b;response=False
+                kind='ZONE_MITIGATED' if gap else 'FIRST_ZONE_REVISIT' if visits==1 else 'SUBSEQUENT_ZONE_REVISIT'
+                emit(b,kind)
+            span=ref.hi-ref.lo
+            lo,hi=max(b.low,ref.lo),min(b.high,ref.hi)
+            fraction=max(fraction,(hi-lo)/span if span else D(1))
+            if cumulative<1:
+                merged=[]
+                for start,end in sorted([*covered,(lo,hi)]):
+                    if merged and start<=merged[-1][1]:
+                        merged[-1]=(merged[-1][0],max(end,merged[-1][1]))
+                    else:
+                        merged.append((start,end))
+                covered=merged
+                cumulative=sum((end-start for start,end in covered),D(0))/span if span else D(1)
+                if cumulative==1:
+                    state='CONSUMED';emit(b,'ZONE_GEOMETRY_CONSUMED')
+        elif breach is None and not touched and max(ref.lo-b.high,b.low-ref.hi,D(0))>=D('.5')*ref.atr:
+            armed=True
+        if breach is None:
+            if touch_bar and not response and b.open_ms>touch_bar.open_ms and (
+                    b.close>ref.hi+ref.buffer if ref.direction==1 else b.close<ref.lo-ref.buffer):
+                response=True;emit(b,'LATER_ZONE_RESPONSE')
+            count=count+1 if through else 0
+            if count==2:
+                breach=b;emit(b,'ZONE_ACCEPTED_THROUGH');state='INVALIDATED'
+        elif touched and through and not flipped:
+            flipped=True;emit(b,'IFVG_OPPOSITE_SIDE_RETEST' if gap else 'BREAKER_OPPOSITE_SIDE_RETEST')
+            state='IFVG_CANDIDATE' if gap else 'BREAKER_CANDIDATE'
+        elif flipped and (b.close>ref.hi+ref.buffer if ref.direction==1 else b.close<ref.lo-ref.buffer):
+            emit(b,'IFVG_INVALIDATED' if gap else 'BREAKER_INVALIDATED')
+            state='IFVG_INVALIDATED' if gap else 'BREAKER_INVALIDATED';break
+    if utc(as_of)>utc(ref.valid_until) and state in {'ACTIVE','CONSUMED','IFVG_CANDIDATE','BREAKER_CANDIDATE'}:
+        state='EXPIRED'
+    return {'reference_id':ref.id,'status':state,'active':state=='ACTIVE',
+        'role_flip_active':state in {'IFVG_CANDIDATE','BREAKER_CANDIDATE'},
+        'events':[{**asdict(e),'id':e.id,'scope':'POST_AVAILABILITY' if utc(e.occurred_from)>=utc(ref.available_at)
+            else 'HISTORICAL_RECONSTRUCTION'} for e in events],
+        'visits':visits,'mitigation_fraction_bar_overlap':fraction,'cumulative_range_overlap':cumulative,
+        'accepted_breach':breach is not None,
+        'breaker_candidate':flipped,'intrabar_execution':None}
 
 
 def gap_lifecycle(bars,tick,*,as_of):
     from datetime import timedelta
     from .observations import iso_seconds
     bars=visible_bars(bars,as_of)
+    scales=wilder_atr(bars) if len(bars)>=15 else ()
     gaps=[]
     for i in range(2,len(bars)):
         a,m,b=bars[i-2:i+1]
         direction=1 if b.low>a.high else -1 if b.high<a.low else 0
         if not direction:continue
         lo,hi=(a.high,b.low) if direction==1 else (b.high,a.low)
-        available=b.available_at or b.received_at
+        atr=scales[i] if scales else None
+        dependencies=bars[:i+1] if atr else bars[i-2:i+1]
+        available=input_availability(dependencies)
         expires=(utc(b.end)+timedelta(days=7)).isoformat()
         if utc(available)>utc(expires):continue
-        # ATR optional: a raw three-bar gap is distinguishable from meaningful displacement gap.
-        scales = wilder_atr(bars[:i+1]) if i >= 14 else []
-        atr = scales[-1] if scales else None
-        prior_atr = scales[-3] if scales else None  # ATR before the middle candle.
         ref=Reference(b.native_symbol,b.timeframe,"FVG_CANDIDATE",lo,hi,atr or tick,tick,direction,
-            iso_seconds(a.open_ms//1000),b.end,available,expires,(a.id,m.id,b.id),stable_id(a.id,b.id,"FVG"))
-        ev=[event(ref,b,"ZONE_BIRTH")];breach=None;consecutive=0;state="BORN"
-        inverse=False;mitigated=D(0)
-        for later in bars[i+1:]:
-            if utc(later.end)>utc(expires):ev.append(event(ref,later,"EXPIRED"));state="EXPIRED";break
-            touched=later.high>=lo and later.low<=hi
-            penetration=max(D(0),min(later.high,hi)-max(later.low,lo))/(hi-lo)
-            if touched and breach is None:
-                mitigated=max(mitigated,penetration)
-                ev.append(event(ref,later,"ZONE_MITIGATED"));state="MITIGATED"
-            through=later.close<lo-ref.buffer if direction==1 else later.close>hi+ref.buffer
-            if breach is None:
-                consecutive=consecutive+1 if through else 0
-                if consecutive==2:
-                    breach=later;ev.append(event(ref,later,"ZONE_ACCEPTED_THROUGH"));state="INVALIDATED"
-            elif later.open_ms>breach.open_ms and touched and through and not inverse:
-                inverse=True;ev.append(event(ref,later,"IFVG_OPPOSITE_SIDE_RETEST"));state="IFVG_CANDIDATE"
-            elif inverse and (later.close>hi+ref.buffer if direction==1 else later.close<lo-ref.buffer):
-                ev.append(event(ref,later,"IFVG_INVALIDATED"));state="IFVG_INVALIDATED";break
+            iso_seconds(a.open_ms//1000),b.end,available,expires,(a.id,m.id,b.id),stable_id(a.id,b.id,"FVG"),
+            dependency_ids=tuple(x.id for x in dependencies),
+            availability_basis='ACTUAL' if all(x.available_at for x in dependencies) else 'CONSERVATIVE_KNOWN_BY')
+        birth=event(ref,b,"ZONE_BIRTH")
+        life=zone_lifecycle(ref,bars[i+1:],as_of=as_of)
+        prior_atr=scales[i-2] if scales else None
         meaningful=False
         if atr and prior_atr:
             dp=displacement(a,m,prior_atr,tick)
-            meaningful=bool(hi-lo>max(2*tick,D("0.1")*atr)
-                and dp["tr_atr_previous"]>=D("1.2") and dp["body_fraction"]>=D("0.5"))
-        gaps.append({"reference":ref,"events":[{**asdict(e),"id":e.id} for e in ev],"status":state,
-            "mitigation_fraction_max_bar_overlap":mitigated,"meaningful_displacement_subclass":meaningful,
-            "institutional_intent":None,"production_enabled":False})
+            meaningful=hi-lo>max(2*tick,D("0.1")*atr) and dp["tr_atr_previous"]>=D("1.2") and dp["body_fraction"]>=D("0.5")
+        gaps.append({**life,"reference":ref,
+            "events":[{**asdict(birth),"id":birth.id},*life['events']],
+            "mitigation_fraction_max_bar_overlap":life['mitigation_fraction_bar_overlap'],
+            "meaningful_displacement_subclass":meaningful,"institutional_intent":None,"production_enabled":False})
     return gaps
 
 
@@ -532,13 +615,12 @@ class ResearchLedger:
         raw['source_ids']=tuple(raw['source_ids'])
         frozen=Reference(**raw)
         if frozen.id!=ref.id:raise ContractError('IMMUTABLE_LEDGER_CONFLICT')
+        frozen=replace(frozen,dependency_ids=tuple(frozen.dependency_ids))
         if ref.dependency_ids and not frozen.dependency_ids:
-            # Legacy timing is archive evidence only. Keep its original
-            # frozen scale, but use the measured dependency time now.
             later=max((frozen.available_at,ref.available_at),key=utc)
-            return replace(ref,available_at=later,atr=frozen.atr,tick=frozen.tick,
-                availability_basis=ref.availability_basis if utc(later)==utc(ref.available_at)
-                    else 'CONSERVATIVE_KNOWN_BY')
+            compatible=(frozen.atr,frozen.tick)==(ref.atr,ref.tick)
+            return replace(frozen,available_at=later,dependency_ids=ref.dependency_ids if compatible else (),
+                availability_basis=('RECONSTRUCTED_EQUIVALENT_SCALE' if compatible else 'ARCHIVED_SCALE_UNVERIFIED'))
         return frozen
 
     def _immutable(self,table,key,columns,values,body):

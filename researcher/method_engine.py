@@ -11,7 +11,7 @@ from .contracts import ContractError, number, symbol, utc
 from .numerics import (confirmed_swings, swing_ladder, wilder_atr, displacement,
     anchored_value, touch_episodes, efficiency, input_availability)
 from .structures import (Reference, stable_id, event, swing_breaks, gap_lifecycle,
-    equal_level_references, swing_references)
+    equal_level_references, zone_lifecycle)
 from .family_engine import (closed_prefix, boundary_family, balance_references,
     reference, evaluate_families)
 from .measurements import (value_extension, flow_divergence, persistent_residual,
@@ -19,7 +19,7 @@ from .measurements import (value_extension, flow_divergence, persistent_residual
 from .specialists import (true_profile, profile_nodes, first_profile_revisit,
     footprint, aggression_attempts, liquidations, profile_analysis, SpecialistEnvelope,trade_delta)
 
-VERSION='method-engine-6a.1'
+VERSION='method-engine-d82.1'
 DEPENDENCIES={
     'M14':'PRIMARY_SOURCE_TIMING_DEFINITION_AND_CRYPTO_APPLICABILITY',
     'M15':'KEEPSY_PRIMARY_SOURCE_EXACT_OPERATIONAL_RULES',
@@ -45,35 +45,6 @@ def result(method, value=None, *, status=None, reason=None):
         'implemented_code':method!='M15','source_supported':False,
         'method_formation_verified':False,'whole_universe_coverage':False,
         'empirically_useful':False,'production_enabled':False,'version':VERSION}
-
-
-def zone_lifecycle(ref,bars,*,as_of):
-    """Same original zone, two distal closes, then *later* retest; no new box."""
-    if any(b.native_symbol!=ref.native_symbol or b.timeframe!=ref.timeframe for b in bars):
-        raise ContractError('REFERENCE_BAR_IDENTITY')
-    if utc(ref.available_at)>utc(as_of):return {'status':'SOURCE_UNKNOWN','events':[],'reference_id':ref.id}
-    events=[];count=0;breach=None;flipped=False;fraction=D(0);visits=0;armed=True
-    for b in bars:
-        if b.open_ms<int(utc(ref.known_at).timestamp()*1000):continue
-        if utc(b.end)>utc(ref.valid_until):events.append(event(ref,b,'EXPIRED'));break
-        touched=b.high>=ref.lo and b.low<=ref.hi
-        through=b.close<ref.lo-ref.buffer if ref.direction==1 else b.close>ref.hi+ref.buffer
-        if touched and armed:
-            visits+=1;armed=False;events.append(event(ref,b,'FIRST_ZONE_REVISIT' if visits==1 else 'SUBSEQUENT_ZONE_REVISIT'))
-        elif not touched and max(ref.lo-b.high,b.low-ref.hi,D(0))>=D('.5')*ref.atr:armed=True
-        if touched:
-            span=ref.hi-ref.lo
-            fraction=max(fraction,max(D(0),min(b.high,ref.hi)-max(b.low,ref.lo))/span if span else D(1))
-        if breach is None:
-            count=count+1 if through else 0
-            if count==2:breach=b;events.append(event(ref,b,'ZONE_ACCEPTED_THROUGH'))
-        elif b.open_ms>breach.open_ms and touched and through and not flipped:
-            flipped=True;events.append(event(ref,b,'BREAKER_OPPOSITE_SIDE_RETEST'))
-        elif flipped and (b.close>ref.hi+ref.buffer if ref.direction==1 else b.close<ref.lo-ref.buffer):
-            events.append(event(ref,b,'BREAKER_INVALIDATED'));break
-    return {'reference_id':ref.id,'events':[dict(asdict(e),id=e.id) for e in events],
-        'visits':visits,'mitigation_fraction_bar_overlap':fraction,'accepted_breach':breach is not None,
-        'breaker_candidate':flipped,'intrabar_execution':None}
 
 
 def order_blocks(bars,tick,*,as_of,breaks=None):
@@ -106,30 +77,47 @@ def order_blocks(bars,tick,*,as_of,breaks=None):
     return out
 
 
-def ote(*,start,end,price,known_at,at,zones):
-    """Independent confirmed impulse + actual pre-known structural confluence."""
+def ote(*,start,end,price,known_at,at,zones,zone_states=None):
+    """Versioned retracement trial with compatible, independently born active zones."""
     if (start['kind']==end['kind'] or start['index']>=end['index']
             or utc(start['known_at'])>utc(known_at) or utc(end['known_at'])>utc(known_at)
             or utc(known_at)>utc(at) or not start['id'] or not end['id']):
         raise ContractError('INDEPENDENT_CONFIRMED_IMPULSE_REQUIRED')
     a,b=number(start['price']),number(end['price']);amp=abs(b-a)
     if not amp:raise ContractError('ZERO_IMPULSE')
-    side=1 if b>a else -1;rho=side*(b-number(price))/amp
+    side=1 if b>a else -1;price=number(price);rho=side*(b-price)/amp
     dates=(start.get('available_at'),end.get('available_at'))
     available=max((known_at,*dates),key=utc) if all(dates) else None
-    confluence=[r.id for r in zones if utc(r.available_at)<=utc(at)<=utc(r.valid_until)
-        and r.lo-r.buffer<=number(price)<=r.hi+r.buffer]
+    scope=(start.get('native_symbol'),start.get('timeframe'))
+    same_scope=all(scope) and scope==(end.get('native_symbol'),end.get('timeframe'))
+    impulse_sources={s.get('pivot_bar_id') for s in (start,end)}
+    impulse_ids=(start['id'],end['id'])
+    confluence=[]
+    for r in zones:
+        if (not same_scope or (r.native_symbol,r.timeframe)!=scope
+                or r.kind not in {'FVG_CANDIDATE','ORDER_BLOCK_CANDIDATE','SUPPLY_DEMAND_CANDIDATE'}
+                or r.direction!=side or r.origin in impulse_ids or impulse_sources.intersection(r.source_ids)
+                or r.availability_basis=='ARCHIVED_SCALE_UNVERIFIED'
+                or not utc(r.available_at)<=utc(at)<=utc(r.valid_until)
+                or not (zone_states or {}).get(r.id,{}).get('active')
+                or not r.lo-r.buffer<=price<=r.hi+r.buffer
+                or amp<D('1.2')*r.atr):continue
+        confluence.append(r.id)
     visible=available is not None and utc(available)<=utc(at)
-    return {'retracement':rho if visible else None,'in_ote_band':visible and D('.62')<=rho<=D('.79'),
-        'contextual_candidate':visible and D('.62')<=rho<=D('.79') and bool(confluence),
-        'impulse_available_at':available,
-        'zone_ids':confluence if visible else [],'impulse_ids':(start['id'],end['id']),'independent_confirmation':False}
+    in_band=visible and D('.62')<=rho<=D('.79')
+    return {'definition':'OTE_62_79_PERCENT_TRIAL_V1',
+        'retracement':rho if visible else None,'in_ote_band':in_band,
+        'contextual_candidate':in_band and bool(confluence),
+        'impulse_available_at':available,'zone_ids':confluence if visible else [],
+        'impulse_ids':impulse_ids,'independent_confirmation':False}
 
 
 def crt(ref,bars,*,as_of):
     if ref.kind!='CRT_CANDLE':raise ContractError('PRESELECTED_COMPLETED_CRT_REFERENCE_REQUIRED')
     if not bars or bars[0].timeframe == ref.timeframe:
-        return boundary_family('F4',ref,bars,as_of=as_of)
+        trial=boundary_family('F4',ref,bars,as_of=as_of)
+        trial['details'].update(selection='SAME_INTERVAL_CANDLE_RANGE_TRIAL',canonical_cross_timeframe=False)
+        return trial
     from .observations import WIDTHS
 
     timeframe = bars[0].timeframe
@@ -203,7 +191,8 @@ def amd(bars,tick,*,session_start,balance_end,as_of):
     if not base or base[0].open_ms!=int(utc(session_start).timestamp()*1000) or base[-1].end_ms!=int(utc(balance_end).timestamp()*1000):
         raise ContractError('INCOMPLETE_SESSION_BALANCE')
     refs=balance_references(base,tick,window=len(base),baseline_end=len(base))
-    return {'definition':'PREDECLARED_CRYPTO_SESSION_AMD_VARIANT','institutional_manipulation':None,
+    return {'definition':'PREDECLARED_CRYPTO_SESSION_AMD_VARIANT_V1','session_start':session_start,
+        'balance_end':balance_end,'session_clock':'UTC','canonical_qualified':False,'institutional_manipulation':None,
         'branches':[boundary_family('F4',r,bars,as_of=as_of) for r in refs],
         'status':'COMPUTED' if refs else 'NO_EVENT_IN_COMPLETE_WINDOW'}
 
@@ -382,7 +371,9 @@ def evaluate_methods(bars,tick,*,cutoff,as_of,benchmark=None,references=(),famil
     gaps=gap_lifecycle(bars,tick,as_of=as_of)
     ob=order_blocks(bars,tick,as_of=as_of,breaks=breaks) if len(bars)>=15 else []
     zones=[*refs,*(g['reference'] for g in gaps),*(o['reference'] for o in ob)]
-    if len(bars)>=5:results['M01']=result('M01',{'swings':swings,'ladder':swing_ladder(swings)})
+    if len(bars)>=5:results['M01']=result('M01',{'swings':swings,'ladder':swing_ladder(swings),
+        'comparable_ladder':breaks['comparable_ladder'],'comparable_pivot_ids':breaks['comparable_pivot_ids']})
+    else:results['M01']=result('M01',status='INSUFFICIENT_HISTORY',reason='FIVE_CLOSED_BARS_REQUIRED')
     # MSS requires an opposing significant break + same-side prior sweep + displacement.
     mss=[]
     for e in breaks['events']:
@@ -394,28 +385,38 @@ def evaluate_methods(bars,tick,*,cutoff,as_of,benchmark=None,references=(),famil
         dp=displacement(bars[i-1],bars[i],scale,tick)
         sweeps=[x['available_at'] for r in refs if r.direction==-e.direction
             for x in boundary_family('F4',r,bars[:i],as_of=as_of)['timeline']
-            if x['kind']=='RECLAIM' and utc(x['known_at'])<utc(e.known_at)]
+            if x['kind']=='RECLAIM' and utc(x['available_at']).timestamp()*1000<=bars[i].open_ms]
         if sweeps and dp['tr_atr_previous']>=D('1.2') and dp['body_fraction']>=D('.5'):
             available=max((e.available_at,input_availability(bars[:i+1]),min(sweeps,key=utc)),key=utc)
             mss.append(dict(asdict(e),kind='MSS_CANDIDATE',id=stable_id(e.id,'MSS'),available_at=available))
-    if len(bars)>=15:results['M02']=result('M02',{'breaks':[dict(asdict(e),id=e.id) for e in breaks['events']],'mss':mss})
+    if len(bars)>=15:results['M02']=result('M02',{'breaks':[dict(asdict(e),id=e.id) for e in breaks['events']],'mss':mss,'same_reference_lifecycles':breaks['lifecycles']})
     results['M03']=result('M03',{'horizontal':[{'reference_id':r.id,'episodes':touch_episodes(
         [b for b in bars if b.open_ms>=utc(r.available_at).timestamp()*1000],lo=r.lo,hi=r.hi,atr=r.atr,buffer=r.buffer)}
         for r in refs if any(b.open_ms>=utc(r.available_at).timestamp()*1000 for b in bars)],
         'supply_demand_full_candle_displacement_bos_candidates':ob})
     results['M04']=result('M04',equal_level_references(bars,tick,as_of=as_of))
-    results['M05']=result('M05',[boundary_family('F4',r,bars,as_of=as_of) for r in refs])
+    shared_sweeps=[h for h in (families or []) if h['family']=='F4' and h['reference_id']]
+    results['M05']=result('M05',shared_sweeps or [boundary_family('F4',r,bars,as_of=as_of) for r in refs])
     results['M06']=result('M06',ob)
-    zone_results=[zone_lifecycle(r,bars,as_of=as_of) for r in zones]
+    zone_results=[*(zone_lifecycle(r,bars,as_of=as_of) for r in refs),
+        *(o['lifecycle'] for o in ob),*({k:v for k,v in g.items() if k!='reference'} for g in gaps)]
+    zone_states={z['reference_id']:z for z in zone_results}
     results['M07']=result('M07',zone_results)
     results['M08']=result('M08',gaps)
     results['M09']=result('M09',[g for g in gaps if any(e['kind']=='IFVG_OPPOSITE_SIDE_RETEST' for e in g['events'])])
     results['M10']=result('M10',zone_results)
-    if 'M11' in inputs:results['M11']=result('M11',ote(**inputs['M11']))
+    if 'M11' in inputs:
+        params=dict(inputs['M11'])
+        # Recompute current status from compatible selected history.
+        if utc(params['at'])>utc(as_of):raise ContractError('OTE_AS_OF_OUTSIDE_EVIDENCE')
+        params['zone_states']={r.id:zone_lifecycle(r,bars,as_of=params['at']) for r in params['zones']
+            if r.native_symbol==bars[0].native_symbol and r.timeframe==bars[0].timeframe
+            and bars[0].open_ms<=utc(r.known_at).timestamp()*1000<=bars[-1].end_ms}
+        results['M11']=result('M11',ote(**params))
     elif len(swings)>=2:
         end=swings[-1];starts=[s for s in swings[:-1] if s['kind']!=end['kind'] and s['index']<end['index']]
         if starts:results['M11']=result('M11',ote(start=starts[-1],end=end,price=bars[-1].close,
-            known_at=end['known_at'],at=cutoff,zones=zones))
+            known_at=end['known_at'],at=as_of,zones=zones,zone_states=zone_states))
     if 'M12' in inputs:
         try:
             supplied = inputs['M12']
@@ -449,7 +450,7 @@ def evaluate_methods(bars,tick,*,cutoff,as_of,benchmark=None,references=(),famil
             if scale:
                 r=reference(bars,selected,kind='CRT_CANDLE',lo=b.low,hi=b.high,direction=1,
                     tick=tick,origin=stable_id('CRT_UTC_FIRST_CANDLE',b.id),defining=(b,))
-                results['M12']=result('M12',{'selection':'PREDECLARED_UTC_FIRST_COMPLETED_CANDLE_VARIANT',
+                results['M12']=result('M12',{'selection':'PREDECLARED_UTC_FIRST_COMPLETED_CANDLE_VARIANT','canonical_cross_timeframe':False,
                     'upper':crt(r,bars,as_of=as_of),'lower':crt(Reference(**{**asdict(r),'direction':-1}),bars,as_of=as_of)})
     if 'M13' in inputs:results['M13']=result('M13',amd(bars,tick,as_of=as_of,**inputs['M13']))
     elif bars[0].timeframe=='15m':
@@ -470,7 +471,17 @@ def evaluate_methods(bars,tick,*,cutoff,as_of,benchmark=None,references=(),famil
         if h['family']=='F6' and h.get('reference') and h['reference']['kind'] in {'RANGE_TOP','RANGE_BOTTOM'}
         and h.get('details',{}).get('balance_established')}
     balance=tuple(measured.values()) or balance_references(bars,tick)
-    results['M16']=result('M16',auction(balance,bars,as_of=as_of))
+    profiles=tuple(p for p in inputs.get('true_profiles',())
+        if p.get('native_symbol')==bars[0].native_symbol and p.get('venue')=='BINANCE_USDM'
+        and p.get('true_profile') and p.get('coverage')=='COMPLETE'
+        and utc(p['available_at'])<=utc(as_of) and utc(p['window_end'])<=utc(cutoff))
+    auction_result=auction(balance,bars,as_of=as_of)
+    auction_result['executed_profile_branches']=[h for h in (families or [])
+        if h['family']=='F6' and h.get('details',{}).get('true_profile')]
+    if len(profiles)==2:
+        try:auction_result.update(auction((),bars,as_of=as_of,profiles=profiles),price_only_branches=auction_result['price_only_branches'])
+        except ContractError as error:auction_result['profile_migration_unavailable']=str(error)
+    results['M16']=result('M16',auction_result)
     # Only a complete UTC session earns the exact first-moment name.
     day=bars[-1].open_ms//86400000*86400000
     session=[b for b in bars if b.open_ms>=day]
@@ -478,12 +489,19 @@ def evaluate_methods(bars,tick,*,cutoff,as_of,benchmark=None,references=(),famil
         from .observations import iso_seconds
         anchor=iso_seconds(day//1000)
         results['M19']=result('M19',anchored_value(session,anchor_ms=day,anchor_known_at=anchor))
-        if len(session)>=17:
-            atr=wilder_atr(session)[-1]
-            if atr:
-                v=value_extension(session,anchor_ms=day,anchor_known_at=anchor,atr_ref=atr)
-                results['M20']=result('M20',{'measured_balance':bool(balance),'value':v,
-                    'reversion_formation':[h for h in (families or []) if h['family']=='F7']})
+    reversion=[h for h in (families or []) if h['family']=='F7']
+    values=[h['details'] for h in reversion if 'vwap_whole_bars' in h['details']]
+    if values:
+        results['M20']=result('M20',{'measured_balance':bool(balance),'value':values[-1],
+            'reversion_formation':reversion})
+    elif len(session)>=17 and session[0].open_ms==day:
+        atr=wilder_atr(session)[-1]
+        if atr:
+            v=value_extension(session,anchor_ms=day,anchor_known_at=anchor,atr_ref=atr)
+            results['M20']=result('M20',{'measured_balance':bool(balance),'value':v,
+                'reversion_formation':reversion})
+    elif bars[0].timeframe=='4h':
+        results['M20']=result('M20',status='INCOMPLETE_HISTORY',reason='COMPATIBLE_PREDECLARED_4H_ANCHOR_REQUIRED')
     anchor=bars[0].open_ms
     from .observations import iso_seconds
     results['M21']=result('M21',{'anchor_ms':anchor,'fidelity':'BAR_AGGRESSOR_NOT_FOOTPRINT',
@@ -494,12 +512,25 @@ def evaluate_methods(bars,tick,*,cutoff,as_of,benchmark=None,references=(),famil
     if 'M21' in inputs:results['M21']=specialist_method('M21',**inputs['M21'])
     if benchmark is not None and len(bars)>=36:
         bench=closed_prefix(benchmark,cutoff=cutoff,as_of=as_of)
-        if len(bench)==len(bars):results['M29']=result('M29',{
-            'relative':persistent_residual(bars,bench),'sector':specialist_sector(inputs.get('M29'),cutoff,bars[-1].native_symbol)})
+        if len(bench)==len(bars) and bench[0].native_symbol!=bars[0].native_symbol:
+            try:
+                relative=persistent_residual(bars,bench)
+                results['M29']=result('M29',{'relative':relative,
+                    'sector':specialist_sector(inputs.get('M29'),cutoff,bars[-1].native_symbol)})
+            except ContractError as error:
+                results['M29']=result('M29',status='INVALID_SOURCE_INPUT',reason=str(error))
     results['M30']=result('M30',{'families':[h for h in (families or []) if h['family'] in {'F3','F9'}],
         'breadth':inputs.get('breadth',{'status':'SOURCE_CAPABILITY_REQUIRED','reason':'SYNCHRONIZED_FULL_INVENTORY_RETURNS'})})
+    if profiles:
+        results['M17']=result('M17',profiles[-1])
+        results['M18']=result('M18',profile_analysis(profiles[-1]))
     for method in ('M17','M18','M22','M23','M24','M25','M26','M27','M28','M31'):
-        if method in inputs:results[method]=specialist_method(method,**inputs[method])
+        if method in inputs:
+            try:
+                if method=='M24' and inputs.get('M23')==inputs[method] and results['M23']['status']=='COMPUTED':
+                    results[method]=result(method,results['M23']['value'])
+                else:results[method]=specialist_method(method,**inputs[method])
+            except ContractError as error:results[method]=result(method,status='INVALID_SOURCE_INPUT',reason=str(error))
     return list(results.values())
 
 

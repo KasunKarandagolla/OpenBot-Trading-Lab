@@ -1289,7 +1289,7 @@ def run_job(key):
         report=sanitize(report)
         report['output_payload_sha256']=digest(encode({k:v for k,v in report.items()
             if k not in {'persistence','output_payload_sha256'}}).encode())
-        write_report(folder/'report.json',report)
+        write_report(folder/'report.json',report,compact=True)
         from .diagnostic_export import export_job
         artifact=export_job(folder,report,config)
         _transition(folder,'EXPORTED',artifact=artifact)

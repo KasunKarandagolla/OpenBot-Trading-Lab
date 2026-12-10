@@ -398,7 +398,7 @@ class CompleteWorkflow(unittest.TestCase):
 
     def test_owner_command_real_scanner_both_passes_and_verified_zip(self):
         job,status,r=self.run_workflow()
-        self.assertEqual(runner.run_job(job)['state'],'COMPLETED',r.get('ai_research'))
+        self.assertEqual(runner.run_job(job)['state'],'COMPLETED',status.get('reason'))
         ai=r['ai_research']
         finalists=ai['stages']['SHORTLIST']['supplied_ids']
         self.assertEqual(ai['state'],'AI_RESEARCH_COMPLETE')
@@ -487,12 +487,17 @@ class CompleteWorkflow(unittest.TestCase):
                 'zip_sha256':digest(raw),'zip_integrity':True,'trade_authorization':False}
             (ROOT/'work/final-e2e-proof.json').write_text(encode(proof)+'\n')
 
-    def test_aged_point_quotes_depth_refresh_and_consumed_obstacle_invalidate_candidate(self):
+    def test_aged_point_quotes_refresh_and_late_history_keeps_unknown_room(self):
         job,status,r=self.run_workflow(invalidate=True,age_points=True)
         self.assertEqual(r['ai_research']['state'],'AI_RESEARCH_COMPLETE',r['ai_research'])
         self.assertNotIn('AAAUSDT',{c['instrument'] for c in r['conditional_research_candidates']})
-        self.assertTrue(any(c['native_symbol']=='AAAUSDT' and c['disposition'] in {
-            'FIRST_OPPOSING_OBSTACLE_CONSUMED','DECISION_ZONE_DISTANT_OR_UNKNOWN','INVALID_LATE_OR_SOURCE_UNASSESSABLE'}
+        # The fixture supplies the entire history at receipt, after its
+        # historical events. Its later point cannot prove a preknown obstacle.
+        aaa=[c for c in r['research_hypotheses'] if c['instrument']=='AAAUSDT']
+        self.assertTrue(aaa)
+        self.assertTrue(all(c['research_room']['status']=='ROOM_UNKNOWN' for c in aaa))
+        self.assertTrue(any(c['current_price'] and float(c['current_price']['value'])==129.6 for c in aaa))
+        self.assertTrue(any(c['native_symbol']=='AAAUSDT' and c['disposition']=='CAUSAL_PREMISE_CONTRADICTED'
             for c in r['conditional_research_dispositions']))
         self.assertGreaterEqual(self.offset,61)
         self.assertTrue(r['point_reconciliation']['depth_snapshots'])

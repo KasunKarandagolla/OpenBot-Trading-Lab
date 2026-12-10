@@ -11,45 +11,51 @@ def attach(card,facts,references,bars,instrument,source,depth,assumptions,*,as_o
     ids=list(card.evidence_ids);ref=card.reference;received=source['receipt']['received_at_utc']
     def add(measurement,value,units,*,end=None,available=None,provider='OFFICIAL_BINANCE_SELECTED',source_hash=None,age=None):
         end=end or card.cutoff;available=available or received
-        fid=fact_id(card.id,measurement,value,source_hash or source['source_response_sha256'])
-        f=Fact(fid,instrument,measurement,value,units,card.timeframe,end,available,available,
-            max((available,received),key=utc),provider,source_hash or source['source_response_sha256'],
-            'EXACT_REPORTED',True,'QUALIFIED',card.mode,age or 300*WIDTHS[card.timeframe])
-        facts[f.id]=f;ids.append(f.id)
+        source_hash=source_hash or source['source_response_sha256']
+        age=age or 300*WIDTHS[card.timeframe]
+        received_at=max((available,received),key=utc)
+        fid=fact_id(instrument.native_symbol,card.mode,measurement,value,units,card.timeframe,
+            end,available,received_at,provider,source_hash,age)
+        if fid not in facts:
+            facts[fid]=Fact(fid,instrument,measurement,value,units,card.timeframe,end,available,available,
+                received_at,provider,source_hash,'EXACT_REPORTED',True,'QUALIFIED',card.mode,age)
+        ids.append(fid)
     add('DECISION_PRICE',(ref.lo+ref.hi)/2,'USDT_PER_BASE',end=ref.known_at,available=ref.available_at,
         provider='FROZEN_REFERENCE_LEDGER:'+ref.id,source_hash=digest(encode(ref).encode()))
-    # Significance is a declared measured pivot subclass, never a rolling level.
-    pivots=[j for j,b in enumerate(bars) if b.open_ms//1000==int(utc(ref.created_at).timestamp())]
-    if pivots:
-        k=pivots[0]
-        if 2<=k<len(bars)-2:
-            level=ref.hi if ref.direction==1 else ref.lo
-            leg=min(level-min(b.low for b in bars[k-2:k]),level-min(b.low for b in bars[k+1:k+3])) if ref.direction==1 else min(
-                max(b.high for b in bars[k-2:k])-level,max(b.high for b in bars[k+1:k+3])-level)
-            if leg>=ref.atr:
-                add('REFERENCE_SIGNIFICANCE','MED','ORDINAL',end=ref.known_at,available=ref.available_at)
-    add('DECISION_PROXIMITY',abs(bars[-1].close-(ref.lo+ref.hi)/2)<=ref.atr,'BOOLEAN')
+    from .structures import swing_significance
+    from .candidate_review import first_opposing_obstacle
+    # Preserve the supported cutoff price independently of any quote.
+    cutoff_price=bars[-1]
+    add('STRUCTURAL_CUTOFF_PRICE',cutoff_price.close,'USDT_PER_BASE',
+        end=cutoff_price.end,available=cutoff_price.available_at or received)
+    for i,bar in enumerate(bars):
+        if bar.open_ms==utc(ref.created_at).timestamp()*1000:
+            prominence=swing_significance(bars,i,ref.kind,ref.atr)
+            if prominence is not None and prominence>=1:
+                add('REFERENCE_SIGNIFICANCE','HIGH' if prominence>=2 else 'MED','ORDINAL',
+                    end=ref.known_at,available=ref.available_at)
+            break
+    add('DECISION_PROXIMITY',abs(cutoff_price.close-(ref.lo+ref.hi)/2)<=ref.atr,'BOOLEAN')
     side=next(h.direction for h in card.hypotheses if h.family==card.primary_family)
-    direction=1 if side=='BULLISH' else -1
-    relevant=[b for b in bars if b.open_ms>=int(utc(card.window_start).timestamp()*1000)]
-    for r in references:
-        if r.id==ref.id or r.native_symbol!=card.native_symbol:continue
-        if utc(r.known_at)>utc(card.window_start):continue
-        edge=r.lo if direction==1 else r.hi
-        add('OBSTACLE_LIFECYCLE',{'reference_id':r.id,'after':card.window_start,
-            'consumed':any(b.high>=edge if direction==1 else b.low<=edge for b in relevant)},'REFERENCE_STATE')
+    direction=1 if side=='BULLISH' else -1 if side=='BEARISH' else 0
+    origin=(ref.lo+ref.hi)/2
+    choice=first_opposing_obstacle(card,references,origin,direction) if direction else None
+    if choice and utc(ref.available_at)<=utc(card.window_start):
+        _,rid,edge,_=choice
+        relevant=[b for b in bars if b.open_ms>=int(utc(card.window_start).timestamp()*1000)]
+        if relevant:
+            add('OBSTACLE_LIFECYCLE',{'reference_id':rid,'after':card.window_start,
+                'consumed':any(b.high>=edge if direction==1 else b.low<=edge for b in relevant)},'REFERENCE_STATE')
     # Horizon and declared scenarios are independently sourceable. A depth gap
     # must not erase unrelated answers or become an undifferentiated UNKNOWN.
     for measurement,value,units in (
         ('ROUND_TRIP_FEE_BPS',D(assumptions['round_trip_fee_assumption_bps']),'BPS'),
         ('FUNDING_BOUND_BPS',D(assumptions['funding_assumption_bound_bps']),'BPS'),
         ('HORIZON_SECONDS',D(assumptions['max_horizon_seconds']),'SECONDS'),
-        ('HORIZON_RELEVANT',bool(card.events) and (utc(as_of)-utc(
-            card.formation['families'][card.primary_family]['timeline'][-1]['known_at'] if card.formation else
-            card.events[-1]['known_at'])).total_seconds()<=54000,'BOOLEAN')):
+        ('HORIZON_RELEVANT',bool(card.events) and utc(as_of)<=utc(ref.valid_until),'BOOLEAN')):
         add(measurement,value,units,provider='DECLARED_RESEARCH_SCENARIO:'+assumptions['fee_source'],
             source_hash=digest(encode(assumptions).encode()),end=card.cutoff)
-    if not depth:return tuple(ids),{'status':'SOURCE_GAP','reason':'NO_CURRENT_TARGETED_DEPTH',
+    if not depth or not direction:return tuple(ids),{'status':'SOURCE_GAP','reason':'NO_CURRENT_TARGETED_DEPTH',
         'source_gaps':['DEPTH_USDT_WITHIN_ROOM','SLIPPAGE_BOUND_BPS'],
         'answered_independently':['ROUND_TRIP_FEE_BPS_SCENARIO','FUNDING_BOUND_BPS_SCENARIO','HORIZON_RELEVANT']}
     from dataclasses import replace
@@ -72,7 +78,7 @@ def attach(card,facts,references,bars,instrument,source,depth,assumptions,*,as_o
         add(measurement,value,units,provider='DECLARED_RESEARCH_SCENARIO:'+assumptions['fee_source'],
             source_hash=digest(encode(assumptions).encode()),end=card.cutoff)
     return tuple(ids),{**cost,'assumptions':assumptions,'room':room,
-        'horizon_scope':'RESEARCH_QUESTION_EXPIRES_WITHIN_15H; NO_PREDICTED_PRICE_ARRIVAL'}
+        'horizon_scope':'DECLARED_COST_SCENARIO_INTERVAL; PRICE_ARRIVAL_UNKNOWN'}
 
 
 def refresh_cached(export,api,pulse,members,assumptions,*,clock,sources,refresh=True):
@@ -83,6 +89,7 @@ def refresh_cached(export,api,pulse,members,assumptions,*,clock,sources,refresh=
     """
     from dataclasses import replace,asdict
     from .handoff import decode_export
+    from .family_engine import VERSION as family_version
     from .economic_sources import depth_snapshot
     from .candidate_review import remaining_room
     from .contracts import ContractError
@@ -90,7 +97,7 @@ def refresh_cached(export,api,pulse,members,assumptions,*,clock,sources,refresh=
     cards=[];facts={};references={};faults=[];depths={};consumed=[]
     for card,own,refs in decode_export(export):
         n=card.native_symbol;inst=members[n]
-        if card.formation and card.primary_family not in sources.qualified(n,card.timeframe,card.cutoff,as_of=clock()):
+        if card.formation and card.primary_family not in sources.qualified(n,card.timeframe,card.cutoff,as_of=clock(),formula_version=family_version):
             card=replace(card,qualification='TRIAL')
         ids=list(card.evidence_ids)
         def add(measurement,value,units,end,received,provider,source_hash,age=30):
@@ -107,9 +114,9 @@ def refresh_cached(export,api,pulse,members,assumptions,*,clock,sources,refresh=
                 add('RESEARCH_PRICE',(b['values']['bid']+b['values']['ask'])/2,'USDT_PER_BASE',end,received,'OFFICIAL_BINANCE_TOP_OF_BOOK',sha)
                 add('SPREAD_BPS',b['values']['spread_bps'],'BPS',end,received,'OFFICIAL_BINANCE_TOP_OF_BOOK',sha)
             else:faults.append({'phase':'cached_quote','symbol':n,'code':'FRESH_BOOK_UNAVAILABLE_OR_AMBIGUOUS'})
-            at=clock();latest=card.formation['families'][card.primary_family]['timeline'][-1] if card.formation else card.events[-1]
-            add('HORIZON_RELEVANT',(utc(at)-utc(latest['known_at'])).total_seconds()<=54000,'BOOLEAN',at,at,
-                'DECLARED_RESEARCH_SCENARIO:CURRENT_RESEARCH_HORIZON',digest(encode([latest['id'],at]).encode()))
+            at=clock()
+            add('HORIZON_RELEVANT',utc(at)<=utc(card.reference.valid_until),'BOOLEAN',at,at,
+                'DECLARED_RESEARCH_SCENARIO:CURRENT_REFERENCE_VALIDITY',digest(encode([card.id,at]).encode()))
             card=replace(card,evidence_ids=tuple(ids))
             room=remaining_room(card,own,refs,as_of=clock())
             if room['status']=='ROOM_EXHAUSTED' and books:
@@ -190,7 +197,7 @@ def refresh_selected(cards,facts,references,api,inventory,assumptions,*,clock,ma
     members={i.native_symbol:i for i in inventory.instruments};depths={}
     ranking={}
     for c in cards:
-        if c.native_symbol in {'BTCUSDT','ETHUSDT'} or c.native_symbol not in books:continue
+        if c.native_symbol not in books:continue
         primary=next(h for h in c.hypotheses if h.family==c.primary_family)
         if primary.contradicting_ids or not primary.supporting_ids:continue
         b=books[c.native_symbol];mid=(b['values']['bid']+b['values']['ask'])/2
@@ -198,8 +205,7 @@ def refresh_selected(cards,facts,references,api,inventory,assumptions,*,clock,ma
         ranking[c.native_symbol]=min(ranking.get(c.native_symbol,D('Infinity')),d)
     depth_started=time.monotonic()
     preferred=set(preferred_symbols)
-    eligible=(n for n in ranking if ranking[n]<=D('2.5'))
-    for n in sorted(eligible,key=lambda n:(n not in preferred,ranking[n],n))[:max_depth]:
+    for n in sorted(ranking,key=lambda n:(n not in preferred,ranking[n],n))[:max_depth]:
         at=utc(clock())
         reusable=[d for d in existing_depths if d.get('native_symbol')==n
                   and 0 <= (at-utc(d['time'])).total_seconds() <= 30
@@ -226,10 +232,12 @@ def refresh_selected(cards,facts,references,api,inventory,assumptions,*,clock,ma
         ids=[i for i in c.evidence_ids if facts[i].measurement not in {
             'RESEARCH_PRICE','SPREAD_BPS','DEPTH_USDT_WITHIN_ROOM','SLIPPAGE_BOUND_BPS','DISPLAYED_BOOK_PROBE'}]
         def add(measurement,value,units,end,received,provider,sha):
-            fid=fact_id(c.id,measurement,value,sha)
-            facts[fid]=Fact(fid,members[c.native_symbol],measurement,value,units,'CURRENT',end,end,
-                received,received,provider,sha,'EXACT_REPORTED',True,'QUALIFIED',c.mode,30,
-                cluster='EXECUTION_FRICTION');ids.append(fid)
+            fid=fact_id(c.native_symbol,c.mode,measurement,value,units,'CURRENT',end,received,provider,sha)
+            if fid not in facts:
+                facts[fid]=Fact(fid,members[c.native_symbol],measurement,value,units,'CURRENT',end,end,
+                    received,received,provider,sha,'EXACT_REPORTED',True,'QUALIFIED',c.mode,30,
+                    cluster='EXECUTION_FRICTION')
+            ids.append(fid)
         b=books.get(c.native_symbol)
         if b:
             add('RESEARCH_PRICE',(b['values']['bid']+b['values']['ask'])/2,'USDT_PER_BASE',
