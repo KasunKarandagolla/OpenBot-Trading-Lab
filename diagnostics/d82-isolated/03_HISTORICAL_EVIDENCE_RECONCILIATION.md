@@ -1,0 +1,30 @@
+# Historical evidence reconciliation
+
+Original frozen December 11, 2026 cutoffs are listed below in UTC. The inventory checkpoint and acquisition checkpoint agree on the exact verified inventory and content hash. 520 Binance USDT perpetual contracts were eligible from 965 source rows, with 445 exclusions and zero identity-quarantined contracts. The exact symbols and source identities are retained in the local reconciliation JSON, and the symbols are also in `eligible-contracts.txt`.
+
+| Lane | Frozen cutoff UTC | Reported | Qualified broad price | Nominations | Obligation leads | Retained closed histories |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 15m | 13:30 | 520/520 | 520/520 | 418 | 398 | 2 |
+| 1h | 13:00 | 520/520 | 520/520 | 510 | 483 | 2 |
+| 4h | 12:00 | 520/520 | 520/520 | 492 | 492 | 2 |
+
+`ResearchEvidence.coverage` (150–229) counts reported observations by row and qualifies essential fields. The nine qualified scalar fields for every symbol in each lane are close, width16, quiet_percentile, progress16, prior_high16, prior_low16, tr_fraction, body_fraction and quote_rvol32. Exception and participation-unavailable counts were zero. The `acquisition_complete=true` flag describes exact inventory and qualified broad acquisition under this contract. The checkpoint independently records no all-market structural coverage, no full CORE, no production remote-method evaluations and no qualified specialist evaluations. The original model evaluated zero scopes and submitted zero findings.
+
+Basis dispatched 11 batches each for 15m and 1h and zero for 4h. Missing 4h pack columns were atr_explicit, displacement, efficiency16, lower_distance, upper_distance, pressure_lower and pressure_upper. The same seven extra fields were provider-reported on 15m and 1h with unverified lookback. Additional provider-reported scalar records and separate point records did not provide qualified current execution economics or specialist confirmation. The final two fault records were targeted `STALE_OR_INCOMPLETE_BAR_TAIL` for BTCUSDT and ETHUSDT 1h. The final evidence nevertheless contains two qualified **frozen** 1h windows ending 13:00 UTC, which can be used historically with their provenance. The targeted faults cannot qualify a later tail. The final packet shows Binance 1,570 physical requests and weight 3,188 and Basis 25 requests out of 100. The reported Basis quota after acquisition was null. No per-request status ledger establishes which provider dominated individual bottlenecks.
+
+All 1,420 `NOMINATION` rows are descriptive `PREMATURE` nominations, one per symbol/timeframe before the assessment-route filter. Across lanes, 389 contracts appear three times, 122 twice and nine once. The 1,373 assessment leads are 398/483/492 lane memberships covering 520 distinct contracts: 351 three times, 151 twice and 18 once. Multiple routes can support one nomination. For example, 456 of 510 1h nominations have at least two routes. The scope obligations use broad structure, quiet, relative and participation witnesses and selective inspected structure from each populated lane. They do not imply 1,373 actionable opportunities or decisions to acquire separate histories. The union includes all eligible contracts, so nomination status alone is weak triage.
+
+| Held evidence | Count and qualification |
+| --- | --- |
+| Broad scope, scalars | 1,560 broad scope records and 29,640 scalar records. 14,040 qualified scalar measurements. |
+| Retained history | Six histories for BTCUSDT and ETHUSDT, 300 closed bars each. 15m starts on December 8 at 10:30, 1h on November 29 at 01:00, 4h on October 22 at 12:00. Every window ends at its corresponding frozen cutoff. |
+| Structure | 2,320 events, 385 references, 795 trial candidates and 795 structural-room records. Candidates are non-independent structures across six selected symbol/timeframe histories. None becomes an opportunity by inclusion. |
+| Formal method records | 1,065 across the same six windows. F1–F9 and M01–M33 are present as labels. 826 computed and 132 no-event results are trial records. 107 unavailable include 66 capability-required, 12 definition-pending, eight source-unknown, six source-gap, six range-candidate, five incomplete-history and four insufficient-history cases. |
+| Point records | 1,560 provider-reported point rows, 520 each for book, M27/1h and an unlabelled route. No qualified specialist request route follows from those rows. |
+| Other evidence | 2,642 facts, 520 instruments, four research-scope records and eight orientation/context records. The full 44,520-record index has no missing top-level dependency pointers. |
+
+The saved external file contains six narrative sections and 13 sourced records. It was not submitted during the original run. The replay exposes its validated source records at their original dates with explicit retained/unsubmitted provenance, and accepts citations through the normal external-context contract. Its factual claims were not independently re-researched for this assignment.
+
+Missing deeper evidence includes altcoin closed histories outside the six frozen windows, a later complete tail, independently qualified specialist flow, order book or derivatives evidence, and any methods requiring additional observations or independently qualified sources. The replay does not fill those gaps from present-day requests or produce new qualified market observations.
+
+Both evidence ZIPs passed all CRC and manifest checks for 24 members plus manifest. All 16 original operational files matched their source hashes. The exported copies of both process records, the job state, inventory checkpoint, ready, request and submission JSON differ from the originals. Do not use exported bytes to validate original ready/request binding. The original `request.json` is 16,869 bytes including a newline. Its `evidence.txt` twin is 16,868 bytes. Both match their original ready-marker hashes and semantic packet. The compressed final ZIP's SHA-256 is `79beba1d335e24fe77ec80c9ebd0e47d6a2029ff6a33508eaa0396460fefdd1a`.

@@ -1,0 +1,70 @@
+phase,metric,value,unit,source,note
+original,basis_broad_and_causal_batches,1315.811194,seconds,original report.json,
+original,basis_handshake_and_resource_plan,2.821394,seconds,original report.json,
+original,evidence_available_for_research,1.437436,seconds,original report.json,
+original,final_review_exports_and_report,0.18983,seconds,original report.json,
+original,inventory_and_initial_context,8.269794,seconds,original report.json,
+original,nomination_context_and_selected_history,8.256652,seconds,original report.json,
+original,research_reconciled,2091.203531,seconds,original report.json,
+original,structure_methods_questions_and_point_refresh,3.843767,seconds,original report.json,
+original,runner_start_to_packet,1343.896,seconds,state.json and ready.json,
+original,first_draft_window,2076,seconds,ready.json,
+original,acceptance_grace,15,seconds,ready.json,
+original,wall_clock_adjustment,-82.12965178076047,seconds,submission.json,
+original,deadline_overage,0.02167423500031873,seconds,submission.json,
+original,absolute_remaining_on_finalization,138.418,seconds,state.json,
+original,model_tool_records_main_session,92,calls,OpenCode DB,Session count includes acquisition and context tasks
+original,TODO_writes_main_session,1,calls,OpenCode DB,
+original,formal_packet_opened_during_window,0,opens,OpenCode DB,
+original,accepted_model_submissions,0,submissions,original review directory,
+original,formal_model_evidence_bytes_observed,0,bytes,OpenCode DB,No formal packet access in window
+original,ACP_in_flight_interruption_to_idle,1782.683,seconds,OpenCode log and DB,
+original,owner_access,NOT_VERIFIED,classification,publication.json,
+original,binance_physical_requests,1570,count,original report.json,
+original,binance_request_weight,3188,count,original report.json,
+original,basis_physical_requests,25,count,original report.json,
+original,input_tokens,159673,tokens,OpenCode DB,Original session total
+original,output_tokens,26195,tokens,OpenCode DB,Original session total
+original,reasoning_tokens,17560,tokens,OpenCode DB,Original session total
+original,initial_request,16869,bytes,original file,
+original,initial_packet,16868,bytes,original file,
+original,evidence_document,169677655,bytes,original file,
+evidence,original_records,44520,records,original report.json,
+evidence,nomination_rows,1420,records,original report.json,
+evidence,assessment_lead_memberships,1373,symbol-timeframes,original report.json,
+evidence,eligible_contracts,520,contracts,inventory checkpoint,
+estimate,runner_live_with_35min_research,3443.896,seconds,observed acquisition plus planning assumption,Unverified estimate excludes owner launch delay and client delivery
+scripted,preparation_seconds,3.453901,seconds,replay-timing.json,
+scripted,publication_seconds,10.02425,seconds,replay-timing.json,
+scripted,research_exchange_seconds,12.717258,seconds,replay-timing.json,
+scripted,total_seconds,26.19541,seconds,replay-timing.json,
+scripted,verification_driver,31.718956,seconds,verify.py,Includes client and local readback
+scripted,focused_tests_linux,15.389,seconds,focused-linux.log,27 passed
+scripted,packet_1,26191,bytes,verify.py,
+scripted,draft_1,2607,bytes,verify.py,
+scripted,packet_2,289882,bytes,verify.py,
+scripted,draft_2,4028,bytes,verify.py,
+scripted,packet_3,33890,bytes,verify.py,
+scripted,draft_3,384,bytes,verify.py,
+scripted,inspection_page_1,7485,bytes,verify.py,3 rows
+scripted,inspection_page_2,254492,bytes,verify.py,19 rows
+scripted,inspection_page_3,7477,bytes,verify.py,3 rows
+scripted_recovery,before_first_submission,1.467388,seconds,verify.py,Same deadline and active stage
+scripted_recovery,after_accepted_submission,1.36088,seconds,verify.py,Same deadline and active stage
+scripted,investigations,3,count,verify.py,
+scripted,assessments,4,count,verify.py,
+scripted,findings,1,count,verify.py,
+scripted,external_context_records,13,count,verify.py,
+scripted,invalid_submissions,1,count,verify.py,
+scripted,report_bytes,169723640,bytes,verify.py,
+actual_model_replay,model_turns,NOT_EXECUTED,n/a,OpenBot setup review,
+actual_model_replay,input_tokens,NOT_EXECUTED,n/a,OpenBot setup review,
+actual_model_replay,output_tokens,NOT_EXECUTED,n/a,OpenBot setup review,
+actual_model_replay,reasoning_tokens,NOT_EXECUTED,n/a,OpenBot setup review,
+actual_model_replay,substantive_analysis_seconds,NOT_EXECUTED,n/a,OpenBot setup review,
+actual_model_replay,model_tool_seconds,NOT_EXECUTED,n/a,OpenBot setup review,
+actual_model_replay,evidence_inspection_seconds,NOT_EXECUTED,n/a,OpenBot setup review,
+actual_model_replay,investigation_exchange_seconds,NOT_EXECUTED,n/a,OpenBot setup review,
+actual_model_replay,report_seconds,NOT_EXECUTED,n/a,OpenBot setup review,
+actual_model_replay,owner_delivery_seconds,NOT_EXECUTED,n/a,OpenBot setup review,
+actual_model_replay,duplicate_operations,NOT_EXECUTED,n/a,OpenBot setup review,

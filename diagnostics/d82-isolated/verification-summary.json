@@ -1,0 +1,83 @@
+{
+  "pages": [
+    {
+      "records": 3,
+      "bytes": 7485
+    },
+    {
+      "records": 19,
+      "bytes": 254492
+    },
+    {
+      "records": 3,
+      "bytes": 7477
+    }
+  ],
+  "invalid_submissions": 1,
+  "records_preserved": 44520,
+  "report_bytes": 169723640,
+  "timing": {
+    "preparation_seconds": 3.453900903000001,
+    "publication_seconds": 10.024250263999999,
+    "research_exchange_seconds": 12.717258381,
+    "total_seconds": 26.195410211000002
+  },
+  "external_context_records": 13,
+  "assessments": 4,
+  "findings": 1,
+  "investigations": 3,
+  "driver_seconds": 31.718956405999997,
+  "rounds": [
+    {
+      "packet_bytes": 26191,
+      "draft_bytes": 2607,
+      "actions": [
+        "inspect",
+        "investigate"
+      ]
+    },
+    {
+      "packet_bytes": 289882,
+      "draft_bytes": 4028,
+      "actions": [
+        "inspect",
+        "assessments",
+        "findings",
+        "context",
+        "external_context"
+      ]
+    },
+    {
+      "packet_bytes": 33890,
+      "draft_bytes": 384,
+      "actions": [
+        "finalize"
+      ]
+    }
+  ],
+  "recoveries": [
+    {
+      "phase": "before_first_submission",
+      "seconds": 1.467388304,
+      "deadline_unchanged": true
+    },
+    {
+      "phase": "after_accepted_submission",
+      "seconds": 1.3608795299999983,
+      "deadline_unchanged": true
+    }
+  ],
+  "terminal": {
+    "state": "PARTIAL",
+    "publication_status": "NOT_VERIFIED",
+    "isolated_publication_status": "LOCALLY_VERIFIED",
+    "delivery_status": "NOT_VERIFIED"
+  },
+  "baseline_focused_tests": {
+    "tests": 27,
+    "passed": 27,
+    "seconds": 15.389,
+    "network": "private_namespace"
+  },
+  "actual_model_qualification": "NOT_EXECUTED"
+}
