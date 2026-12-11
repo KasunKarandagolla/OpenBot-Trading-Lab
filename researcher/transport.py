@@ -97,11 +97,12 @@ def bounded_retry_delay(error, attempt, *, max_wait=MAX_TRANSIENT_RETRY_WAIT_SEC
 
 class PublicHTTP:
     def __init__(self, *, max_requests=8, timeout=25, opener=None, specialist_qualification=False,
-                 live_specialists=None,runtime_remaining=None, binance_weighted=False):
+                 live_specialists=None,runtime_remaining=None, binance_weighted=False, basis_anonymous=False):
         if (max_requests is not None and (type(max_requests) is not int or not 1 <= max_requests)) or not 1 <= timeout <= 35:
             raise ContractError("BOUNDED_HTTP_REQUIRED")
         if binance_weighted and (max_requests is not None or runtime_remaining is None):
             raise ContractError('BINANCE_WEIGHT_POLICY_REQUIRED')
+        self.basis_anonymous = basis_anonymous
         self.binance_weighted = binance_weighted
         self.binance_weight_limit = None
         self.binance_weight_log = deque()
@@ -225,7 +226,7 @@ class PublicHTTP:
         data = json.dumps(payload, allow_nan=False).encode() if payload is not None else None
         url = ENDPOINTS[endpoint] + ("?" + urlencode(query) if query else "")
         secret = None
-        if endpoint == 'basis':
+        if endpoint == 'basis' and not self.basis_anonymous:
             secret = os.environ.get('OPENBOT_BASIS_TOKEN')
             pointer = Path.home() / '.config/openbot-trading-lab/basis-key-path'
             if secret is None and pointer.exists():

@@ -5,6 +5,15 @@ import re
 from .contracts import ContractError, digest, encode, utc
 
 
+OUTCOMES = {
+    'COMPLETE': ('COMPLETED', 'Complete research assessment'),
+    'COMPLETE_EMPTY': ('COMPLETED', 'Complete assessment with no supported opportunity'),
+    'INCOMPLETE': ('PARTIAL', 'Partial research coverage or interpretation'),
+    'INTERRUPTED': ('PARTIAL', 'Research interrupted before completion'),
+    'FAILED': ('FAILED', 'Research failed'),
+}
+
+
 def seal(report):
     """Bind the one human report to the exact final evidence and interpretation."""
     from .diagnostic_export import sanitize
@@ -26,19 +35,12 @@ def _external_text(text):
 def render(report):
     scope = report['scope']
     state = report['state']
-    outcomes = {
-        'COMPLETE': 'Complete research assessment',
-        'COMPLETE_EMPTY': 'Complete assessment with no supported opportunity',
-        'INCOMPLETE': 'Partial research coverage or interpretation',
-        'INTERRUPTED': 'Research interrupted before completion',
-        'FAILED': 'Research failed',
-    }
     labels = report.get('evidence_labels', {})
 
     def refs(ids):
         return ', '.join(labels.get(i, i[:12]) for i in ids)
 
-    lines = ['# Market research', '', f"**{outcomes[state]}**", '',
+    lines = ['# Market research', '', f"**{OUTCOMES[state][1]}**", '',
              f"Evidence as of {report['as_of']}. Mode {report.get('mode', 'UNKNOWN')}.",
              f"Revision `{report['revision']}`.", '']
     if type(report.get('research_duration_seconds')) in (float,int):
@@ -46,6 +48,13 @@ def render(report):
                       'Owner delivery time is recorded separately.', ''])
     if report.get('failure'):
         lines.extend([f"Run status detail `{report['failure']}`.", ''])
+    scope_complete = scope.get('acquisition_complete')
+    if scope_complete is True:
+        lines.extend(['Quantitative acquisition completed for the verified scope.', ''])
+    elif scope_complete is None and state == 'FAILED':
+        lines.extend(['The report could not establish the final quantitative acquisition scope.', ''])
+    if any(row.get('processing_status') == 'PARTIALLY_PROCESSED' for row in report.get('requests', ())):
+        lines.extend(['The evidence document identifies the submission that was only partially processed.', ''])
     lines.extend(['## Executive market assessment', ''])
     for note in report.get('market_context', ()):
         dated = '' if note['freshness'] == 'CURRENT' else f"Snapshot or dated context from {note['accepted_as_of']}. "

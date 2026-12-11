@@ -366,7 +366,7 @@ def scan_live(*, qualification=False, api=None, client=None, config=None, ledger
 def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clock=now_utc,
                          mode='LIVE',crash_hook=None,sources=None,context_prioritized=True,route_ablation=None,
                          native_review_dir=None,native_audit_config=None,native_wait_seconds=0,native_max_cards=4,progress=None,native_progress=None,job_id=None,native_identity=None,ai_research=None,offline_graph=None,live_specialists=None,checkpoint=None,runtime_remaining=None,research_exchange=None,
-                         rolling_context=None,research_overview=None):
+                         rolling_context=None,research_overview=None,operation_progress=None):
     """One on-demand read-only path: live sources → remote packs → saved research.
 
     Historical price precursors nominate questions independently. The protected
@@ -389,7 +389,7 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
     from .resource_planner import DISCOVERY_TIMEFRAMES,plan_resources
     from .research import Fact,fact_id
     from .settings import ROOT,validate_config
-    from .screening import BasisScreenSource,PartitionEngine,RequestBudget,closed_cutoff,safe_error
+    from .screening import BasisScreenSource,PartitionEngine,RequestBudget,closed_cutoff,safe_error,failure_diagnostic
     from .structures import Reference,swing_references,equal_level_references,boundary_events,selected_family_facts,gap_lifecycle
     from .transport import PublicHTTP
     if mode not in {'LIVE','SYNTHETIC','AUTHENTIC_REPLAY'}:raise ContractError('FACT_PROVENANCE')
@@ -452,7 +452,7 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
         basis_policy = ordinary_basis_limit()
     basis_enabled = not (ordinary and mode == 'LIVE' and client is None and basis_policy is None)
     client=client or BasisMCP(PublicHTTP(max_requests=basis_policy,live_specialists=live_scope,
-        runtime_remaining=source_remaining),
+        runtime_remaining=source_remaining, basis_anonymous=ordinary),
         qualification=True,session5=True,session6a=True,live_specialists=live_scope)
     if not basis_enabled:
         client.http.stopped.add('basis')
@@ -490,9 +490,29 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
     report['planning_cutoffs']=dict(cutoffs)
     report['implementation_sha256']=implementation
     stage_started=wall;stage_times={};active_phase='scan_setup'
+    last_completed = None
+    research_evidence = research_scope = None
+
+    def start_operation(name, **fields):
+        nonlocal active_phase
+        active_phase = name
+        if operation_progress:
+            operation_progress(name, **fields)
+
+    def failed_research(diagnostic, at):
+        prior = report.get('market_research', {})
+        failure = prior.get('failure') or diagnostic.get('contract_code', 'RESEARCH_EVIDENCE_PREPARATION_FAILED')
+        return {'schema_version':'openbot.market-research.d82.v1', 'run_id':job_id,
+                'findings':[], 'evidence':research_evidence.index.items if research_evidence else {},
+                **prior, 'as_of':at, 'state':'FAILED', 'failure':failure,
+                'failure_diagnostic':prior.get('failure_diagnostic', diagnostic),
+                'scope':{**(research_scope or {'acquisition_complete':None}),
+                         'source_faults':list(report['source_faults'])},
+                'trade_authorization':False}
+
     def mark_stage(name):
-        nonlocal stage_started,active_phase
-        active_phase=name
+        nonlocal stage_started, last_completed
+        last_completed = name
         current=time.monotonic();stage_times[name]=round(current-stage_started,6);stage_started=current
         if progress:progress(name,stage_times[name])
         if checkpoint and name in {'inventory_and_initial_context','basis_broad_and_causal_batches'}:
@@ -505,6 +525,7 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
         run_clock.observe_receipts('BASIS',client.http.receipts)
         return run_clock.sample(clock(),native=native)
     try:
+        start_operation('inventory_and_initial_context')
         with ledger.writer(start,defer_writes=True) as attempt:
             previous=ledger.latest();prior_watches={w['id']:w for w in previous['watches']} if previous else {}
             prior_active_coins=previous.get('active_coin_watchlist',()) if previous else ()
@@ -548,6 +569,7 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                 report['source_health']=[{**{k:v for k,v in p.items() if k!='observations'},
                     'accepted':len(p['observations']),'eligible':len(members)} for p in pulse]
                 mark_stage('inventory_and_initial_context')
+                start_operation('basis_handshake_and_resource_plan')
                 report['operation_status']='PARTIAL';report['operating_mode']='REMOTE_WIDE_PARTIAL'
                 key=digest(encode([cutoffs,identity,spec,completion,recovery,mode,sources.certificates,
                     sources.nominations,sources.selected_inputs,route_ablation,context_prioritized,implementation,ai_research is not None]).encode())
@@ -651,7 +673,9 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                             active_watches=[w['native_symbol'] for w in previous.get('active_coin_watchlist',())] if previous else ())
                         screen_inventory=replace(inventory,instruments=tuple(members[n] for n in ordered))
                     basis_unavailable=None
-                    report['basis_authentication']={'mode':provider_status(config)['basis_authentication_mode'],
+                    authentication = ('ANONYMOUS' if ordinary and mode == 'LIVE' else
+                                      'OFFLINE_FIXTURE' if ordinary else provider_status(config)['basis_authentication_mode'])
+                    report['basis_authentication']={'mode':authentication,
                         'server_account_or_quota_verified':False}
                     try:
                         if not basis_enabled:
@@ -659,7 +683,10 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                         client.connect()
                     except (ContractError,OSError,KeyError,TypeError,ValueError) as e:
                         basis_unavailable=safe_error(e)
-                        report['source_faults'].append({'phase':'basis_connect','code':basis_unavailable})
+                        fault = {'phase':'basis_connect','code':basis_unavailable}
+                        if ordinary:
+                            fault['diagnostic'] = failure_diagnostic(e, 'SOURCE_ACCESS', 'basis_connect')
+                        report['source_faults'].append(fault)
                     source_schema=getattr(client,'tools',{}).get('screener_run',{}).get('inputSchema')
                     schema_hash=digest(encode(source_schema).encode()) if source_schema is not None else None
                     legacy_schema_qualified=(mode!='LIVE' or bool(schema_hash)
@@ -691,6 +718,7 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                             'calls':getattr(api,'max_sample_calls',history_limit),'bars_per_call':300} if recovery else None,
                         selected_depth_max_calls=recovery.get('targeted_depth_symbols',2))
                     mark_stage('basis_handshake_and_resource_plan')
+                    start_operation('remote_broad_acquisition')
                     point_samples=[r['elapsed_ms']/1000 for r in api.http.receipts
                         if isinstance(r.get('elapsed_ms'),(int,float)) and r['elapsed_ms']>=0]
                     point_reserve_seconds=(pending_point_reserve*sum(point_samples)/len(point_samples)
@@ -922,10 +950,16 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                         broad_fields = (*BROAD_FIELDS, 'quote_rvol32')
                         costs = []
                         complement = report['broad_complement'] = {}
+                        total = sum(n not in quarantined for n in screen_inventory.symbols) * len(timeframes)
+                        start_operation('binance_broad_acquisition', processed_contract_timeframes=0, total_contract_timeframes=total)
+                        visited = 0
                         for n in screen_inventory.symbols:
+                            if n in quarantined:
+                                continue
                             for tf in timeframes:
-                                if n in quarantined:
-                                    continue
+                                if operation_progress and visited and visited % 50 == 0:
+                                    start_operation('binance_broad_acquisition', processed_contract_timeframes=visited, total_contract_timeframes=total)
+                                visited += 1
                                 rows = rows_by_tf[tf]
                                 scoped = rows.get(n, {}).get('fields', {})
                                 missing = [f for f in broad_fields if not qualified_reading(scoped.get(f, {}))]
@@ -964,6 +998,7 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                                     complement[f'{n}/{tf}'] = safe_error(error)
                                 finally:
                                     costs.append(time.monotonic() - route_started)
+                        start_operation('binance_broad_acquisition', processed_contract_timeframes=visited, total_contract_timeframes=total)
                     # A qualified selected candle source can answer missing scalar
                     # questions on a protected sample, without repeating valid
                     # Basis measurements or claiming broad provider qualification.
@@ -1041,6 +1076,7 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                     # Precursor coverage never certifies full instrument analysis.
                     report['coverage']['full_core_evaluated']=0
                     mark_stage('basis_broad_and_causal_batches')
+                    start_operation('prepare_research_evidence')
                     # Synchronized remote returns become breadth; rolling 24h
                     # tickers remain only turnover/economics/exception sources.
                     return_ids=[]
@@ -1742,14 +1778,14 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                             config=config, quarantined=quarantined, supplemental=registered_results,
                             pulse=pulse, inventory=inventory,
                             invalidated=(ref.id for ref, kind, _ in terminals if kind == 'INVALIDATED'))
-                        scope = research_evidence.coverage(inventory.at(evaluation_time()))
-                        report['coverage']['all_market_structurally_covered'] = scope['acquisition_complete']
+                        research_scope = research_evidence.coverage(inventory.at(evaluation_time()))
+                        report['coverage']['all_market_structurally_covered'] = research_scope['acquisition_complete']
                         mark_stage('evidence_available_for_research')
                         report['market_research'] = run_research(run_id=job_id, index=research_evidence.index,
-                            members=eligible-quarantined, coverage=scope, context=research_evidence.context,
+                            members=eligible-quarantined, coverage=research_scope, context=research_evidence.context,
                             clock=evaluation_time, remaining=runtime_remaining, exchange=research_exchange,
                             investigate=research_evidence.investigate, refresh=research_evidence.refresh,
-                            rolling_context=rolling_context,publish_overview=research_overview,
+                            rolling_context=rolling_context,publish_overview=research_overview,progress=start_operation,
                             checkpoint=(lambda evidence: checkpoint('research_interaction', evidence))
                             if checkpoint else None)
                         report['market_research']['scope']['source_faults'] = list(report['source_faults'])
@@ -1782,8 +1818,16 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                     for w in report['watches']:
                         if 'review' in w:w['review']=compact_disposition(w['review'])
                         w['reference']=reference_summary(w['reference'])
-            except (ContractError,KeyError,TypeError,ValueError,IndexError) as e:
-                report['source_faults'].append({'phase':'scan','code':safe_error(e)})
+            except Exception as e:
+                if ordinary:
+                    category = 'SOURCE_ACCESS' if isinstance(e, ProviderError) else 'INTERNAL_RESEARCH'
+                    diagnostic = failure_diagnostic(e, category, active_phase,
+                                                    last_completed_operation=last_completed)
+                    report['market_research'] = failed_research(diagnostic, evaluation_time())
+                elif not isinstance(e, (ContractError, KeyError, TypeError, ValueError, IndexError)):
+                    raise
+                else:
+                    report['source_faults'].append({'phase':'scan','code':safe_error(e)})
                 report['cache_reusable']=False
                 report['shortlist']=[]
                 report['operating_mode']='CONTEXT_ONLY_DEGRADED' if 'inventory' in report else 'PAUSE_UNQUALIFIED'
@@ -2107,11 +2151,9 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                 elif not report['shortlist']:
                     report['handoff_export']=make_export(report,(),{},())
             elif 'market_research' not in report:
-                report['market_research']={'schema_version':'openbot.market-research.d82.v1',
-                    'run_id': job_id, 'as_of': report['completed_at_utc'], 'state':'FAILED',
-                    'failure':'RESEARCH_EVIDENCE_PREPARATION_FAILED', 'findings': [], 'evidence': {},
-                    'scope':{'acquisition_complete':False, 'source_faults': report['source_faults']},
-                    'trade_authorization':False}
+                report['market_research'] = failed_research(
+                    {'category':'RESEARCH_UNAVAILABLE', 'processing_stage':active_phase,
+                     'last_completed_operation':last_completed}, report['completed_at_utc'])
             from .measurement_coverage import report_coverage
             report['measurement_coverage']=report_coverage(report)
             mark_stage('final_review_exports_and_report')
@@ -2207,29 +2249,19 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
         report['output_payload_sha256']=digest(encode({k:v for k,v in report.items() if k not in {'persistence','output_payload_sha256'}}).encode())
         return report
     except Exception as error:
+        if ordinary:
+            diagnostic = failure_diagnostic(error, 'INTERNAL_RESEARCH', active_phase,
+                                            last_completed_operation=last_completed)
+            report['market_research'] = failed_research(diagnostic, clock())
+            return report
         stages=(getattr(ai_research,'status',{}) or {}).get('stages',{}) if ai_research is not None else {}
         has_accepted_file_stage=(getattr(ai_research,'transport',None)=='FILE_EXCHANGE_V1'
             and any(isinstance(stage,dict) and bool(stage.get('accepted')) and isinstance(stage.get('reply'),dict)
                     for stage in stages.values()))
         if not has_accepted_file_stage:
             raise
-        import re
-        import traceback
-        from pathlib import Path
-        phase=active_phase if re.fullmatch(r'[A-Za-z0-9_.-]{1,80}',active_phase or '') else 'UNKNOWN'
-        diagnostic={'processing_stage':phase,'exception_type':type(error).__name__}
-        if isinstance(error,ContractError):
-            code=str(error)
-            if re.fullmatch(r'[A-Z0-9_; ]{1,160}',code):diagnostic['contract_code']=code
-        project_root=Path(__file__).resolve().parents[1]
-        for frame in reversed(traceback.extract_tb(error.__traceback__)):
-            try:
-                relative=Path(frame.filename).resolve().relative_to(project_root)
-            except (OSError,ValueError):
-                continue
-            if relative.parts and relative.parts[0]=='researcher':
-                diagnostic['location']=f'{relative.as_posix()}:{frame.lineno}'
-                break
+        phase = last_completed or active_phase
+        diagnostic = failure_diagnostic(error, 'INTERNAL_RESEARCH', phase)
         report['ai_research']=ai_research.status
         shortlist_stage=stages.get('SHORTLIST',{})
         discovery_stage=stages.get('DISCOVERY',{})

@@ -752,7 +752,8 @@ def safe_error(error):
     code = str(error)
     allowed = {
         'REVALIDATION_CLOCK_REGRESSION', 'REVALIDATION_CUTOFF_CHANGED_DURING_FETCH',
-        'OBSTACLE_IDENTITY_MISMATCH', 'BASIS_FREE_WORKLOAD_NOT_AUTHORIZED',
+        'OBSTACLE_IDENTITY_MISMATCH', 'BASIS_FREE_WORKLOAD_NOT_AUTHORIZED', 'BASIS_HTTP_ALLOWANCE_INVALID',
+        'PRODUCTION_SPECIALIST_SCOPE', 'LIVE_SPECIALIST_SCOPE_REQUIRES_LIVE_MODE',
         'BINANCE_WEIGHT_LIMIT_UNVERIFIED', 'BINANCE_WEIGHT_DEFERRED', 'BINANCE_ENDPOINT_WEIGHT_EXCEEDS_LIMIT',
         'QUALIFIED_POINT_UNAVAILABLE', 'OFFICIAL_POINT_UNAVAILABLE',
         'EXECUTED_FLOW_WINDOW_INCOMPLETE', 'EXECUTED_FLOW_SEQUENCE_GAP',
@@ -762,6 +763,7 @@ def safe_error(error):
         'PROVIDER_BUSY_COOLDOWN',
         'CLOSED_HISTORY_REQUIRED','CLOSED_BAR_CUTOFF_MISMATCH','ORACLE_FORMULA_NOT_IMPLEMENTED',
         'OFFLINE_SOURCE_UNAVAILABLE','OFFLINE_REPLAY_SCOPE','SOURCE_QUALIFICATION_CONTRACT',
+        'HISTORICAL_EVIDENCE_UNAVAILABLE','QUERY_RESPONSE_SCOPE_OR_FRESHNESS',
         'SAVED_REVIEW_ARCHIVE_INVALID', 'SAVED_REVIEW_OUTPUT_REQUIRED',
         'DIAGNOSTIC_EXPORT_COLLISION', 'DIAGNOSTIC_ARCHIVE_INVALID',
         'OFFLINE_INPUT_EMPTY', 'OFFLINE_ARCHIVE_INPUT', 'OFFLINE_ARCHIVE_DUPLICATE_SAMPLE',
@@ -845,6 +847,32 @@ def safe_error(error):
         "EXACT_NATIVE_SYMBOL_REQUIRED", "OUTPUT_MUST_BE_NEW_JSON_UNDER_WORK", "IMMUTABLE_REFERENCE_DRIFT",
     }
     return code if isinstance(error, ContractError) and code in allowed else "PROVIDER_OR_CONTRACT_FAILURE"
+
+
+def failure_diagnostic(error, category, phase, **operation):
+    """Capture code-owned metadata without exception messages or frame locals."""
+    from pathlib import Path
+    import re
+
+    name = type(error).__name__
+    diagnostic = {'category': category, 'processing_stage': phase, **operation,
+                  'exception_type': name if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]{0,63}', name) else 'Exception'}
+    if isinstance(error, ContractError):
+        code = safe_error(error)
+        if code != 'PROVIDER_OR_CONTRACT_FAILURE':
+            diagnostic['contract_code'] = code
+        elif re.fullmatch(r'(?:RESEARCH|RUNNER|FILE|EXTERNAL_CONTEXT)_[A-Z0-9_]{1,88}', str(error)):
+            # Ordinary runner and research contract reasons are symbolic.
+            diagnostic['contract_code'] = str(error)
+    project = Path(__file__).resolve().parent
+    frame = error.__traceback__
+    while frame is not None:
+        location = Path(frame.tb_frame.f_code.co_filename)
+        if location.is_absolute() and location.is_relative_to(project):
+            diagnostic['location'] = f'researcher/{location.relative_to(project).as_posix()}:{frame.tb_lineno}'
+            diagnostic['function'] = frame.tb_frame.f_code.co_name
+        frame = frame.tb_next
+    return diagnostic
 
 
 def coherent_observations(observations, *, timeframe, cutoff):

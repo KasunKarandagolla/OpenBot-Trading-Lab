@@ -23,6 +23,8 @@ from datetime import datetime, timedelta, timezone
 from .contracts import ContractError, ResearchExecutionFailure, digest, encode, now_utc, utc
 from .settings import ROOT
 from .research_loop import interaction_stage
+from .research_publication import OUTCOMES as _RESEARCH_OUTCOMES
+from .screening import failure_diagnostic
 from .file_transport import _file_checksum, overview_paths
 from .native_identity import active_identity, assert_current, assert_parent, load_private, read_db, ref, under_work
 from .native_handoff import COMPACT_PAGES, COMPACT_SUBMISSION_POLICY, CONFIRMED_PAGES, CONFIRMED_PUBLICATION_SECONDS, CONFIRMED_SUBMISSION_POLICY, FRESH_SECONDS, JOB_ID, SHA256, SUBMISSION_SECONDS
@@ -126,15 +128,6 @@ def _write_completion_checkpoint(folder,job_id,commit,state,*,publication_receip
         'trade_authorization':False,'written_at_utc':now_utc()})
 
 
-_RESEARCH_OUTCOMES = {
-    'COMPLETE': ('COMPLETED', 'Complete research assessment'),
-    'COMPLETE_EMPTY': ('COMPLETED', 'Complete assessment with no supported opportunity'),
-    'INCOMPLETE': ('PARTIAL', 'Partial research coverage or interpretation'),
-    'INTERRUPTED': ('PARTIAL', 'Research interrupted before completion'),
-    'FAILED': ('PARTIAL', 'Research failed'),
-}
-
-
 def _valid_publication_receipt(folder,job_id,commit,expected_hash):
     receipt=_read(folder/'publication.json')
     fields = {'schema_version','job_id','commit','report_sha256','publication_status',
@@ -235,14 +228,9 @@ def _recover_completion_checkpoint(folder,job_id,data):
             if (not BOOT_ID or latest_runtime.get('monotonic_boot_id')!=BOOT_ID
                     or type(started) not in (int,float) or type(limit) is not int
                     or time.monotonic()>=started+limit):return latest
-        at=now_utc()
-        latest.setdefault('lifecycle',[]).append({'state':expected,'at_utc':at,
-            'recovery':'VERIFIED_FINAL_REPORT_CHECKPOINT'})
-        latest.update(state=expected,updated_at_utc=at,report_path=str(target),
+        return _transition_locked(folder, expected, report_path=str(target),
             report_recovery='VERIFIED_FINAL_REPORT_CHECKPOINT',
             recovered_report_sha256=marker['report_sha256'])
-        _write(folder/'state.json',latest)
-        return latest
 
 
 def _transition(folder,state,*,nonblocking=False,**fields):
@@ -266,10 +254,23 @@ def _transition_locked(folder,state,**fields):
     delivery=(state=='FINAL_DELIVERED' and data['state'] in {'COMPLETED','PARTIAL'})
     delivery_timeout=(state==data['state'] and state in {'COMPLETED','PARTIAL'}
         and fields=={'delivery_observation_status':'FINAL_DELIVERY_NOT_OBSERVED_WITHIN_BOUND'})
-    if data['state'] in FINAL and not (delivery or delivery_timeout):return data
+    recovered_legacy = (data['state']=='INTERRUPTED' and not data.get('supervisor_required')
+        and fields.get('report_recovery')=='VERIFIED_FINAL_REPORT_CHECKPOINT'
+        and state in {'COMPLETED','PARTIAL','FAILED'})
+    if data['state'] in FINAL and not (delivery or delivery_timeout or recovered_legacy):return data
     if delivery:fields['delivery_observation_status']='FINAL_DELIVERY_VERIFIED'
+    if state in FINAL and data['state'] not in FINAL:
+        from .file_transport import BOOT_ID
+        runtime = data.get('runtime') or {}
+        started = runtime.get('started_monotonic')
+        if BOOT_ID and runtime.get('monotonic_boot_id') == BOOT_ID and type(started) in (int, float):
+            fields['runtime_elapsed_seconds'] = round(max(0, time.monotonic() - started), 3)
+        if data.get('active_operation') and 'active_operation' not in fields:
+            fields['terminal_operation'] = data['active_operation']
+            fields['active_operation'] = None
     if data['state']!=state or 'native_task_state' in fields and fields['native_task_state']!=data.get('native_task_state'):
         data.setdefault('lifecycle',[]).append({'state':state,'at_utc':at,
+            **({'recovery':fields['report_recovery']} if 'report_recovery' in fields else {}),
             **{k:fields[k] for k in ('material_sha256','batch_index','batch_count','first_error','native_task_state',
                 'submission_attempts','submission_state','submission_observation_status','observed_model_attempts',
                 'verified_model_requests','model_execution_observed') if k in fields}})
@@ -869,7 +870,9 @@ def file_status(key, *, _start_guard_held=False, host_readback=None, owner_scope
     result = {k:data[k] for k in ('job_id','state','stage','ai_stage','reason','commit','trade_authorization',
         'authorization','provider_model','report_path','last_successful_checkpoint',
         'last_durable_evidence_checkpoint','report_recovery','runtime_elapsed_seconds','runtime_remaining_seconds',
-        'context_cache_status') if k in data}
+        'context_cache_status','active_operation','operation_started_at_utc','last_completed_operation',
+        'last_completed_at_utc','acquisition_progress','last_transport_submission','terminal_operation',
+        'failure_diagnostic','publication_diagnostic') if k in data}
     publication = {}
     if data.get('supervisor_required'):
         result['ownership']={'supervisor':_record_identity_status(folder/'process.json'),
@@ -890,7 +893,11 @@ def file_status(key, *, _start_guard_held=False, host_readback=None, owner_scope
         from .file_transport import BOOT_ID
         started=runtime.get('started_monotonic');limit=runtime.get('absolute_runtime_seconds')
         if data['state'] in FINAL:
-            result['runtime']={'basis':'TERMINAL','remaining_seconds':None}
+            elapsed = result.get('runtime_elapsed_seconds')
+            result['runtime']={'basis':'TERMINAL','remaining_seconds':None,
+                'elapsed_seconds':elapsed, 'absolute_runtime_seconds':limit,
+                'unused_original_allowance_seconds':round(max(0,limit-elapsed),3)
+                    if type(limit) is int and type(elapsed) in (int,float) else None}
             result.pop('runtime_remaining_seconds',None)
             result['terminal_outcome']=data['state']
             result['next_action']=('Deliver the verified local report through OpenBot.'
@@ -902,6 +909,8 @@ def file_status(key, *, _start_guard_held=False, host_readback=None, owner_scope
             result['runtime']={'basis':'SAME_BOOT_MONOTONIC','elapsed_seconds':round(elapsed,3),
                 'absolute_runtime_seconds':limit,
                 'remaining_seconds':max(0,round(limit-elapsed,3))}
+            result['runtime_elapsed_seconds'] = result['runtime']['elapsed_seconds']
+            result['runtime_remaining_seconds'] = result['runtime']['remaining_seconds']
         else:
             result.pop('runtime_remaining_seconds',None)
             result['runtime']={'basis':'CLOCK_COMPARISON_UNAVAILABLE',
@@ -1023,6 +1032,15 @@ def file_status(key, *, _start_guard_held=False, host_readback=None, owner_scope
             if windows:
                 result[name + '_windows'] = windows
     if data.get('research_contract') == 'D82_INTERACTION_V1' and data['state'] in FINAL:
+        if data.get('research_overview'):
+            try:
+                for name, path in overview_paths(folder, {'overview':data['research_overview'],'run_id':key}).items():
+                    result[f'{name}_path'] = _owner_path(path)
+                    windows = _wsl_windows_path(path)
+                    if windows:
+                        result[f'{name}_path_windows'] = windows
+            except (ContractError, OSError, KeyError, ValueError, TypeError):
+                pass
         checkpoint = data.get('last_durable_evidence_checkpoint', {})
         name = checkpoint.get('request_id')
         if interaction_stage(name):
@@ -1078,6 +1096,16 @@ def _wsl_windows_path(path):
     return None
 
 
+def _write_research_publication(folder, document, markdown):
+    from .__main__ import write_report
+    from .diagnostic_export import _publish
+
+    _publish(under_work(folder/'report.md'), markdown)
+    _sync_directory(folder)
+    document['delivery_artifact'] = {'sha256':digest(markdown), 'revision':document['revision']}
+    write_report(folder/'report.json', document, compact=True)
+
+
 def run_file_job(key):
     folder = _job(key)
     with _file_guard(folder/'state.lock'):
@@ -1093,6 +1121,9 @@ def run_file_job(key):
                 raise ContractError('RUNNER_WORKER_IDENTITY_INVALID')
             _write(folder/'worker-process.json',record)
         _transition_locked(folder, 'SCANNING')
+    ordinary = state.get('research_contract') == 'D82_INTERACTION_V1'
+    research = None
+    active_operation = 'runtime_validation'
     try:
         from .ai_core import research_with_files
         from .discovery import scan_market_research
@@ -1115,8 +1146,19 @@ def run_file_job(key):
             if remaining is not None and remaining<=0:
                 raise ContractError('RUN_ABSOLUTE_RUNTIME_LIMIT')
             _transition(folder, None, stage=stage, stage_seconds=seconds,
+                last_completed_operation=stage, last_completed_at_utc=now_utc(),
                 **({'runtime_elapsed_seconds':round(runtime['absolute_runtime_seconds']-remaining,3),
                     'runtime_remaining_seconds':round(remaining,3)} if remaining is not None else {}))
+        def operation_progress(name, **counts):
+            nonlocal active_operation
+            fields = {}
+            if name != active_operation:
+                fields['operation_started_at_utc'] = now_utc()
+            active_operation = name
+            if counts:
+                fields['acquisition_progress'] = counts
+            _transition(folder, None, active_operation=name, **fields)
+
         def file_progress(state, **fields):
             remaining=runtime_remaining()
             checkpoint=None
@@ -1129,6 +1171,7 @@ def run_file_job(key):
                         'checkpointed_at_utc':now_utc()}
             if checkpoint:
                 fields['last_successful_checkpoint']=checkpoint
+                fields['last_transport_submission']=checkpoint
             if remaining is not None:
                 fields['runtime_elapsed_seconds']=round(runtime['absolute_runtime_seconds']-remaining,3)
                 fields['runtime_remaining_seconds']=round(max(0,remaining),3)
@@ -1153,7 +1196,6 @@ def run_file_job(key):
                 'trade_authorization':False,'evidence':evidence}))
             _transition(folder,None,last_durable_evidence_checkpoint={'stage':stage,
                 'sha256':digest(target.read_bytes()), **({'request_id':name} if stage=='research_interaction' else {})})
-        ordinary = state.get('research_contract') == 'D82_INTERACTION_V1'
         if ordinary:
             from . import external_context
             from .agent_review import parse_reply
@@ -1167,9 +1209,11 @@ def run_file_job(key):
                 stage = request['stage']
                 evidence = encode(request, compact=True)
                 publish(folder/'review', request, evidence, window)
+                operation_progress('await_research_submission')
                 file_progress('FILE_REVIEW_READY', ai_stage=stage)
                 raw = wait(folder/'review', stage, window, request=request, evidence=evidence)
                 file_progress('FILE_REVIEW_ACCEPTED', ai_stage=stage)
+                operation_progress('validate_research_submission')
                 reply = parse_reply(raw,max_bytes=PACKET_BYTES)
                 if 'schema_version' not in reply:
                     reply = bind_research_payload(reply,request)
@@ -1180,9 +1224,12 @@ def run_file_job(key):
                 _write(overview_path,overview,compact=False)
                 _publish(under_work(comparison_path),observations.encode('utf-8'))
                 _sync_directory(folder)
-                return {'evidence_revision':overview['evidence_revision'],
-                        'overview_sha256':_file_checksum(overview_path),
-                        'comparison_sha256':_file_checksum(comparison_path)}
+                reference = {'evidence_revision':overview['evidence_revision'],
+                             'overview_sha256':_file_checksum(overview_path),
+                             'comparison_sha256':_file_checksum(comparison_path)}
+                _transition(folder, None, research_overview=reference,
+                            last_completed_operation='research_overview', last_completed_at_utc=now_utc())
+                return reference
 
             rolling_path = BASE/'external-context.json'
             try:
@@ -1192,7 +1239,8 @@ def run_file_job(key):
                 rolling = ('EMPTY', {})
             except (ContractError, OSError, ValueError, TypeError, OverflowError):
                 rolling = ('UNAVAILABLE', {})
-            kwargs = {'research_exchange': exchange, 'rolling_context': rolling, 'research_overview':publish_overview}
+            kwargs = {'research_exchange': exchange, 'rolling_context': rolling,
+                      'research_overview':publish_overview, 'operation_progress':operation_progress}
         else:
             research = research_with_files(folder/'review', clock=now_utc, progress=file_progress,
                 provider_model=state.get('provider_model'),
@@ -1215,7 +1263,7 @@ def run_file_job(key):
             from .research_loop import date_remaining_findings
             research = report['market_research']
             research['research_duration_seconds'] = round(time.monotonic() - runtime['started_monotonic'],3)
-            progress('rendering_and_publication', 0)
+            operation_progress('rendering_and_publication')
             if report['mode'] == 'LIVE':
                 date_remaining_findings(research, now_utc())
             document = seal({**research, **provenance, 'mode':report['mode']})
@@ -1231,13 +1279,8 @@ def run_file_job(key):
                               research.get('external_context', {}).get('freshness')):
                     document = seal({**research, **provenance, 'mode':report['mode']})
                     markdown = render(document)
-            _publish(under_work(folder/'report.md'), markdown)
-            _sync_directory(folder)
-            document['delivery_artifact'] = {'sha256':digest(markdown), 'revision':document['revision']}
-            write_report(target, document, compact=True)
-            state_map = {'COMPLETE':'COMPLETED', 'COMPLETE_EMPTY':'COMPLETED',
-                         'FAILED':'FAILED', 'INCOMPLETE':'PARTIAL', 'INTERRUPTED':'PARTIAL'}
-            final_state = state_map[document['state']]
+            _write_research_publication(folder, document, markdown)
+            final_state = _RESEARCH_OUTCOMES[document['state']][0]
         else:
             report['file_orchestration'] = provenance
             write_report(target, sanitize(report))
@@ -1260,7 +1303,12 @@ def run_file_job(key):
                     context_cache['context_cache_status'] = 'UPDATED'
                 except (ContractError, OSError, ValueError, TypeError):
                     context_cache['context_cache_status'] = 'UNAVAILABLE'
-            _transition_locked(folder, final_state, report_path=str(target), **context_cache)
+            fields = {'report_path':str(target), **context_cache}
+            if ordinary:
+                if research.get('failure_diagnostic'):
+                    fields['failure_diagnostic'] = research['failure_diagnostic']
+                fields.update(last_completed_operation='local_publication', last_completed_at_utc=now_utc())
+            _transition_locked(folder, final_state, **fields)
     except ResearchExecutionFailure as error:
         diagnostic=error.diagnostic
         code=diagnostic.get('contract_code') if isinstance(diagnostic,dict) else None
@@ -1294,7 +1342,52 @@ def run_file_job(key):
         if written:fields['report_path']=str(target)
         if artifact:fields['artifact']=artifact
         _transition(folder,'FAILED',**fields)
-    except (ContractError, OSError, ValueError, TypeError, KeyError, sqlite3.Error) as error:
+    except Exception as error:
+        if ordinary:
+            from .__main__ import write_report
+            from .diagnostic_export import sanitize
+            latest = _read(folder/'state.json')
+            publication = active_operation == 'rendering_and_publication'
+            diagnostic = failure_diagnostic(error, 'PUBLICATION' if publication else 'RUNNER_EXECUTION',
+                active_operation, request_id=latest.get('ai_stage'),
+                last_completed_operation=latest.get('last_completed_operation'))
+            primary = (research or {}).get('failure_diagnostic')
+            code = ((research or {}).get('failure') if primary else diagnostic.get('contract_code'))
+            code = code or ('RUNNER_PUBLICATION_FAILED' if publication else 'RUNNER_EXECUTION_FAILED')
+            fields = {'reason':code, 'failure_diagnostic':primary or diagnostic}
+            if publication:
+                fields['publication_diagnostic'] = diagnostic
+            target = folder/'report.json'
+            try:
+                if not target.exists():
+                    partial = {'scope':{'acquisition_complete':None}, 'evidence':{}, 'findings':[],
+                        **(research or {}), 'schema_version':'openbot.market-research.d82.v1',
+                        'job_id':key, 'run_id':key, 'commit':state['commit'], 'state':'FAILED', 'failure':code,
+                        'failure_diagnostic':primary or diagnostic, 'trade_authorization':False}
+                    partial.setdefault('as_of', now_utc())
+                    runtime = state.get('runtime') or {}
+                    started, limit = runtime.get('started_monotonic'), runtime.get('absolute_runtime_seconds')
+                    from .file_transport import BOOT_ID
+                    if (not publication and BOOT_ID and runtime.get('monotonic_boot_id')==BOOT_ID
+                            and type(started) in (int,float) and type(limit) is int
+                            and time.monotonic()<started+limit):
+                        from .research_publication import render, seal
+                        document = seal(partial)
+                        _write_research_publication(folder, document, render(document))
+                        _write_completion_checkpoint(folder,key,state['commit'],'FAILED',
+                            publication_receipt=bool(state.get('supervisor_required')))
+                    else:
+                        if publication:
+                            partial['publication_diagnostic'] = diagnostic
+                        write_report(target, sanitize(partial), compact=True)
+                fields['report_path'] = str(target)
+            except (ContractError, OSError, ValueError, TypeError, KeyError) as write_error:
+                fields.setdefault('publication_diagnostic', failure_diagnostic(
+                    write_error, 'PUBLICATION', 'retain_failure_evidence'))
+            _transition(folder, 'FAILED', **fields)
+            return file_status(key)
+        if not isinstance(error, (ContractError, OSError, ValueError, TypeError, KeyError, sqlite3.Error)):
+            raise
         code = str(error) if isinstance(error, ContractError) else 'RUNNER_DEPENDENCY_OR_STORAGE_UNAVAILABLE'
         name=type(error).__name__
         diagnostic={'processing_stage':state.get('stage') or 'file_orchestration',

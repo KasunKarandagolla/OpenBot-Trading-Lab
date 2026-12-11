@@ -589,9 +589,14 @@ class ResearchEvidence:
                 ids = self._point(n, tf, method, remaining) if point else self._answer(
                     n, tf, start, end, operation, method, remaining)
                 answer = {'status':'ANSWERED', 'evidence_ids':ids}
-            except (ContractError, OSError, ValueError, TypeError, KeyError) as error:
-                code = str(error) if type(error) is ContractError else safe_error(error)
-                answer = {'status':'UNANSWERED', 'reason':code, 'evidence_ids':[]}
+            except (ContractError, OSError) as error:
+                if str(error) == 'RESEARCH_EVIDENCE_ID_COLLISION':
+                    raise
+                from .screening import failure_diagnostic
+                diagnostic = failure_diagnostic(error, 'SOURCE_ACCESS', 'targeted_investigation')
+                answer = {'status':'UNANSWERED',
+                          'reason':diagnostic.get('contract_code', safe_error(error)),
+                          'failure_diagnostic':diagnostic, 'evidence_ids':[]}
             if not point:
                 self.answers[semantic] = answer
         return {'question_id':raw['id'], 'question_sha256':fact_id(raw),
@@ -857,7 +862,7 @@ class ResearchEvidence:
                 try:
                     ids = self._point(n, interval or '1h', method, remaining, force=True)
                     return {'status':'ANSWERED','evidence_ids':ids,'scope':'REFRESHED_POINT'}
-                except (ContractError, OSError, ValueError, TypeError, KeyError) as error:
+                except (ContractError, OSError) as error:
                     return {'status':'UNANSWERED','reason':safe_error(error),'scope':'POINT'}
         if tf not in WIDTHS or n not in self.members or n in self.quarantined:
             return {'status': 'UNANSWERED', 'reason': 'CURRENT_SOURCE_NOT_AVAILABLE'}

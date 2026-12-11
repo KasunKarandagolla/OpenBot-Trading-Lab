@@ -320,12 +320,13 @@ def changed_research_dependencies(finding, evidence, as_of):
         symbol, tf, cutoff = (row[k] for k in ('symbol', 'timeframe', 'cutoff'))
         current = closed_cutoff(as_of, tf) if tf in WIDTHS else None
         expired = row['valid_until'] is not None and utc(as_of) > utc(row['valid_until'])
-        rolled = cutoff is not None and current is not None and utc(current) != utc(cutoff)
+        rolled = cutoff is not None and current is not None and utc(cutoff) < utc(current)
         # A historical label describes use of this direct citation. It never
         # hides an invalid or missing input, or applies to a current parent.
         missing = [i for i in row['depends_on'] if i not in evidence]
         unavailable = row.get('qualification') in {'UNAVAILABLE', 'INVALIDATED'}
-        future = row.get('available_at') is not None and utc(row['available_at']) > utc(as_of)
+        future = ((row.get('available_at') is not None and utc(row['available_at']) > utc(as_of))
+                  or (cutoff is not None and current is not None and utc(cutoff) > utc(current)))
         if missing or unavailable or future or not historical and (expired or rolled):
             route = row.get('point_route')
             scope = (symbol, tf, route or current or as_of)
@@ -336,5 +337,8 @@ def changed_research_dependencies(finding, evidence, as_of):
                       'VALIDITY_EXPIRED' if expired else 'CLOSED_INTERVAL_ROLLED')
             item['dependencies'].append({'id': eid, 'prior_cutoff': cutoff, 'reason': reason,
                                          'missing_evidence_ids': missing})
-        pending.extend((i, historical) for i in row['depends_on'] if i in evidence)
+        # Constituents attest to the aggregate's original observation cutoff.
+        # Direct citations to the same rows still have their own freshness.
+        snapshot = historical or row['kind'] == 'BROAD_DISTRIBUTION'
+        pending.extend((i, snapshot) for i in row['depends_on'] if i in evidence)
     return affected

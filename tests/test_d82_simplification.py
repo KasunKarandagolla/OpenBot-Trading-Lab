@@ -187,7 +187,12 @@ class RetainedCases(unittest.TestCase):
             self.assertGreater((folder/'report.json').stat().st_size,128*1024*1024)
             status=runner.file_status(job)
             self.assertEqual(status['publication_status'],'LOCALLY_VERIFIED')
-            self.assertEqual(status['runtime'],{'basis':'TERMINAL','remaining_seconds':None})
+            self.assertEqual(status['runtime']['basis'],'TERMINAL')
+            self.assertIsNone(status['runtime']['remaining_seconds'])
+            self.assertEqual(status['runtime']['elapsed_seconds'],status.get('runtime_elapsed_seconds'))
+            if status['runtime']['elapsed_seconds'] is not None:
+                self.assertAlmostEqual(status['runtime']['unused_original_allowance_seconds'],
+                    max(0,status['runtime']['absolute_runtime_seconds']-status['runtime']['elapsed_seconds']),3)
             self.assertEqual(status['delivery_status'],'NOT_VERIFIED')
             self.assertTrue(status['attachment_path'].endswith('report.md'))
             prior=runner._read(folder/'state.json')

@@ -15,6 +15,9 @@ SOURCE_FIELDS = {'url', 'publisher', 'event_kind', 'event_at', 'published_at',
                  'retrieved_at', 'fact', 'verification', 'uncertainty'}
 
 
+SOURCE_CONTEXT_FIELDS = ('scope', 'units', 'estimate_status', 'asset_relevance')
+
+
 def _require(condition):
     if not condition:
         raise ContractError('EXTERNAL_CONTEXT_CONTRACT')
@@ -27,12 +30,15 @@ def _text(value):
 
 
 def _source(raw, as_of):
-    _require(isinstance(raw, dict) and SOURCE_FIELDS <= raw.keys() <= SOURCE_FIELDS | {'event_timezone'})
+    _require(isinstance(raw, dict) and SOURCE_FIELDS <= raw.keys() <= SOURCE_FIELDS | {'event_timezone', *SOURCE_CONTEXT_FIELDS})
     url = raw['url']
     _require(isinstance(url, str) and url.isascii() and
              not re.search(r'[\s\\<>"\x00-\x1f\x7f]', url) and sanitize(url) == url)
-    parsed = urlsplit(url)
-    host = parsed.hostname or ''
+    try:
+        parsed = urlsplit(url)
+        host = parsed.hostname or ''
+    except ValueError:
+        raise ContractError('EXTERNAL_CONTEXT_CONTRACT') from None
     _require(parsed.scheme in ('https', 'http') and parsed.netloc.lower() == host
              and re.fullmatch(r'(?:[a-z0-9-]+\.)+[a-z][a-z0-9-]*', host)
              and not host.endswith(('.local', '.internal', '.localhost'))
@@ -50,7 +56,8 @@ def _source(raw, as_of):
             'published_at': published.isoformat() if published is not None else None,
             'retrieved_at': retrieved.isoformat(), 'event_timezone': _text(zone) if zone is not None else None,
             'fact': _text(raw['fact']), 'verification': raw['verification'],
-            'uncertainty': _text(raw['uncertainty']) if raw['uncertainty'] is not None else None}
+            'uncertainty': _text(raw['uncertainty']) if raw['uncertainty'] is not None else None,
+            **{key:_text(raw[key]) for key in SOURCE_CONTEXT_FIELDS if key in raw}}
 
 
 def _bounded(value):
