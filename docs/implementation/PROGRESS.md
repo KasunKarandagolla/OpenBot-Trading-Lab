@@ -1,3 +1,11 @@
+# D82 Session 05 ? pre-live handoff
+
+- Prepared the keyed file workflow for supervisory review. Basis field qualification, weighted complementary Binance acquisition, evidence-linked independent coverage and dependency-aware report finalization are included.
+- The [handoff](SESSION_05_PRELIVE.md) links the R01?R68 and consultation reconciliation, offline failure dispositions, exact Researcher skill, controlled qualification procedure and simulated reports.
+- Keep deployment and live qualification paused until independent supervisory approval.
+
+---
+
 # D82 Session 04 ? evidence-guided research and publication
 
 - Implementation `30a5f33d51789325a750afe94fb0f6a71045200e` starts from `8f0a0d4e3159814e8b8c3d11e69ad424cfe6fc54`.
