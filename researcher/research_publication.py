@@ -96,8 +96,13 @@ def render(report):
         if exceptions or unavailable:
             lines.append(f"  {len(exceptions)} contracts with coverage exceptions. "
                          f"Participation unavailable for {unavailable} contracts.")
+    from .screening import closed_cutoff
     for tf, assessment in report.get('assessments', {}).items():
-        lines.append(f"- {tf.upper()} assessment. {assessment['interpretation']} [{refs(assessment['evidence_ids'])}]")
+        dated = [f"{lane.upper()} {cutoff}" for lane,cutoffs in assessment.get('evidence_cutoffs',{}).items()
+                 for cutoff in cutoffs if utc(cutoff)<utc(closed_cutoff(report['as_of'],lane))]
+        time_note = f"Includes dated closed evidence at {', '.join(dated)}. " if dated else ''
+        lines.append(f"- {tf.upper()} assessment. {time_note}{assessment['interpretation']} "
+                     f"[{refs(assessment['evidence_ids'])}]")
     active, dated, rejected = [], [], []
     for finding in report['findings']:
         group = (rejected if finding['status'] in ('REJECTED','UNKNOWN') else

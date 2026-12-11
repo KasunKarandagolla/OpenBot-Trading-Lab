@@ -23,6 +23,149 @@ def _number(value, units):
     return {'value': value, 'units': units}
 
 
+COMPARISON_FIELDS = {
+    'close': ('USDT_PER_BASE', 'Last closed candle price'),
+    'prior_low16': ('USDT_PER_BASE', 'Lowest low of the preceding sixteen closed bars'),
+    'prior_high16': ('USDT_PER_BASE', 'Highest high of the preceding sixteen closed bars'),
+    'width16': ('FRACTION', 'High minus low over sixteen closed bars ending at cutoff, divided by last close'),
+    'tr_fraction': ('FRACTION', 'Last closed true range divided by its close'),
+    'quiet_percentile': ('PERCENTILE_FRACTION', 'Width rank within the contract’s earlier closed-bar baseline'),
+    'quote_rvol32': ('QUOTE_VOLUME_RATIO', 'Last closed quote volume divided by the previous thirty-two bars’ median'),
+    'progress16': ('GROSS_PRICE_RATIO', 'Last close divided by the close sixteen bars earlier; unity is flat'),
+}
+
+
+def comparison_measurement(index, row, field, as_of):
+    """Resolve only fields actually displayed by the broad comparison."""
+    if field not in COMPARISON_FIELDS:
+        return None
+    item = index.get(row['payload'].get('field_ids', {}).get(field))
+    if (not item or item['qualification'] != 'QUALIFIED'
+            or (item['symbol'], item['timeframe'], item['cutoff']) !=
+               (row['symbol'], row['timeframe'], row['cutoff'])
+            or item['available_at'] and utc(item['available_at']) > utc(as_of)):
+        return None
+    measurement = item['numbers'].get(field)
+    if not measurement or measurement['units'] != COMPARISON_FIELDS[field][0]:
+        return None
+    return item
+
+
+def research_overview(run_id, index, members, coverage, context, external, as_of):
+    """Project the existing index into one overview and an all-contract CSV."""
+    import csv
+    import io
+    from statistics import median
+
+    def cutoffs_match(row, cutoff):
+        return row['cutoff'] is not None and utc(row['cutoff']) == utc(cutoff)
+
+    scope_rows = coverage.get('assessment_obligations', {})
+    universe = index.items.get(scope_rows.get('universe', {}).get('id'), {})
+    names = sorted(universe.get('payload', {}).get('eligible', members))
+    rows = {(r['symbol'], r['timeframe']): r for r in index.items.values() if r['kind'] == 'BROAD_SCOPE'}
+    text = io.StringIO(newline='')
+    writer = csv.writer(text, lineterminator='\n')
+    writer.writerow(('symbol', 'timeframe', 'cutoff', 'temporal_status', 'qualification',
+                     'evidence_id', 'close_vs_prior_range', 'progress16_divided_by_btc', *COMPARISON_FIELDS))
+    lanes = {}
+    presented = set(context) | {row['id'] for row in scope_rows.values()}
+    for tf, scope in coverage.get('price_coverage', {}).items():
+        cutoff = scope['cutoff']
+        temporal = ('DATED' if utc(cutoff) < utc(closed_cutoff(as_of, tf)) else 'AT_SNAPSHOT_CUTOFF')
+        distributions = {field: [] for field in COMPARISON_FIELDS if field not in
+                         ('close', 'prior_low16', 'prior_high16')}
+        relative = {}
+        range_counts = Counter()
+        evidence_ids = []
+        btc_row=rows.get(('BTCUSDT',tf))
+        btc_value=None
+        if btc_row and cutoffs_match(btc_row,cutoff):
+            btc_item=comparison_measurement(index.items,btc_row,'progress16',as_of)
+            if btc_item:
+                btc_value=Decimal(str(btc_item['numbers']['progress16']['value']))
+        for name in names:
+            row = rows.get((name, tf))
+            if row is not None and (not cutoffs_match(row,cutoff)
+                    or row['available_at'] and utc(row['available_at'])>utc(as_of)):
+                row = None
+            values = {}
+            for field in COMPARISON_FIELDS:
+                item = comparison_measurement(index.items, row, field, as_of) if row else None
+                if item:
+                    values[field] = Decimal(str(item['numbers'][field]['value']))
+            close, low, high = (values.get(k) for k in ('close','prior_low16','prior_high16'))
+            position = 'UNKNOWN'
+            if None not in (close, low, high) and low <= high:
+                position = 'ABOVE' if close > high else 'BELOW' if close < low else 'INSIDE_OR_AT'
+            range_counts[position] += 1
+            if values:
+                presented.add(row['id'])
+                evidence_ids.append(row['id'])
+            for field in distributions:
+                if field in values:
+                    distributions[field].append(values[field])
+            if 'progress16' in values:
+                relative[name] = values['progress16']
+            writer.writerow((name, tf, cutoff, temporal, row['qualification'] if row else 'UNAVAILABLE',
+                             row['id'] if values else '', position,
+                             str(values['progress16']/btc_value) if btc_value and 'progress16' in values else '',
+                             *(str(values[k]) if k in values else '' for k in COMPARISON_FIELDS)))
+        descriptive = {}
+        numbers = {}
+        for field, values in distributions.items():
+            values.sort()
+            row = {'observed': len(values), 'eligible': len(names), 'missing': len(names)-len(values)}
+            if values:
+                row.update(median=median(values), p10=values[round((len(values)-1)*.1)],
+                           p90=values[round((len(values)-1)*.9)])
+                numbers['median_'+field] = _number(row['median'], COMPARISON_FIELDS[field][0])
+                if field in ('quote_rvol32','progress16','quiet_percentile'):
+                    threshold = {'quote_rvol32': Decimal('1'), 'progress16': Decimal('1'),
+                                 'quiet_percentile': Decimal('.25')}[field]
+                    quiet = field == 'quiet_percentile'
+                    count = sum((v <= threshold if quiet else v > threshold) for v in values)
+                    row['proportion'] = {'comparison': 'AT_OR_BELOW' if quiet else 'ABOVE',
+                                         'threshold': threshold, 'count': count,
+                                         'denominator': len(values),
+                                         'fraction': Decimal(count)/len(values)}
+                    numbers['fraction_'+field] = _number(row['proportion']['fraction'], 'FRACTION')
+            descriptive[field] = row
+        btc = relative.get('BTCUSDT')
+        compared = [r for n,r in relative.items() if n != 'BTCUSDT'] if btc is not None else []
+        payload = {'cutoff': cutoff, 'temporal_status': temporal, 'distribution': descriptive,
+                   'range_positions': dict(range_counts), 'eligible': len(names),
+                   'quantiles': 'Median and nearest observed deciles across qualified readings at the stated cutoff',
+                   'relative_to_btc': {'benchmark_gross_close_ratio': btc,
+                                       'outperformed': sum(v > btc for v in compared) if compared else 0,
+                                       'compared': len(compared)}}
+        aggregate = index.add('BROAD_DISTRIBUTION', '', tf, cutoff, payload, numbers=numbers,
+                              dependencies=evidence_ids, qualification='QUALIFIED' if numbers else 'UNAVAILABLE')
+        if numbers:
+            presented.add(aggregate)
+        lanes[tf] = {'distribution_evidence_id': aggregate,
+                     'scope_evidence_id': scope_rows.get(tf, {}).get('id'),
+                     'coverage': {k:v for k,v in scope.items() if k not in ('routes','exceptions')},
+                     'exception_counts': dict(Counter(row['reason'] for row in scope.get('exceptions', {}).values())),
+                     **payload}
+    context_view = []
+    for i in context:
+        item = index.items[i]
+        claim = item['payload']
+        context_view.append({'id':i, **{k:v for k,v in claim.items() if k not in ('missing','evidence_ids')},
+                             'missing_count': len(claim.get('missing', ()))})
+    overview = {'run_id':run_id, 'as_of':as_of, 'universe_evidence_id':scope_rows.get('universe',{}).get('id'),
+                'eligible_contracts':len(names), 'acquisition_complete':coverage.get('acquisition_complete', False),
+                'lanes':lanes, 'benchmark_and_market_context':context_view,
+                'source_faults':coverage.get('source_faults', []), 'external_context':external,
+                'measurement_definitions':{k:{'units':v[0], 'definition':v[1]} for k,v in COMPARISON_FIELDS.items()},
+                'comparison_notes':'CSV includes every eligible contract per lane. Empty cells are unavailable. '
+                    'Range position uses close versus the two prior boundaries. The comparison ratio divides '
+                    'same-cutoff gross close ratios and differs from structural relative-strength methods.',
+                'trade_authorization':False}
+    return overview, text.getvalue(), presented
+
+
 def qualified_reading(scope):
     return (scope.get('complete') is True and scope.get('verdict') == 'SUPPORTED'
             and scope.get('claim_qualification') in {'QUALIFIED_SELECTED_INPUTS', 'QUALIFIED_REGISTERED_SCOPE'})

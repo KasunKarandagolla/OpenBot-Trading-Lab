@@ -14,10 +14,11 @@ import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
+from hashlib import sha256
 
 from .contracts import ContractError, digest, encode
 from .agent_review import parse_reply
-from .research_loop import PACKET_BYTES, interaction_stage
+from .research_loop import PACKET_BYTES, bind_research_payload, interaction_stage
 from .native_identity import under_work
 
 STAGES = ('DISCOVERY', 'SHORTLIST', 'REVALIDATION')
@@ -266,13 +267,39 @@ def _timeliness(basis, stage, raw, timing, *, observed_wall,
             'monotonic_boot_id': BOOT_ID}
 
 
-def _stage_inputs(folder, stage):
+def _file_checksum(path):
+    checksum = sha256()
+    with under_work(path).open('rb') as stream:
+        for chunk in iter(lambda: stream.read(1024*1024), b''):
+            checksum.update(chunk)
+    return checksum.hexdigest()
+
+
+def overview_paths(folder, request):
+    """Resolve and verify the immutable companion files for this request."""
+    reference=request.get('overview')
+    if (not isinstance(reference,dict)
+            or set(reference)!={'evidence_revision','overview_sha256','comparison_sha256'}):
+        raise ContractError('RUNNER_OVERVIEW_INTEGRITY')
+    paths={'overview':folder/'overview.json','comparison':folder/'observations.csv'}
+    for name,path in paths.items():
+        if under_work(path)!=path or _file_checksum(path)!=reference[name+'_sha256']:
+            raise ContractError('RUNNER_OVERVIEW_INTEGRITY')
+    overview=json.loads(_read(paths['overview'],PACKET_BYTES))
+    if (overview.get('evidence_revision')!=reference['evidence_revision']
+            or overview.get('run_id')!=request['run_id'] or overview.get('trade_authorization') is not False):
+        raise ContractError('RUNNER_OVERVIEW_INTEGRITY')
+    return paths
+
+
+def _stage_inputs(folder, stage, *, read_draft=True):
     """Read and bind the immutable packet and the current draft."""
     try:
         ready = json.loads(_read(folder / 'ready.json', 8192))
         request_bytes = _read(folder / 'request.json', 2 * 1024 * 1024)
         evidence = _read(folder / 'evidence.txt', 2 * 1024 * 1024)
-        raw = _read(folder / 'draft.json', PACKET_BYTES if interaction_stage(stage) else MAX_REPLY)
+        raw = (_read(folder / 'draft.json', PACKET_BYTES if interaction_stage(stage) else MAX_REPLY)
+               if read_draft else None)
         request = json.loads(request_bytes)
     except (ValueError, UnicodeDecodeError):
         raise ContractError('FILE_STAGE_INPUT_INVALID') from None
@@ -291,13 +318,22 @@ def _stage_inputs(folder, stage):
     return ready, request_bytes, evidence, raw, request
 
 
+def _validated_reply(folder, stage, text, request):
+    from .ai_core import validate
+    reply = parse_reply(text, max_bytes=PACKET_BYTES if interaction_stage(stage) else MAX_REPLY)
+    if interaction_stage(stage) and 'overview' in request:
+        overview_paths(folder.parent.parent,request)
+        if isinstance(reply,dict) and 'schema_version' not in reply:
+            reply=bind_research_payload(reply,request)
+    return validate(reply,request)
+
+
 def _accept_locked(folder, stage, ready, request, raw, draft_mtime, *,
                    accepted_by, timeliness=None, absolute_deadline=None):
     """Validate once and publish the single accepted reply."""
-    from .ai_core import validate
     try:
         text = raw.decode('utf-8')
-        checked = validate(parse_reply(text, max_bytes=PACKET_BYTES if interaction_stage(stage) else MAX_REPLY), request)
+        checked = _validated_reply(folder,stage,text,request)
     except UnicodeDecodeError:
         raise ContractError('AGENT_REPLY_JSON') from None
     if stage == 'DISCOVERY' and checked['rejected_rows'] and not checked['accepted_rows']:
@@ -377,17 +413,25 @@ def publish(directory, request, evidence, wait_seconds):
     return ready
 
 
-def submit(directory, stage, *, absolute_deadline=None):
+def submit(directory, stage, *, absolute_deadline=None, payload=None):
     """Validate a fixed draft and atomically accept at most one reply."""
     folder = _folder(directory, stage)
     with _guard(folder,deadline=absolute_deadline):
         if absolute_deadline is not None and time.monotonic()>=absolute_deadline:
             raise ContractError('RUN_ABSOLUTE_RUNTIME_LIMIT')
         try:
-            ready, request_bytes, evidence, raw, request = _stage_inputs(folder, stage)
+            ready, request_bytes, evidence, raw, request = _stage_inputs(folder, stage, read_draft=payload is None)
         except ContractError as error:
             _submission(folder, stage, 'REJECTED', reason=str(error))
             raise
+        if payload is not None:
+            if stage!=request.get('request_id'):
+                raise ContractError('RESEARCH_REPLY_BINDING')
+            overview_paths(folder.parent.parent,request)
+            bind_research_payload(payload,request)
+            raw=(encode(payload,compact=True)+chr(10)).encode('utf-8')
+            if len(raw)>PACKET_BYTES:
+                raise ContractError('AGENT_REPLY_CAPACITY')
         accepted = folder / 'accepted.json'
         if accepted.exists():
             prior = json.loads(_read(accepted, 6 * PACKET_BYTES + 8192 if interaction_stage(stage) else 2 * MAX_REPLY + 8192))
@@ -403,6 +447,13 @@ def submit(directory, stage, *, absolute_deadline=None):
         wall = time.time()
         monotonic = time.monotonic()
         timing = _timing(ready, wall=wall, monotonic=monotonic)
+        if payload is not None:
+            if timing['basis'] != 'MONOTONIC':
+                raise ContractError('FILE_STAGE_CLOCK_UNCERTAINTY')
+            if monotonic >= timing['deadline_monotonic']:
+                raise ContractError('FILE_STAGE_TIMEOUT')
+            _publish(folder / 'draft.json', raw)
+            wall, monotonic = time.time(), time.monotonic()
         draft_mtime = (folder / 'draft.json').stat().st_mtime
         _submission(folder, stage, 'SUBMITTED')
         try:
@@ -482,11 +533,10 @@ def _verify_accepted(folder, stage, ready, request, evidence_bytes, expected_req
     if (accepted['stage'] != stage or accepted['material_sha256'] != request['material_sha256'] or
             accepted['reply_sha256'] != digest(text.encode('utf-8'))):
         raise ContractError('FILE_STAGE_INTEGRITY')
-    from .ai_core import validate
     if interaction_stage(stage) and (accepted.get('request_sha256') != ready['request_sha256']
             or accepted.get('evidence_sha256') != ready['evidence_sha256']):
         raise ContractError('FILE_STAGE_INTEGRITY')
-    validate(parse_reply(text, max_bytes=PACKET_BYTES if interaction_stage(stage) else MAX_REPLY), request)
+    _validated_reply(folder,stage,text,request)
     return text
 
 

@@ -162,7 +162,11 @@ class ExternalContextTests(unittest.TestCase):
                     worker = Thread(target=runner.run_file_job, args=(job,), daemon=True)
                     worker.start()
                     while worker.is_alive() and time.monotonic() - started < 10:
-                        state = runner._read(folder/'state.json')
+                        try:
+                            state = runner._read(folder/'state.json')
+                        except FileNotFoundError:
+                            time.sleep(.02)
+                            continue
                         if state['state'] == 'FILE_REVIEW_READY':
                             info = runner.file_status(job)
                             request = json.loads(Path(info['evidence_path']).read_bytes())

@@ -23,6 +23,7 @@ from datetime import datetime, timedelta, timezone
 from .contracts import ContractError, ResearchExecutionFailure, digest, encode, now_utc, utc
 from .settings import ROOT
 from .research_loop import interaction_stage
+from .file_transport import _file_checksum, overview_paths
 from .native_identity import active_identity, assert_current, assert_parent, load_private, read_db, ref, under_work
 from .native_handoff import COMPACT_PAGES, COMPACT_SUBMISSION_POLICY, CONFIRMED_PAGES, CONFIRMED_PUBLICATION_SECONDS, CONFIRMED_SUBMISSION_POLICY, FRESH_SECONDS, JOB_ID, SHA256, SUBMISSION_SECONDS
 
@@ -49,8 +50,11 @@ def _job(key):
 
 def _read(path):
     path=under_work(path)
-    if path.stat().st_size>2*1024*1024:raise ContractError('RUNNER_STATE_INVALID')
-    value=json.loads(path.read_text(encoding='utf-8'))
+    limit=2*1024*1024
+    with path.open('rb') as stream:
+        content=stream.read(limit+1)
+    if len(content)>limit:raise ContractError('RUNNER_STATE_INVALID')
+    value=json.loads(content.decode('utf-8'))
     if not isinstance(value,dict):raise ContractError('RUNNER_STATE_INVALID')
     return value
 
@@ -89,12 +93,7 @@ def _write_completion_checkpoint(folder,job_id,commit,state,*,publication_receip
         raise ContractError('RUNNER_COMPLETION_CHECKPOINT_INVALID')
     target=under_work(folder/'report.json')
     if not target.is_file():raise ContractError('RUNNER_COMPLETION_CHECKPOINT_INVALID')
-    import hashlib
-    checksum=hashlib.sha256()
-    with target.open('rb') as stream:
-        for chunk in iter(lambda:stream.read(1024*1024),b''):
-            checksum.update(chunk)
-    report_hash=checksum.hexdigest()
+    report_hash=_file_checksum(target)
     if publication_receipt:
         # This confirms local publication only; owner delivery requires its own proof.
         report=json.loads(target.read_text(encoding='utf-8'))
@@ -108,11 +107,18 @@ def _write_completion_checkpoint(folder,job_id,commit,state,*,publication_receip
         if 'delivery_artifact' in report:
             from .file_transport import BOOT_ID
             artifact = under_work(folder/'report.md')
-            markdown_hash = digest(artifact.read_bytes())
-            if markdown_hash != report['delivery_artifact']['sha256']:
+            markdown_hash = _file_checksum(artifact)
+            research_state = report.get('state')
+            if (markdown_hash != report['delivery_artifact']['sha256']
+                    or report.get('commit', commit)!=commit
+                    or report['delivery_artifact']['revision']!=report.get('revision')
+                    or not re.fullmatch(SHA256, report.get('revision',''))
+                    or research_state not in _RESEARCH_OUTCOMES
+                    or _RESEARCH_OUTCOMES[research_state][0]!=state):
                 raise ContractError('RUNNER_ARTIFACT_INTEGRITY')
-            publication.update(schema_version='openbot.file-publication.v2',
+            publication.update(schema_version='openbot.file-publication.v3',
                 revision=report['revision'], artifact_sha256=markdown_hash,
+                research_state=research_state, terminal_state=state,
                 published_monotonic=time.monotonic(), monotonic_boot_id=BOOT_ID)
         _write(folder/'publication.json', publication)
     _write(folder/'completion.json',{'schema_version':'openbot.file-completion.v1',
@@ -120,22 +126,70 @@ def _write_completion_checkpoint(folder,job_id,commit,state,*,publication_receip
         'trade_authorization':False,'written_at_utc':now_utc()})
 
 
+_RESEARCH_OUTCOMES = {
+    'COMPLETE': ('COMPLETED', 'Complete research assessment'),
+    'COMPLETE_EMPTY': ('COMPLETED', 'Complete assessment with no supported opportunity'),
+    'INCOMPLETE': ('PARTIAL', 'Partial research coverage or interpretation'),
+    'INTERRUPTED': ('PARTIAL', 'Research interrupted before completion'),
+    'FAILED': ('PARTIAL', 'Research failed'),
+}
+
+
 def _valid_publication_receipt(folder,job_id,commit,expected_hash):
-    try:
-        receipt=_read(folder/'publication.json')
-        fields = {'schema_version','job_id','commit','report_sha256','publication_status',
-                  'delivery_status','published_at_utc'}
-        version = receipt.get('schema_version')
-        if version == 'openbot.file-publication.v2':
-            fields.update(('revision','artifact_sha256','published_monotonic','monotonic_boot_id'))
-        elif version != 'openbot.file-publication.v1':
-            return False
-        return (set(receipt)==fields and receipt.get('job_id')==job_id and receipt.get('commit')==commit
-            and receipt.get('report_sha256')==expected_hash
-            and receipt.get('publication_status')=='LOCALLY_VERIFIED'
-            and receipt.get('delivery_status')=='NOT_VERIFIED')
-    except (ContractError,OSError,ValueError,TypeError):
-        return False
+    receipt=_read(folder/'publication.json')
+    fields = {'schema_version','job_id','commit','report_sha256','publication_status',
+              'delivery_status','published_at_utc'}
+    version = receipt.get('schema_version')
+    if version in {'openbot.file-publication.v2','openbot.file-publication.v3'}:
+        fields.update(('revision','artifact_sha256','published_monotonic','monotonic_boot_id'))
+    if version=='openbot.file-publication.v3':
+        fields.update(('research_state','terminal_state'))
+    if (version not in {'openbot.file-publication.v1','openbot.file-publication.v2',
+                        'openbot.file-publication.v3'}
+            or set(receipt)!=fields or receipt.get('job_id')!=job_id or receipt.get('commit')!=commit
+            or receipt.get('report_sha256')!=expected_hash
+            or receipt.get('publication_status')!='LOCALLY_VERIFIED'
+            or receipt.get('delivery_status')!='NOT_VERIFIED'):
+        raise ContractError('RUNNER_PUBLICATION_RECEIPT')
+    return receipt
+
+
+def _verified_publication(folder,job_id,commit,terminal_state=None, *, require_receipt=True):
+    """Verify the two fixed local files against the worker’s sealed publication."""
+    marker = _read(folder/'completion.json')
+    expected = marker.get('state')
+    expected_hash = marker.get('report_sha256')
+    if (set(marker)!={'schema_version','job_id','commit','state','report_sha256',
+                      'trade_authorization','written_at_utc'}
+            or marker.get('schema_version')!='openbot.file-completion.v1'
+            or marker.get('job_id')!=job_id or marker.get('commit')!=commit
+            or marker.get('trade_authorization') is not False
+            or expected not in {'COMPLETED','PARTIAL','FAILED'}
+            or terminal_state is not None and expected!=terminal_state
+            or not isinstance(expected_hash,str) or not re.fullmatch(SHA256,expected_hash)):
+        raise ContractError('RUNNER_COMPLETION_CHECKPOINT_INVALID')
+    if (under_work(folder/'report.json')!=folder/'report.json'
+            or _file_checksum(folder/'report.json')!=expected_hash):
+        raise ContractError('RUNNER_REPORT_INTEGRITY')
+    receipt = _valid_publication_receipt(folder,job_id,commit,expected_hash) if require_receipt else {}
+    if 'artifact_sha256' in receipt:
+        artifact = under_work(folder/'report.md')
+        revision = receipt['revision']
+        if (artifact!=folder/'report.md' or not re.fullmatch(SHA256,revision) or not re.fullmatch(SHA256,receipt['artifact_sha256'])
+                or _file_checksum(artifact)!=receipt['artifact_sha256']):
+            raise ContractError('RUNNER_ARTIFACT_INTEGRITY')
+        # Older markers have no typed outcome. Read only the renderer’s bounded header.
+        with artifact.open('rb') as f:
+            lines = f.read(8192).splitlines()
+        state = next((state for state, (_, title) in _RESEARCH_OUTCOMES.items()
+                      if ('**'+title+'**').encode() in lines),None)
+        revision_line = ('Revision '+chr(96)+revision+chr(96)+'.').encode()
+        if (state is None or _RESEARCH_OUTCOMES[state][0]!=expected or revision_line not in lines
+                or receipt.get('terminal_state',expected)!=expected
+                or receipt.get('research_state',state)!=state):
+            raise ContractError('RUNNER_ARTIFACT_INTEGRITY')
+        receipt = {**receipt,'research_state':state}
+    return marker,receipt
 
 
 def _recover_completion_checkpoint(folder,job_id,data):
@@ -150,40 +204,24 @@ def _recover_completion_checkpoint(folder,job_id,data):
                 or type(runtime.get('absolute_runtime_seconds')) is not int
                 or time.monotonic() >= runtime['started_monotonic']+runtime['absolute_runtime_seconds']):
             return data
-    checkpoint=folder/'completion.json';target=folder/'report.json'
-    if not checkpoint.is_file() or not target.is_file():return data
+    target=folder/'report.json'
     try:
-        target=under_work(target)
-        marker=_read(checkpoint)
-        if (set(marker)!={'schema_version','job_id','commit','state','report_sha256',
-                'trade_authorization','written_at_utc'}
-                or marker.get('schema_version')!='openbot.file-completion.v1'
-                or marker.get('job_id')!=job_id or marker.get('commit')!=data.get('commit')
-                or marker.get('trade_authorization') is not False
-                or marker.get('state') not in {'COMPLETED','PARTIAL','FAILED'}
-                or not re.fullmatch(SHA256,marker.get('report_sha256',''))):
-            return data
-        if target.stat().st_size>128*1024*1024:return data
-        import hashlib
-        checksum=hashlib.sha256()
-        with target.open('rb') as stream:
-            for chunk in iter(lambda:stream.read(1024*1024),b''):
-                checksum.update(chunk)
-        if checksum.hexdigest()!=marker['report_sha256']:return data
-        if data.get('supervisor_required') and not _valid_publication_receipt(
-                folder,job_id,data.get('commit'),marker['report_sha256']):return data
-        report=json.loads(target.read_text(encoding='utf-8'))
-        if (not isinstance(report,dict) or report.get('job_id')!=job_id
-                or report.get('trade_authorization') is not False):
-            return data
+        marker,publication=_verified_publication(folder,job_id,data.get('commit'),
+                                                 require_receipt=bool(data.get('supervisor_required')))
         expected=marker['state']
-        if expected=='FAILED':
-            if report.get('state')!='FAILED':return data
-        else:
-            ai=report.get('ai_research',{})
-            complete=(isinstance(ai,dict) and ai.get('state')=='AI_RESEARCH_COMPLETE'
-                and not bool(report.get('point_reconciliation',{}).get('source_faults')))
-            if expected!=('COMPLETED' if complete else 'PARTIAL'):return data
+        if 'research_state' not in publication:
+            # Legacy jobs without a sealed research outcome still require semantic readback.
+            if target.stat().st_size>128*1024*1024:return data
+            report=json.loads(target.read_text(encoding='utf-8'))
+            if (not isinstance(report,dict) or report.get('job_id')!=job_id
+                    or report.get('trade_authorization') is not False):return data
+            if expected=='FAILED':
+                if report.get('state')!='FAILED':return data
+            else:
+                ai=report.get('ai_research',{})
+                complete=(isinstance(ai,dict) and ai.get('state')=='AI_RESEARCH_COMPLETE'
+                    and not bool(report.get('point_reconciliation',{}).get('source_faults')))
+                if expected!=('COMPLETED' if complete else 'PARTIAL'):return data
     except (ContractError,OSError,ValueError,TypeError,KeyError):
         return data
     with _file_guard(folder/'state.lock',nonblocking=True):
@@ -832,34 +870,45 @@ def file_status(key, *, _start_guard_held=False, host_readback=None, owner_scope
         'authorization','provider_model','report_path','last_successful_checkpoint',
         'last_durable_evidence_checkpoint','report_recovery','runtime_elapsed_seconds','runtime_remaining_seconds',
         'context_cache_status') if k in data}
+    publication = {}
     if data.get('supervisor_required'):
         result['ownership']={'supervisor':_record_identity_status(folder/'process.json'),
             'worker':_record_identity_status(folder/'worker-process.json')}
         result['delivery_status']='NOT_VERIFIED'
         result['publication_status']='NOT_VERIFIED'
-        try:
-            marker=_read(folder/'completion.json')
-            target=under_work(folder/'report.json')
-            if (target.stat().st_size<=128*1024*1024
-                    and digest(target.read_bytes())==marker.get('report_sha256')
-                    and _valid_publication_receipt(folder,key,data.get('commit'),marker.get('report_sha256'))):
+        result['report_availability']='PENDING' if data['state'] not in FINAL else 'UNVERIFIED'
+        if data['state'] in {'COMPLETED','PARTIAL','FAILED','INTERRUPTED'}:
+            try:
+                state = None if data['state']=='INTERRUPTED' else data['state']
+                _,publication = _verified_publication(folder,key,data.get('commit'),state)
                 result['publication_status']='LOCALLY_VERIFIED'
-        except (ContractError,OSError,ValueError,TypeError):
-            pass
+                result['report_availability']='AVAILABLE'
+            except (ContractError,OSError,ValueError,TypeError,KeyError):
+                result['report_availability']='UNVERIFIED'
     runtime=data.get('runtime')
     if isinstance(runtime,dict):
         from .file_transport import BOOT_ID
         started=runtime.get('started_monotonic');limit=runtime.get('absolute_runtime_seconds')
-        if (runtime.get('monotonic_boot_id')==BOOT_ID and type(started) in (int,float)
+        if data['state'] in FINAL:
+            result['runtime']={'basis':'TERMINAL','remaining_seconds':None}
+            result.pop('runtime_remaining_seconds',None)
+            result['terminal_outcome']=data['state']
+            result['next_action']=('Deliver the verified local report through OpenBot.'
+                                   if result.get('report_availability')=='AVAILABLE'
+                                   else 'Report the terminal outcome and whether a verified artifact is available.')
+        elif (BOOT_ID and runtime.get('monotonic_boot_id')==BOOT_ID and type(started) in (int,float)
                 and type(limit) is int and limit>0):
             elapsed=max(0,time.monotonic()-started)
             result['runtime']={'basis':'SAME_BOOT_MONOTONIC','elapsed_seconds':round(elapsed,3),
                 'absolute_runtime_seconds':limit,
                 'remaining_seconds':max(0,round(limit-elapsed,3))}
         else:
-            result['runtime']={'basis':'UNAVAILABLE_AFTER_BOOT_CHANGE',
+            result.pop('runtime_remaining_seconds',None)
+            result['runtime']={'basis':'CLOCK_COMPARISON_UNAVAILABLE',
                 'absolute_runtime_seconds':limit if type(limit) is int else None,
                 'remaining_seconds':None}
+    if data['state'] in {'STARTING','SCANNING','FILE_REVIEW_ACCEPTED'}:
+        result['next_action']='Check the same job for the next research request or terminal outcome.'
     if data['state'] in {'FILE_REVIEW_READY','INTERRUPTED'} and 'ai_stage' in data:
         stage = data['ai_stage']
         if stage not in {'DISCOVERY', 'SHORTLIST', 'REVALIDATION'} and not interaction_stage(stage):
@@ -901,6 +950,8 @@ def file_status(key, *, _start_guard_held=False, host_readback=None, owner_scope
             file_state = 'TIMED_OUT'
         elif monotonic_basis and now_monotonic > timing['accept_until_monotonic']:
             file_state = 'TIMED_OUT'
+        elif not monotonic_basis and interaction_stage(stage):
+            file_state = 'CLOCK_UNAVAILABLE'
         elif not monotonic_basis and isinstance(accept_until, (int, float)) and now > accept_until:
             file_state = 'TIMED_OUT'
         elif submission.get('state') == 'SUBMITTED':
@@ -916,7 +967,8 @@ def file_status(key, *, _start_guard_held=False, host_readback=None, owner_scope
             'SUBMITTED': 'Submission received. Keep polling for acceptance or a rejection reason.',
             'ACCEPTED': 'Stage accepted. Continue polling for the next stage.',
             'REJECTED': 'Submission rejected: %s. Correct it only if time remains, then submit again.' % submission.get('reason'),
-            'TIMED_OUT': 'Stage timed out. No automatic retry; report the incomplete stage.',
+            'TIMED_OUT': 'Stage timed out. Report the incomplete stage.',
+            'CLOCK_UNAVAILABLE': 'The current process cannot compare the job clock. Reopen status in the same running WSL environment.',
         }
         next_action = actions.get(file_state, actions['WAITING'])
         if interaction_stage(stage) and file_state in ('WAITING', 'DRAFT_WRITTEN'):
@@ -937,15 +989,36 @@ def file_status(key, *, _start_guard_held=False, host_readback=None, owner_scope
                       timing_basis=timing.get('basis'),
                       deadline_monotonic=timing.get('deadline_monotonic'),
                       accept_until_monotonic=timing.get('accept_until_monotonic'),
-                      remaining_seconds=(max(0, int(timing['deadline_monotonic']-now_monotonic))
-                          if monotonic_basis else
+                      remaining_seconds=(None if data['state'] in FINAL else
+                          max(0, int(timing['deadline_monotonic']-now_monotonic)) if monotonic_basis else
                           (max(0, int(deadline-now))
-                           if isinstance(deadline, (int, float)) else None)),
+                           if timing.get('basis')=='WALL_FALLBACK' and not interaction_stage(stage)
+                           and isinstance(deadline, (int, float)) else None)),
                       submission_state=submission.get('state'),
                       submission_reason=submission.get('reason'),
                       draft_state=file_state, draft_present=draft_present,
                       draft_mtime_unix=draft_mtime, next_action=next_action)
-        for name in ('evidence_path', 'draft_path', 'submission_path'):
+        if interaction_stage(stage):
+            try:
+                request_file = under_work(stage_dir/'request.json')
+                request = _read(request_file)
+                if (_file_checksum(request_file)!=ready.get('request_sha256')
+                        or request.get('request_id')!=stage):
+                    raise ContractError('FILE_STAGE_INTEGRITY')
+                reference = request.get('overview')
+                if reference is not None:
+                    result.update({f'{name}_path':str(path)
+                                   for name,path in overview_paths(folder,request).items()})
+                    if data['state']=='FILE_REVIEW_READY' and file_state in {'WAITING','DRAFT_WRITTEN','REJECTED'}:
+                        result['next_action']='Read the overview and active request, compare contracts, then submit a substantive reply.'
+            except (ContractError,OSError,KeyError,ValueError,TypeError):
+                result.pop('overview_path',None)
+                result.pop('comparison_path',None)
+                if data['state']=='FILE_REVIEW_READY' and file_state in {'WAITING','DRAFT_WRITTEN','REJECTED'}:
+                    result['next_action']='Read and verify the active request. The overview is unavailable.'
+        for name in ('evidence_path', 'draft_path', 'submission_path','overview_path','comparison_path'):
+            if name not in result:
+                continue
             windows = _wsl_windows_path(Path(result[name]))
             if windows:
                 result[name + '_windows'] = windows
@@ -955,51 +1028,36 @@ def file_status(key, *, _start_guard_held=False, host_readback=None, owner_scope
         if interaction_stage(name):
             target = under_work(folder/'checkpoints'/(name+'.json'))
             try:
-                if target.stat().st_size <= 128*1024*1024 and digest(target.read_bytes()) == checkpoint['sha256']:
+                if _file_checksum(target) == checkpoint['sha256']:
                     result['evidence_checkpoint_path'] = _owner_path(target)
                     windows = _wsl_windows_path(target)
                     if windows:
                         result['evidence_checkpoint_path_windows'] = windows
             except OSError:
                 pass
-    if (data.get('research_contract') == 'D82_INTERACTION_V1'
-            and result.get('publication_status') == 'LOCALLY_VERIFIED'):
+    if data.get('research_contract')=='D82_INTERACTION_V1' and 'research_state' in publication:
+        from .file_transport import BOOT_ID
         from .research_publication import verify_delivery
-        try:
-            document = json.loads((folder/'report.json').read_text(encoding='utf-8'))
-            marker = _read(folder/'publication.json')
-            artifact = under_work(folder/'report.md')
-            if (digest(artifact.read_bytes()) != marker['artifact_sha256']
-                    or marker['artifact_sha256'] != document['delivery_artifact']['sha256']
-                    or marker['revision'] != document['revision']):
-                raise ContractError('RUNNER_ARTIFACT_INTEGRITY')
-            from .file_transport import BOOT_ID
-            runtime = data['runtime']
-            if BOOT_ID != runtime['monotonic_boot_id'] or BOOT_ID != marker['monotonic_boot_id']:
-                host_readback = None
-            result.update(verify_delivery(host_readback=host_readback, job_id=key,
-                revision=document['revision'], expected_hash=marker['artifact_sha256'], owner_scope=owner_scope,
-                published_monotonic=marker['published_monotonic'],
-                deadline=runtime['started_monotonic']+runtime['absolute_runtime_seconds'],
-                boot_id=BOOT_ID))
-            result['research_state']=document['state']
-            result['revision']=document['revision']
-            result['artifact_sha256']=marker['artifact_sha256']
-            result['attachment_path']=_owner_path(artifact)
-            result['evidence_document_path']=_owner_path(folder/'report.json')
-            for name, path in (('attachment_path', artifact), ('evidence_document_path', folder/'report.json')):
-                windows = _wsl_windows_path(path)
-                if windows:
-                    result[name+'_windows'] = windows
-            return result
-        except (ContractError, OSError, ValueError, KeyError, TypeError):
-            result.update(publication_status='NOT_VERIFIED', delivery_status='NOT_VERIFIED',
-                          reason='RUNNER_ARTIFACT_INTEGRITY')
-    if data.get('report_path'):
-        path = under_work(data['report_path'])
-        if path != under_work(folder/'report.json'):
+        runtime = data.get('runtime',{})
+        if (BOOT_ID and BOOT_ID==runtime.get('monotonic_boot_id')==publication.get('monotonic_boot_id')
+                and type(runtime.get('started_monotonic')) in (int,float)
+                and type(runtime.get('absolute_runtime_seconds')) is int):
+            result.update(verify_delivery(host_readback=host_readback,job_id=key,
+                revision=publication['revision'],expected_hash=publication['artifact_sha256'],owner_scope=owner_scope,
+                published_monotonic=publication['published_monotonic'],
+                deadline=runtime['started_monotonic']+runtime['absolute_runtime_seconds'],boot_id=BOOT_ID))
+        result.update(research_state=publication['research_state'], revision=publication['revision'],
+                      artifact_sha256=publication['artifact_sha256'], attachment_path=_owner_path(folder/'report.md'),
+                      evidence_document_path=_owner_path(folder/'report.json'))
+        for name,path in (('attachment_path',folder/'report.md'),('evidence_document_path',folder/'report.json')):
+            windows=_wsl_windows_path(path)
+            if windows:result[name+'_windows']=windows
+    elif data.get('report_path') and (publication or not data.get('supervisor_required')):
+        path=under_work(data['report_path'])
+        if path!=under_work(folder/'report.json'):
             raise ContractError('RUNNER_REPORT_PATH_INVALID')
-        result['attachment_path'] = _owner_path(path)
+        result['attachment_path']=_owner_path(path)
+
     return result
 
 
@@ -1100,7 +1158,7 @@ def run_file_job(key):
             from . import external_context
             from .agent_review import parse_reply
             from .file_transport import publish, wait
-            from .research_loop import PACKET_BYTES
+            from .research_loop import PACKET_BYTES, bind_research_payload
             from .research_publication import render, seal
             from .diagnostic_export import _publish
 
@@ -1112,7 +1170,20 @@ def run_file_job(key):
                 file_progress('FILE_REVIEW_READY', ai_stage=stage)
                 raw = wait(folder/'review', stage, window, request=request, evidence=evidence)
                 file_progress('FILE_REVIEW_ACCEPTED', ai_stage=stage)
-                return parse_reply(raw, max_bytes=PACKET_BYTES), digest(raw.encode())
+                reply = parse_reply(raw,max_bytes=PACKET_BYTES)
+                if 'schema_version' not in reply:
+                    reply = bind_research_payload(reply,request)
+                return reply,digest(raw.encode())
+            def publish_overview(overview, observations):
+                overview_path=folder/'overview.json'
+                comparison_path=folder/'observations.csv'
+                _write(overview_path,overview,compact=False)
+                _publish(under_work(comparison_path),observations.encode('utf-8'))
+                _sync_directory(folder)
+                return {'evidence_revision':overview['evidence_revision'],
+                        'overview_sha256':_file_checksum(overview_path),
+                        'comparison_sha256':_file_checksum(comparison_path)}
+
             rolling_path = BASE/'external-context.json'
             try:
                 carried = external_context.read_rolling(_read(rolling_path), now_utc())
@@ -1121,7 +1192,7 @@ def run_file_job(key):
                 rolling = ('EMPTY', {})
             except (ContractError, OSError, ValueError, TypeError, OverflowError):
                 rolling = ('UNAVAILABLE', {})
-            kwargs = {'research_exchange': exchange, 'rolling_context': rolling}
+            kwargs = {'research_exchange': exchange, 'rolling_context': rolling, 'research_overview':publish_overview}
         else:
             research = research_with_files(folder/'review', clock=now_utc, progress=file_progress,
                 provider_model=state.get('provider_model'),
@@ -1244,7 +1315,7 @@ def run_file_job(key):
     return file_status(key)
 
 
-def submit_file(key,stage):
+def submit_file(key,stage,*,payload=None):
     from .file_transport import BOOT_ID,submit
     folder=_job(key)
     state=_read(folder/'state.json')
@@ -1259,7 +1330,7 @@ def submit_file(key,stage):
         if state.get('state')!='FILE_REVIEW_READY' or state.get('ai_stage')!=stage:
             raise ContractError('FILE_STAGE_ORDER')
         if time.monotonic()>=deadline:raise ContractError('RUN_ABSOLUTE_RUNTIME_LIMIT')
-    return submit(folder/'review',stage,absolute_deadline=deadline)
+    return submit(folder/'review',stage,absolute_deadline=deadline,payload=payload)
 
 
 def recorded_launch_matches(item,request_id,root,host_os):
@@ -2072,7 +2143,7 @@ def main():
         'file-start','file-status','file-submit','_file_start','_file_worker','_file_supervisor'])
     parser.add_argument('--request-id');parser.add_argument('--job-id');parser.add_argument('--include-review',action='store_true')
     parser.add_argument('--material');parser.add_argument('--packet-sha256');parser.add_argument('--page',type=int)
-    parser.add_argument('--stage');parser.add_argument('--batch-index',type=int,default=1)
+    parser.add_argument('--stage');parser.add_argument('--payload');parser.add_argument('--batch-index',type=int,default=1)
     parser.add_argument('--confirm');parser.add_argument('--end-frame')
     parser.add_argument('--configured-provider');parser.add_argument('--configured-model')
     parser.add_argument('--started-monotonic',type=float)
@@ -2102,7 +2173,17 @@ def main():
                 started_monotonic=args.started_monotonic, research_loop=True)
         elif args.action=='file-status':result=file_status(args.job_id)
         elif args.action=='file-submit':
-            result=submit_file(args.job_id,args.stage)
+            payload=None
+            if args.payload is not None:
+                from .agent_review import parse_reply
+                from .research_loop import PACKET_BYTES
+                if args.payload=='-':
+                    raw=sys.stdin.buffer.read(PACKET_BYTES+1)
+                else:
+                    with under_work(Path(args.payload)).open('rb') as stream:
+                        raw=stream.read(PACKET_BYTES+1)
+                payload=parse_reply(raw.decode('utf-8-sig'),max_bytes=PACKET_BYTES)
+            result=submit_file(args.job_id,args.stage,payload=payload)
         elif args.action=='_file_worker':result=run_file_job(args.job_id)
         elif args.action=='_file_supervisor':
             supervise_file_job(args.job_id)

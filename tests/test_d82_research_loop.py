@@ -287,7 +287,11 @@ class OrdinaryWorkflow(unittest.TestCase):
                 used = set()
                 packets = []
                 while worker.is_alive() and time.monotonic() - started < 45:
-                    stage = runner._read(folder/'state.json')
+                    try:
+                        stage = runner._read(folder/'state.json')
+                    except FileNotFoundError:
+                        time.sleep(.02)
+                        continue
                     if stage['state'] != 'FILE_REVIEW_READY' or stage['ai_stage'] in used:
                         time.sleep(.02)
                         continue
@@ -296,8 +300,11 @@ class OrdinaryWorkflow(unittest.TestCase):
                     packet = json.loads(Path(info['evidence_path']).read_text(encoding='utf-8'))
                     packets.append(packet)
                     response = self.scripted_model(packets, api, at)
-                    Path(info['draft_path']).write_text(encode(response), encoding='utf-8')
-                    self.assertEqual(runner.submit_file(job, stage_id)['status'], 'ACCEPTED')
+                    self.assertTrue(Path(info['overview_path']).is_file())
+                    self.assertTrue(Path(info['comparison_path']).is_file())
+                    payload = {k:v for k,v in response.items() if k not in
+                               {'run_id','revision','material_sha256','schema_version','trade_authorization'}}
+                    self.assertEqual(runner.submit_file(job,stage_id,payload=payload)['status'],'ACCEPTED')
                     used.add(stage_id)
                 worker.join(timeout=2)
             self.assertFalse(worker.is_alive())
@@ -306,10 +313,11 @@ class OrdinaryWorkflow(unittest.TestCase):
             self.assertEqual(status['state'], 'PARTIAL', status)
             self.assertEqual(status['publication_status'], 'LOCALLY_VERIFIED')
             self.assertEqual(status['delivery_status'], 'NOT_VERIFIED')
-            report_path = Path(status['evidence_document_path'])
-            report = json.loads(report_path.read_text(encoding='utf-8'))
-            artifact = Path(status['attachment_path']).read_bytes()
-            self.assertEqual(len(packets), 5)
+            self.assertTrue(status['evidence_document_path'].endswith('report.json'))
+            self.assertTrue(status['attachment_path'].endswith('report.md'))
+            report = json.loads((folder/'report.json').read_text(encoding='utf-8'))
+            artifact = (folder/'report.md').read_bytes()
+            self.assertEqual(len(packets), 4)
             self.assertEqual(report['state'], 'INCOMPLETE')  # Whole-market structural coverage unavailable.
             self.assertEqual(report['findings'][0]['status'], 'CONDITIONAL')
             self.assertEqual(report['findings'][1]['status'], 'REJECTED')
@@ -325,7 +333,7 @@ class OrdinaryWorkflow(unittest.TestCase):
                 'job_id': key, 'owner_scope': scope, 'revision': report['revision'],
                 'monotonic_boot_id': BOOT_ID, 'observed_monotonic': time.monotonic(), 'artifact_bytes': artifact})
             self.assertEqual(verified['delivery_status'], 'VERIFIED')
-            self.assertTrue((folder/'checkpoints'/(packets[3]['request_id']+'.json')).is_file())
+            self.assertTrue((folder/'checkpoints'/(packets[2]['request_id']+'.json')).is_file())
             final_packet = packets[-1]
             accepted_path = folder/'review'/final_packet['stage'].lower()/'accepted.json'
             accepted = json.loads(accepted_path.read_text())
@@ -334,7 +342,7 @@ class OrdinaryWorkflow(unittest.TestCase):
             with self.assertRaisesRegex(ContractError, 'FILE_STAGE_INTEGRITY'):
                 wait(folder/'review', final_packet['stage'], 1, request=final_packet,
                      evidence=encode(final_packet, compact=True))
-            Path(status['attachment_path']).write_bytes(artifact+b'edited')
+            (folder/'report.md').write_bytes(artifact+b'edited')
             self.assertEqual(runner.file_status(job)['publication_status'], 'NOT_VERIFIED')
             if os.environ.get('D82_KEEP_SAMPLE') == '1':
                 (ROOT/'work'/'d82-session05-partial-example.md').write_bytes(artifact)
@@ -358,25 +366,24 @@ class OrdinaryWorkflow(unittest.TestCase):
                 question('historical-range', end, start),
                 question('method-sequence', end, start, operation='CLOSED_HISTORY')])
         if n == 3:
-            answers = [i['question'] for i in packet['feedback']]
-            return reply(packet, inspect=[{'ids':[i for a in answers for i in a['evidence_ids']]}])
-        details = packets[3]['feedback'][0]['inspection']['items']
-        measured = next(i for i in details if i['kind'] == 'HISTORY_CALCULATION')
+            details = [row for note in packet['feedback'] if 'question' in note
+                       for row in note['question']['observations']]
+            measured = next(row for row in details if row['observations']['calculation']=='MAX_HIGH_MINUS_MIN_LOW')
+        else:
+            self.assertEqual(packet['feedback'][-1]['rejections'][0]['reason'],'RESEARCH_NUMERIC_BINDING')
+            return reply(packet,finalize=True,context=[
+                {'text':'The fixture benchmark remained in a narrow balance.','evidence_ids':[source]}])
         basis = number(measured['id'], '2', field='range')
         prospective = {'method':'HISTORICAL_RANGE_SCENARIO', 'basis':basis,
                        'low_multiple':'.5', 'high_multiple':'1', 'horizon_bars':2,
                        'assumptions':'The measured prior range provides a scale if a confirmed break holds.'}
-        if n == 4:
-            changed = finding(source, status='REJECTED', maturity='FAILED',
-                              structure='The measured range weakens the immediate expansion premise.',
-                              contradiction=[measured['id']])
-            revised = finding(source, id='confirmed-break-watch', scenario=prospective,
-                              facts=[basis], structure='Wait for a defended break. The measured range is {number:0}.')
-            bad = finding(source, id='bad-number', facts=[number(measured['id'], '8', field='range')])
-            return reply(packet, findings=[changed, revised, bad], finalize=True)
-        self.assertEqual(packet['feedback'][-1]['rejections'][0]['reason'], 'RESEARCH_NUMERIC_BINDING')
-        return reply(packet, finalize=True,
-            context=[{'text':'The fixture benchmark remained in a narrow balance.', 'evidence_ids':[source]}])
+        changed = finding(source, status='REJECTED', maturity='FAILED',
+                          structure='The measured range weakens the immediate expansion premise.',
+                          contradiction=[measured['id']])
+        revised = finding(source, id='confirmed-break-watch', scenario=prospective,
+                          facts=[basis], structure='Wait for a defended break. The measured range is {number:0}.')
+        bad = finding(source, id='bad-number', facts=[number(measured['id'], '8', field='range')])
+        return reply(packet, findings=[changed, revised, bad], finalize=True)
 
 
 class ScannerCompletion(unittest.TestCase):
@@ -416,6 +423,9 @@ class ScannerCompletion(unittest.TestCase):
                         for key, scope in obligations.items():
                             base = evidence[scope['id']]
                             ids = [scope['id'],*scope['representatives']]
+                            if key=='universe':
+                                ids.append(next(i for i,row in evidence.items()
+                                                if row['kind']=='BROAD_SCOPE' and row['qualification']=='QUALIFIED'))
                             assessment_rows.append({'scope':key,'evidence_ids':ids,
                                 'interpretation': 'The available aligned observations show a generally tight balance with isolated directional exceptions.'})
                             if key=='universe':
