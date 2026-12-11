@@ -247,8 +247,13 @@ class OfficialBinanceInventory:
             "lawful_source_statement": "Public official metadata on the authorized host",
             "complete_exchange_info": True, "captured_at_utc": captured,
             "payload_sha256": digest(response.body), "max_age_seconds": MAX_AGE_SECONDS}
-        return official_snapshot(json_document(response.body), manifest=manifest,
+        payload = json_document(response.body)
+        inventory = official_snapshot(payload, manifest=manifest,
             content_hash=digest(response.body), received_at=captured)
+        configure = getattr(self.http, 'configure_binance_weights', None)
+        if configure is not None:
+            configure(payload.get('rateLimits') or ())
+        return inventory
 
 
 def provisional_inventory(names, *, source_id, source_url, captured_at, received_at, content_hash):

@@ -39,10 +39,12 @@ def main():
     config = sub.add_parser("config"); config.add_argument("action", choices=["validate"])
     provider = sub.add_parser("provider"); provider.add_argument("action", choices=["status"])
     analytics=sub.add_parser('analytics')
-    analytics.add_argument('action',choices=['contracts','local-oracle'])
+    analytics.add_argument('action',choices=['contracts','local-oracle','qualify-d82-basis'])
     analytics.add_argument('--environment',choices=['CODEX_LOCAL'])
     analytics.add_argument('--symbol',default='BTCUSDT')
     analytics.add_argument('--timeframe',choices=['1h','15m'],default='1h')
+    analytics.add_argument('--sample-symbol',action='append',default=[])
+    analytics.add_argument('--participation',action='store_true')
     analytics.add_argument('--output',help='new JSON below work/; never overwrites')
     review = sub.add_parser('review')
     review.add_argument('action',choices=['replay-session3','probe-precursors'])
@@ -92,6 +94,10 @@ def main():
             if args.action=='contracts':
                 from .engine_capabilities import manifest
                 report=manifest(config)
+            elif args.action=='qualify-d82-basis':
+                from .analytical_probe import qualify_d82_basis
+                report=qualify_d82_basis(environment=args.environment,samples=args.sample_symbol,
+                                        participation=args.participation)
             else:
                 from .analytical_probe import qualify_selected
                 report=qualify_selected(environment=args.environment,native_symbol=args.symbol,timeframe=args.timeframe)

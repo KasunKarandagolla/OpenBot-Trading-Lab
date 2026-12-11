@@ -124,6 +124,21 @@ def provider_status(config):
             "basis_authentication_verified": False}
 
 
+def ordinary_basis_limit():
+    """Require an operator-approved HTTP allowance, independently of quota metering."""
+    raw = os.environ.get('OPENBOT_D82_BASIS_HTTP_LIMIT')
+    policy = ROOT/'work/d82-basis-http-limit'
+    if raw is None and (policy.is_file() or policy.is_symlink()):
+        if policy.is_symlink() or policy.parent.is_symlink() or policy.stat().st_size > 16:
+            raise ContractError('BASIS_HTTP_ALLOWANCE_INVALID')
+        raw = policy.read_text(encoding='ascii').strip()
+    if raw is None:
+        return None
+    if not raw.isascii() or not raw.isdecimal() or not 1 <= int(raw) <= 1000:
+        raise ContractError('BASIS_HTTP_ALLOWANCE_INVALID')
+    return int(raw)
+
+
 def live_specialist_scope(config=None):
     """The exact specialist operations an ordinary run may activate.
 

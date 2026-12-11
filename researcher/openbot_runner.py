@@ -1133,6 +1133,7 @@ def run_file_job(key):
         if ordinary:
             from .research_loop import date_remaining_findings
             research = report['market_research']
+            research['research_duration_seconds'] = round(time.monotonic() - runtime['started_monotonic'],3)
             progress('rendering_and_publication', 0)
             if report['mode'] == 'LIVE':
                 date_remaining_findings(research, now_utc())
@@ -1142,9 +1143,9 @@ def run_file_job(key):
                 # Serialization can straddle a candle close. Downgrade any
                 # dependent conclusions before writing the commit marker.
                 statements = [*research['findings'], *research.get('market_context', ())]
-                before = [row['freshness'] for row in statements]
+                before = (research['state'], [row['freshness'] for row in statements])
                 date_remaining_findings(research, now_utc())
-                if before != [row['freshness'] for row in statements]:
+                if before != (research['state'], [row['freshness'] for row in statements]):
                     document = seal({**research, **provenance, 'mode':report['mode']})
                     markdown = render(document)
             _publish(under_work(folder/'report.md'), markdown)

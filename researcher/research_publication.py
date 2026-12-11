@@ -7,6 +7,11 @@ def seal(report):
     from .diagnostic_export import sanitize
 
     clean = sanitize(report)
+    cited = dict.fromkeys(
+        i for entry in [*clean.get('market_context', ()), *clean.get('findings', ()),
+                        *clean.get('assessments', {}).values()]
+        for i in entry.get('evidence_ids', ()))
+    clean['evidence_labels'] = {i:f'E{n}' for n, i in enumerate(cited, 1)}
     clean['revision'] = digest(encode(clean, compact=True).encode())
     return clean
 
@@ -15,88 +20,112 @@ def render(report):
     scope = report['scope']
     state = report['state']
     outcomes = {
-        'COMPLETE': 'Complete research interpretation',
+        'COMPLETE': 'Complete research assessment',
         'COMPLETE_EMPTY': 'Complete assessment with no supported opportunity',
         'INCOMPLETE': 'Partial research coverage or interpretation',
         'INTERRUPTED': 'Research interrupted before completion',
         'FAILED': 'Research failed',
     }
+    labels = report.get('evidence_labels', {})
+
+    def refs(ids):
+        return ', '.join(labels.get(i, i[:12]) for i in ids)
+
     lines = ['# Market research', '', f"**{outcomes[state]}**", '',
              f"Evidence as of {report['as_of']}. Mode {report.get('mode', 'UNKNOWN')}.",
              f"Revision `{report['revision']}`.", '']
+    if type(report.get('research_duration_seconds')) in (float,int):
+        lines.extend([f"Research and reconciliation took {report['research_duration_seconds']:.1f} seconds.",
+                      'Owner delivery time is recorded separately.', ''])
     if report.get('failure'):
-        lines.extend([f"Reason `{report['failure']}`.", ''])
-    lines.extend(['## Market context', ''])
-    if report.get('market_context'):
-        for note in report['market_context']:
-            dated = f"Dated {note['accepted_as_of']}. " if note['freshness'] == 'DATED_CONTEXT' else ''
-            lines.append(f"- {dated}{note['text']} Evidence `{', '.join(note['evidence_ids'])}`.")
-    else:
+        lines.extend([f"Run status detail `{report['failure']}`.", ''])
+    lines.extend(['## Executive market assessment', ''])
+    for note in report.get('market_context', ()):
+        dated = '' if note['freshness'] == 'CURRENT' else f"Snapshot or dated context from {note['accepted_as_of']}. "
+        lines.append(f"- {dated}{note['text']} [{refs(note['evidence_ids'])}]")
+    if not report.get('market_context'):
         lines.append('No source-linked market assessment was submitted.')
-    lines.extend(['', '## Prioritized findings', ''])
-    for rank, finding in enumerate(report['findings'], start=1):
-        trigger = finding['trigger']
-        lines.extend([f"### {rank}. {finding['symbol']} · {finding['timeframe'].upper()}", '',
-                      f"{finding['status'].title()} · {finding['maturity'].title()} · "
-                      f"{finding['direction'].title()}. {finding['structure']}", '',
-                      f"**Trigger.** {trigger}",
-                      f"**Invalidation.** {finding['invalidation']}",
-                      f"**Strongest rival.** {finding['rival']}",
-                      f"**Uncertainty.** {finding['uncertainty']}"])
-        if finding['freshness'] == 'DATED_CONTEXT':
-            lines.append(f"**Dated context.** Last interpreted at {finding['accepted_as_of']}. "
-                         "Current applicability is unknown.")
-        scenario = finding['scenario']
-        if scenario['status'] == 'CONDITIONAL_SCENARIO':
-            lines.append(f"**Conditional magnitude.** {scenario['low']}–{scenario['high']} "
-                         f"{scenario['units']}. {scenario['assumptions']}")
-            lines.append(f"**Scenario method.** {scenario['low_multiple']}–{scenario['high_multiple']} "
-                         f"times the measured historical range. Evidence `{scenario['basis']['evidence_id']}`.")
-            count = scenario['horizon_bars']
-            if count:
-                lines.append(f"**Scenario horizon.** {count} {finding['timeframe'].upper()} bars after the trigger.")
-            else:
-                lines.append('**Timing.** Unknown.')
-        else:
-            lines.append('**Expected magnitude and timing.** Unknown.')
-        room = finding['room']
-        if room['status'] in ('ROOM_OBSERVED', 'ROOM_EXHAUSTED'):
-            lines.append(f"**Remaining structural room.** {room['gross_room']} {room['units']} "
-                         f"to the first preknown obstacle. Basis `{room['price_scope']}`.")
-        else:
-            lines.append('**Remaining structural room.** Unknown.')
-        for fact in finding['facts']:
-            lines.append(f"- {fact['field']} {fact['value']} {fact['units']} · "
-                         f"{fact['symbol']} {fact['timeframe'].upper()} · "
-                         f"evidence `{fact['evidence_id']}`.")
-        if finding['support']:
-            lines.append(f"**Supporting evidence.** `{', '.join(finding['support'])}`.")
-        if finding['contradiction']:
-            lines.append(f"**Contradicting evidence.** `{', '.join(finding['contradiction'])}`.")
-        lines.append('')
-    if not report['findings']:
-        lines.extend([('No supported opportunity was established in the completed scope.'
-                       if state == 'COMPLETE_EMPTY' else
-                       'There is no final finding for the available scope. Research coverage is incomplete.'), ''])
-    lines.extend(['## Coverage and evidence', ''])
     if scope.get('eligible_contracts') is not None:
-        lines.append(f"Eligible contracts {scope['eligible_contracts']}. "
-                     f"Selected closed histories {scope['selected_symbol_timeframes']}.")
+        lines.extend(['', f"Eligible contracts {scope['eligible_contracts']}. "
+                      f"Selected closed histories {scope['selected_symbol_timeframes']}."])
     for tf, row in scope.get('price_coverage', {}).items():
-        lines.append(f"- {tf.upper()} observed price precursors for {row['evaluated']} of {row['eligible']} contracts.")
-    access = report.get('evidence_access', {})
-    if access:
-        lines.extend(['', f"{len(access['examined'])} evidence records were examined out of "
-                           f"{len(access['available'])} available. "
-                           f"{len(access['unexamined'])} remain unexamined."])
-    questions = report.get('questions', [])
-    if questions:
-        answered = sum(q['status'] == 'ANSWERED' for q in questions)
-        lines.append(f"Investigations answered {answered} of {len(questions)}.")
+        lines.append(f"- {tf.upper()} qualified broad observations for "
+                     f"{row.get('qualified', row.get('evaluated', 0))} of {row['eligible']} eligible contracts. "
+                     f"Closed cutoff {row.get('cutoff', 'unavailable')}.")
+        exceptions = row.get('exceptions', {})
+        unavailable = row.get('participation_unavailable_count', 0)
+        if exceptions or unavailable:
+            lines.append(f"  {len(exceptions)} contracts with coverage exceptions. "
+                         f"Participation unavailable for {unavailable} contracts.")
+    for tf, assessment in report.get('assessments', {}).items():
+        lines.append(f"- {tf.upper()} assessment. {assessment['interpretation']} [{refs(assessment['evidence_ids'])}]")
+    active, dated, rejected = [], [], []
+    for finding in report['findings']:
+        group = (rejected if finding['status'] in ('REJECTED','UNKNOWN') else
+                 dated if finding['freshness'] != 'CURRENT' else active)
+        group.append(finding)
+    for title, group in (('Current opportunities', active), ('Dated and expired cases', dated),
+                         ('Rejected or unresolved hypotheses', rejected)):
+        if not group:
+            continue
+        lines.extend(['', f'## {title}', ''])
+        for finding in group:
+            method = f" · {finding['method']}" if finding['method'] else ''
+            lines.extend([f"### {finding['symbol']} · {finding['timeframe'].upper()}{method}", '',
+                          f"{finding['status'].title()} · {finding['maturity'].title()} · "
+                          f"{finding['direction'].title()}. {finding['structure']}", '',
+                          f"**Trigger.** {finding['trigger']}",
+                          f"**Invalidation.** {finding['invalidation']}",
+                          f"**Rival.** {finding['rival']}",
+                          f"**Uncertainty.** {finding['uncertainty']}"])
+            if finding['freshness'] != 'CURRENT':
+                lines.append(f"**Last interpreted.** {finding['accepted_as_of']}. Current applicability is unknown.")
+            scenario = finding['scenario']
+            if scenario['status'] == 'CONDITIONAL_SCENARIO':
+                basis = scenario['basis']
+                lines.append(f"**Conditional magnitude.** {scenario['low']}–{scenario['high']} "
+                             f"{scenario['units']}. {scenario['assumptions']} [{refs([basis['evidence_id']])}]")
+                if scenario.get('rationale'):
+                    lines.append(f"**Estimation basis.** {scenario['rationale']}")
+                if scenario['horizon_bars']:
+                    lines.append(f"**Scenario horizon.** {scenario['horizon_bars']} "
+                                 f"{finding['timeframe'].upper()} bars after the trigger.")
+                else:
+                    lines.append('**Timing.** Unknown.')
+            else:
+                lines.append('**Expected magnitude and timing.** Unknown.')
+            room = finding['room']
+            if room['status'] in ('ROOM_OBSERVED', 'ROOM_EXHAUSTED'):
+                lines.append(f"**Remaining structural room.** {room['gross_room']} {room['units']} "
+                             f"to the first opposing obstacle. Price scope `{room['price_scope']}` "
+                             f"[{refs([finding['room_evidence_id']])}].")
+            else:
+                lines.append('**Remaining structural room.** Unknown.')
+            for fact in finding['facts']:
+                lines.append(f"- {fact['field']} {fact['value']} {fact['units']} · "
+                             f"{fact['symbol']} {fact['timeframe'].upper()} · "
+                             f"{fact.get('temporal_use', 'CURRENT').lower()} [{refs([fact['evidence_id']])}].")
+            if finding['support']:
+                lines.append(f"**Supporting evidence.** [{refs(finding['support'])}]")
+            if finding['contradiction']:
+                lines.append(f"**Contradicting evidence.** [{refs(finding['contradiction'])}]")
+            lines.append('')
+    if not active:
+        lines.extend(['', ('No supported opportunity was established in the completed scope.'
+                          if state == 'COMPLETE_EMPTY' else 'No current opportunity was finalized.'), ''])
+    lines.extend(['', '## Open questions and evidence', ''])
+    dispositions = report.get('question_dispositions', {})
+    for q in report.get('questions', []):
+        disposition = dispositions.get(q['question_id'])
+        if disposition:
+            lines.append(f"- {q['question']} {disposition['reason']} [{refs(disposition['evidence_ids'])}]")
+        elif q['status'] != 'ANSWERED':
+            lines.append(f"- {q['question']} Unanswered. `{q.get('reason','UNKNOWN')}`.")
+    for gap in report.get('completion_gaps', []):
+        lines.append(f"- `{gap}`.")
     if scope.get('source_faults'):
-        lines.append('Source gaps are recorded in the evidence document.')
-    lines.extend(['', 'Evidence IDs resolve in the JSON document for this revision. '
-                  'Research carries no trade authorization.', ''])
+        lines.append('The evidence document records material source and coverage gaps.')
+    lines.extend(['', 'Evidence labels resolve to exact observations in the JSON document for this revision.', ''])
     return '\n'.join(lines).encode()
 
 

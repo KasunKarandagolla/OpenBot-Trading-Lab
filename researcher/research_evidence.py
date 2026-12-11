@@ -2,6 +2,7 @@
 from dataclasses import asdict, replace
 from datetime import timedelta
 from decimal import Decimal
+from collections import Counter
 from types import SimpleNamespace
 
 from .contracts import ContractError, utc
@@ -14,13 +15,35 @@ from .research_loop import EvidenceIndex, require
 from .screening import closed_cutoff, safe_error
 
 
+BROAD_FIELDS = ('close', 'width16', 'quiet_percentile', 'progress16',
+                'prior_high16', 'prior_low16', 'tr_fraction', 'body_fraction')
+
+
 def _number(value, units):
     return {'value': value, 'units': units}
 
 
+def qualified_reading(scope):
+    return (scope.get('complete') is True and scope.get('verdict') == 'SUPPORTED'
+            and scope.get('claim_qualification') in {'QUALIFIED_SELECTED_INPUTS', 'QUALIFIED_REGISTERED_SCOPE'})
+
+
+def qualify_screen_reading(observation):
+    """A source certificate does not turn an incomplete response into a fact."""
+    o = observation
+    if (o.get('value') is not None and o.get('verdict') == 'SUPPORTED'
+            and type(o.get('observed_history_bars')) is int
+            and o['observed_history_bars'] >= o['required_closed_bars']
+            and utc(o['window_end_utc']) == utc(o['requested_cutoff_utc'])
+            and utc(o['received_at_utc']) >= utc(o['window_end_utc'])):
+        return {**o, 'complete': True, 'claim_qualification': 'QUALIFIED_REGISTERED_SCOPE',
+                'source_scope': 'REGISTERED_BINANCE_FUTURES_EXPRESSION_AND_WINDOW'}
+    return o
+
+
 class ResearchEvidence:
     def __init__(self, report, *, members, facts, cards, references, histories, api, client, sources,
-                 live_scope, clock, config, quarantined, supplemental=(), pulse=()):
+                 live_scope, clock, config, quarantined, supplemental=(), pulse=(), inventory=None, invalidated=()):
         self.report = report
         self.members = members
         self.facts = facts
@@ -37,13 +60,14 @@ class ResearchEvidence:
         self.quarantined = quarantined
         self.index = EvidenceIndex()
         self.nominations = {(row['native_symbol'], row['timeframe']) for row in report['nominations']}
-        # The existing source broker enforces the actual physical request and
-        # sample caps, including retry cost. There is no per-case allocation.
-        capacity = getattr(api.http, 'remaining', None)
-        if capacity is None:
-            capacity = getattr(api, 'max_sample_calls', 0) - getattr(api, 'sample_calls', 0)
-        self.planner = QueryPlanner(budgets={'broad': 0, 'targeted': max(0, capacity),
-                                            'exception': 0, 'watch': 0})
+        # Per-question planner validates scope. The shared transport accounts
+        # for physical retries, endpoint weights and remaining run time.
+        self.inventory = inventory
+        self.planner = QueryPlanner(budgets={'broad': 0, 'targeted': 1, 'exception': 0, 'watch': 0})
+        self.point_answers = {}
+        self.history_answers = {}
+        self.broad_records = {}
+        self.invalidated_references = set(invalidated)
         self.answers = {}
         self.context = [self.index.add('CONTEXT', '', 'MARKET', None, claim,
                                        dependencies=claim['evidence_ids'])
@@ -51,41 +75,59 @@ class ResearchEvidence:
         for name, member in sorted(members.items()):
             self.index.add('INSTRUMENT', name, 'MARKET', None,
                            {'identity': asdict(member), 'quarantined': name in quarantined})
+        registered = {o['id']: (pack_id, o) for pack_id, o in supplemental}
+        registered.update({o['id']:('REPLACED_REMOTE_READING',o)
+                           for o in report.get('overridden_provider_readings', ())})
         for pack in report['packs']:
             tf = pack['timeframe']
             for symbol, row in pack['measurements'].items():
-                scalar_ids = []
+                scalar_ids = {}
                 for field, value in row['values'].items():
                     scope = row['fields'][field]
                     units = scope.get('units') or pack['column_units'].get(field)
-                    numbers = {field: _number(value, units)} if value is not None and units else {}
-                    scalar_ids.append(self.index.add('SCALAR', symbol, tf, report['frozen_cutoffs'][tf],
+                    qualification = 'QUALIFIED' if qualified_reading(scope) else 'PROVIDER_REPORTED'
+                    numbers = {field: _number(value, units)} if (
+                        value is not None and units and qualification == 'QUALIFIED') else {}
+                    scalar_ids[field] = self.index.add('SCALAR', symbol, tf, report['frozen_cutoffs'][tf],
                         {'measurement': field, 'value': value, 'scope': scope},
-                        evidence_id=scope.get('id'), numbers=numbers, nominated=(symbol, tf) in self.nominations))
-                self.index.add('BROAD_SCOPE', symbol, tf, report['frozen_cutoffs'][tf],
-                    {'available_fields': sorted(row['values']), 'received_at': row['received_at'],
+                        evidence_id=scope.get('id'), numbers=numbers, nominated=(symbol, tf) in self.nominations,
+                        qualification=qualification, available_at=scope.get('received_at_utc'))
+                essential_ids = [i for field, i in scalar_ids.items()
+                                 if field in BROAD_FIELDS and self.index.items[i]['qualification'] == 'QUALIFIED']
+                scope_id = self.index.add('BROAD_SCOPE', symbol, tf, report['frozen_cutoffs'][tf],
+                    {'field_ids': scalar_ids, 'received_at': row['received_at'],
                      'orientation': {k: row['values'][k] for k in
-                       ('close','quiet_percentile','progress16','width16','quote_rvol32') if k in row['values']}},
-                    dependencies=scalar_ids, nominated=(symbol, tf) in self.nominations)
-        for pack_id, observation in supplemental:
+                        ('close','quiet_percentile','progress16','width16','quote_rvol32') if k in row['values']}},
+                    dependencies=essential_ids, nominated=(symbol, tf) in self.nominations,
+                    qualification='QUALIFIED' if essential_ids else 'PROVIDER_REPORTED',
+                    available_at=row['received_at'])
+                self.broad_records[symbol, tf] = (scope_id, scalar_ids, row)
+        for pack_id, observation in registered.values():
             name = observation['instrument']['native_symbol']
             tf = observation['timeframe']
             field = observation['measurement_id']
-            value = observation['value']
-            numbers = {field: _number(value, observation['units'])} if (
-                value is not None and observation.get('complete') is True) else {}
+            scope = observation
+            qualified = qualified_reading(scope)
+            numbers = {field: _number(observation['value'], observation['units'])} if qualified else {}
             self.index.add('SCALAR', name, tf, observation['window_end_utc'],
-                {**observation, 'registered_pack':pack_id}, evidence_id=observation['id'],
-                numbers=numbers, nominated=(name, tf) in self.nominations)
+                {**scope, 'registered_pack':pack_id}, evidence_id=observation['id'],
+                numbers=numbers, nominated=(name, tf) in self.nominations,
+                qualification='QUALIFIED' if qualified else 'PROVIDER_REPORTED',
+                available_at=scope.get('received_at_utc'))
         for row in report['nominations']:
             self.index.add('NOMINATION', row['native_symbol'], row['timeframe'], row['cutoff'], row,
-                           dependencies=[i for i in row['evidence_ids'] if i in self.index.items],
+                           dependencies=(self.broad_records[row['native_symbol'], row['timeframe']][0],)
+                           if (row['native_symbol'], row['timeframe']) in self.broad_records else (),
                            nominated=True)
         for batch in pulse:
             for row in batch['observations']:
                 self.index.add('POINT_OBSERVATION', row['native_symbol'], 'CURRENT',
                                row['source_time_utc'], row,
-                               valid_until=(utc(row['source_time_utc'])+timedelta(seconds=30)).isoformat())
+                               valid_until=(utc(row['source_time_utc'])+timedelta(
+                                   seconds=300 if batch['kind']=='ticker' else 30)).isoformat(),
+                               qualification='PROVIDER_REPORTED', available_at=row['received_at_utc'],
+                               point_route='M27:1h' if batch['kind']=='premium' else
+                               'BOOK' if batch['kind']=='book' else None)
         for pack in report['causal_packs']:
             tf = pack['timeframe']
             for symbol, values in pack.get('positive_observations', {}).items():
@@ -105,29 +147,123 @@ class ResearchEvidence:
         for card in cards:
             self._card(card, clock())
 
-    def _fact(self, fact):
+    def coverage(self, inventory):
+        current = self.clock()
+        names = set(inventory.eligible_symbols)
+        exact = (inventory.mode == 'VERIFIED_INVENTORY' and names == set(self.members)
+                 and not self.quarantined and bool(names))
+        inventory_id = self.index.add('RESEARCH_SCOPE', '', 'MARKET', None,
+            {'inventory_hash': inventory.content_sha256, 'source': inventory.source_id,
+             'eligible': sorted(names), 'provisional': list(inventory.provisional_symbols),
+             'excluded': inventory.excluded, 'quarantine': sorted(self.quarantined),
+             'received_at': inventory.received_at_utc, 'exact': exact})
+        obligations = {'universe': {'id': inventory_id, 'representatives': [], 'lead_symbols': []}}
+        lanes = {}
+        selected = {(row['native_symbol'], row['timeframe']) for row in self.report['selected_research']}
+        for tf in ('15m', '1h', '4h'):
+            covered, exceptions, observations = {}, {}, {}
+            cutoff = self.report['frozen_cutoffs'][tf]
+            participation_gaps = []
+            for n in sorted(names):
+                record = self.broad_records.get((n, tf))
+                if record is None or n in self.quarantined:
+                    exceptions[n] = {'missing': list(BROAD_FIELDS), 'reason': 'NO_QUALIFIED_ROW'}
+                    continue
+                sid, ids, row = record
+                qualified = {k: row['values'][k] for k in ids if
+                             qualified_reading(row['fields'][k]) and
+                             utc(row['fields'][k]['received_at_utc']) <= utc(current)}
+                observations[n] = (sid, qualified)
+                if 'quote_rvol32' not in qualified:
+                    participation_gaps.append(n)
+                missing = set(BROAD_FIELDS) - qualified.keys()
+                onboard = self.members[n].onboard_at_utc
+                confirmed_short = {f for f in missing if row['fields'].get(f, {}).get('null_reason') == 'INSUFFICIENT_HISTORY'
+                                  and onboard and utc(cutoff) - utc(onboard) <
+                                  timedelta(seconds=WIDTHS[tf] * self._warmup(f))}
+                if missing - confirmed_short or not {'close', 'body_fraction'} <= qualified.keys():
+                    exceptions[n] = {'missing': sorted(missing), 'reason': 'ESSENTIAL_MEASUREMENT_UNAVAILABLE',
+                                     'acquisition':self.report.get('broad_complement', {}).get(f'{n}/{tf}')}
+                else:
+                    covered[n] = sid
+                    if confirmed_short:
+                        exceptions[n] = {'missing': sorted(confirmed_short), 'reason': 'DOCUMENTED_NEW_LISTING_WARMUP'}
+            meaningful = {n: row for n, row in observations.items() if n in covered}
+            nom = [row for row in self.report['nominations'] if row['timeframe'] == tf]
+            routes = Counter(route for row in nom for route in row['routes'])
+            lanes[tf] = {'eligible': len(names), 'qualified': len(covered),
+                         'reported': len(observations), 'cutoff': cutoff, 'exceptions': exceptions,
+                         'participation_unavailable_count': len(participation_gaps),
+                         'selected': sum(interval == tf for _, interval in selected), 'routes': dict(routes)}
+            # The model receives distribution witnesses for each independent
+            # lane. Raw candles and redundant method variants remain on demand.
+            def witness(field, reverse=False):
+                candidates = ((v[field], n, sid) for n, (sid, v) in meaningful.items() if field in v)
+                choice = (max if reverse else min)(candidates, default=None)
+                return [choice[2]] if choice else []
+            branch = {
+                'structure': witness('width16') + witness('tr_fraction', True),
+                'quiet': witness('quiet_percentile') or witness('width16'),
+                'relative': witness('progress16') + witness('progress16', True),
+                'participation': witness('quote_rvol32', True),
+                'young': [covered[n] for n, e in exceptions.items() if n in covered
+                          and e['reason'] == 'DOCUMENTED_NEW_LISTING_WARMUP'],
+            }
+            leads = sorted({row['native_symbol'] for row in nom if row['native_symbol'] in covered
+                            and set(row['routes']) & {'C_DEVELOPING_BOUNDARY','C_QUIET','C_CONTRARY',
+                                                       'C_NEW_LISTING','A_POST_SHOCK_PRECURSOR','C_RELATIVE_EXCEPTION','C_PRICE_SHOCK_GEOMETRY',
+                                                       'A_REGISTERED_PRECURSOR','B_SPECIALIST'}})
+            summary_id = self.index.add('RESEARCH_SCOPE', '', tf, None,
+                {'cutoff': cutoff, 'qualified_symbol_evidence': covered, 'exceptions': exceptions,
+                 'participation_unavailable': participation_gaps, 'routes': dict(routes),
+                 'witnesses': branch, 'lead_symbols': leads}, dependencies=())
+            obligations[tf] = {'id': summary_id,
+                'representatives': sorted({i for ids in branch.values() for i in ids}),
+                'branches': {k: sorted(set(ids)) for k, ids in branch.items()},
+                'lead_count': len(leads), 'lead_symbols': leads}
+        return {'eligible_contracts': len(names), 'timeframes': list(lanes),
+                'price_coverage': lanes, 'selected_symbol_timeframes': len(selected),
+                'acquisition_complete': exact and all(row['qualified'] == len(names) for row in lanes.values()),
+                'assessment_obligations': obligations, 'source_faults': list(self.report['source_faults']),
+                'identity_quarantine': sorted(self.quarantined)}
+
+    @staticmethod
+    def _warmup(field):
+        from .core import CORE
+        return CORE[field].history
+
+    def _fact(self, fact, *, point_route=None):
         if fact.id in self.index.items:
             return fact.id
         payload = {k: v for k, v in vars(fact).items() if k != 'instrument'}
         if fact.measurement == 'SELECTED_CLOSED_BAR':
             return fact.id  # The richer immutable closed bar is already indexed.
         numbers = {}
+        effective = self.clock()
+        usable = fact.usable(as_of=effective, native_symbol=fact.instrument.native_symbol, qualified=True)
         if (type(fact.value) in (int, float, Decimal) and fact.complete
-                and fact.verdict == 'SUPPORTED' and fact.qualification == 'QUALIFIED'
+                and usable
                 and not fact.source_id.startswith('DECLARED_RESEARCH_SCENARIO:')):
             numbers[fact.measurement] = _number(fact.value, fact.units)
         expiry = (utc(fact.window_end) + timedelta(seconds=fact.max_age_seconds)).isoformat()
-        current = (fact.timeframe == 'CURRENT' or
-                   fact.measurement in ('BENCHMARK_STRUCTURE', 'CLOSED_LOG_RETURN_16'))
+        current = (fact.timeframe == 'CURRENT' or fact.measurement in
+                   ('BENCHMARK_STRUCTURE', 'CLOSED_LOG_RETURN_16', 'STRUCTURAL_CUTOFF_PRICE', 'CAUSAL_SEQUENCE'))
+        if fact.source_id == 'OFFICIAL_BINANCE_TOP_OF_BOOK':
+            point_route = 'BOOK'
         return self.index.add('FACT', fact.instrument.native_symbol, fact.timeframe,
                               fact.window_end if current else None,
-                              payload, evidence_id=fact.id, numbers=numbers, valid_until=expiry)
+                              payload, evidence_id=fact.id, numbers=numbers, valid_until=expiry,
+                              qualification='QUALIFIED' if usable else
+                              'TRIAL' if fact.qualification == 'TRIAL' and fact.complete else 'UNAVAILABLE',
+                              available_at=fact.received_at, point_route=point_route)
 
     def _reference(self, ref):
         if ref.id not in self.index.items:
             self.index.add('REFERENCE', ref.native_symbol, ref.timeframe, None, asdict(ref),
                            evidence_id=ref.id, valid_until=ref.valid_until,
-                           dependencies=(*ref.source_ids, *ref.dependency_ids))
+                           dependencies=(*ref.source_ids, *ref.dependency_ids),
+                           qualification='INVALIDATED' if ref.id in self.invalidated_references else 'DESCRIPTIVE',
+                           available_at=ref.available_at)
         return ref.id
 
     def _history(self, symbol, tf, bars, source):
@@ -143,25 +279,39 @@ class ResearchEvidence:
                      'buy_base': 'BASE', 'buy_quote': 'USDT', 'trades': 'COUNT'}
             ids.append(self.index.add('HISTORICAL_BAR', symbol, tf, None,
                 {**asdict(bar), 'end': bar.end}, evidence_id=bar.id,
-                numbers={key: _number(getattr(bar, key), unit) for key, unit in units.items()}))
-        numbers = {'close': _number(bars[-1].close, 'USDT_PER_BASE')}
+                numbers={key: _number(getattr(bar, key), unit) for key, unit in units.items()},
+                qualification='QUALIFIED', available_at=bar.received_at))
+        last = bars[-1]
+        numbers = {'close': _number(last.close, 'USDT_PER_BASE'),
+                   'candle_range': _number(last.high-last.low, 'USDT_PER_BASE'),
+                   'body_size': _number(abs(last.close-last.open), 'USDT_PER_BASE')}
         return self.index.add('HISTORY', symbol, tf, bars[-1].end,
                               {'source': source, 'window_start_ms': bars[0].open_ms,
                                'window_end': bars[-1].end, 'last_close': bars[-1].close}, numbers=numbers, dependencies=ids,
-                              nominated=(symbol, tf) in self.nominations)
+                              nominated=(symbol, tf) in self.nominations, qualification='QUALIFIED',
+                              available_at=source['receipt']['received_at_utc'])
 
     def _methods(self, symbol, tf, cutoff, engine, source, histories):
+        from .family_engine import VERSION as family_version
+        from .method_engine import VERSION as method_version
         observed_at = self.clock()
         ids = []
         for kind, entries in (('methods', engine['methods']), ('families', engine['families']),
                               ('shadow', engine['shadow_methods'])):
-            qualified = self.sources.qualified(symbol, tf, cutoff, field=kind, as_of=observed_at) \
+            qualified = self.sources.qualified(symbol, tf, cutoff, field=kind, as_of=observed_at,
+                formula_version=method_version if kind=='methods' else family_version) \
                 if kind != 'shadow' else ()
             for entry in entries:
                 method = entry.get('method_id') or entry.get('family') or entry.get('method') or entry.get('id')
-                refs = []
-                if entry.get('reference_id') in self.index.items:
+                own = histories.get((symbol, tf))
+                refs = [self._history(symbol, tf, *own)] if own and utc(own[0][-1].end) == utc(cutoff) else []
+                if entry.get('reference_id'):
                     refs.append(entry['reference_id'])
+                for event in entry.get('timeline', ()):
+                    refs.extend(event.get('source_ids', ()))
+                for (name, interval, method_id, _), fact in getattr(self.sources, 'method_observations', {}).items():
+                    if (name, interval, method_id) == (symbol, tf, method):
+                        refs.append(self._fact(fact))
                 entry_info = {'method': method, 'status': entry.get('status', entry.get('state')), 'result': entry,
                               'source_response_sha256': source['source_response_sha256'],
                               'qualification': 'QUALIFIED_SOURCE_SCOPE' if method in qualified else 'TRIAL'}
@@ -173,7 +323,10 @@ class ResearchEvidence:
                     if bench and utc(bench[0][-1].end) == utc(cutoff):
                         refs.append(self._history(bench_name, tf, *bench))
                 ids.append(self.index.add('METHOD', symbol, tf, cutoff, entry_info,
-                                          dependencies=refs, nominated=(symbol, tf) in self.nominations))
+                                          dependencies=refs, nominated=(symbol, tf) in self.nominations,
+                                          qualification=('QUALIFIED' if method in qualified else 'TRIAL')
+                                          if entry_info['status'] in ('COMPUTED', 'NO_EVENT_IN_COMPLETE_WINDOW')
+                                          else 'UNAVAILABLE', available_at=observed_at))
         return ids
 
     def _card(self, card, as_of):
@@ -190,22 +343,29 @@ class ResearchEvidence:
                         if k not in ('reference', 'events', 'evidence_ids', 'id')}
         cid = self.index.add('CANDIDATE', card.native_symbol, card.timeframe, card.cutoff,
                              {**presentation, 'reference_id': ref, 'event_ids': event_ids},
-                             evidence_id=card.id, dependencies=(ref, *event_ids),
+                             evidence_id=card.id, dependencies=(ref, *event_ids, *(card.formation or {}).get('necessary_source_ids', ())),
+                             qualification='QUALIFIED' if card.qualification == 'QUALIFIED' else 'TRIAL',
                              valid_until=card.reference.valid_until, nominated=True)
-        room = remaining_room(card, self.facts, self.references, as_of=as_of)
-        room_deps = [i for i in room.get('evidence_ids', []) if i in self.index.items]
+        room = remaining_room(card, self.facts, [r for r in self.references
+                              if r.id not in self.invalidated_references], as_of=as_of)
+        room_deps = list(room.get('evidence_ids', ()))
         if room.get('first_obstacle_id') in self.index.items:
             room_deps.append(room['first_obstacle_id'])
         if room['status'] in ('ROOM_OBSERVED', 'ROOM_EXHAUSTED'):
             numbers = {'gross_room': _number(room['gross_room'], room['units'])}
         else:
             numbers = {}
+        side = next(h.direction for h in card.hypotheses if h.family == card.primary_family)
         rid = self.index.add('STRUCTURAL_ROOM', card.native_symbol, card.timeframe, card.cutoff,
-                             {'candidate_id': cid, **room}, numbers=numbers,
+                             {'candidate_id': cid, 'reference_id': ref, 'direction': side,
+                              'family': card.primary_family, 'methods': card.method_ids, **room}, numbers=numbers,
+                             qualification='QUALIFIED' if numbers else 'UNAVAILABLE', available_at=as_of,
                              dependencies=(cid, *room_deps), valid_until=card.reference.valid_until)
         return [cid, rid, *[i for i in own if i in self.index.items]]
 
     def _load(self, symbol, tf, start, end, remaining):
+        if (symbol, tf, start, end) in self.history_answers:
+            return self.history_answers[symbol, tf, start, end]
         previous = self.histories.get((symbol, tf))
         if previous:
             bars, source = previous
@@ -237,6 +397,7 @@ class ResearchEvidence:
                         'EXACT_REPORTED', True, 'QUALIFIED', self.report['mode'], 86400 * 36500)
 
         when = self.clock()
+        self.planner.budgets['targeted'] = 1
         answers, plans = self.planner.investigate(plan_scope,
             [Question(query.fact, 0, query.units, ('RETAIN', 'REVISE'))], [query],
             {}, as_of=when, adapters={(query.source_id, query.operation): read},
@@ -244,49 +405,144 @@ class ResearchEvidence:
         if not answers:
             last = self.planner.audit[-1] if self.planner.audit else {}
             raise ContractError(last.get('reason') or plans[0]['status'])
-        return next(iter(answers.values())).value
+        result = next(iter(answers.values())).value
+        self.history_answers[symbol, tf, start, end] = result
+        return result
 
     def investigate(self, raw, index, *, remaining):
-        required = {'id', 'operation', 'symbol', 'timeframe', 'start', 'end', 'question', 'changes'}
-        require(isinstance(raw, dict) and required <= set(raw) <= required | {'method', 'essential'}
+        required = {'id', 'operation', 'symbol', 'timeframe', 'question', 'changes'}
+        require(isinstance(raw, dict) and required <= set(raw) <= required | {'method','essential','start','end'}
                 and type(raw.get('essential', True)) is bool and
                 all(isinstance(raw[k], str) and raw[k].strip() for k in required - {'changes'})
                 and isinstance(raw['changes'], list)
                 and all(isinstance(v, str) and v.strip() for v in raw['changes'])
                 and len(set(raw['changes'])) >= 2, 'RESEARCH_QUESTION_CONTRACT')
-        n, tf, start, end = (raw[k] for k in ('symbol', 'timeframe', 'start', 'end'))
-        operation, method = raw['operation'], raw.get('method')
+        n, tf, operation, method = (raw['symbol'],raw['timeframe'],raw['operation'],raw.get('method'))
         require(n in self.members and n not in self.quarantined and tf in WIDTHS,
                 'RESEARCH_QUESTION_SCOPE')
-        before, until, now = utc(start), utc(end), utc(self.clock())
-        width = WIDTHS[tf]
-        require(before < until <= utc(closed_cutoff(now.isoformat(), tf))
-                and before.timestamp() % width == until.timestamp() % width == 0
-                and (until - before).total_seconds() <= 300 * width, 'RESEARCH_QUESTION_WINDOW')
-        require(operation in ('CLOSED_HISTORY', 'HISTORICAL_RANGE', 'METHODS', 'SPECIALIST_EVIDENCE'),
+        require(operation in ('CLOSED_HISTORY','HISTORICAL_RANGE','METHODS','SPECIALIST_EVIDENCE',
+                              'SPECIALIST_POINT','BAR_FLOW','ANCHORED_VALUE','RELATIVE_STRENGTH'),
                 'RESEARCH_OPERATION_UNAUTHORIZED')
         from .engine_capabilities import FAMILY_PATHS, METHOD_PATHS
-        require(method is None and operation != 'SPECIALIST_EVIDENCE' or
-                operation in ('METHODS', 'SPECIALIST_EVIDENCE') and isinstance(method, str)
-                and method in {*METHOD_PATHS, *FAMILY_PATHS, 'M32', 'M33'}, 'RESEARCH_METHOD_UNSUPPORTED')
-        start, end = before.isoformat(), until.isoformat()
+        point = operation == 'SPECIALIST_POINT'
+        if point:
+            require(method in ('M25','M26','M27','M29') and not {'start','end'} & raw.keys(),
+                    'RESEARCH_POINT_SCOPE_REQUIRED')
+            start = end = None
+        else:
+            require(all(isinstance(raw.get(k), str) for k in ('start','end')), 'RESEARCH_QUESTION_WINDOW')
+            before, until, now = utc(raw['start']), utc(raw['end']), utc(self.clock())
+            width = WIDTHS[tf]
+            require(before < until <= utc(closed_cutoff(now.isoformat(), tf))
+                    and before.timestamp() % width == until.timestamp() % width == 0
+                    and (until - before).total_seconds() <= 300 * width, 'RESEARCH_QUESTION_WINDOW')
+            require(method is None and operation != 'SPECIALIST_EVIDENCE' or
+                    operation in ('METHODS','SPECIALIST_EVIDENCE') and isinstance(method,str)
+                    and method in {*METHOD_PATHS,*FAMILY_PATHS,'M32','M33'}, 'RESEARCH_METHOD_UNSUPPORTED')
+            start, end = before.isoformat(), until.isoformat()
         semantic = (n, tf, start, end, operation, method)
-        answer = self.answers.get(semantic)
+        answer = None if point else self.answers.get(semantic)
         if answer is None:
             try:
-                ids = self._answer(n, tf, start, end, operation, method, remaining)
-                answer = {'status': 'ANSWERED', 'evidence_ids': ids}
+                ids = self._point(n, tf, method, remaining) if point else self._answer(
+                    n, tf, start, end, operation, method, remaining)
+                answer = {'status':'ANSWERED', 'evidence_ids':ids}
             except (ContractError, OSError, ValueError, TypeError, KeyError) as error:
                 code = str(error) if type(error) is ContractError else safe_error(error)
-                answer = {'status': 'UNANSWERED', 'reason': code, 'evidence_ids': []}
-            # A resource deferral or failure is kept in the question ledger.
-            # The broker's own attempted/cache state prevents unbounded retry.
-            self.answers[semantic] = answer
-        return {'question_id': raw['id'], 'question_sha256': fact_id(raw),
-                'question': raw['question'], 'decision_effects': raw['changes'],
-                'essential': raw.get('essential', True),
-                'scope': {'symbol': n, 'timeframe': tf, 'start': start, 'end': end,
-                          'operation': operation, 'method': method}, **answer}
+                answer = {'status':'UNANSWERED', 'reason':code, 'evidence_ids':[]}
+            if not point:
+                self.answers[semantic] = answer
+        return {'question_id':raw['id'], 'question_sha256':fact_id(raw),
+                'question':raw['question'], 'decision_effects':raw['changes'],
+                'essential':raw.get('essential', True),
+                'scope':{'symbol':n,'timeframe':tf,'start':start,'end':end,
+                         'operation':operation,'method':method,'temporal_scope':'POINT' if point else 'CLOSED_WINDOW'},
+                **answer}
+
+    def _point(self, n, tf, method, remaining, *, force=False):
+        require(remaining() > 0, 'RESEARCH_SOURCE_TIME_BUDGET')
+        key = (n, tf, method)
+        cached = self.point_answers.get(key)
+        as_of = self.clock()
+        if cached and not force and all(utc(self.index.items[i]['valid_until']) >= utc(as_of) for i in cached):
+            return cached
+        from .ai_core import LIVE_SPECIALIST_METHODS, live_specialist_observations
+        tool = LIVE_SPECIALIST_METHODS.get(method)
+        points = {}
+        if self.report['mode'] == 'LIVE' and tool in self.live_scope:
+            if force:
+                cache = getattr(self.client, '_live_raw_cache', {})
+                bench = 'ETHUSDT' if n == 'BTCUSDT' else 'BTCUSDT'
+                cache.pop((tool,n,tf,bench) if method == 'M29' else (tool,n,tf), None)
+            _, points, _, _, receipts, faults = live_specialist_observations(
+                [{'row_id':'scope','method':method,'family':'F8','objective':'CHECK_CURRENT_POINT'}],
+                {'scope':{'native_symbol':n,'timeframe':tf,'cutoff':closed_cutoff(as_of,tf)}},
+                self.members, client=self.client, as_of=as_of, mode='LIVE', force=force)
+            self.report['specialist_observations'].extend(receipts)
+            self.report['source_faults'].extend(faults)
+        route = f'{method}:{tf}' if method != 'BOOK' else 'BOOK'
+        fact = points.get((n,method))
+        if not fact or not fact.usable(as_of=self.clock(), native_symbol=n, qualified=True):
+            fact = self._official_point(n, tf, method, remaining)
+        facts = fact if isinstance(fact,list) else [fact]
+        result = [self._fact(f, point_route=route) for f in facts
+                  if f and f.usable(as_of=self.clock(), native_symbol=n, qualified=True)]
+        if not result and method == 'M29':
+            result = self.point_answers.get(key, [])
+        require(result, 'QUALIFIED_POINT_UNAVAILABLE')
+        self.point_answers[key] = result
+        return result
+
+    def _official_point(self, n, tf, method, remaining):
+        from .economic_sources import depth_snapshot, oi_observation
+        member = self.members[n]
+        source = 'OFFICIAL_BINANCE_PUBLIC'
+        if method == 'M26':
+            obs = oi_observation(self.api, member)
+            rows = [('NATIVE_OPEN_INTEREST',obs['native_oi'][-1],'NATIVE_REPORTED_OI'),
+                    ('OPEN_INTEREST_NOTIONAL',obs['oi_value_usdt'][-1],'USDT')]
+            stamp, received, response, age = obs['time'],obs['received'],obs['source_hash'],600
+        elif method == 'M25':
+            obs = depth_snapshot(self.api, member)
+            rows = [('DISPLAYED_DEPTH',obs,'DISPLAYED_PRICE_AND_NATIVE_QUANTITY')]
+            stamp, received, response, age = obs['time'],obs['received'],obs['source_hash'],30
+        elif method in ('BOOK','M27'):
+            require(self.inventory is not None, 'CURRENT_INVENTORY_UNAVAILABLE')
+            kind = 'book' if method == 'BOOK' else 'premium'
+            snapshot = self.api.pulse(self.inventory, partial=True, kinds=(kind,))
+            obs = next((o for batch in snapshot for o in batch['observations'] if o['native_symbol']==n),None)
+            require(obs is not None, 'OFFICIAL_POINT_UNAVAILABLE')
+            v = obs['values']
+            rows = ([('RESEARCH_PRICE',(v['bid']+v['ask'])/2,'USDT_PER_BASE'),('SPREAD_BPS',v['spread_bps'],'BPS')]
+                    if method == 'BOOK' else [('REPORTED_LAST_FUNDING_RATE',v['lastFundingRate'],'FUNDING_RATE_FRACTION'),
+                                              ('MARK_PRICE',v['markPrice'],'USDT_PER_BASE')])
+            stamp, received, response, age = obs['source_time_utc'],obs['received_at_utc'],obs['source_response_sha256'],30
+            if method == 'BOOK':
+                source = 'OFFICIAL_BINANCE_TOP_OF_BOOK'
+        elif method == 'M29':
+            from .measurements import persistent_residual
+            end = closed_cutoff(self.clock(), tf)
+            start = (utc(end)-timedelta(seconds=36*WIDTHS[tf])).isoformat()
+            identity = 'ETHUSDT' if n == 'BTCUSDT' else 'BTCUSDT'
+            require(identity in self.members and identity not in self.quarantined, 'BENCHMARK_NOT_ELIGIBLE')
+            bars, own = self._load(n,tf,start,end,remaining)
+            benchmark, other = self._load(identity,tf,start,end,remaining)
+            i = self._history(n,tf,bars,own)
+            j = self._history(identity,tf,benchmark,other)
+            result = persistent_residual(bars,benchmark)
+            observed = self.clock()
+            eid = self.index.add('FACT',n,'CURRENT',end,
+                {'measurement':'CLOSED_RELATIVE_STRENGTH_SNAPSHOT','benchmark':identity,
+                 'analysis_timeframe':tf,'window_start':start,'window_end':end,'value':result},
+                dependencies=(i,j), qualification='QUALIFIED', available_at=observed, point_route=f'M29:{tf}',
+                valid_until=(utc(end)+timedelta(seconds=WIDTHS[tf])).isoformat())
+            self.point_answers[n,tf,'M29'] = [eid]
+            return []
+        else:
+            raise ContractError('OFFICIAL_POINT_UNAVAILABLE')
+        return [Fact(fact_id(n,m,stamp,response),member,m,v,u,'CURRENT',
+            stamp,stamp,received,received,source,response,'EXACT_REPORTED',True,'QUALIFIED',
+            self.report['mode'],age,cluster='SPECIALIST_POINT') for m,v,u in rows]
 
     def _specialist(self, n, tf, start, end, method, remaining):
         matches = []
@@ -301,26 +557,39 @@ class ResearchEvidence:
                 matches.append(self._fact(fact))
         if matches:
             return list(dict.fromkeys(matches))
-        # Reuse the existing operator's qualified closed executed-bin route.
-        # Point derivatives and relationships cannot answer a historical window.
-        from .specialists import ORDERFLOW_TIMEFRAMES
-        require(method == 'M22' and 'orderflow_read' in self.live_scope
-                and self.report['mode'] == 'LIVE' and tf in ORDERFLOW_TIMEFRAMES
-                and (utc(end) - utc(start)).total_seconds() == ORDERFLOW_TIMEFRAMES[tf],
+        from .specialists import ORDERFLOW_TIMEFRAMES, footprint, trade_delta
+        require(method in ('M21','M22') and remaining() > 0,
                 'QUALIFIED_SPECIALIST_INPUT_UNAVAILABLE')
-        require(remaining() > 0, 'RESEARCH_SOURCE_TIME_BUDGET')
-        from .ai_core import live_specialist_observations
-        facts, _, _, partials, receipts, faults = live_specialist_observations(
-            [{'row_id': 'scope', 'method': method, 'family': 'F6',
-              'objective': 'CHECK_EXECUTED_FLOW'}],
-            {'scope': {'native_symbol': n, 'timeframe': tf, 'cutoff': end}},
-            self.members, client=self.client, as_of=self.clock(), mode='LIVE')
-        ids = [self._fact(f) for f in facts.values() if f.usable(
-            as_of=self.clock(), native_symbol=n, qualified=True, cutoff=end)]
-        self.report['specialist_observations'].extend(receipts)
-        self.report['source_faults'].extend(faults)
-        require(bool(ids), 'SPECIALIST_WINDOW_PARTIAL' if partials else 'QUALIFIED_SPECIALIST_INPUT_UNAVAILABLE')
-        return ids
+        if (method == 'M22' and 'orderflow_read' in self.live_scope and self.report['mode'] == 'LIVE'
+                and tf in ORDERFLOW_TIMEFRAMES
+                and (utc(end)-utc(start)).total_seconds() == ORDERFLOW_TIMEFRAMES[tf]):
+            from .ai_core import live_specialist_observations
+            facts, _, _, _, receipts, faults = live_specialist_observations(
+                [{'row_id':'scope','method':method,'family':'F6','objective':'CHECK_EXECUTED_FLOW'}],
+                {'scope':{'native_symbol':n,'timeframe':tf,'cutoff':end}},
+                self.members,client=self.client,as_of=self.clock(),mode='LIVE')
+            ids = [self._fact(f) for f in facts.values() if f.usable(
+                as_of=self.clock(),native_symbol=n,qualified=True,cutoff=end)]
+            self.report['specialist_observations'].extend(receipts)
+            self.report['source_faults'].extend(faults)
+            if ids:
+                return ids
+        require(hasattr(self.api,'executed_aggregates'), 'QUALIFIED_SPECIALIST_INPUT_UNAVAILABLE')
+        tape, receipts = self.api.executed_aggregates(self.members[n],start=start,end=end,remaining=remaining)
+        bars, official = self._load(n,tf,start,end,remaining)
+        if (sum(t.base for t in tape.trades) != sum(b.base_volume for b in bars)
+                or sum(t.base for t in tape.trades if t.aggressor == 'BUY') != sum(b.buy_base for b in bars)):
+            raise ContractError('EXECUTED_AGGREGATES_BAR_TOTAL_MISMATCH')
+        bar_scope = self._history(n,tf,bars,official)
+        if method == 'M22':
+            values = footprint(tape,width=tape.tick)
+        else:
+            values = {k:v for k,v in trade_delta(tape).items() if k not in ('path','scope')}
+        return [self.index.add('FACT',n,tf,end,
+            {'measurement':'AI_METHOD_'+method,'window_start':start,'window_end':end,'value':values,
+             'source':'OFFICIAL_BINANCE_AGGREGATE_TRADES','source_response_sha256':tape.source_hash,
+             'source_receipts':receipts,'scope':'COMPLETE_REPORTED_AGGREGATE_PRICE_SIDE_VOLUME'},
+            available_at=self.clock(),qualification='QUALIFIED', dependencies=(bar_scope,))]
 
     def _answer(self, n, tf, start, end, operation, method, remaining):
         if operation == 'SPECIALIST_EVIDENCE':
@@ -335,11 +604,34 @@ class ResearchEvidence:
             return [self.index.add('HISTORY_CALCULATION', n, tf, end,
                     {'calculation': 'MAX_HIGH_MINUS_MIN_LOW', 'start': start, 'end': end},
                     numbers={'range': _number(value, 'USDT_PER_BASE')}, dependencies=(history,))]
+        if operation in ('BAR_FLOW','ANCHORED_VALUE','RELATIVE_STRENGTH'):
+            deps = [history]
+            numbers = {}
+            if operation == 'BAR_FLOW':
+                value = {'classification':'CLOSED_BAR_REPORTED_TAKER_AGGRESSOR_AGGREGATES'}
+                numbers = {'aggressor_delta_base':_number(sum(2*b.buy_base-b.base_volume for b in bars),'BASE'),
+                           'aggressor_delta_quote':_number(sum(2*b.buy_quote-b.quote_volume for b in bars),'USDT')}
+            elif operation == 'ANCHORED_VALUE':
+                from .numerics import anchored_value
+                value = anchored_value(bars,anchor_ms=bars[0].open_ms,anchor_known_at=start)
+                require(value['vwap_whole_bars'] is not None,'ANCHORED_VALUE_UNAVAILABLE')
+                numbers = {'anchored_vwap':_number(value['vwap_whole_bars'],'USDT_PER_BASE')}
+            else:
+                from .measurements import persistent_residual
+                bench = 'ETHUSDT' if n=='BTCUSDT' else 'BTCUSDT'
+                require(bench in self.members and bench not in self.quarantined,'BENCHMARK_NOT_ELIGIBLE')
+                other, receipt = self._load(bench,tf,start,end,remaining)
+                deps.append(self._history(bench,tf,other,receipt))
+                value = {'benchmark':bench,'relative':persistent_residual(bars,other)}
+            return [self.index.add('HISTORY_CALCULATION',n,tf,end,
+                {'calculation':operation,'start':start,'end':end,'result':value},
+                numbers=numbers,dependencies=deps,qualification='QUALIFIED',available_at=self.clock())]
         analyzed = self._analyze(n, tf, end, bars, source)
         if method:
             analyzed = [i for i in analyzed if self.index.items[i]['kind'] == 'METHOD'
                         and self.index.items[i]['payload']['method'] == method]
-            require(bool(analyzed), 'RESEARCH_METHOD_UNAVAILABLE')
+            require(any(self.index.items[i]['payload']['status'] in ('COMPUTED','NO_EVENT_IN_COMPLETE_WINDOW')
+                        for i in analyzed), 'RESEARCH_METHOD_UNAVAILABLE')
         return [history, *analyzed]
 
     def _analyze(self, n, tf, cutoff, bars, source):
@@ -364,7 +656,8 @@ class ResearchEvidence:
         bundle = analyze_selected(bars, member.tick_size, cutoff=cutoff, as_of=now, benchmark=benchmark,
                                   references=refs, inputs=inputs,
                                   current_episodes=self.report['mode'] == 'LIVE')
-        ids = self._methods(n, tf, cutoff, bundle, source, self.histories if benchmark else {})
+        ids = self._methods(n, tf, cutoff, bundle, source,
+                            {**(self.histories if benchmark else {}), (n, tf): (bars, source)})
         for b in bars:
             self.facts.setdefault(b.id, Fact(b.id, member, 'SELECTED_CLOSED_BAR', {'close': b.close},
                 'USDT_PER_BASE', tf, b.end, b.end, b.available_at or b.received_at, b.received_at,
@@ -416,6 +709,14 @@ class ResearchEvidence:
 
     def refresh(self, scope, index, *, remaining):
         n, tf, cutoff = scope
+        if tf == 'CURRENT' and n in self.members and n not in self.quarantined:
+            method, _, interval = cutoff.partition(':')
+            if method in ('BOOK','M25','M26','M27','M29'):
+                try:
+                    ids = self._point(n, interval or '1h', method, remaining, force=True)
+                    return {'status':'ANSWERED','evidence_ids':ids,'scope':'REFRESHED_POINT'}
+                except (ContractError, OSError, ValueError, TypeError, KeyError) as error:
+                    return {'status':'UNANSWERED','reason':safe_error(error),'scope':'POINT'}
         if tf not in WIDTHS or n not in self.members or n in self.quarantined:
             return {'status': 'UNANSWERED', 'reason': 'CURRENT_SOURCE_NOT_AVAILABLE'}
         now = self.clock()

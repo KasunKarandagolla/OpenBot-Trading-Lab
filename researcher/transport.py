@@ -1,4 +1,5 @@
 """Bounded public HTTPS only. Default TLS/proxy trust is preserved."""
+from collections import deque
 from dataclasses import dataclass
 from email.utils import format_datetime, parsedate_to_datetime
 from datetime import timezone
@@ -20,6 +21,7 @@ ENDPOINTS = {
     "binance_premium": "https://fapi.binance.com/fapi/v1/premiumIndex",
     "binance_klines": "https://fapi.binance.com/fapi/v1/klines",
     "binance_depth": "https://fapi.binance.com/fapi/v1/depth",
+    "binance_aggregate_trades": "https://fapi.binance.com/fapi/v1/aggTrades",
     "binance_oi_history": "https://fapi.binance.com/futures/data/openInterestHist",
 }
 MAX_BYTES = 2 * 1024 * 1024
@@ -95,9 +97,15 @@ def bounded_retry_delay(error, attempt, *, max_wait=MAX_TRANSIENT_RETRY_WAIT_SEC
 
 class PublicHTTP:
     def __init__(self, *, max_requests=8, timeout=25, opener=None, specialist_qualification=False,
-                 live_specialists=None,runtime_remaining=None):
-        if (max_requests is not None and (type(max_requests) is not int or not 1 <= max_requests <= 80)) or not 1 <= timeout <= 35:
+                 live_specialists=None,runtime_remaining=None, binance_weighted=False):
+        if (max_requests is not None and (type(max_requests) is not int or not 1 <= max_requests)) or not 1 <= timeout <= 35:
             raise ContractError("BOUNDED_HTTP_REQUIRED")
+        if binance_weighted and (max_requests is not None or runtime_remaining is None):
+            raise ContractError('BINANCE_WEIGHT_POLICY_REQUIRED')
+        self.binance_weighted = binance_weighted
+        self.binance_weight_limit = None
+        self.binance_weight_log = deque()
+        self.binance_reported_weight = None
         self.remaining = max_requests
         self.timeout = timeout
         self.runtime_remaining=runtime_remaining
@@ -109,10 +117,58 @@ class PublicHTTP:
         if not self.live_specialists <= MCP_LIVE_SPECIALISTS:
             raise ContractError('PRODUCTION_SPECIALIST_SCOPE')
 
+    def configure_binance_weights(self, limits):
+        if not self.binance_weighted:
+            return
+        minute = [row.get('limit') for row in limits if isinstance(row, dict)
+                  and row.get('rateLimitType') == 'REQUEST_WEIGHT'
+                  and row.get('interval') == 'MINUTE' and row.get('intervalNum') == 1]
+        if len(minute) == 1 and type(minute[0]) is int and minute[0] > 0:
+            self.binance_weight_limit = minute[0]
+
+    def _reserve_binance_weight(self, endpoint, query):
+        # Public USDⓈ-M endpoint weights. Use the exchange's live one-minute
+        # limit and shared-IP usage header when available. Our own sliding
+        # window also counts attempts without a response.
+        weights = {'binance_inventory': 1, 'binance_ticker': 40, 'binance_book': 5,
+                   'binance_premium': 10, 'binance_depth': 5, 'binance_aggregate_trades': 20,
+                   'binance_oi_history': 1}  # Conservative accounting for the separate OI rate policy.
+        weight = (1 if query['limit'] < 100 else 2) if endpoint == 'binance_klines' else weights[endpoint]
+        if self.binance_weight_limit is None and endpoint != 'binance_inventory':
+            raise ProviderError('BINANCE_WEIGHT_LIMIT_UNVERIFIED', {'request_dispatched': False})
+        while True:
+            now = time.monotonic()
+            while self.binance_weight_log and now - self.binance_weight_log[0][0] >= 60:
+                self.binance_weight_log.popleft()
+            reported = self.binance_reported_weight
+            recent = reported is not None and now - reported[0] < 60
+            usage = sum(w for _, w, _ in self.binance_weight_log)
+            if recent:
+                usage = max(usage, reported[1] + sum(w for at, w, _ in self.binance_weight_log
+                                                       if at > reported[0]))
+            limit = self.binance_weight_limit
+            # OI history also has a separate 5-minute IP constraint. A serialized
+            # request per second leaves headroom below its documented burst limit.
+            oi = next((at for at, _, route in reversed(self.binance_weight_log)
+                       if route == 'binance_oi_history'), None) if endpoint == 'binance_oi_history' else None
+            if (limit is None or usage + weight <= limit) and (oi is None or now-oi >= 1):
+                self.binance_weight_log.append((now, weight, endpoint))
+                return weight
+            expiry = [at + 60 for at, _, _ in self.binance_weight_log]
+            if recent:
+                expiry.append(reported[0] + 60)
+            if oi is not None:
+                expiry.append(oi + 1)
+            future = [at - now for at in expiry if at > now]
+            delay = min(future, default=60)
+            if delay + 1 >= self.runtime_remaining():
+                raise ProviderError('BINANCE_WEIGHT_DEFERRED', {'request_dispatched': False})
+            time.sleep(delay)
+
     def request(self, endpoint, *, payload=None, headers=None, query=None):
         if endpoint not in ENDPOINTS or endpoint in self.stopped:
             raise ProviderError("ROUTE_DISABLED")
-        if self.remaining is None and endpoint != "basis":
+        if self.remaining is None and endpoint != "basis" and not self.binance_weighted:
             raise ProviderError("BOUNDED_HTTP_REQUIRED")
         if self.remaining is not None and self.remaining <= 0:
             raise ProviderError("REQUEST_BUDGET_EXHAUSTED")
@@ -127,6 +183,13 @@ class PublicHTTP:
                     or type(query["endTime"]) is not int or query["endTime"] <= 0):
                 raise ProviderError("BOUNDED_KLINE_QUERY_REQUIRED")
             symbol(query["symbol"])
+        elif endpoint == 'binance_aggregate_trades':
+            if (not isinstance(query, dict) or set(query) != {'symbol', 'limit', 'startTime', 'endTime'}
+                    or query['limit'] != 1000 or type(query['startTime']) is not int
+                    or type(query['endTime']) is not int
+                    or not 0 < query['endTime'] - query['startTime'] < 3600000):
+                raise ProviderError('PUBLIC_QUERY_REJECTED')
+            symbol(query['symbol'])
         elif endpoint == 'binance_depth':
             if not isinstance(query,dict) or set(query)!={'symbol','limit'} or type(query['limit']) is not int or query['limit']!=100:
                 raise ProviderError('PUBLIC_QUERY_REJECTED')
@@ -175,6 +238,7 @@ class PublicHTTP:
                 url += '?' + urlencode({'key': secret})
         req = urllib.request.Request(url, data=data, headers=headers or {},
                                      method="POST" if data is not None else "GET")
+        weight = self._reserve_binance_weight(endpoint, query) if self.binance_weighted and endpoint.startswith("binance_") else None
         started_at_utc = now_utc()
         started = time.monotonic()
         try:
@@ -205,6 +269,8 @@ class PublicHTTP:
                        "received_at_utc": now_utc(), "local_request_started_at_utc": started_at_utc, "response_bytes": None,
                        "response_sha256": None, "elapsed_ms": round((time.monotonic() - started) * 1000),
                        "retry_after": None, "quota_charged_units": None}
+            if weight is not None:
+                receipt["binance_request_weight"] = weight
             self.receipts.append(receipt)
             raise ProviderError("NETWORK_OR_TLS_FAILURE", receipt) from None
         if secret:
@@ -225,6 +291,10 @@ class PublicHTTP:
             receipt["requested_query"] = dict(query)
         used = private_headers.get("x-mbx-used-weight-1m")
         receipt["binance_used_weight_1m"] = int(used) if used and used.isascii() and used.isdigit() else None
+        if weight is not None:
+            receipt['binance_request_weight'] = weight
+            if receipt['binance_used_weight_1m'] is not None:
+                self.binance_reported_weight = (time.monotonic(), receipt['binance_used_weight_1m'])
         self.receipts.append(receipt)
         if len(body) > MAX_BYTES:
             raise ProviderError("RESPONSE_SIZE_LIMIT", receipt)

@@ -44,8 +44,8 @@ def expected_feature(label, bars):
     if len(bars) < f.history:
         raise ContractError('INSUFFICIENT_HISTORY')
     b = bars[-1]
-    high = max(x.high for x in bars[-17:-1])
-    low = min(x.low for x in bars[-17:-1])
+    high = max((x.high for x in bars[-17:-1]), default=None)
+    low = min((x.low for x in bars[-17:-1]), default=None)
     if label == 'width16': return normalized_width(bars, 16)
     if label == 'quiet_ratio':
         stop = len(bars)-16

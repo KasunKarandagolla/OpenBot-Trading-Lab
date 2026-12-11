@@ -302,25 +302,39 @@ def changed_research_dependencies(finding, evidence, as_of):
     """Resolve material dependency cutoffs and expiries without changing evidence."""
     seen = set()
     affected = {}
-    pending = [i for i in finding['evidence_ids'] if i not in finding.get('historical', ())]
+    dated = set(finding.get('historical', ())) | set(finding.get('analytical_historical_ids', ()))
+    pending = [(i, i in dated) for i in finding['evidence_ids']]
     while pending:
-        eid = pending.pop()
-        if eid in seen or eid not in evidence:
+        eid, historical = pending.pop()
+        if (eid, historical) in seen:
             continue
-        seen.add(eid)
-        row = evidence[eid]
+        seen.add((eid, historical))
+        row = evidence.get(eid)
+        if row is None:
+            scope = (finding.get('symbol', ''), finding.get('timeframe', 'UNKNOWN'), as_of)
+            item = affected.setdefault(scope, {'symbol': scope[0], 'timeframe': scope[1],
+                                               'required_cutoff': None, 'dependencies': []})
+            item['dependencies'].append({'id':eid, 'reason':'MATERIAL_DEPENDENCY_UNAVAILABLE',
+                                         'missing_evidence_ids':[eid]})
+            continue
         symbol, tf, cutoff = (row[k] for k in ('symbol', 'timeframe', 'cutoff'))
         current = closed_cutoff(as_of, tf) if tf in WIDTHS else None
         expired = row['valid_until'] is not None and utc(as_of) > utc(row['valid_until'])
         rolled = cutoff is not None and current is not None and utc(current) != utc(cutoff)
-        missing = [identifier for identifier in row['depends_on'] if identifier not in evidence]
-        if expired or rolled or missing:
-            scope = (symbol, tf, current or as_of)
+        # A historical label describes use of this direct citation. It never
+        # hides an invalid or missing input, or applies to a current parent.
+        missing = [i for i in row['depends_on'] if i not in evidence]
+        unavailable = row.get('qualification') in {'UNAVAILABLE', 'INVALIDATED'}
+        future = row.get('available_at') is not None and utc(row['available_at']) > utc(as_of)
+        if missing or unavailable or future or not historical and (expired or rolled):
+            route = row.get('point_route')
+            scope = (symbol, tf, route or current or as_of)
             item = affected.setdefault(scope, {'symbol': symbol, 'timeframe': tf,
                                                'required_cutoff': current, 'dependencies': []})
-            reason = ('VALIDITY_EXPIRED' if expired else 'CLOSED_INTERVAL_ROLLED' if rolled
-                      else 'MATERIAL_DEPENDENCY_UNAVAILABLE')
+            reason = ('MATERIAL_DEPENDENCY_UNAVAILABLE' if missing or unavailable else
+                      'EVIDENCE_NOT_YET_AVAILABLE' if future else
+                      'VALIDITY_EXPIRED' if expired else 'CLOSED_INTERVAL_ROLLED')
             item['dependencies'].append({'id': eid, 'prior_cutoff': cutoff, 'reason': reason,
                                          'missing_evidence_ids': missing})
-        pending.extend(row['depends_on'])
+        pending.extend((i, historical) for i in row['depends_on'] if i in evidence)
     return affected

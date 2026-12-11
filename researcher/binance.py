@@ -3,6 +3,7 @@
 One bounded transport; no auth, redirects, alternate hosts or route recovery.
 Only current aggregate data and selected histories under the physical I/O budget.
 """
+from collections import OrderedDict
 import time
 from .contracts import ContractError, digest, now_utc
 from .inventory import OfficialBinanceInventory, json_document
@@ -17,19 +18,28 @@ class CachedPublicHTTP:
         # Preserve managed-host transport/trust settings. Never change routes
         # or retry a denial; on hosts without a proxy this is the normal route.
         self.http=http or PublicHTTP(max_requests=20)
-        self.clock=clock;self.cache={};self.cache_hits=0
+        self.clock=clock;self.cache=OrderedDict();self.cache_hits=0
 
     @property
     def receipts(self):return self.http.receipts
+
+    def configure_binance_weights(self, limits):
+        configure = getattr(self.http, "configure_binance_weights", None)
+        if configure is not None:
+            configure(limits)
 
     def request(self,endpoint,*,query=None):
         key=(endpoint,tuple(sorted((query or {}).items())))
         now=self.clock()
         ttl=300 if endpoint=="binance_inventory" else 10 if query is None else 60
         if key in self.cache and now-self.cache[key][0]<ttl:
+            self.cache.move_to_end(key)
             self.cache_hits+=1;return self.cache[key][1]
         response=self.http.request(endpoint,**({"query":query} if query else {}))
         self.cache[key]=(self.clock(),response)
+        self.cache.move_to_end(key)
+        if len(self.cache) > 64:
+            self.cache.popitem(last=False)
         return response
 
 
@@ -38,8 +48,10 @@ class OfficialResearchAPI:
                  retry_sleeper=None):
         # A fresh authorized host probes its normal official route. Existing
         # recorded denials can still be supplied; never clear one within a run.
-        if (type(max_sample_symbols) is not int or not 1<=max_sample_symbols<=80
-                or type(max_sample_calls) is not int or not 1<=max_sample_calls<=80):
+        if (any(type(v) is not int or not 1 <= v <= 80 for v in
+                (max_sample_symbols, max_sample_calls) if v is not None)
+                or None in (max_sample_symbols, max_sample_calls)
+                and not getattr(http, 'binance_weighted', False)):
             raise ContractError('BOUNDED_CLOSED_SAMPLE_REQUIRED')
         self.http=CachedPublicHTTP(http)
         self.retry_sleeper=retry_sleeper or time.sleep
@@ -85,7 +97,8 @@ class OfficialResearchAPI:
         if self.access_denial in {403,451}:raise ProviderError("RECORDED_BINANCE_ACCESS_DENIAL")
         if instrument.identity_status!="EXCHANGE_VERIFIED":raise ContractError("KLINES_REQUIRE_VERIFIED_IDENTITY")
         names=self.sample_symbols|{instrument.native_symbol}
-        if len(names)>self.max_sample_symbols or self.sample_calls>=self.max_sample_calls:
+        if (self.max_sample_symbols is not None and len(names)>self.max_sample_symbols
+                or self.max_sample_calls is not None and self.sample_calls>=self.max_sample_calls):
             raise ContractError("SELECTED_SAMPLE_BUDGET_EXHAUSTED")
         if (timeframe not in WIDTHS or type(bars) is not int or not 1<=bars<=300
                 or int(utc(cutoff).timestamp())%WIDTHS[timeframe]
@@ -100,7 +113,8 @@ class OfficialResearchAPI:
             # Transient failures back off; long Retry-After values defer the
             # retry rather than being shortened. Denials/rate limits never retry.
             delay=bounded_retry_delay(error,1)
-            if self.sample_calls>=self.max_sample_calls or not self._wait_to_retry(delay):
+            if (self.max_sample_calls is not None and self.sample_calls>=self.max_sample_calls
+                    or not self._wait_to_retry(delay)):
                 raise
             self.sample_calls+=1
             response=self.http.request('binance_klines',query=query)
@@ -121,3 +135,57 @@ class OfficialResearchAPI:
             "returned_start_utc":iso_seconds(data[0].open_ms//1000),"returned_end_utc":data[-1].end,
             "receipt":response.receipt,"closed_bar_semantics":"OPEN_MS; CLOSE_INCLUSIVE_END_MINUS_1MS",
             "units":"BASE_ASSET_AND_USDT_QUOTE","earliest_publication":"UNKNOWN"}
+
+
+    def executed_aggregates(self, instrument, *, start, end, remaining):
+        """Read all public price/side aggregates in the exact half-open interval."""
+        from .contracts import utc
+        from .market import milliseconds
+        from .specialists import TapeWindow, Trade
+
+        if instrument.identity_status != 'EXCHANGE_VERIFIED':
+            raise ContractError('EXECUTED_FLOW_IDENTITY_UNVERIFIED')
+        lo, hi = (int(utc(stamp).timestamp()*1000) for stamp in (start,end))
+        pending = [(a,min(a+3599999,hi)) for a in range(lo,hi,3599999)][::-1]
+        receipts, trades = [], []
+        previous = None
+        while pending:
+            if remaining() <= 0:
+                raise ContractError('EXECUTED_FLOW_WINDOW_INCOMPLETE')
+            a, b = pending.pop()
+            if b-a == 1:
+                # The API requires a nonzero inclusive start/end interval.
+                stop = b
+            else:
+                stop = b-1
+            query = {'symbol': instrument.native_symbol, 'limit': 1000, 'startTime': a, 'endTime': stop}
+            response = self.http.request('binance_aggregate_trades', query=query)
+            data = json_document(response.body)
+            if not isinstance(data,list) or len(data)>1000:
+                raise ContractError('EXECUTED_FLOW_SOURCE_SCHEMA')
+            if len(data) == 1000:
+                middle = (a+b)//2
+                if middle <= a:
+                    raise ContractError('EXECUTED_FLOW_WINDOW_INCOMPLETE')
+                pending.extend(((middle,b),(a,middle)))
+                continue
+            receipts.append(response.receipt)
+            for row in data:
+                if (not isinstance(row,dict) or type(row.get('a')) is not int or type(row.get('m')) is not bool
+                        or type(row.get('T')) is not int or not a <= row['T'] <= stop):
+                    raise ContractError('EXECUTED_FLOW_SOURCE_SCHEMA')
+                if row['T'] == b:
+                    continue
+                identifier = row['a']
+                if previous is not None and identifier != previous+1:
+                    raise ContractError('EXECUTED_FLOW_SEQUENCE_GAP')
+                previous = identifier
+                trades.append(Trade(str(identifier), milliseconds(row['T']), row['p'], row['q'],
+                                    'SELL' if row['m'] else 'BUY'))
+        if not receipts:
+            raise ContractError('EXECUTED_FLOW_WINDOW_INCOMPLETE')
+        received = max((row['received_at_utc'] for row in receipts), key=utc)
+        source_hash = digest(str([row['response_sha256'] for row in receipts]).encode())
+        return TapeWindow(instrument.native_symbol, instrument.venue, 'LINEAR_USDT_PERPETUAL',
+                          start, end, received, received, source_hash, 'COMPLETE',
+                          instrument.tick_size, tuple(trades), 'LIVE'), receipts

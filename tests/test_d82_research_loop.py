@@ -74,14 +74,14 @@ class FlexibleContract(unittest.TestCase):
         with self.assertRaisesRegex(ContractError, 'BINDING'):
             validate_finding(finding(self.close, structure='It is trading at {number:0}.'), evidence, members, AT)
 
-    def test_distinguishes_empty_incomplete_interrupted_and_failed(self):
+    def test_single_examined_record_cannot_complete_and_transport_preserves_partial(self):
         def run(complete, exchange, checkpoint=None):
             return run_research(run_id='offline', index=self.index, members={'BTCUSDT'},
-                coverage={'essential_scope_complete': complete}, context=[self.close], clock=lambda: AT,
+                coverage={'acquisition_complete': complete}, context=[self.close], clock=lambda: AT,
                 remaining=lambda: 300, exchange=exchange, investigate=None, refresh=None,
                 checkpoint=checkpoint)
         finalize = lambda request, remaining: reply(request, examined=[self.close], finalize=True)
-        self.assertEqual(run(True, finalize)['state'], 'COMPLETE_EMPTY')
+        self.assertEqual(run(True, finalize)['state'], 'INCOMPLETE')
         self.assertEqual(run(False, finalize)['state'], 'INCOMPLETE')
         self.assertEqual(run(True, lambda r, _: reply(r, finalize=True))['state'], 'INCOMPLETE')
 
@@ -107,8 +107,8 @@ class FlexibleContract(unittest.TestCase):
                 before = f'2026-11-14T{before}+00:00'
                 after = f'2026-11-14T{after}+00:00'
                 index = EvidenceIndex()
-                old = index.add('HISTORY', 'BTCUSDT', tf, closed_cutoff(before, tf), {})
-                current = index.add('HISTORY', 'ETHUSDT', tf, closed_cutoff(after, tf), {})
+                old = index.add('HISTORY', 'BTCUSDT', tf, closed_cutoff(before, tf), {}, qualification='QUALIFIED')
+                current = index.add('HISTORY', 'ETHUSDT', tf, closed_cutoff(after, tf), {}, qualification='QUALIFIED')
                 self.assertFalse(changed_research_dependencies({'evidence_ids': [current]}, index.items, after))
                 crossed = changed_research_dependencies({'evidence_ids': [old, current]}, index.items, after)
                 self.assertEqual(list(crossed), [('BTCUSDT', tf, closed_cutoff(after, tf))])
@@ -117,7 +117,7 @@ class FlexibleContract(unittest.TestCase):
                     refresh_calls.append(scope)
                     return {'status': 'UNANSWERED', 'reason': 'FIXTURE_SOURCE_UNAVAILABLE'}
                 result = run_research(run_id='offline', index=index, members={'BTCUSDT', 'ETHUSDT'},
-                    coverage={'essential_scope_complete': True}, context=[old, current], clock=lambda: after,
+                    coverage={'acquisition_complete': True}, context=[old, current], clock=lambda: after,
                     remaining=lambda: 300, investigate=None, refresh=refresh,
                     exchange=lambda r, _: reply(r, findings=[
                         finding(old, timeframe=tf),
@@ -136,7 +136,8 @@ class FlexibleContract(unittest.TestCase):
         calls = []
         def refresh(scope, index, *, remaining):
             new.append(index.add('METHOD', *scope,
-                       {'method': 'M08', 'status': 'COMPUTED', 'qualification': 'QUALIFIED_SOURCE_SCOPE'}))
+                       {'method': 'M08', 'status': 'COMPUTED', 'qualification': 'QUALIFIED_SOURCE_SCOPE'},
+                       qualification='QUALIFIED'))
             return {'status': 'ANSWERED', 'evidence_ids': new[:]}
         def exchange(request, remaining):
             calls.append(request['request_id'])
@@ -147,9 +148,9 @@ class FlexibleContract(unittest.TestCase):
                 return reply(request, inspect=[{'ids': new[:]}])
             return reply(request, findings=[finding(new[0], method='M08', status='SUPPORTED')], finalize=True)
         result = run_research(run_id='offline', index=self.index, members={'BTCUSDT'},
-            coverage={'essential_scope_complete': True}, context=[old], clock=lambda: clock[0],
+            coverage={'acquisition_complete': True}, context=[old], clock=lambda: clock[0],
             remaining=lambda: 300, exchange=exchange, investigate=None, refresh=refresh)
-        self.assertEqual(result['state'], 'COMPLETE')
+        self.assertEqual(result['state'], 'INCOMPLETE')  # No market-wide assessment in this unit case.
         self.assertEqual(result['findings'][0]['evidence_ids'], new)
         self.assertEqual(result['findings'][0]['freshness'], 'CURRENT')
         self.assertEqual(len(set(calls)), 3)
@@ -336,7 +337,7 @@ class OrdinaryWorkflow(unittest.TestCase):
             Path(status['attachment_path']).write_bytes(artifact+b'edited')
             self.assertEqual(runner.file_status(job)['publication_status'], 'NOT_VERIFIED')
             if os.environ.get('D82_KEEP_SAMPLE') == '1':
-                (ROOT/'work'/'d82-session04-example.md').write_bytes(artifact)
+                (ROOT/'work'/'d82-session05-partial-example.md').write_bytes(artifact)
                 print(f'Offline fixture publication elapsed {time.monotonic()-started:.3f}s')
 
     def scripted_model(self, packets, api, at):
@@ -376,3 +377,140 @@ class OrdinaryWorkflow(unittest.TestCase):
         self.assertEqual(packet['feedback'][-1]['rejections'][0]['reason'], 'RESEARCH_NUMERIC_BINDING')
         return reply(packet, finalize=True,
             context=[{'text':'The fixture benchmark remained in a narrow balance.', 'evidence_ids':[source]}])
+
+
+class ScannerCompletion(unittest.TestCase):
+    def test_independent_scope_outcomes_through_scanner(self):
+        from datetime import timedelta
+        from researcher.contracts import utc
+
+        for state in ('COMPLETE','COMPLETE_EMPTY','INCOMPLETE','INTERRUPTED','FAILED'):
+            with self.subTest(expected=state):
+                api, client, sources, at, _ = synthetic_6b()
+                if state=='INCOMPLETE':
+                    del api.samples['CONTROLUSDT','4h']
+                if state=='FAILED':
+                    def missing_inventory():
+                        raise ContractError('INVENTORY_PROVENANCE_REQUIRED')
+                    api.inventory = missing_inventory
+                packets = []
+                assessment_rows = []
+                anchors = {}
+                benchmark = []
+
+                def model(packet, remaining):
+                    packets.append(packet)
+                    step = len(packets)
+                    self.assertLessEqual(step, 4, packet.get("feedback"))
+                    obligations = packet['coverage']['assessment_obligations']
+                    if step==1:
+                        return reply(packet, inspect=[{'ids':list(dict.fromkeys(
+                            i for scope in obligations.values()
+                            for i in (scope['id'],*scope['representatives']))),'page_bytes':64000}])
+                    if state=='INTERRUPTED':
+                        raise ContractError('FILE_STAGE_TIMEOUT')
+                    if step==2:
+                        evidence = {item['id']:item for note in packet['feedback'] if 'inspection' in note
+                                    for item in note['inspection']['items']}
+                        inquiries = []
+                        for key, scope in obligations.items():
+                            base = evidence[scope['id']]
+                            ids = [scope['id'],*scope['representatives']]
+                            assessment_rows.append({'scope':key,'evidence_ids':ids,
+                                'interpretation': 'The available aligned observations show a generally tight balance with isolated directional exceptions.'})
+                            if key=='universe':
+                                continue
+                            anchors[key] = ids[1]
+                            if base['payload']['lead_symbols']:
+                                symbol = base['payload']['lead_symbols'][0]
+                                end = base['payload']['cutoff']
+                                from researcher.observations import WIDTHS
+                                start = (utc(end)-timedelta(seconds=20*WIDTHS[key])).isoformat()
+                                inquiries.append(question('lead-'+key,end,start,operation='CLOSED_HISTORY',
+                                                          symbol=symbol,timeframe=key))
+                        return reply(packet, investigate=inquiries,
+                                     inspect=[{'symbol':'BTCUSDT','timeframe':'1h','kind':'HISTORY','page_bytes':32000}])
+                    if step==3:
+                        benchmark.extend(item['id'] for note in packet['feedback'] if 'inspection' in note
+                                         for item in note['inspection']['items'])
+                        ids = [i for note in packet['feedback'] if 'question' in note
+                               for i in note['question']['evidence_ids']]
+                        self.assertTrue(ids)
+                        for note in packet['feedback']:
+                            if 'question' in note:
+                                q = note['question']
+                                self.assertEqual(q['status'],'ANSWERED',q)
+                                next(row for row in assessment_rows if row['scope']==q['scope']['timeframe'])[
+                                    'evidence_ids'].extend(q['evidence_ids'])
+                        return reply(packet, inspect=[{'ids':ids}], examined=[anchors['1h']])
+                    kwargs = {'assessments':assessment_rows, 'finalize':True,
+                              'context':[{'text':'The benchmark stayed in a narrow balance in this fixture.',
+                                          'evidence_ids':benchmark}]}
+                    if state=='COMPLETE':
+                        kwargs['findings'] = [finding(benchmark[0])]
+                    return reply(packet,**kwargs)
+
+                scanned = scan_market_research(api=api,client=client,sources=sources,clock=lambda:at,
+                    mode='SYNTHETIC',ledger_path=':memory:',job_id='synthetic-'+state.lower(),
+                    runtime_remaining=lambda:600, research_exchange=model)
+                result = scanned['market_research']
+                self.assertEqual(result['state'],state,(result.get('failure'),result.get('rejections'),
+                                 result.get('completion_gaps'),scanned['source_faults']))
+                if state in ('COMPLETE','COMPLETE_EMPTY'):
+                    self.assertEqual(set(result['assessments']),{'universe','15m','1h','4h'})
+                    self.assertTrue(all(row['qualified']==3 for row in result['scope']['price_coverage'].values()))
+                    self.assertTrue(result['evidence_access']['unexamined'])
+                    if state=='COMPLETE' and os.environ.get('D82_KEEP_SAMPLE')=='1':
+                        from researcher.research_publication import render, seal
+                        artifact = ROOT/'work'/'d82-session05-example.md'
+                        artifact.parent.mkdir(exist_ok=True)
+                        document = seal({**result,'mode':'SYNTHETIC',
+                                         'research_duration_seconds':scanned['costs']['wall_ms']/1000})
+                        artifact.write_bytes(render(document))
+                if state=='INCOMPLETE':
+                    self.assertIn('CONTROLUSDT',result['scope']['price_coverage']['4h']['exceptions'])
+                if state=='INTERRUPTED':
+                    self.assertEqual(len(result['requests']),1)
+                if state=='FAILED':
+                    self.assertFalse(packets)
+
+    def test_uncertified_provider_numbers_and_missing_inputs_fail(self):
+        from researcher.research_loop import numeric_claim
+        index = EvidenceIndex()
+        trial = index.add('SCALAR','BTCUSDT','1h',closed_cutoff(AT,'1h'), {},
+                          numbers={'close':{'value':'100','units':'USDT_PER_BASE'}},
+                          qualification='PROVIDER_REPORTED')
+        with self.assertRaisesRegex(ContractError,'RESEARCH_NUMERIC_BINDING'):
+            numeric_claim(number(trial,'100'),index.items, as_of=AT)
+        history = index.add('HISTORY','BTCUSDT','1h',closed_cutoff(AT,'1h'), {},
+                            numbers={'close':{'value':'100','units':'USDT_PER_BASE'}},
+                            dependencies=['missing'])
+        with self.assertRaisesRegex(ContractError,'CURRENT_SCOPE'):
+            numeric_claim(number(history,'100'),index.items,as_of=AT)
+        parent = index.add('METHOD','BTCUSDT','1h',closed_cutoff(AT,'1h'),{},
+                           dependencies=[history])
+        dependencies = changed_research_dependencies({'evidence_ids':[parent,history],
+                            'historical':[history]},index.items,AT)
+        self.assertTrue(dependencies)
+
+    def test_binance_ordinary_weight_policy_counts_more_than_eighty_requests(self):
+        from types import SimpleNamespace
+        from researcher.transport import PublicHTTP,ProviderError
+        class Response:
+            code = 200
+            headers = {'x-mbx-used-weight-1m':'2'}
+            def read(self,size): return b'[]'
+            def __enter__(self): return self
+            def __exit__(self,*args): pass
+        transport = PublicHTTP(max_requests=None,binance_weighted=True,runtime_remaining=lambda:0.5,
+            opener=SimpleNamespace(open=lambda *args,**kwargs:Response()))
+        query = {'symbol':'BTCUSDT','interval':'4h','limit':120,'endTime':1794650400000}
+        with self.assertRaisesRegex(ProviderError,'BINANCE_WEIGHT_LIMIT_UNVERIFIED'):
+            transport.request('binance_klines',query=query)
+        transport.configure_binance_weights([{'rateLimitType':'REQUEST_WEIGHT','interval':'MINUTE',
+                                              'intervalNum':1,'limit':180}])
+        for _ in range(90):
+            transport.request('binance_klines',query=query)
+        self.assertEqual(sum(r['binance_request_weight'] for r in transport.receipts),180)
+        with self.assertRaisesRegex(ProviderError,'BINANCE_WEIGHT_DEFERRED'):
+            transport.request('binance_klines',query=query)

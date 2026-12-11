@@ -132,3 +132,92 @@ def qualify_selected(*,environment,native_symbol='BTCUSDT',timeframe='1h',api=No
         and all(c['passed'] for c in report['checks']))
     report['completed_at_utc']=clock()
     return report
+
+
+def qualify_d82_basis(*, environment, samples, participation=False, api=None, client=None, clock=now_utc):
+    """Narrow exact-universe screen and aligned Binance arithmetic qualification."""
+    import time
+    from .inventory import InventorySnapshot
+    from .numerics import validate_bars
+    from .pack_contracts import contracts, make_remote_pack
+    from .screening import BasisScreenSource, PartitionEngine, RequestBudget
+    from .settings import load_config, ordinary_basis_limit
+
+    if environment != 'CODEX_LOCAL' or not samples or len(set(samples)) != len(samples):
+        raise ContractError('D82_QUALIFICATION_SCOPE_REQUIRED')
+    allowance = ordinary_basis_limit() if client is None else getattr(client.http, 'remaining', None)
+    if client is None and allowance is None:
+        raise ContractError('BASIS_FREE_WORKLOAD_NOT_AUTHORIZED')
+    started = time.monotonic()
+    def remaining():
+        return 900 - (time.monotonic()-started)
+
+    api = api or OfficialResearchAPI(PublicHTTP(max_requests=None,binance_weighted=True,
+        runtime_remaining=remaining),max_sample_symbols=None,max_sample_calls=None)
+    client = client or BasisMCP(PublicHTTP(max_requests=allowance,runtime_remaining=remaining),
+                               session6a=True,qualification=True)
+    inventory = api.inventory()
+    if not isinstance(inventory, InventorySnapshot) or inventory.mode != 'VERIFIED_INVENTORY':
+        raise ContractError('LIVE_INVENTORY_PARTIAL')
+    members = {m.native_symbol:m for m in inventory.instruments}
+    if not set(samples) <= members.keys():
+        raise ContractError('EXACT_ELIGIBLE_CONTRACT_REQUIRED')
+    client.connect()
+    source_schema = client.tools['screener_run']['inputSchema']
+    schema_hash = digest(encode(source_schema).encode())
+    freeze = clock()
+    specs = contracts()
+    out = {'schema_version':'openbot.d82-basis-coverage.v1','environment':environment,
+           'venue':'BINANCE_USDM','inventory':inventory.report(),
+           'screen_schema_sha256':schema_hash,'packs':{},'sample_symbols':list(samples),
+           'http_allowance':allowance,'quota_charged_units':None}
+    engine = PartitionEngine(BasisScreenSource(client),RequestBudget(None,retry_calls=2,
+        interval_seconds=1,runtime_remaining=remaining),partition_size=load_config()['external_discovery']['partition_size'],
+        deferred_tool_recovery=True,transport_remaining=lambda:client.http.remaining)
+    timeframes = ('15m','1h','4h')
+    cutoffs = {tf:closed_cutoff(freeze,tf) for tf in timeframes}
+    for prefix in ('CORE','PARTICIPATION') if participation else ('CORE',):
+        packs = [make_remote_pack(prefix+'_'+tf.upper(),inventory.eligible_symbols) for tf in timeframes]
+        results = engine.run_interleaved(inventory,packs,cutoffs)
+        for pack in packs:
+            result = results[pack.timeframe]
+            observations = result.pop('observations')
+            by_symbol = {(o['instrument']['native_symbol'],o['measurement_id']):o for o in observations}
+            result['pack_contract_sha256'] = digest(encode(specs[pack.id]).encode())
+            checks = []
+            column_specs = {row['id']:row for row in specs[pack.id]['columns']}
+            for name in samples:
+                try:
+                    bars, source = api.klines(members[name],timeframe=pack.timeframe,
+                                              cutoff=cutoffs[pack.timeframe],bars=300)
+                    validate_bars(bars,cutoff=cutoffs[pack.timeframe],require_current=True)
+                    for label, expression, units, history in pack.columns:
+                        observation = by_symbol.get((name,label),{})
+                        actual = observation.get('value')
+                        count = observation.get('observed_history_bars')
+                        expected = None
+                        if type(count) is int and history <= count <= len(bars):
+                            expected = independent_column(label,bars[-count:])
+                            if column_specs[label]['encoding']=='POSITIVE_MINUS_ONE':
+                                expected = expected-1 if expected is not None and expected>0 else None
+                        tolerance = D('1e-10')
+                        checks.append({'symbol':name,'column':label,'formula_sha256':digest(expression.encode()),
+                            'units':units,'required_bars':history,'observed_bars':count,
+                            'independent_source_sha256':source['source_response_sha256'],
+                            'basis_source_sha256':observation.get('source_response_hash'),
+                            'actual':actual,'expected':expected,'tolerance':tolerance,
+                            'passed':actual is not None and expected is not None and
+                                      abs(number(actual)-number(expected))<=tolerance})
+                except (ContractError,OSError,KeyError,TypeError,ValueError) as error:
+                    checks.append({'symbol':name,'reason':safe_error(error),'passed':False})
+            result['sample_checks'] = checks
+            result['field_accounting'] = {
+                label: sorted(name for name in result['returned_symbols']
+                    if type(by_symbol.get((name,label),{}).get('observed_history_bars')) is int
+                    and by_symbol[name,label]['observed_history_bars'] >= history
+                    and by_symbol[name,label].get('value') is not None)
+                for label,_,_,history in pack.columns}
+            out['packs'][pack.id] = result
+    out['receipts'] = [*api.http.receipts,*client.http.receipts]
+    out['elapsed_seconds'] = round(time.monotonic()-started,3)
+    return out

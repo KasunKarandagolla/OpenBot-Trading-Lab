@@ -287,7 +287,10 @@ class ResearchSources:
                     or not set(c.get('families',()))<={f'F{i}' for i in range(1,10)}
                     or not set(c.get('methods',()))<={f'M{i:02d}' for i in range(1,32)}-{'M14','M15'}
                     or not set(c.get('packs',()))<=set(packs)
-                    or c.get('formation_causality_verified') is not True):
+                    or c.get('formation_causality_verified') is not True
+                    and not (c.get('scalar_scope_only') is True and c.get('packs')
+                         and not c.get('families') and not c.get('methods')
+                         and all(p.startswith(('CORE_','PARTICIPATION_')) for p in c['packs']))):
                 raise ContractError('SOURCE_QUALIFICATION_CONTRACT')
             if mode=='LIVE' and (c.get('environment')!='CODEX_LOCAL'
                     or c.get('independent_numeric_oracle') is not True
@@ -323,6 +326,42 @@ class ResearchSources:
                         or digest(src.read_bytes())!=artifact['sha256']):
                     raise ContractError('LIVE_SOURCE_QUALIFICATION_REQUIRED')
                 verified.append(json.loads(src.read_text()))
+            if c.get('scalar_scope_only') is True:
+                for pid in c.get('packs', ()):
+                    spec = contracts()[pid]
+                    scope = set(c['exact_contracts'])
+                    doc = next((v for v in verified if v.get('schema_version')=='openbot.d82-basis-coverage.v1'
+                        and v.get('environment')=='CODEX_LOCAL' and v.get('venue')==c['venue']
+                        and v.get('screen_schema_sha256')==c.get('screen_schema_sha256')
+                        and pid in v.get('packs',{})),None)
+                    if not doc:
+                        raise ContractError('LIVE_SOURCE_QUALIFICATION_REQUIRED')
+                    row = doc['packs'][pid]
+                    inventory = doc.get('inventory',{})
+                    calculated = digest(encode(spec).encode())
+                    samples = set(doc.get('sample_symbols', ()))
+                    checks = row.get('sample_checks', ())
+                    columns = set(c.get('qualified_columns',{}).get(pid, ()))
+                    selected = [col for col in spec['columns'] if col['id'] in columns]
+                    expected = {(name, col['id'], col['units'], digest(col['export_expression'].encode()))
+                                for name in samples for col in selected}
+                    actual = {(check['symbol'],check['column'],check['units'],check['formula_sha256'])
+                              for check in checks if check.get('passed') is True and
+                              check.get('independent_source_sha256') and check.get('basis_source_sha256')}
+                    if (not scope or not samples or not samples <= set(inventory.get('verified_eligible_subset',()))
+                            or inventory.get('mode')!='VERIFIED_INVENTORY'
+                            or spec['timeframe'] not in c['timeframes'] or row['timeframe']!=spec['timeframe']
+                            or set(row['planned_symbols']) != set(inventory['verified_eligible_subset'])
+                            or scope - set(row['requested_symbols']) or scope - set(row['returned_symbols'])
+                            or not columns or {col['id'] for col in selected} != columns
+                            or any(scope - set(row.get('field_accounting',{}).get(col, ())) for col in columns)
+                            or scope & set(row.get('duplicate_requested_symbols',()))
+                            or not expected <= actual
+                            or row.get('pack_contract_sha256')!=calculated
+                            or c.get('pack_contract_hashes',{}).get(pid)!=calculated
+                            or c.get('oracle_receipt_hash') not in {a['sha256'] for a in c.get('proofs',())}):
+                        raise ContractError('LIVE_SOURCE_QUALIFICATION_REQUIRED')
+                continue
             numeric=[v for v in verified if v.get('schema_version')=='openbot.analytical-oracle.6a'
                 and v.get('environment')=='CODEX_LOCAL' and v.get('sample_passed') is True
                 and not v.get('failures') and v.get('checks') and all(x['passed'] for x in v['checks'])]
@@ -366,6 +405,17 @@ class ResearchSources:
             and c.get('pack_contract_hashes',{}).get(pack_id)==contract_hash
             and bool(schema_hash) and c.get('screen_schema_sha256')==schema_hash
             for c in self.certificates)
+
+    def qualified_pack_column(self, pack_id, symbol, tf, cutoff, column, *, as_of, schema_hash, contract_hash):
+        if not self.qualified_pack(pack_id,symbol,tf,cutoff,as_of=as_of,
+                                   schema_hash=schema_hash,contract_hash=contract_hash):
+            return False
+        return any(pack_id in c.get('packs',()) and symbol in c['exact_contracts']
+                   and tf in c['timeframes'] and utc(c['valid_from'])<=utc(cutoff)<=utc(as_of)<=utc(c['valid_until'])
+                   and (self.mode!='LIVE' or c.get('screen_schema_sha256')==schema_hash
+                        and c.get('pack_contract_hashes',{}).get(pack_id)==contract_hash)
+                   and (c.get('scalar_scope_only') is not True or column in
+                        c.get('qualified_columns',{}).get(pack_id, ())) for c in self.certificates)
 
     def questions(self,card,as_of,review=None):
         # Queries have to be independently registered and match this card.

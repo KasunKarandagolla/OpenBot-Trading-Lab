@@ -10,7 +10,10 @@ REQUEST = 'openbot.research-interaction.request.v1'
 REPLY = 'openbot.research-interaction.reply.v1'
 TIMEFRAMES = ('15m', '1h', '4h')
 PACKET_BYTES = 2 * 1024 * 1024  # Filesystem/JSON resource envelope, not model context.
-PUBLICATION_RESERVE_SECONDS = 15
+# Initial reserve for source refresh and an AI revision. During that
+# reconciliation the final delivery allowance remains protected.
+PUBLICATION_RESERVE_SECONDS = 180
+DELIVERY_RESERVE_SECONDS = 60
 NUMBER = re.compile(r'(?<![A-Za-z0-9_])[+-]?(?:\d+(?:[.,]\d+)*|\.\d+)(?![A-Za-z0-9_])')
 MARKER = re.compile(r'\{number:([0-9]+)\}')
 
@@ -30,7 +33,7 @@ def validate_reply(reply, request):
             and reply.get('schema_version') == REPLY
             and all(isinstance(reply.get(k), str) and reply[k] == request[k] for k in binding)
             and reply.get('trade_authorization') is False, 'RESEARCH_REPLY_BINDING')
-    arrays = ('examined', 'inspect', 'investigate', 'findings')
+    arrays = ('examined', 'inspect', 'investigate', 'findings', 'assessments', 'dispositions')
     require(set(reply) <= {*binding, *arrays, 'schema_version', 'trade_authorization', 'context', 'finalize'}
             and all(isinstance(reply.get(k, []), list) for k in arrays)
             and type(reply.get('finalize', False)) is bool
@@ -44,12 +47,14 @@ class EvidenceIndex:
         self.items = {}
 
     def add(self, kind, symbol, timeframe, cutoff, payload, *, evidence_id=None,
-            numbers=None, dependencies=(), nominated=False, valid_until=None):
+            numbers=None, dependencies=(), nominated=False, valid_until=None,
+            qualification=None, available_at=None, point_route=None):
         evidence_id = evidence_id or fact_id(kind, symbol, timeframe, cutoff, payload)
         item = {'id': evidence_id, 'kind': kind, 'symbol': symbol, 'timeframe': timeframe,
                 'cutoff': cutoff, 'payload': payload, 'numbers': numbers or {},
                 'depends_on': sorted(set(dependencies)), 'nominated': nominated,
-                'valid_until': valid_until}
+                'valid_until': valid_until, 'qualification': qualification or ('QUALIFIED' if numbers else 'DESCRIPTIVE'),
+                'available_at': available_at, 'point_route': point_route}
         previous = self.items.setdefault(evidence_id, item)
         require(previous == item, 'RESEARCH_EVIDENCE_ID_COLLISION')
         return evidence_id
@@ -111,23 +116,34 @@ def quantity(value):
         raise ContractError('RESEARCH_NUMERIC_TYPE') from None
 
 
-def numeric_claim(raw, evidence):
-    require(isinstance(raw, dict) and set(raw) == {'evidence_id', 'field', 'value', 'units'}
+def numeric_claim(raw, evidence, *, as_of=None, historical=False):
+    require(isinstance(raw, dict) and {'evidence_id', 'field', 'value', 'units'} <= set(raw)
+            <= {'evidence_id', 'field', 'value', 'units', 'symbol', 'timeframe'}
             and all(isinstance(raw[k], str) for k in ('evidence_id', 'field', 'units')),
             'RESEARCH_NUMERIC_CONTRACT')
     item = evidence.get(raw['evidence_id'])
     field = item and item['numbers'].get(raw['field'])
-    require(field and field['units'] == raw['units']
-            and quantity(field['value']) == quantity(raw['value']), 'RESEARCH_NUMERIC_BINDING')
+    require(field and item['qualification'] == 'QUALIFIED' and field['units'] == raw['units']
+            and quantity(field['value']) == quantity(raw['value'])
+            and all(k not in raw or raw[k] == item[k] for k in ('symbol', 'timeframe')),
+            'RESEARCH_NUMERIC_BINDING')
+    if as_of and item['available_at']:
+        require(utc(item['available_at']) <= utc(as_of), 'RESEARCH_EVIDENCE_NOT_YET_AVAILABLE')
+    if as_of and not historical:
+        from .revalidation import changed_research_dependencies
+        require(item['kind'] != 'HISTORICAL_BAR' and not changed_research_dependencies(
+            {'evidence_ids':[item['id']]}, evidence, as_of), 'RESEARCH_NUMERIC_CURRENT_SCOPE')
     return {**raw, 'value': field['value'], 'symbol': item['symbol'],
-            'timeframe': item['timeframe'], 'cutoff': item['cutoff']}
+            'timeframe': item['timeframe'], 'cutoff': item['cutoff'],
+            'available_at': item['available_at'], 'qualification': item['qualification'],
+            'temporal_use': 'HISTORICAL' if historical else 'CURRENT'}
 
 
-def prose(value, claims=(), symbol=''):
+def prose(value, claims=(), symbol='', symbols=()):
     require(isinstance(value, str) and bool(value.strip()), 'RESEARCH_TEXT_REQUIRED')
     scrubbed = MARKER.sub('', value)
-    if symbol:
-        scrubbed = re.sub(r'(?<!\w)' + re.escape(symbol) + r'(?!\w)', '', scrubbed, flags=re.I)
+    for name in {symbol, *symbols} - {''}:
+        scrubbed = re.sub(r'(?<!\w)' + re.escape(name) + r'(?!\w)', '', scrubbed, flags=re.I)
     scrubbed = re.sub(r'\b(?:M(?:0[1-9]|[12][0-9]|3[0-3])|F[1-9]|15M|1H|4H)\b', '', scrubbed, flags=re.I)
     require(not NUMBER.search(scrubbed) and not re.search(r'\{number:', scrubbed)
             and not (claims and re.search(r'\b(?:probabilit\w*|odds)\b.*\{number:', value, flags=re.I)),
@@ -137,36 +153,49 @@ def prose(value, claims=(), symbol=''):
         token = match[1]
         require(len(token) < 10 and int(token) < len(claims), 'RESEARCH_NUMERIC_BINDING')
         claim = claims[int(token)]
-        return f"{claim['value']} {claim['units']} ({claim['field']})"
+        label = f"{claim['symbol']} {claim['timeframe'].upper()} {claim['field']}"
+        if claim['temporal_use'] == 'HISTORICAL':
+            label = f"historical {label} at {claim['cutoff'] or claim['available_at']}"
+        return f"{claim['value']} {claim['units']} ({label})"
 
-    return MARKER.sub(substitute, value.strip())
+    return MARKER.sub(substitute, ' '.join(value.split()))
 
 
-def scenario(raw, evidence, claims, scope):
+def scenario(raw, visible, evidence, claims, scope, as_of):
     if raw is None:
         return {'status': 'UNKNOWN'}
-    require(isinstance(raw, dict) and set(raw) ==
-            {'method', 'basis', 'low_multiple', 'high_multiple', 'horizon_bars', 'assumptions'}
-            and raw['method'] == 'HISTORICAL_RANGE_SCENARIO', 'RESEARCH_SCENARIO_CONTRACT')
-    basis = numeric_claim(raw['basis'], evidence)
+    required = {'method', 'basis', 'low_multiple', 'high_multiple', 'horizon_bars', 'assumptions'}
+    require(isinstance(raw, dict) and required <= set(raw) <= required | {'rationale'}
+            and raw['method'] in {'HISTORICAL_RANGE_SCENARIO', 'EVIDENCE_SCALED_SCENARIO'},
+            'RESEARCH_SCENARIO_CONTRACT')
+    require(isinstance(raw['basis'], dict) and raw['basis'].get('evidence_id') in visible,
+            'RESEARCH_CITATION_UNKNOWN')
+    basis = numeric_claim(raw['basis'], evidence, as_of=as_of, historical=True)
     item = evidence[basis['evidence_id']]
-    require(item['kind'] == 'HISTORY_CALCULATION' and basis['field'] == 'range'
-            and (basis['symbol'], basis['timeframe']) == scope, 'RESEARCH_SCENARIO_BASIS')
+    require(basis['units'] == 'USDT_PER_BASE' and quantity(basis['value']) > 0
+            and item['kind'] != 'STRUCTURAL_ROOM' and basis['symbol'] == scope[0]
+            and (raw['method'] != 'HISTORICAL_RANGE_SCENARIO' or item['kind'] == 'HISTORY_CALCULATION'
+                 and basis['field'] == 'range' and basis['timeframe'] == scope[1])
+            and (raw['method'] != 'EVIDENCE_SCALED_SCENARIO' or basis['field'] in
+                 {'candle_range','range','body_size','atr_explicit','atr14','tr','structural_height'}
+                 and isinstance(raw.get('rationale'), str)), 'RESEARCH_SCENARIO_BASIS')
     low, high = (quantity(raw[k]) for k in ('low_multiple', 'high_multiple'))
     require(0 <= low <= high and (raw['horizon_bars'] is None or
             type(raw['horizon_bars']) is int and raw['horizon_bars'] > 0), 'RESEARCH_SCENARIO_RANGE')
     return {'status': 'CONDITIONAL_SCENARIO', 'method': raw['method'], 'basis': basis,
             'assumptions': prose(raw['assumptions'], claims, scope[0]),
+            'rationale': prose(raw['rationale'], claims, scope[0]) if 'rationale' in raw else None,
             'low_multiple': str(low), 'high_multiple': str(high),
             'low': str(quantity(basis['value']) * low), 'high': str(quantity(basis['value']) * high),
             'units': basis['units'], 'horizon_bars': raw['horizon_bars'], 'timeframe': scope[1]}
 
 
-def validate_finding(raw, evidence, members, as_of):
+def validate_finding(raw, visible, members, as_of, *, evidence=None):
+    evidence = evidence if evidence is not None else visible
     fields = {'id', 'symbol', 'timeframe', 'status', 'priority', 'structure', 'maturity',
               'direction', 'trigger', 'invalidation', 'rival', 'uncertainty', 'support',
               'contradiction', 'facts', 'scenario', 'room_evidence_id', 'method'}
-    require(isinstance(raw, dict) and fields <= set(raw) <= fields | {'historical'},
+    require(isinstance(raw, dict) and fields <= set(raw) <= fields | {'historical', 'candidate_evidence_id'},
             'RESEARCH_FINDING_CONTRACT')
     key, symbol, tf = (raw[k] for k in ('id', 'symbol', 'timeframe'))
     require(isinstance(key, str) and re.fullmatch(r'[A-Za-z][A-Za-z0-9_-]{0,79}', key)
@@ -178,26 +207,50 @@ def validate_finding(raw, evidence, members, as_of):
             and (raw['method'] is None or isinstance(raw['method'], str)
                  and re.fullmatch(r'M(?:0[1-9]|[12]\d|3[0-3])|F[1-9]', raw['method'])),
             'RESEARCH_FINDING_SCOPE')
-    support = citations(raw['support'], evidence)
-    contradiction = citations(raw['contradiction'], evidence)
-    historical = citations(raw.get('historical', []), evidence)
+    support = citations(raw['support'], visible)
+    contradiction = citations(raw['contradiction'], visible)
+    historical = citations(raw.get('historical', []), visible)
     require(set(historical) <= set(support + contradiction), 'RESEARCH_HISTORICAL_CITATION')
     require(not set(support) & set(contradiction), 'RESEARCH_CITATION_CONFLICT')
     require(isinstance(raw['facts'], list), 'RESEARCH_NUMERIC_CONTRACT')
-    claims = [numeric_claim(fact, evidence) for fact in raw['facts']]
-    forecast = scenario(raw['scenario'], evidence, claims, (symbol, tf))
+    claims = []
+    for fact in raw['facts']:
+        require(isinstance(fact, dict) and isinstance(fact.get('evidence_id'), str)
+                and fact['evidence_id'] in visible, 'RESEARCH_NUMERIC_BINDING')
+        item = evidence[fact['evidence_id']]
+        if (item['symbol'], item['timeframe']) != (symbol, tf):
+            require(fact.get('symbol') == item['symbol'] and fact.get('timeframe') == item['timeframe'],
+                    'RESEARCH_NUMERIC_COMPARISON_SCOPE')
+        claims.append(numeric_claim(fact, evidence, as_of=as_of, historical=fact['evidence_id'] in historical))
+    forecast = scenario(raw['scenario'], visible, evidence, claims, (symbol, tf), as_of)
     room_id = raw['room_evidence_id']
-    require(room_id is None or isinstance(room_id, str) and room_id in evidence
-            and evidence[room_id]['kind'] == 'STRUCTURAL_ROOM'
-            and (evidence[room_id]['symbol'], evidence[room_id]['timeframe']) == (symbol, tf),
-            'RESEARCH_ROOM_BINDING')
+    candidate = raw.get('candidate_evidence_id')
+    room = None
+    if room_id is not None:
+        require(isinstance(room_id, str) and room_id in visible and isinstance(candidate,str) and candidate in support
+                and candidate not in historical and evidence[candidate]['kind'] == 'CANDIDATE'
+                and evidence[room_id]['kind'] == 'STRUCTURAL_ROOM', 'RESEARCH_ROOM_BINDING')
+        room_record = evidence[room_id]
+        room = room_record['payload']
+        require((room_record['symbol'], room_record['timeframe']) == (symbol, tf)
+                and room['candidate_id'] == candidate and room['direction'] == raw['direction']
+                and room['reference_id'] == evidence[candidate]['payload']['reference_id']
+                and (raw['method'] is None or raw['method'] in (*room['methods'], room['family']))
+                and room['status'] in ('ROOM_OBSERVED','ROOM_EXHAUSTED')
+                and room['price_scope'] in ('CURRENT_POINT','LATEST_CLOSED_CUTOFF')
+                and room.get('first_obstacle_id') in room_record['depends_on'],
+                'RESEARCH_ROOM_BINDING')
     active = raw['status'] in ('SUPPORTED', 'CONDITIONAL')
     if active:
         require(raw['method'] not in ('M14', 'M15'), 'RESEARCH_METHOD_DEFINITION_PENDING')
         require(any(evidence[i]['symbol'] == symbol and evidence[i]['timeframe'] == tf
                     and evidence[i]['cutoff'] is not None
+                    and evidence[i]['qualification'] == 'QUALIFIED'
                     and evidence[i]['kind'] not in ('NOMINATION', 'SOURCE_GAP')
                     and i not in historical for i in support), 'RESEARCH_FINDING_NEEDS_SCOPED_SUPPORT')
+    if raw['status'] == 'SUPPORTED':
+        require(all(evidence[i]['qualification'] == 'QUALIFIED' for i in support if i not in historical),
+                'RESEARCH_FINDING_SUPPORT_UNQUALIFIED')
     if raw['status'] == 'SUPPORTED' and raw['method']:
         require(raw['method'] not in ('M32', 'M33') and
                 any(evidence[i]['kind'] == 'METHOD' and evidence[i]['symbol'] == symbol
@@ -208,12 +261,15 @@ def validate_finding(raw, evidence, members, as_of):
     ids = list(dict.fromkeys([*support, *contradiction, *(f['evidence_id'] for f in claims),
                              *([forecast['basis']['evidence_id']] if raw['scenario'] else []),
                              *([room_id] if room_id else [])]))
-    narrative = {k: prose(raw[k], claims, symbol) for k in
+    narrative = {k: prose(raw[k], claims, symbol, symbols=members) for k in
                  ('structure', 'trigger', 'invalidation', 'rival', 'uncertainty')}
     return {**raw, **narrative, 'support': support, 'contradiction': contradiction, 'facts': claims,
             'historical': historical,
             'scenario': forecast, 'evidence_ids': ids, 'accepted_as_of': as_of,
-            'room': evidence[room_id]['payload'] if room_id else {'status': 'UNKNOWN'}}
+            'analytical_historical_ids': [forecast['basis']['evidence_id']] if raw['scenario'] and
+            forecast['basis']['evidence_id'] not in (set(support + contradiction) | {
+                claim['evidence_id'] for claim in claims if claim['temporal_use']=='CURRENT'}) else [],
+            'room': room if room is not None else {'status': 'UNKNOWN'}}
 
 
 def run_research(*, run_id, index, members, coverage, context, clock, remaining, exchange,
@@ -225,13 +281,25 @@ def run_research(*, run_id, index, members, coverage, context, clock, remaining,
     requests, questions, rejections, reconciliations = [], [], [], []
     requested, refreshed, question_ids = set(), {}, set()
     feedback, market_context, prepared = [], [], set()
+    assessments, dispositions = {}, {}
+    obligations = coverage.get('assessment_obligations', {})
+    reconciling = False
+    delivery_reserve = min(reserve, DELIVERY_RESERVE_SECONDS)
+    def usable_time():
+        return remaining() - (delivery_reserve if reconciling else reserve)
     state, failure = 'INCOMPLETE', None
-    while remaining() > reserve:
+    while usable_time() > 0:
         revision = fact_id(run_id, sorted(index.items))
         stage = 'RESEARCH_' + fact_id(run_id, len(requests), revision)[:32]
+        compact_scope = {**coverage, 'price_coverage': {
+            tf: {**row, 'exceptions': dict(Counter(x['reason'] for x in row.get('exceptions', {}).values()))}
+            for tf, row in coverage.get('price_coverage', {}).items()},
+            'assessment_obligations': {key: {k:v for k,v in row.items() if k != 'lead_symbols'}
+                                       for key,row in obligations.items()}}
         body = {'schema_version': REQUEST, 'stage': stage, 'run_id': run_id, 'revision': revision,
-                'request_id': stage, 'as_of': clock(), 'index': index.summary(), 'coverage': coverage,
+                'request_id': stage, 'as_of': clock(), 'index': index.summary(), 'coverage': compact_scope,
                 'market_context': [index.items[i] for i in context], 'feedback': feedback,
+                'accepted_assessments': sorted(assessments),
                 'findings': {key: {'status': row['status'], 'freshness': row.get('freshness'),
                                    'priority': row['priority'], 'evidence_ids': row['evidence_ids']}
                              for key, row in findings.items()},
@@ -240,7 +308,7 @@ def run_research(*, run_id, index, members, coverage, context, clock, remaining,
         try:
             require(len(encode(request, compact=True).encode()) < PACKET_BYTES,
                     'RESEARCH_MODEL_PACKET_CAPACITY')
-            received = exchange(request, remaining() - reserve)
+            received = exchange(request, usable_time())
             if isinstance(received, tuple):
                 received, response_digest = received
             else:
@@ -248,7 +316,7 @@ def run_research(*, run_id, index, members, coverage, context, clock, remaining,
             reply = validate_reply(received, request)
         except ContractError as error:
             failure = str(error)
-            if failure in ('FILE_STAGE_TIMEOUT', 'RUN_ABSOLUTE_RUNTIME_LIMIT'):
+            if failure in ('FILE_STAGE_TIMEOUT', 'RUN_ABSOLUTE_RUNTIME_LIMIT', 'RUNNER_CANCELLATION_REQUESTED'):
                 state = 'INTERRUPTED'
             elif not requests:
                 state = 'FAILED'
@@ -262,13 +330,53 @@ def run_research(*, run_id, index, members, coverage, context, clock, remaining,
         prepared = set()
         visible = {key: index.items[key] for key in exposed}
         errors, feedback = [], []
+        for row in reply.get('assessments', []):
+            try:
+                require(isinstance(row, dict) and set(row) == {'scope','evidence_ids','interpretation'}
+                        and isinstance(row['scope'], str) and row['scope'] in obligations,
+                        'RESEARCH_ASSESSMENT_CONTRACT')
+                branch = obligations[row['scope']]
+                ids = citations(row['evidence_ids'], visible)
+                require(branch['id'] in ids and all(set(ids) & set(witnesses)
+                        for witnesses in branch.get('branches', {}).values() if witnesses),
+                        'RESEARCH_ASSESSMENT_NEEDS_WITNESSES')
+                if branch.get('lead_count'):
+                    require(any(index.items[i]['kind'] in ('HISTORY','METHOD','CANDIDATE')
+                                and index.items[i]['timeframe'] == row['scope']
+                                and index.items[i]['symbol'] in branch['lead_symbols'] for i in ids),
+                            'RESEARCH_ASSESSMENT_NEEDS_SELECTIVE_INVESTIGATION')
+                assessments[row['scope']] = {**row, 'evidence_ids': ids,
+                                               'interpretation': prose(row['interpretation'], symbols=members)}
+                examined.update(ids)
+            except ContractError as error:
+                errors.append({'action':'ASSESSMENT', 'scope':row.get('scope') if isinstance(row,dict) else None,
+                               'reason':str(error)})
+        for row in reply.get('dispositions', []):
+            try:
+                require(isinstance(row, dict) and set(row) == {'question_id','resolution','reason','evidence_ids'}
+                        and isinstance(row['question_id'], str)
+                        and any(q['question_id'] == row['question_id'] for q in questions)
+                        and row['resolution'] in ('RESOLVED_BY_ALTERNATE','WITHDRAWN_NOT_DECISION_CHANGING'),
+                        'RESEARCH_QUESTION_DISPOSITION_CONTRACT')
+                ids = citations(row['evidence_ids'], visible)
+                target = next(q for q in questions if q['question_id'] == row['question_id'])
+                subject = target.get('scope', {})
+                require(ids and all(visible[i]['qualification'] == 'QUALIFIED' for i in ids)
+                        and any(visible[i]['symbol'] == subject.get('symbol') and
+                                visible[i]['timeframe'] in (subject.get('timeframe'),'CURRENT') for i in ids),
+                        'RESEARCH_QUESTION_DISPOSITION_EVIDENCE')
+                dispositions[row['question_id']] = {**row, 'evidence_ids':ids,
+                                                    'reason':prose(row['reason'], symbols=members)}
+                examined.update(ids)
+            except ContractError as error:
+                errors.append({'action':'DISPOSITION', 'reason':str(error)})
         try:
             examined.update(citations(reply.get('examined', []), visible))
         except ContractError as error:
             errors.append({'action': 'EXAMINED', 'reason': str(error)})
         for raw in reply.get('findings', []):
             try:
-                entry = validate_finding(raw, visible, members, clock())
+                entry = validate_finding(raw, visible, members, clock(), evidence=index.items)
                 original = findings.get(entry['id'])
                 require(original is None or (original['symbol'], original['timeframe']) ==
                         (entry['symbol'], entry['timeframe']), 'RESEARCH_FINDING_ID_COLLISION')
@@ -282,10 +390,13 @@ def run_research(*, run_id, index, members, coverage, context, clock, remaining,
                 require(isinstance(reply['context'], list), 'RESEARCH_CONTEXT_CONTRACT')
                 revised = []
                 for row in reply['context']:
+                    require(isinstance(row, dict) and {'text','evidence_ids'} <= set(row)
+                            <= {'text','evidence_ids','historical'}, 'RESEARCH_CONTEXT_CONTRACT')
                     cites = citations(row['evidence_ids'], visible)
-                    require(bool(cites), 'RESEARCH_CITATION_UNKNOWN')
-                    revised.append({'text': prose(row['text']), 'evidence_ids': cites,
-                                    'accepted_as_of': clock()})
+                    historical = citations(row.get('historical', []), visible)
+                    require(cites and set(historical) <= set(cites), 'RESEARCH_CITATION_UNKNOWN')
+                    revised.append({'text': prose(row['text'], symbols=members), 'evidence_ids': cites,
+                                    'historical': historical, 'accepted_as_of': clock()})
                     examined.update(cites)
                 market_context = revised
             except (KeyError, TypeError, ContractError):
@@ -295,7 +406,7 @@ def run_research(*, run_id, index, members, coverage, context, clock, remaining,
                 qid = question.get('id') if isinstance(question, dict) else None
                 require(isinstance(qid, str) and qid and qid not in question_ids,
                         'RESEARCH_QUESTION_ID_INVALID_OR_DUPLICATE')
-                answer = investigate(question, index, remaining=lambda: remaining() - reserve)
+                answer = investigate(question, index, remaining=usable_time)
                 question_ids.add(qid)
                 questions.append(answer)
                 requested.update(answer.get('evidence_ids', ()))
@@ -314,19 +425,20 @@ def run_research(*, run_id, index, members, coverage, context, clock, remaining,
                 errors.append({'action': 'INSPECT', 'reason': str(error)})
         revise = False
         if reply.get('finalize'):
+            reconciling = True
             now = clock()
-            for finding in findings.values():
+            for finding in [*findings.values(), *market_context]:
                 changed = changed_research_dependencies(finding, index.items, now)
                 finding['freshness'] = 'DATED_CONTEXT' if changed else 'CURRENT'
-                if not changed or finding['status'] in ('REJECTED', 'UNKNOWN'):
+                if not changed or finding.get('status') in ('REJECTED', 'UNKNOWN'):
                     continue
                 results = []
                 for scope in sorted(changed):
                     if scope not in refreshed:
-                        refreshed[scope] = refresh(scope, index, remaining=lambda: remaining() - reserve)
+                        refreshed[scope] = refresh(scope, index, remaining=usable_time)
                         revise |= refreshed[scope].get('status') == 'ANSWERED'
                     results.append(refreshed[scope])
-                record = {'finding_id': finding['id'], 'changed_dependencies': list(changed.values()),
+                record = {'finding_id': finding.get('id'), 'changed_dependencies': list(changed.values()),
                           'refresh': results}
                 reconciliations.append(record)
                 feedback.append({'reconciliation': record})
@@ -340,10 +452,15 @@ def run_research(*, run_id, index, members, coverage, context, clock, remaining,
                         'rejections': rejections})
         if reply.get('finalize') and not (errors or revise or reply.get('inspect') or reply.get('investigate')):
             active = [f for f in findings.values() if f['status'] in ('SUPPORTED', 'CONDITIONAL')]
-            essential_unanswered = any(q.get('essential', True) and q['status'] != 'ANSWERED'
-                                       for q in questions)
-            if (coverage.get('essential_scope_complete') is True and bool(examined)
-                    and not essential_unanswered and all(f['freshness'] == 'CURRENT' for f in active)):
+            unresolved = [q for q in questions if q.get('essential', True) and
+                          (q['status'] != 'ANSWERED' and q['question_id'] not in dispositions
+                           or q['status'] == 'ANSWERED' and not set(q['evidence_ids']) & examined
+                           and q['question_id'] not in dispositions)]
+            if (coverage.get('acquisition_complete') is True and obligations and assessments.keys() == obligations.keys()
+                    and not unresolved and market_context
+                    and all(f['freshness'] == 'CURRENT' for f in [*active, *market_context])
+                    and any(index.items[i]['qualification'] == 'QUALIFIED' and i not in row['historical']
+                            for row in market_context for i in row['evidence_ids'])):
                 state = 'COMPLETE' if active else 'COMPLETE_EMPTY'
             break
     else:
@@ -351,8 +468,19 @@ def run_research(*, run_id, index, members, coverage, context, clock, remaining,
     as_of = clock()
     selected = sorted(findings.values(), key=lambda f: (f['status'] in ('UNKNOWN', 'REJECTED'),
                                                         f['priority'], f['id']))
+    gaps = []
+    if not coverage.get('acquisition_complete'):
+        gaps.append('ESSENTIAL_ACQUISITION_INCOMPLETE')
+    gaps.extend('UNASSESSED_'+key.upper() for key in obligations if key not in assessments)
+    if not market_context:
+        gaps.append('MARKET_ASSESSMENT_MISSING')
+    for q in questions:
+        if q.get('essential', True) and q['question_id'] not in dispositions and (
+                q['status'] != 'ANSWERED' or not set(q['evidence_ids']) & examined):
+            gaps.append('UNRESOLVED_QUESTION:'+q['question_id'])
     report = {'schema_version': 'openbot.market-research.d82.v1', 'run_id': run_id, 'as_of': as_of,
             'state': state, 'failure': failure, 'scope': coverage, 'market_context': market_context,
+            'assessments': assessments, 'question_dispositions': dispositions, 'completion_gaps': gaps,
             'market_context_evidence_ids': context, 'findings': selected, 'reconciliation': reconciliations,
             'requests': requests, 'questions': questions, 'rejections': rejections,
             'evidence_access': {'available': sorted(index.items), 'examined': sorted(examined),
@@ -376,6 +504,9 @@ def date_remaining_findings(report, as_of):
             report['state'] = 'INCOMPLETE'
     for context in report.get('market_context', ()):
         changed = changed_research_dependencies(context, report['evidence'], as_of)
-        context['freshness'] = 'DATED_CONTEXT' if changed else 'CURRENT'
+        context['freshness'] = 'DATED_CONTEXT' if changed else (
+            'SNAPSHOT_CONTEXT' if set(context['evidence_ids']) <= set(context.get('historical', ())) else 'CURRENT')
+        if changed and report['state'] in ('COMPLETE', 'COMPLETE_EMPTY'):
+            report['state'] = 'INCOMPLETE'
     report['as_of'] = as_of
     return report

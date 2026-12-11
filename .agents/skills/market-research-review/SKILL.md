@@ -3,6 +3,12 @@ name: market-research-review
 description: Interpret OpenBot ContextCards and source-cited research cards, challenge rival F1–F9 hypotheses, and verify evidence without trading authority.
 ---
 
+This skill governs retained research-review packet schemas only. For
+`openbot.research-interaction.request.v1` and new owner-triggered D82
+research, use `integration/openbot-market-research/SKILL.md`. The packet
+length, citation menu and task restrictions below apply to their historical
+workflows.
+
 ## Existing OpenBot native research task — version 6c-native-review.2
 
 For `openbot.research-review.request.v1` only, use this research-only task instead
