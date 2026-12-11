@@ -4016,3 +4016,11 @@ This entry continues the existing implementation on `codex/operational-timing-co
 - Investigate the specific P1 gaps from existing reports before changing price, room, economics or CORE logic. Preserve current qualification gates and disabled method status.
 - Review whether current Discovery has a real evidence-triggered investigation path; verify it with fixtures rather than manufacturing hypotheses.
 - Rerun the full suite after corrections and preserve raw output plus a hash. Verify provider price/quota/capacity before considering the one authorized read-only live cycle. Do not use paid capacity while its cost is unknown.
+
+
+## 2026-12-11 ? D82 Phase B research interaction and reliable publication
+
+- Implementation: 9ee95c20535166c44d588bce192371c18983cab0. Operational documentation parent: 254d62be2f95b5277c0f5d535b8500078c14d17c. Installed baseline: f07e188fad8942b4147741f557a267f0e10bf9d0.
+- One frozen overview and full three-horizon comparison, citable compact answers, bound substantive draft and reusable timed acceptance, fewer mandatory witness mechanics, and streaming publication/recovery for large verified reports.
+- Focused WSL verification: 103 passed and one legacy fixture failure reproduced on the baseline. Retained cases, history and statuses, and the actual large sealed artifact passed the focused checks. No new model run, source request, deployment or live qualification.
+- See the [implementation and requirement reconciliation](D82_PHASE_B.md), [focused verification](D82_PHASE_B_VERIFICATION.md), and [staged deployment and rollback](D82_PHASE_B_DEPLOYMENT.md).

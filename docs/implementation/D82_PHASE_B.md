@@ -1,0 +1,36 @@
+# D82 Phase B implementation and requirement reconciliation
+
+Implementation commit `9ee95c20535166c44d588bce192371c18983cab0`. The implementation descends from operational documentation `254d62be2f95b5277c0f5d535b8500078c14d17c`, whose runtime tree is the approved `f07e188fad8942b4147741f557a267f0e10bf9d0`. The diagnostic branch remains available at `bb113eb5d93b8af165afa7c21e42a5564bd9e153`. The publication branch is `codex/d82-market-researcher`. Runtime and skill activation require a later owner decision.
+
+The approved Phase B instructions govern this change. The D82 consultation and Phase A evidence identify the current ordinary file runner. Earlier design and rollout documents informed applicable evidence, source and compatibility boundaries. Legacy native-child and fixed-shortlist instructions govern their own named paths. The worktree was clean at the documentation commit. One writer made the edits. Existing source, detector, model, permission and budget settings were used without activation or live verification.
+
+| Approved requirement | Implementation and retained guarantee |
+| --- | --- |
+| Broad, independent and comparable discovery | `research_evidence.research_overview` projects eligible 4H, 1H and 15M lanes into one overview and one all-eligible comparison CSV. Cutoffs, qualified fields, range position, price and true-range geometry, quiet percentiles, relative volume, return ratios, relative comparison with BTC, missing counts and source limits have distinct meanings. Distributions include medians, deciles and proportion denominators. Nomination reasons remain available through lookup. There is no new candidate filter, ranking service or shortlist cap. |
+| Useful investigation and evidence custody | `EvidenceIndex.answer_view` exposes compact qualified outputs, including exact closed-window range, extrema timestamps and final prices derived from retained rows. It keeps path, window, upstream IDs and qualifications. Detailed bars stay under the existing evidence index and can be looked up through the parent reference. Visibility is recorded for substantive observations only. Method rows present compact decision-relevant content while the detailed canonical record remains available. |
+| Less repeated transmission and submission work | `run_research`, `openbot_runner.run_file_job` and `file_transport.overview_paths` use one immutable job overview and comparison, bound by SHA-256 in subsequent requests. `file-submit` validates a payload's intended request ID before constructing its canonical envelope. One ordinary payload field binds the request, replacing five other manually echoed fields. Atomic draft/receipt writes, same-job lock, existing reply schemas for archived users, digest validation, absolute deadline and timely draft fallback remain. |
+| Scope assessment, numeric reporting and prospective scenarios | `run_research`, `numeric_claim` and `research_publication.render` retain the universe and three separate timeframe assessments. Required per-lane extrema and arbitrary witness citations were removed from validation. Each assessment still needs its scope and a qualified scoped observation. Programme rendering supplies exact value and units from a field reference and shows the dated cutoffs. Historical range and evidence-scaled scenarios remain available. Room still requires the matching candidate, reference and known decision price. |
+| Chronology and reconciliation | `run_research` retains same-scope refresh and stores full reconciliation detail in the report. Shared refresh outcomes are reused and unchanged feedback is emitted once. Unavailable refresh leaves historical findings dated with unknown current applicability. A qualified answer must actually be interpreted in accepted research, or explicitly disposed of with evidence, to close an essential question. PHAROS remains unresolved in the retained check. |
+| External-first, read-only operations | `scan_market_research` retains the source policy, local complement, exact timeframe, identity, budgets, acquisition and methodology calculations. No acquisition optimization with uncertain semantics was added. Existing selected-window reuse remains in place. Skill 8.2.0 focuses existing confirmed-free external context on material research questions and preserves source verification. Web-reported numbers stay contextual. |
+| Large reports and operational state | `openbot_runner._verified_publication` and `_file_checksum` share bounded streaming readback for terminal reports, completion recovery and checkpoint artifacts. A worker-generated publication marker binds job, commit, evidence checksum, revision, outcome and Markdown checksum. The Markdown header and fixed contained paths are verified. Older sealed D82 reports remain discoverable. The remaining legacy size limit covers unsealed reports needing full semantic recovery. Terminal status distinguishes the local artifact and owner receipt, and a different boot clock does not invalidate a sealed result. |
+| Host, model and deployment | The installed model, provider and skill remain unchanged. The skill directs meaningful TODO updates, same-job recovery and named status and release steps. Automatic provider switches, watchdogs and new orchestration are outside this implementation. See [deployment and rollback](D82_PHASE_B_DEPLOYMENT.md). |
+
+## Measured interaction
+
+| Metric | Historical actual model replay | New deterministic retained-case script |
+| --- | ---: | ---: |
+| Exchanges | 12 | 2 |
+| Explicit inspections | 20 | 0 |
+| Re-encoded duplicate stable content in exchange packets | 271,971 bytes | 0 bytes of the overview, comparison or original context |
+| All active request JSON bytes | 661,855 | 5,789 |
+| Stable overview plus comparison files | Included in recurring requests or separate lookups | 538,369 |
+| Eligible symbol-timeframe rows directly available for comparison | Via retained index and lookup | 1,560 |
+| Semantic rejections in the observed interaction | 21 | 0 |
+
+The new script exercises the same frozen cases, answers the BTC investigation and covers every qualified comparison row. It does not reproduce the old model's entire research process. Its measurements show the workflow and files available to a researcher. Token use, runtime, insight quality and efficiency with an actual model remain unmeasured. The separate comparison CSV is intended for selective reading. Its full byte size is included above.
+
+## Focused acceptance
+
+See [verification and reproduction](D82_PHASE_B_VERIFICATION.md). The included tests cover the retained cases, recovery, publication, tamper rejection, conditional magnitude, unknown room, scoped assessment and read-only safeguards. They leave the 1H and 15M historical setups visible in dated form. The old no-handoff dossier test fails on the approved baseline and on this change. The original live run and Phase A replay remain separate reference evidence.
+
+Source qualification, live provider throughput, model entitlement, host progress rendering, actual model usage and trusted owner delivery remain operational acceptance work. The owner and consultant choose the next model and authorize the next live qualification.
