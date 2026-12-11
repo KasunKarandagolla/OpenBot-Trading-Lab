@@ -132,10 +132,12 @@ class PublicHTTP:
         # window also counts attempts without a response.
         weights = {'binance_inventory': 1, 'binance_ticker': 40, 'binance_book': 5,
                    'binance_premium': 10, 'binance_depth': 5, 'binance_aggregate_trades': 20,
-                   'binance_oi_history': 1}  # Conservative accounting for the separate OI rate policy.
+                   'binance_oi_history': 0}  # OI history also has a separate IP allowance.
         weight = (1 if query['limit'] < 100 else 2) if endpoint == 'binance_klines' else weights[endpoint]
         if self.binance_weight_limit is None and endpoint != 'binance_inventory':
             raise ProviderError('BINANCE_WEIGHT_LIMIT_UNVERIFIED', {'request_dispatched': False})
+        if self.binance_weight_limit is not None and weight > self.binance_weight_limit:
+            raise ProviderError('BINANCE_ENDPOINT_WEIGHT_EXCEEDS_LIMIT', {'request_dispatched': False})
         while True:
             now = time.monotonic()
             while self.binance_weight_log and now - self.binance_weight_log[0][0] >= 60:

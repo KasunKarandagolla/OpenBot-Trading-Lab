@@ -669,13 +669,14 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                         contract_hash=digest(encode(p).encode())
                         return tuple(n for n in screen_inventory.eligible_symbols if sources.qualified_pack(
                             pid,n,tf,cutoffs[tf],as_of=at,schema_hash=schema_hash,contract_hash=contract_hash))
+                    pack_hashes = {pid:digest(encode(p).encode()) for pid,p in pack_specs.items()}
                     if ordinary:
                         from .research_evidence import qualify_screen_reading
                         def promote_registered(pid, observation):
                             if sources.qualified_pack_column(pid, observation['instrument']['native_symbol'],
                                     observation['timeframe'], observation['window_end_utc'],
                                     observation['measurement_id'], as_of=evaluation_time(), schema_hash=schema_hash,
-                                    contract_hash=digest(encode(pack_specs[pid]).encode())):
+                                    contract_hash=pack_hashes[pid]):
                                 return qualify_screen_reading(observation)
                             return observation
                     qualified_members={pid:pack_members(pid) for pid,p in pack_specs.items()

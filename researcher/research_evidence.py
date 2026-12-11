@@ -346,8 +346,7 @@ class ResearchEvidence:
                              evidence_id=card.id, dependencies=(ref, *event_ids, *(card.formation or {}).get('necessary_source_ids', ())),
                              qualification='QUALIFIED' if card.qualification == 'QUALIFIED' else 'TRIAL',
                              valid_until=card.reference.valid_until, nominated=True)
-        room = remaining_room(card, self.facts, [r for r in self.references
-                              if r.id not in self.invalidated_references], as_of=as_of)
+        room = remaining_room(card, self.facts, self.references, as_of=as_of)
         room_deps = list(room.get('evidence_ids', ()))
         if room.get('first_obstacle_id') in self.index.items:
             room_deps.append(room['first_obstacle_id'])

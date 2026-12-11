@@ -386,11 +386,13 @@ def normalize_columns(names,data,metadata,*,pack,instruments,cutoff):
                 failures[o['instrument']['native_symbol']]=o['null_reason']
         field_failures[label]=failures
         receipts.append(receipt);observed.extend(values)
-    valid=set(names)-set().union(*(set(f) for f in field_failures.values()))
-    errors={n:reason for r in receipts for n,reason in r.failed_symbols.items()}
+    required_fields = set(field_failures) - {'quote_rvol32'} or set(field_failures)
+    valid=set(names)-set().union(*(set(field_failures[f]) for f in required_fields))
+    errors={n:reason for label in required_fields for n,reason in field_failures[label].items()}
     receipt=replace(receipts[0],evaluated_symbols=tuple(n for n in names if n in valid),
                     failed_symbols={n:errors.get(n,'INCOMPLETE_CORE_ROW') for n in names if n not in valid},
-                    source_cutoffs={n:t for r in receipts for n,t in r.source_cutoffs.items()},
+                    source_cutoffs={n:t for r in receipts for n,t in r.source_cutoffs.items() if n in valid},
+
                     field_failures=field_failures,
                     field_returned_symbols={label:r.field_returned_symbols[label]
                                            for label,r in zip(field_failures,receipts)})
@@ -751,7 +753,7 @@ def safe_error(error):
     allowed = {
         'REVALIDATION_CLOCK_REGRESSION', 'REVALIDATION_CUTOFF_CHANGED_DURING_FETCH',
         'OBSTACLE_IDENTITY_MISMATCH', 'BASIS_FREE_WORKLOAD_NOT_AUTHORIZED',
-        'BINANCE_WEIGHT_LIMIT_UNVERIFIED', 'BINANCE_WEIGHT_DEFERRED',
+        'BINANCE_WEIGHT_LIMIT_UNVERIFIED', 'BINANCE_WEIGHT_DEFERRED', 'BINANCE_ENDPOINT_WEIGHT_EXCEEDS_LIMIT',
         'QUALIFIED_POINT_UNAVAILABLE', 'OFFICIAL_POINT_UNAVAILABLE',
         'EXECUTED_FLOW_WINDOW_INCOMPLETE', 'EXECUTED_FLOW_SEQUENCE_GAP',
         'SCREEN_WALL_BUDGET_EXHAUSTED','RUN_ABSOLUTE_RUNTIME_LIMIT',

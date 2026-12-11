@@ -129,10 +129,12 @@ def numeric_claim(raw, evidence, *, as_of=None, historical=False):
             'RESEARCH_NUMERIC_BINDING')
     if as_of and item['available_at']:
         require(utc(item['available_at']) <= utc(as_of), 'RESEARCH_EVIDENCE_NOT_YET_AVAILABLE')
-    if as_of and not historical:
+    if as_of:
         from .revalidation import changed_research_dependencies
-        require(item['kind'] != 'HISTORICAL_BAR' and not changed_research_dependencies(
-            {'evidence_ids':[item['id']]}, evidence, as_of), 'RESEARCH_NUMERIC_CURRENT_SCOPE')
+        checked = {'evidence_ids':[item['id']], 'historical':[item['id']] if historical else []}
+        require((historical or item['kind'] != 'HISTORICAL_BAR') and
+                not changed_research_dependencies(checked, evidence, as_of),
+                'RESEARCH_NUMERIC_HISTORICAL_SCOPE' if historical else 'RESEARCH_NUMERIC_CURRENT_SCOPE')
     return {**raw, 'value': field['value'], 'symbol': item['symbol'],
             'timeframe': item['timeframe'], 'cutoff': item['cutoff'],
             'available_at': item['available_at'], 'qualification': item['qualification'],
@@ -287,6 +289,14 @@ def run_research(*, run_id, index, members, coverage, context, clock, remaining,
     delivery_reserve = min(reserve, DELIVERY_RESERVE_SECONDS)
     def usable_time():
         return remaining() - (delivery_reserve if reconciling else reserve)
+    def unresolved_questions():
+        interpretations = {*[i for f in findings.values() for i in f['evidence_ids']],
+                           *[i for f in market_context for i in f['evidence_ids']],
+                           *[i for row in assessments.values() for i in row['evidence_ids']]}
+        return [q['question_id'] for q in questions if q.get('essential', True)
+                and q['question_id'] not in dispositions and
+                (q['status'] != 'ANSWERED' or not set(q['evidence_ids']) & interpretations)]
+
     state, failure = 'INCOMPLETE', None
     while usable_time() > 0:
         revision = fact_id(run_id, sorted(index.items))
@@ -448,16 +458,14 @@ def run_research(*, run_id, index, members, coverage, context, clock, remaining,
         if checkpoint:
             checkpoint({'run_id': run_id, 'revision': fact_id(run_id, sorted(index.items)),
                         'requests': requests, 'findings': list(findings.values()), 'questions': questions,
+                        'market_context': market_context, 'assessments': assessments,
+                        'question_dispositions': dispositions, 'reconciliation': reconciliations,
                         'evidence': {key: index.items[key] for key in examined | requested},
                         'rejections': rejections})
         if reply.get('finalize') and not (errors or revise or reply.get('inspect') or reply.get('investigate')):
             active = [f for f in findings.values() if f['status'] in ('SUPPORTED', 'CONDITIONAL')]
-            unresolved = [q for q in questions if q.get('essential', True) and
-                          (q['status'] != 'ANSWERED' and q['question_id'] not in dispositions
-                           or q['status'] == 'ANSWERED' and not set(q['evidence_ids']) & examined
-                           and q['question_id'] not in dispositions)]
             if (coverage.get('acquisition_complete') is True and obligations and assessments.keys() == obligations.keys()
-                    and not unresolved and market_context
+                    and not unresolved_questions() and market_context
                     and all(f['freshness'] == 'CURRENT' for f in [*active, *market_context])
                     and any(index.items[i]['qualification'] == 'QUALIFIED' and i not in row['historical']
                             for row in market_context for i in row['evidence_ids'])):
@@ -474,10 +482,7 @@ def run_research(*, run_id, index, members, coverage, context, clock, remaining,
     gaps.extend('UNASSESSED_'+key.upper() for key in obligations if key not in assessments)
     if not market_context:
         gaps.append('MARKET_ASSESSMENT_MISSING')
-    for q in questions:
-        if q.get('essential', True) and q['question_id'] not in dispositions and (
-                q['status'] != 'ANSWERED' or not set(q['evidence_ids']) & examined):
-            gaps.append('UNRESOLVED_QUESTION:'+q['question_id'])
+    gaps.extend('UNRESOLVED_QUESTION:'+key for key in unresolved_questions())
     report = {'schema_version': 'openbot.market-research.d82.v1', 'run_id': run_id, 'as_of': as_of,
             'state': state, 'failure': failure, 'scope': coverage, 'market_context': market_context,
             'assessments': assessments, 'question_dispositions': dispositions, 'completion_gaps': gaps,
