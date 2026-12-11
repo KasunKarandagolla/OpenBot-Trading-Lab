@@ -1,3 +1,16 @@
+# Current ordinary D82 research
+
+- Use the accepted consultation package in `docs/consultation/` and the D82
+  Sessions 01–05 implementation records as the governing ordinary design.
+- The ordinary live entry point is the owner-keyed file runner with
+  `integration/openbot-market-research/SKILL.md`. The older packet, native
+  child, direct diagnostic, fixed sample caps and strict shortlist rules below
+  are historical or apply to their named compatibility paths.
+- Preserve source, causal, evidence, read-only and authorization invariants.
+  The ordinary scanner uses qualified external calculations first and weighted
+  official Binance acquisition for applicable gaps. Live activity and skill
+  installation require the separate approved qualification procedure.
+
 # Mandatory context protocol — Design 1+ (23 November 2026)
 
 **Before ANY Codex Cloud/Local code edit or code review** on the Market Researcher, read in full:
