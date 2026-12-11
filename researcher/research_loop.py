@@ -4,6 +4,7 @@ from collections import Counter
 from decimal import Decimal, DecimalException
 
 from .contracts import ContractError, digest, encode, utc
+from . import external_context
 from .research import fact_id
 
 REQUEST = 'openbot.research-interaction.request.v1'
@@ -34,10 +35,12 @@ def validate_reply(reply, request):
             and all(isinstance(reply.get(k), str) and reply[k] == request[k] for k in binding)
             and reply.get('trade_authorization') is False, 'RESEARCH_REPLY_BINDING')
     arrays = ('examined', 'inspect', 'investigate', 'findings', 'assessments', 'dispositions')
-    require(set(reply) <= {*binding, *arrays, 'schema_version', 'trade_authorization', 'context', 'finalize'}
+    require(set(reply) <= {*binding, *arrays, 'schema_version', 'trade_authorization', 'context',
+                           'external_context', 'finalize'}
             and all(isinstance(reply.get(k, []), list) for k in arrays)
             and type(reply.get('finalize', False)) is bool
-            and (any(reply.get(k) for k in arrays) or 'context' in reply or reply.get('finalize')),
+            and (any(reply.get(k) for k in arrays) or 'context' in reply or
+                 'external_context' in reply or reply.get('finalize')),
             'RESEARCH_REPLY_CONTRACT')
     return reply
 
@@ -275,7 +278,8 @@ def validate_finding(raw, visible, members, as_of, *, evidence=None):
 
 
 def run_research(*, run_id, index, members, coverage, context, clock, remaining, exchange,
-                 investigate, refresh, checkpoint=None, reserve=PUBLICATION_RESERVE_SECONDS):
+                 investigate, refresh, checkpoint=None, reserve=PUBLICATION_RESERVE_SECONDS,
+                 rolling_context=None):
     """The same request shape supports exploration, testing, revision and finalization."""
     from .revalidation import changed_research_dependencies
 
@@ -284,6 +288,9 @@ def run_research(*, run_id, index, members, coverage, context, clock, remaining,
     requested, refreshed, question_ids = set(), {}, set()
     feedback, market_context, prepared = [], [], set()
     assessments, dispositions = {}, {}
+    rolling_status, carried = rolling_context or ('EMPTY', {})
+    context_rows, context_result = {}, None
+    contribution = {'status': 'NOT_SUBMITTED', 'evidence_ids': []}
     obligations = coverage.get('assessment_obligations', {})
     reconciling = False
     delivery_reserve = min(reserve, DELIVERY_RESERVE_SECONDS)
@@ -314,6 +321,14 @@ def run_research(*, run_id, index, members, coverage, context, clock, remaining,
                                    'priority': row['priority'], 'evidence_ids': row['evidence_ids']}
                              for key, row in findings.items()},
                 'trade_authorization': False}
+        if carried or context_rows or context_result or rolling_status == 'UNAVAILABLE':
+            body['external_context'] = {
+                'rolling_status': rolling_status, 'last_submission': context_result,
+                'items': {key: {**row, 'freshness': external_context.freshness(row, body['as_of'])}
+                          for key, row in {**carried, **context_rows}.items()}}
+            # Optional context cannot consume the bytes reserved for the existing interaction.
+            if len(encode(body, compact=True).encode()) + 128 >= PACKET_BYTES:
+                del body['external_context']
         request = {**body, 'material_sha256': digest(encode(body, compact=True).encode())}
         try:
             require(len(encode(request, compact=True).encode()) < PACKET_BYTES,
@@ -340,6 +355,19 @@ def run_research(*, run_id, index, members, coverage, context, clock, remaining,
         prepared = set()
         visible = {key: index.items[key] for key in exposed}
         errors, feedback = [], []
+        if 'external_context' in reply:
+            try:
+                eligible_context = {key: row for key, row in {**carried, **context_rows}.items()
+                                    if key in request.get('external_context', {}).get('items', {})}
+                revised, rows = external_context.accept(reply['external_context'], eligible_context,
+                                                        clock(), stage)
+                combined = {**context_rows, **rows}
+                require(len(encode(combined, compact=True).encode()) <= external_context.MAX_BYTES,
+                        'EXTERNAL_CONTEXT_CAPACITY')
+                context_rows, contribution = combined, revised
+                context_result = 'ACCEPTED'
+            except (ContractError, ValueError, TypeError, OverflowError):
+                context_result = 'REJECTED'
         for row in reply.get('assessments', []):
             try:
                 require(isinstance(row, dict) and set(row) == {'scope','evidence_ids','interpretation'}
@@ -483,15 +511,22 @@ def run_research(*, run_id, index, members, coverage, context, clock, remaining,
     if not market_context:
         gaps.append('MARKET_ASSESSMENT_MISSING')
     gaps.extend('UNRESOLVED_QUESTION:'+key for key in unresolved_questions())
+    contextual_index = EvidenceIndex()
+    for key, row in {**{key: carried[key] for key in contribution['evidence_ids'] if key in carried},
+                     **context_rows}.items():
+        contextual_index.add(external_context.KIND, 'MARKET', 'MARKET', row['event_at'], row,
+                             evidence_id=key, qualification='CONTEXT_ONLY', available_at=row['retrieved_at'])
+    contribution.update(rolling_status=rolling_status, last_submission=context_result)
     report = {'schema_version': 'openbot.market-research.d82.v1', 'run_id': run_id, 'as_of': as_of,
             'state': state, 'failure': failure, 'scope': coverage, 'market_context': market_context,
+            'external_context': contribution,
             'assessments': assessments, 'question_dispositions': dispositions, 'completion_gaps': gaps,
             'market_context_evidence_ids': context, 'findings': selected, 'reconciliation': reconciliations,
             'requests': requests, 'questions': questions, 'rejections': rejections,
             'evidence_access': {'available': sorted(index.items), 'examined': sorted(examined),
                                 'exposed': sorted(exposed), 'requested': sorted(requested),
                                 'unexamined': sorted(index.items.keys() - examined)},
-            'evidence': index.items, 'trade_authorization': False}
+            'evidence': {**index.items, **contextual_index.items}, 'trade_authorization': False}
 
     return date_remaining_findings(report, as_of)
 
@@ -513,5 +548,10 @@ def date_remaining_findings(report, as_of):
             'SNAPSHOT_CONTEXT' if set(context['evidence_ids']) <= set(context.get('historical', ())) else 'CURRENT')
         if changed and report['state'] in ('COMPLETE', 'COMPLETE_EMPTY'):
             report['state'] = 'INCOMPLETE'
+    if 'external_context' in report:
+        contribution = report['external_context']
+        contribution['freshness'] = {
+            key: external_context.freshness(row['payload'], as_of)
+            for key, row in report['evidence'].items() if row['kind'] == external_context.KIND}
     report['as_of'] = as_of
     return report

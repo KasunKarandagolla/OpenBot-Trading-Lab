@@ -365,7 +365,8 @@ def scan_live(*, qualification=False, api=None, client=None, config=None, ledger
 
 def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clock=now_utc,
                          mode='LIVE',crash_hook=None,sources=None,context_prioritized=True,route_ablation=None,
-                         native_review_dir=None,native_audit_config=None,native_wait_seconds=0,native_max_cards=4,progress=None,native_progress=None,job_id=None,native_identity=None,ai_research=None,offline_graph=None,live_specialists=None,checkpoint=None,runtime_remaining=None,research_exchange=None):
+                         native_review_dir=None,native_audit_config=None,native_wait_seconds=0,native_max_cards=4,progress=None,native_progress=None,job_id=None,native_identity=None,ai_research=None,offline_graph=None,live_specialists=None,checkpoint=None,runtime_remaining=None,research_exchange=None,
+                         rolling_context=None):
     """One on-demand read-only path: live sources → remote packs → saved research.
 
     Historical price precursors nominate questions independently. The protected
@@ -1748,6 +1749,7 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                             members=eligible-quarantined, coverage=scope, context=research_evidence.context,
                             clock=evaluation_time, remaining=runtime_remaining, exchange=research_exchange,
                             investigate=research_evidence.investigate, refresh=research_evidence.refresh,
+                            rolling_context=rolling_context,
                             checkpoint=(lambda evidence: checkpoint('research_interaction', evidence))
                             if checkpoint else None)
                         report['market_research']['scope']['source_faults'] = list(report['source_faults'])

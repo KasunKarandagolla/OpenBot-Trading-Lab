@@ -73,12 +73,12 @@ def _sync_reservation_ancestors(path):
     _sync_directory(work.parent)
 
 
-def _write(path,value):
+def _write(path,value,*,compact=False):
     path=under_work(path);path.parent.mkdir(parents=True,exist_ok=True)
     temp=path.with_name('.'+path.name+'-'+uuid.uuid4().hex)
     try:
         with temp.open('x',encoding='utf-8') as f:
-            f.write(encode(value)+'\n');f.flush();os.fsync(f.fileno())
+            f.write(encode(value,compact=compact)+'\n');f.flush();os.fsync(f.fileno())
         os.replace(temp,path)
         _sync_directory(path.parent)
     finally:temp.unlink(missing_ok=True)
@@ -830,7 +830,8 @@ def file_status(key, *, _start_guard_held=False, host_readback=None, owner_scope
                 data=latest
     result = {k:data[k] for k in ('job_id','state','stage','ai_stage','reason','commit','trade_authorization',
         'authorization','provider_model','report_path','last_successful_checkpoint',
-        'last_durable_evidence_checkpoint','report_recovery','runtime_elapsed_seconds','runtime_remaining_seconds') if k in data}
+        'last_durable_evidence_checkpoint','report_recovery','runtime_elapsed_seconds','runtime_remaining_seconds',
+        'context_cache_status') if k in data}
     if data.get('supervisor_required'):
         result['ownership']={'supervisor':_record_identity_status(folder/'process.json'),
             'worker':_record_identity_status(folder/'worker-process.json')}
@@ -1096,6 +1097,7 @@ def run_file_job(key):
                 'sha256':digest(target.read_bytes()), **({'request_id':name} if stage=='research_interaction' else {})})
         ordinary = state.get('research_contract') == 'D82_INTERACTION_V1'
         if ordinary:
+            from . import external_context
             from .agent_review import parse_reply
             from .file_transport import publish, wait
             from .research_loop import PACKET_BYTES
@@ -1111,7 +1113,15 @@ def run_file_job(key):
                 raw = wait(folder/'review', stage, window, request=request, evidence=evidence)
                 file_progress('FILE_REVIEW_ACCEPTED', ai_stage=stage)
                 return parse_reply(raw, max_bytes=PACKET_BYTES), digest(raw.encode())
-            kwargs = {'research_exchange': exchange}
+            rolling_path = BASE/'external-context.json'
+            try:
+                carried = external_context.read_rolling(_read(rolling_path), now_utc())
+                rolling = ('AVAILABLE', carried)
+            except FileNotFoundError:
+                rolling = ('EMPTY', {})
+            except (ContractError, OSError, ValueError, TypeError, OverflowError):
+                rolling = ('UNAVAILABLE', {})
+            kwargs = {'research_exchange': exchange, 'rolling_context': rolling}
         else:
             research = research_with_files(folder/'review', clock=now_utc, progress=file_progress,
                 provider_model=state.get('provider_model'),
@@ -1143,9 +1153,11 @@ def run_file_job(key):
                 # Serialization can straddle a candle close. Downgrade any
                 # dependent conclusions before writing the commit marker.
                 statements = [*research['findings'], *research.get('market_context', ())]
-                before = (research['state'], [row['freshness'] for row in statements])
+                before = (research['state'], [row['freshness'] for row in statements],
+                          research.get('external_context', {}).get('freshness'))
                 date_remaining_findings(research, now_utc())
-                if before != (research['state'], [row['freshness'] for row in statements]):
+                if before != (research['state'], [row['freshness'] for row in statements],
+                              research.get('external_context', {}).get('freshness')):
                     document = seal({**research, **provenance, 'mode':report['mode']})
                     markdown = render(document)
             _publish(under_work(folder/'report.md'), markdown)
@@ -1165,7 +1177,19 @@ def run_file_job(key):
             publication_receipt=bool(state.get('supervisor_required')))
         if runtime_remaining() is not None and runtime_remaining()<=0:
             raise ContractError('RUN_ABSOLUTE_RUNTIME_LIMIT')
-        _transition(folder, final_state, report_path=str(target))
+        with _file_guard(folder/'state.lock'):
+            context_cache = {}
+            if (ordinary and document.get('external_context', {}).get('freshness')
+                    and _read(folder/'state.json')['state'] not in FINAL
+                    and (runtime_remaining() or 0) > 0):
+                # A recovered terminal state may already have admitted the
+                # next job. Update only while this job still owns the checkout.
+                try:
+                    _write(rolling_path, external_context.carry_forward(document, rolling[1]), compact=True)
+                    context_cache['context_cache_status'] = 'UPDATED'
+                except (ContractError, OSError, ValueError, TypeError):
+                    context_cache['context_cache_status'] = 'UNAVAILABLE'
+            _transition_locked(folder, final_state, report_path=str(target), **context_cache)
     except ResearchExecutionFailure as error:
         diagnostic=error.diagnostic
         code=diagnostic.get('contract_code') if isinstance(diagnostic,dict) else None

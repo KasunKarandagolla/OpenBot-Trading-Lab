@@ -1,5 +1,8 @@
 """Render and verify the ordinary report and its optional evidence document."""
-from .contracts import ContractError, digest, encode
+from html import escape
+import re
+
+from .contracts import ContractError, digest, encode, utc
 
 
 def seal(report):
@@ -9,11 +12,15 @@ def seal(report):
     clean = sanitize(report)
     cited = dict.fromkeys(
         i for entry in [*clean.get('market_context', ()), *clean.get('findings', ()),
-                        *clean.get('assessments', {}).values()]
+                        *clean.get('assessments', {}).values(), clean.get('external_context', {})]
         for i in entry.get('evidence_ids', ()))
     clean['evidence_labels'] = {i:f'E{n}' for n, i in enumerate(cited, 1)}
     clean['revision'] = digest(encode(clean, compact=True).encode())
     return clean
+
+
+def _external_text(text):
+    return re.sub(r'([\\\x60*_\[\]!|])', r'\\\1', escape(text, quote=False))
 
 
 def render(report):
@@ -45,6 +52,38 @@ def render(report):
         lines.append(f"- {dated}{note['text']} [{refs(note['evidence_ids'])}]")
     if not report.get('market_context'):
         lines.append('No source-linked market assessment was submitted.')
+    external = report.get('external_context')
+    if external:
+        ids = external['evidence_ids']
+        if ids:
+            rows = [report['evidence'][key]['payload'] for key in ids]
+            dates = [date for row in rows for date in [
+                (row['event_at'] if row['event_kind'] != 'SCHEDULED' else None) or row['published_at']]
+                     if date is not None]
+            newest_retrieval = max((row['retrieved_at'] for row in rows), key=utc)
+            newest_information = max(dates, key=utc, default='unknown')
+            lines.append(f"- **External market context.** Researcher interpretation. "
+                         f"{_external_text(external['executive'])} [{refs(ids)}] "
+                         f"Latest cited event or original publication {newest_information}. "
+                         f"Latest retrieval {newest_retrieval}.")
+            notes = {'DATED': 'dated information', 'UNKNOWN': 'unknown event and publication dates',
+                     'STALE_SCHEDULE': 'a schedule that needs reconfirmation',
+                     'SCHEDULE_PASSED': 'a scheduled time that passed with outcome unconfirmed',
+                     'NOT_YET_AVAILABLE': 'retrieval after the report clock'}
+            statuses = {external['freshness'][key] for key in ids}
+            gaps = ', '.join(note for status, note in notes.items() if status in statuses)
+            if gaps:
+                lines.append(f"  Cited context includes {gaps}.")
+        elif external['status'] == 'NOT_SUBMITTED':
+            state = ('The optional contribution was rejected.' if external['last_submission'] == 'REJECTED'
+                     else 'No external context was submitted.')
+            lines.append(f"- **External market context.** {state}")
+        else:
+            lines.append('- **External market context.** Unavailable.')
+        if external.get('limitation'):
+            lines.append(f"  {_external_text(external['limitation'])}")
+        if ids and external['last_submission'] == 'REJECTED':
+            lines.append('  A later contextual update could not be used.')
     if scope.get('eligible_contracts') is not None:
         lines.extend(['', f"Eligible contracts {scope['eligible_contracts']}. "
                       f"Selected closed histories {scope['selected_symbol_timeframes']}."])
