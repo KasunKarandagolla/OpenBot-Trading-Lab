@@ -1,3 +1,12 @@
+# D82 Session 04 ? evidence-guided research and publication
+
+- Implementation `30a5f33d51789325a750afe94fb0f6a71045200e` starts from `8f0a0d4e3159814e8b8c3d11e69ad424cfe6fc54`.
+- The ordinary owner file runner now supports typed evidence access, iterative analysis, scoped numerical claims and one dependency-reconciled final revision. The prepared skill requires a stable owner invocation token.
+- The [Session 04 report](SESSION_04.md) records offline verification, finalization measurements and deployment instructions. Actual owner-turn origin, owner-visible readback, provider coverage and model effectiveness still require separate qualification.
+- Stop for independent supervisory review.
+
+---
+
 # D82 Session 03 ? implementation and offline verification
 
 - Implementation `901325357e10c89e09e4ce9aa6bcea70d7e848e5` builds on `c2840d0e3999cbb4724d2cb7d520327843dacb51`.
