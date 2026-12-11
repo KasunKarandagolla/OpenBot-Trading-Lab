@@ -1,5 +1,9 @@
 # D82 Session 05 pre-live handoff
 
+The [final contextual enhancement](session05/CONTEXTUAL_INTELLIGENCE.md) pins
+the current proposed installation and records its verification. The release
+details below document the earlier reviewed checkpoint.
+
 **Status for independent supervisory review.** The ordinary implementation
 and qualification package are prepared. Live source rights, sustainable
 workload, effective Researcher permissions, actual model execution and

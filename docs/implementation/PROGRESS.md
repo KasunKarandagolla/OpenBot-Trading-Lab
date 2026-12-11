@@ -1,3 +1,14 @@
+# D82 Session 05 — final contextual intelligence
+
+- The optional contextual contribution uses the ordinary keyed reply and final
+  report revision. Source facts carry forward through a bounded rolling file.
+  Qualified calculations and completion still use the ordinary evidence flow.
+- The [supervisory handoff](session05/CONTEXTUAL_INTELLIGENCE.md) records the
+  tested installation, verification and qualification obligations.
+- Deployment and live qualification remain pending independent approval.
+
+---
+
 # D82 Session 05 ? pre-live handoff
 
 - Prepared the keyed file workflow for supervisory review. Basis field qualification, weighted complementary Binance acquisition, evidence-linked independent coverage and dependency-aware report finalization are included.

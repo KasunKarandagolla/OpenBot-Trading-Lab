@@ -9,7 +9,7 @@ operational reliability and predictive effectiveness need separate evidence.
 ## Pin and stage the approved build
 
 The proposed installation commit is
-`9dc7817dd8f1f87c99d96a352773e46701dd5341`. Obtain explicit approval of that
+`f07e188fad8942b4147741f557a267f0e10bf9d0`. Obtain explicit approval of that
 source commit. The publishing commit adds the handoff and test evidence. Verify
 that its source, tests and skills match the installation commit.
 
@@ -21,7 +21,7 @@ the switch because process exclusion is scoped to one checkout.
 
 ```bash
 set -eu
-release=9dc7817dd8f1f87c99d96a352773e46701dd5341
+release=f07e188fad8942b4147741f557a267f0e10bf9d0
 root=/mnt/c/Users/User/OpenBot/Agents/agent-ddb6c6ee-1d0d-4ed7-92a5-f97ae670d2a7/work/live-research-d82-wsl
 test ! -e "$root"
 git clone --no-checkout --single-branch --branch codex/d82-market-researcher https://github.com/KasunKarandagolla/OpenBot-Trading-Lab.git "$root"
@@ -35,17 +35,18 @@ python3 -m researcher analytics contracts --output work/d82-preflight-contracts.
 ```
 
 Stage the [exact prepared skill](deployment/SKILL.md) with SHA-256
-`67aece1b544cda8ad71c15a86d097daccb9144a67752222a49dbada25020c072`.
+`189428ff44244c8a379b2d4f898550d07da62a0fd41dc7e892d2e90ea7632120`.
 The repository template SHA-256 is
-`c7b6d9d4ce1eaae408b4a336c0b747efa01f5c5a8f684de0dc6ec3ca11a2f824`.
+`a5eac7c4d809726cbb9d2a99641f14deadc921ce83550a1cb496d431ac99218c`.
 On the owner-approved install, use OpenBot's skill revision/install interface
 for the existing Researcher, then verify the loaded content, current turn
 provider/model and effective workspace instructions. D82 governs the keyed
 file research request. The older packet skill governs only its named schemas.
 Resolve instructions that force a historical shortlist, private native audit,
-trade verdict, or direct provider use before invocation. Use an authorized
-read-only research scope with only the necessary WSL and file attachment
-permissions. Record the actual effective OpenBot access and scope.
+trade verdict, or direct quantitative provider use before invocation. Use an
+authorized read-only research scope with the necessary WSL and file attachment
+permissions. Limit external context to approved public search and extraction
+operations. Record the actual effective OpenBot access and scope.
 
 The observed configuration of the target was `opencode` with
 `opencode/mimo-v2.6-flash-free`, installed file skill revision 17 and full
@@ -141,6 +142,15 @@ OPENBOT_D82_BASIS_HTTP_LIMIT=APPROVED_PROBE_LIMIT python3 -m researcher analytic
    returned clock and comparison window. Use synchronized Binance closes for
    a supported local relative calculation. Neither point endpoint provides a
    historical series by extrapolation.
+8. Before any contextual call, confirm the actual Researcher can access the
+   specific Parallel public web search and extraction operations in its
+   ordinary owner conversation. Record account entitlement, billing limits,
+   charged units for search and extraction, and the evidence that this exact
+   workload stays free. Check equivalent permissions and quota for any Basis
+   context operations separately. Confirm the allowed public-source fallback.
+   Unclear access, rights or billing leaves the affected tool disabled.
+   Record tool availability, any configured ceiling and all call counts.
+   Shared or standalone experiment access is insufficient for this gate.
 
 ## Run one owner invocation
 
@@ -156,6 +166,13 @@ OPENBOT_D82_BASIS_HTTP_LIMIT=APPROVED_PROBE_LIMIT python3 -m researcher analytic
    each bound research request. If start or transmission is ambiguous, reuse
    the same token and prove that it resolves to the same job. A token is an
    application binding and cannot authenticate the owner in the host.
+   If the host permits contextual work during quantitative acquisition,
+   observe both on the same timeline. Measure owner elapsed time at the
+   context start, first useful source, initial synthesis, and any selective
+   freshness check. Record the actual initial acquisition and synthesis
+   duration against the approximate five-minute target. Use only the
+   existing Researcher and owner deadline. Proceed if context is unavailable
+   and record the reason.
 3. Retain source cutoff counts and exception identities in each independent
    lane, measured resource use, acquisition and response timings, and which
    fields were obtained by Basis and the Binance complement. Record model
@@ -163,6 +180,14 @@ OPENBOT_D82_BASIS_HTTP_LIMIT=APPROVED_PROBE_LIMIT python3 -m researcher analytic
    conversation. Check at least one genuine competing explanation and its
    decision-changing inquiry, answer, interpretation and any revision.
    Scripted replies only qualify the offline mechanics.
+   Check that the external contribution follows from the cited original
+   sources. Compare source URL and publisher, event time, original publication
+   time and retrieval time against source observations. Verify upcoming
+   schedules and time zones separately from expectations and outcomes.
+   Record coverage gaps, stale records, competing interpretations, and any
+   billing or access limitation. Check one reused record against the prior
+   source and retain its original dates. If this is the first context run,
+   record cross-run reuse as pending.
 4. Enter finalization early enough to refresh rolled or expired dependencies,
    get the necessary AI revision, render and attach. The first attempt starts
    with 180 seconds reserved for reconciliation and delivery, including the
@@ -189,6 +214,10 @@ interpretation, material questions resolved or justified, reconciled current
 findings or a supported complete-empty conclusion, one consistent final
 revision, and owner-verified accessibility within 60 minutes. An incomplete,
 failed, interrupted, corrupted or late attempt remains recorded as such.
+Qualify external context only after observing approved free tool use,
+timing, and source-linked interpretation in the ordinary Researcher. If the
+context gate is skipped, record its pending status independently of
+ordinary research completion.
 Stop the attempt on unauthorized source/model or charging, missed material
 scope, lost boot/identity, or failed access at the owner deadline. Do not send
 more replies after the stop. If an active worker must be stopped before its
