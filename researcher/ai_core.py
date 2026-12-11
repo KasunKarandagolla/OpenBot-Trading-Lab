@@ -440,6 +440,9 @@ def _validate_investigation_answers(rows, request, aliases):
 
 
 def validate(reply, request):
+    from .research_loop import REQUEST, validate_reply
+    if request.get('schema_version') == REQUEST:
+        return validate_reply(reply, request)
     if 'model_view' in request:
         _need(request['model_view'] == ai_view.VIEW)
         return _validate_view(reply, request)

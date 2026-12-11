@@ -89,8 +89,8 @@ def reasoning_registry():
         'qualification_scope':'DEFINITIONS_AND_OFFLINE_ALGORITHMS; EACH_CARD_RETAINS_ACTUAL_SOURCE_LIMITS'}
 
 
-def parse_reply(raw):
-    if not isinstance(raw,str) or len(raw.encode())>32768:
+def parse_reply(raw, *, max_bytes=32768):
+    if not isinstance(raw,str) or len(raw.encode())>max_bytes:
         raise ContractError('AGENT_REPLY_SIZE')
     def pairs(items):
         result={}

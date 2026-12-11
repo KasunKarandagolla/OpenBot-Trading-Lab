@@ -296,3 +296,31 @@ def revalidate_shortlist(research, cards, reviews, decisions, facts, references,
             'conditional': final_conditional, 'valid_card_ids': valid_ids,
             'revalidation_decisions': revalidation_decisions, 'stage': stage,
             'as_of': accepted_as_of}
+
+
+def changed_research_dependencies(finding, evidence, as_of):
+    """Resolve material dependency cutoffs and expiries without changing evidence."""
+    seen = set()
+    affected = {}
+    pending = [i for i in finding['evidence_ids'] if i not in finding.get('historical', ())]
+    while pending:
+        eid = pending.pop()
+        if eid in seen or eid not in evidence:
+            continue
+        seen.add(eid)
+        row = evidence[eid]
+        symbol, tf, cutoff = (row[k] for k in ('symbol', 'timeframe', 'cutoff'))
+        current = closed_cutoff(as_of, tf) if tf in WIDTHS else None
+        expired = row['valid_until'] is not None and utc(as_of) > utc(row['valid_until'])
+        rolled = cutoff is not None and current is not None and utc(current) != utc(cutoff)
+        missing = [identifier for identifier in row['depends_on'] if identifier not in evidence]
+        if expired or rolled or missing:
+            scope = (symbol, tf, current or as_of)
+            item = affected.setdefault(scope, {'symbol': symbol, 'timeframe': tf,
+                                               'required_cutoff': current, 'dependencies': []})
+            reason = ('VALIDITY_EXPIRED' if expired else 'CLOSED_INTERVAL_ROLLED' if rolled
+                      else 'MATERIAL_DEPENDENCY_UNAVAILABLE')
+            item['dependencies'].append({'id': eid, 'prior_cutoff': cutoff, 'reason': reason,
+                                         'missing_evidence_ids': missing})
+        pending.extend(row['depends_on'])
+    return affected

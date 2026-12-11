@@ -365,7 +365,7 @@ def scan_live(*, qualification=False, api=None, client=None, config=None, ledger
 
 def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clock=now_utc,
                          mode='LIVE',crash_hook=None,sources=None,context_prioritized=True,route_ablation=None,
-                         native_review_dir=None,native_audit_config=None,native_wait_seconds=0,native_max_cards=4,progress=None,native_progress=None,job_id=None,native_identity=None,ai_research=None,offline_graph=None,live_specialists=None,checkpoint=None,runtime_remaining=None):
+                         native_review_dir=None,native_audit_config=None,native_wait_seconds=0,native_max_cards=4,progress=None,native_progress=None,job_id=None,native_identity=None,ai_research=None,offline_graph=None,live_specialists=None,checkpoint=None,runtime_remaining=None,research_exchange=None):
     """One on-demand read-only path: live sources → remote packs → saved research.
 
     Historical price precursors nominate questions independently. The protected
@@ -400,7 +400,11 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
         raise ContractError('OFFLINE_REPLAY_SCOPE')
     if native_audit_config or (mode=='LIVE' and native_review_dir is not None):
         raise ContractError('NATIVE_AI_REQUIRES_OPENBOT_OWNER_RUNNER')
-    if mode=='LIVE' and ai_research is None and api is None and client is None and sources is None:
+    if research_exchange is not None and (ai_research is not None or native_review_dir is not None
+            or runtime_remaining is None or not job_id):
+        raise ContractError('RESEARCH_COORDINATOR_SCOPE')
+    if (mode=='LIVE' and research_exchange is None and ai_research is None
+            and api is None and client is None and sources is None):
         from .ai_core import AIResearch
         ai_research=AIResearch()
     if type(native_max_cards) is not int or not 1<=native_max_cards<=12:raise ContractError('AGENT_INPUT_SIZE')
@@ -425,10 +429,22 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
     # Initial inventory/pulse and protected OI reads precede allocation. Reserve
     # every later depth/quote phase, including a second quote after slow depth.
     history_limit=max(1,official_limit-(4+3+pending_point_reserve)) if recovery else 10
-    api=api or OfficialResearchAPI(PublicHTTP(max_requests=official_limit,runtime_remaining=runtime_remaining),
-        max_sample_symbols=max(5,history_limit//2),max_sample_calls=history_limit)
+    source_remaining = runtime_remaining
+    if research_exchange is not None:
+        from .research_loop import PUBLICATION_RESERVE_SECONDS
+        def source_remaining():
+            return runtime_remaining() - PUBLICATION_RESERVE_SECONDS
+
+        # An exact one-window question can concern any eligible instrument.
+        # PublicHTTP is the physical request authority across all operations.
+        history_limit = official_limit
+        sample_symbol_limit = official_limit
+    else:
+        sample_symbol_limit = max(5, history_limit // 2)
+    api=api or OfficialResearchAPI(PublicHTTP(max_requests=official_limit,runtime_remaining=source_remaining),
+        max_sample_symbols=sample_symbol_limit,max_sample_calls=history_limit)
     client=client or BasisMCP(PublicHTTP(max_requests=None,live_specialists=live_scope,
-        runtime_remaining=runtime_remaining),
+        runtime_remaining=source_remaining),
         qualification=True,session5=True,session6a=True,live_specialists=live_scope)
     basis_limit=getattr(client.http,'remaining',None)
     ledger=RunLedger(ledger_path or ROOT/'work/research-metadata.sqlite')
@@ -530,7 +546,7 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                 previous_reusable=(previous and previous.get('numeric_cache_available',True)
                     and {p['timeframe'] for p in previous.get('packs',())}==set(broad_timeframes)
                     and previous.get('cache_reusable') is True)
-                if (ai_research is None and previous_reusable and previous.get('cache_key')==key
+                if (ai_research is None and research_exchange is None and previous_reusable and previous.get('cache_key')==key
                         and 0<=(utc(clock())-utc(previous['completed_at_utc'])).total_seconds()<spec['cache_ttl_seconds']):
                     cached=True
                     fresh={k:report[k] for k in ('inventory','source_health','created_at_utc','job_id')}
@@ -657,7 +673,7 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                     point_reserve_seconds=(pending_point_reserve*sum(point_samples)/len(point_samples)
                                            if point_samples else 0)
                     def acquisition_remaining():
-                        return runtime_remaining()-point_reserve_seconds
+                        return source_remaining()-point_reserve_seconds
                     budget=RequestBudget(None,retry_calls=2,
                         interval_seconds=0 if mode!='LIVE' else 1,
                         max_elapsed_seconds=max(0,acquisition_remaining()) if runtime_remaining else None,
@@ -1064,7 +1080,10 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                         mark_stage('ai_opportunity_discovery')
                     # Separate watch, exception and structural allocations. All
                     # remaining questions retain NOT_REVIEWED_BUDGET explicitly.
-                    if recovery:
+                    if research_exchange is not None:
+                        alt, allocations = [], []
+                        allocation_study = {'policy': 'COORDINATOR_DISPATCH_FROM_AI_QUESTIONS'}
+                    elif recovery:
                         from .audit import investigate
                         mean_cost=sum(history_costs)/len(history_costs) if history_costs else 1
                         remaining=max(0,acquisition_remaining()) if runtime_remaining else None
@@ -1372,6 +1391,9 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                                 raw=observation['fact'];witness=Fact(**{**raw,'instrument':Instrument(**raw['instrument'])})
                                 facts[witness.id]=witness;carried.append(witness.id)
                         if carried:c=replace(c,evidence_ids=tuple(dict.fromkeys((*c.evidence_ids,*carried))))
+                        if research_exchange is not None:
+                            cards[index] = c
+                            continue
                         refs_for=[r for r in references if r.native_symbol==c.native_symbol]
                         before=review_card(c,facts,refs_for,as_of=as_of)
                         own_ids=set(c.evidence_ids)|set(c.reference.source_ids)|{i for e in c.events for i in e['source_ids']}
@@ -1405,7 +1427,7 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                             consolidated[key]['shared_gap_reuses']+=1
                         else:meaningful.append(p)
                     report['planner']=meaningful
-                    if recovery:
+                    if recovery and research_exchange is None:
                         from .admission_facts import refresh_selected
                         preferred_symbols = {ai_research.discovery_rows[h['row_id']]['native_symbol']
                             for h in (ai_plans or ())} if ai_research else set()
@@ -1469,7 +1491,16 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                             if r['stage'] in {'READY_FOR_DEEP','FAST_WITH_ROOM','CONDITIONAL_FOR_DEEP'}:
                                 r['stage']='UNKNOWN';r['reason_code']='CLOCK_COHERENCE_UNQUALIFIED'
                                 r['missing_necessary_inputs'].append('CLOCK_COHERENCE')
-                    reviewed=shortlist(reviews,coverage=report['coverage'])
+                    if research_exchange is None:
+                        reviewed=shortlist(reviews,coverage=report['coverage'])
+                    else:
+                        # Preserve watch/lifecycle projections used by the ledger.
+                        reviewed={'shortlist': [], 'near_misses': [], 'pairwise_comparison': [],
+                                  'family_fronts': {}, 'exposure_groups': {},
+                                  'empty_shortlist_reason': None,
+                                  'watches': [r for r in reviews if r['stage'] not in {'LATE','INVALIDATED'}],
+                                  'invalidations': [r for r in reviews if r['stage']=='INVALIDATED'],
+                                  'late': [r for r in reviews if r['stage']=='LATE']}
                     for field in ('shortlist','near_misses','invalidations'):report[field]=reviewed[field]
                     report['late']=reviewed['late']
                     report['empty_shortlist_reason']=reviewed['empty_shortlist_reason']
@@ -1593,6 +1624,29 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                         'failed':len(specialist_faults) if route=='B' else 0} for route in ('A','B','C')}
                     report['research_comparisons']=reviewed['pairwise_comparison']
                     report['family_fronts']=reviewed['family_fronts'];report['exposure_groups']=reviewed['exposure_groups']
+                    if research_exchange is not None:
+                        from .research_evidence import ResearchEvidence
+                        from .research_loop import run_research
+                        research_evidence = ResearchEvidence(report, members=members, facts=facts,
+                            cards=cards, references=references, histories=selected, api=api, client=client,
+                            sources=sources, live_scope=live_scope, clock=evaluation_time,
+                            config=config, quarantined=quarantined, supplemental=registered_results,
+                            pulse=pulse)
+                        scope = {'eligible_contracts': len(eligible), 'timeframes': list(broad_timeframes),
+                                 'price_coverage': report['coverage']['price_precursors_by_timeframe'],
+                                 'selected_symbol_timeframes': len(selected),
+                                 'essential_scope_complete': report['coverage']['all_market_structurally_covered'],
+                                 'source_faults': list(report['source_faults']),
+                                 'identity_quarantine': sorted(quarantined)}
+                        mark_stage('evidence_available_for_research')
+                        report['market_research'] = run_research(run_id=job_id, index=research_evidence.index,
+                            members=eligible-quarantined, coverage=scope, context=research_evidence.context,
+                            clock=evaluation_time, remaining=runtime_remaining, exchange=research_exchange,
+                            investigate=research_evidence.investigate, refresh=research_evidence.refresh,
+                            checkpoint=(lambda evidence: checkpoint('research_interaction', evidence))
+                            if checkpoint else None)
+                        report['market_research']['scope']['source_faults'] = list(report['source_faults'])
+                        mark_stage('research_reconciled')
                     if offline_graph is not None:
                         offline_graph['selected_analytical_engine'] = [
                             {'native_symbol': s['native_symbol'], 'timeframe': s['timeframe'],
@@ -1672,6 +1726,9 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
             if ai_research is not None:
                 report['consultant']={'status':ai_research.status['state'],
                     'observed_model_attempts':ai_research.status['provider_attempts']}
+            elif research_exchange is not None:
+                report['consultant']={'status':report.get('market_research',{}).get('state','FAILED'),
+                                      'observed_model_attempts':None}
             elif native_review_dir is None:
                 report['consultant']=consult_changed_cards(cards)
             else:
@@ -1688,7 +1745,7 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                 for r in report['shortlist']:
                     report['near_misses'].append({**r,'stage':'UNKNOWN','reason_code':'CLOCK_COHERENCE_UNQUALIFIED'})
                 report['shortlist']=[]
-            if recovery:
+            if recovery and research_exchange is None:
                 from .candidate_review import conditional_research,active_coin_watches
                 current_reviews=[review_card(c,facts,[r for r in references if r.native_symbol==c.native_symbol],
                     as_of=report['completed_at_utc']) for c in cards]
@@ -1929,10 +1986,17 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                 report['consultant']['status']=ai_research.status['state']
                 if failed:
                     report['consultant']['first_error']={'stage':'AI_REASONING','code':failed['reason']}
-            attach_research_outcomes(report)
-            if not cached or cards:report['handoff_export']=make_export(report,cards,facts,references)
-            elif not report['shortlist']:
-                report['handoff_export']=make_export(report,(),{},())
+            if research_exchange is None:
+                attach_research_outcomes(report)
+                if not cached or cards:report['handoff_export']=make_export(report,cards,facts,references)
+                elif not report['shortlist']:
+                    report['handoff_export']=make_export(report,(),{},())
+            elif 'market_research' not in report:
+                report['market_research']={'schema_version':'openbot.market-research.d82.v1',
+                    'run_id': job_id, 'as_of': report['completed_at_utc'], 'state':'FAILED',
+                    'failure':'RESEARCH_EVIDENCE_PREPARATION_FAILED', 'findings': [], 'evidence': {},
+                    'scope':{'essential_scope_complete':False, 'source_faults': report['source_faults']},
+                    'trade_authorization':False}
             from .measurement_coverage import report_coverage
             report['measurement_coverage']=report_coverage(report)
             mark_stage('final_review_exports_and_report')
@@ -2007,7 +2071,8 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                     'invalidation_counts','ai_research','research_outcomes','admission_reachability','ai_market_view',
                     'watches','research_hypotheses','consultant') if k in report},
                 'trade_authorization':False,'new_orders_created':0}
-            report['research_shortlist']={**body,'payload_sha256':digest(encode(body).encode())}
+            if research_exchange is None:
+                report['research_shortlist']={**body,'payload_sha256':digest(encode(body).encode())}
             persistence_started=time.monotonic()
             ledger.finish(attempt,report['run_key'],report,bundles=merged_bundles if not cached else (),verified=verified,
                 terminals=terminals,crash_hook=crash_hook)

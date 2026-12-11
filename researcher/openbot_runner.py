@@ -22,6 +22,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from .contracts import ContractError, ResearchExecutionFailure, digest, encode, now_utc, utc
 from .settings import ROOT
+from .research_loop import interaction_stage
 from .native_identity import active_identity, assert_current, assert_parent, load_private, read_db, ref, under_work
 from .native_handoff import COMPACT_PAGES, COMPACT_SUBMISSION_POLICY, CONFIRMED_PAGES, CONFIRMED_PUBLICATION_SECONDS, CONFIRMED_SUBMISSION_POLICY, FRESH_SECONDS, JOB_ID, SHA256, SUBMISSION_SECONDS
 
@@ -100,10 +101,20 @@ def _write_completion_checkpoint(folder,job_id,commit,state,*,publication_receip
         if (not isinstance(report,dict) or report.get('job_id')!=job_id
                 or report.get('trade_authorization') is not False):
             raise ContractError('RUNNER_COMPLETION_CHECKPOINT_INVALID')
-        _write(folder/'publication.json',{'schema_version':'openbot.file-publication.v1',
+        publication = {'schema_version':'openbot.file-publication.v1',
             'job_id':job_id,'commit':commit,'report_sha256':report_hash,
             'publication_status':'LOCALLY_VERIFIED','delivery_status':'NOT_VERIFIED',
-            'published_at_utc':now_utc()})
+            'published_at_utc':now_utc()}
+        if 'delivery_artifact' in report:
+            from .file_transport import BOOT_ID
+            artifact = under_work(folder/'report.md')
+            markdown_hash = digest(artifact.read_bytes())
+            if markdown_hash != report['delivery_artifact']['sha256']:
+                raise ContractError('RUNNER_ARTIFACT_INTEGRITY')
+            publication.update(schema_version='openbot.file-publication.v2',
+                revision=report['revision'], artifact_sha256=markdown_hash,
+                published_monotonic=time.monotonic(), monotonic_boot_id=BOOT_ID)
+        _write(folder/'publication.json', publication)
     _write(folder/'completion.json',{'schema_version':'openbot.file-completion.v1',
         'job_id':job_id,'commit':commit,'state':state,'report_sha256':report_hash,
         'trade_authorization':False,'written_at_utc':now_utc()})
@@ -112,10 +123,14 @@ def _write_completion_checkpoint(folder,job_id,commit,state,*,publication_receip
 def _valid_publication_receipt(folder,job_id,commit,expected_hash):
     try:
         receipt=_read(folder/'publication.json')
-        return (set(receipt)=={'schema_version','job_id','commit','report_sha256','publication_status',
-                    'delivery_status','published_at_utc'}
-            and receipt.get('schema_version')=='openbot.file-publication.v1'
-            and receipt.get('job_id')==job_id and receipt.get('commit')==commit
+        fields = {'schema_version','job_id','commit','report_sha256','publication_status',
+                  'delivery_status','published_at_utc'}
+        version = receipt.get('schema_version')
+        if version == 'openbot.file-publication.v2':
+            fields.update(('revision','artifact_sha256','published_monotonic','monotonic_boot_id'))
+        elif version != 'openbot.file-publication.v1':
+            return False
+        return (set(receipt)==fields and receipt.get('job_id')==job_id and receipt.get('commit')==commit
             and receipt.get('report_sha256')==expected_hash
             and receipt.get('publication_status')=='LOCALLY_VERIFIED'
             and receipt.get('delivery_status')=='NOT_VERIFIED')
@@ -576,7 +591,8 @@ def start(request_id):
     return result
 
 
-def start_file(configured_provider=None, configured_model=None, request_id=None, *, started_monotonic=None):
+def start_file(configured_provider=None, configured_model=None, request_id=None, *,
+               started_monotonic=None, research_loop=False):
     """Start one main-agent file run; authorization is an agent instruction."""
     # Capture the monotonic origin before any validation or preflight work.
     started = time.monotonic() if started_monotonic is None else started_monotonic
@@ -589,6 +605,8 @@ def start_file(configured_provider=None, configured_model=None, request_id=None,
         raise ContractError('RUNNER_CONFIGURATION_INVALID')
     if request_id is not None and (not isinstance(request_id,str) or not re.fullmatch('[0-9a-f]{32}',request_id)):
         raise ContractError('RUNNER_REQUEST_INVALID')
+    if research_loop and request_id is None:
+        raise ContractError('RUNNER_OWNER_INVOCATION_TOKEN_REQUIRED')
     from .ai_core import Limits
     from .file_transport import BOOT_ID
     from .settings import load_config
@@ -647,10 +665,12 @@ def start_file(configured_provider=None, configured_model=None, request_id=None,
             'state':'STARTING', 'created_at_utc':now_utc(), 'updated_at_utc':now_utc(),
             'commit':sha, 'review_transport':FILE_TRANSPORT, 'trade_authorization':False,
             'request_id':request_id,
+            'research_contract':'D82_INTERACTION_V1' if research_loop else None,
             'supervisor_required':True,
             'runtime':{'started_monotonic':started,'monotonic_boot_id':BOOT_ID,
                 'absolute_runtime_seconds':limits.absolute_runtime_seconds},
-            'authorization':'OWNER_REQUEST_REQUIRED; NOT_INDEPENDENTLY_ATTESTED',
+            'authorization':('OWNER_SUPPLIED_INVOCATION_TOKEN; HOST_TURN_NOT_ATTESTED' if research_loop
+                             else 'OWNER_REQUEST_REQUIRED; NOT_INDEPENDENTLY_ATTESTED'),
             'provider_model':{'provider':configured_provider, 'model':configured_model,
                 'status':'REPORTED_CONFIGURATION_NOT_INDEPENDENTLY_VERIFIED'},
             'lifecycle':[{'state':'OWNER_REQUEST_REQUIRED','at_utc':now_utc()}]}
@@ -759,7 +779,7 @@ def supervise_file_job(key):
             _transition(folder,'INTERRUPTED',nonblocking=True,reason='RUNNER_WORKER_ENDED; NO_AUTOMATIC_REPLAY')
 
 
-def file_status(key, *, _start_guard_held=False):
+def file_status(key, *, _start_guard_held=False, host_readback=None, owner_scope=None):
     folder = _job(key)
     data = _read(folder/'state.json')
     if data.get('review_transport') != FILE_TRANSPORT:
@@ -841,7 +861,7 @@ def file_status(key, *, _start_guard_held=False):
                 'remaining_seconds':None}
     if data['state'] in {'FILE_REVIEW_READY','INTERRUPTED'} and 'ai_stage' in data:
         stage = data['ai_stage']
-        if stage not in {'DISCOVERY', 'SHORTLIST', 'REVALIDATION'}:
+        if stage not in {'DISCOVERY', 'SHORTLIST', 'REVALIDATION'} and not interaction_stage(stage):
             raise ContractError('FILE_STAGE_INVALID')
         stage_dir = under_work(folder/'review'/stage.lower())
         ready = {}
@@ -898,8 +918,10 @@ def file_status(key, *, _start_guard_held=False):
             'TIMED_OUT': 'Stage timed out. No automatic retry; report the incomplete stage.',
         }
         next_action = actions.get(file_state, actions['WAITING'])
+        if interaction_stage(stage) and file_state in ('WAITING', 'DRAFT_WRITTEN'):
+            next_action = 'Read this request and submit its reply before the same-boot monotonic deadline.'
         if data['state'] == 'INTERRUPTED':
-            next_action = 'Worker ended; no automatic replay. Report the incomplete stage and do not start a second run.'
+            next_action = 'Worker ended; no automatic replay. Report the incomplete interaction.'
         submit_command = ("wsl.exe --cd '%s' -- python3 -m researcher.openbot_runner "
             "file-submit --job-id %s --stage %s" % (ROOT, data['job_id'], stage))
         result.update(evidence_path=str(under_work(stage_dir/'evidence.txt')),
@@ -923,18 +945,78 @@ def file_status(key, *, _start_guard_held=False):
                       draft_state=file_state, draft_present=draft_present,
                       draft_mtime_unix=draft_mtime, next_action=next_action)
         for name in ('evidence_path', 'draft_path', 'submission_path'):
-            parts = Path(result[name]).parts
-            if len(parts) > 3 and parts[1] == 'mnt' and len(parts[2]) == 1:
-                result[name + '_windows'] = parts[2].upper() + ':\\' + '\\'.join(parts[3:])
+            windows = _wsl_windows_path(Path(result[name]))
+            if windows:
+                result[name + '_windows'] = windows
+    if data.get('research_contract') == 'D82_INTERACTION_V1' and data['state'] in FINAL:
+        checkpoint = data.get('last_durable_evidence_checkpoint', {})
+        name = checkpoint.get('request_id')
+        if interaction_stage(name):
+            target = under_work(folder/'checkpoints'/(name+'.json'))
+            try:
+                if target.stat().st_size <= 128*1024*1024 and digest(target.read_bytes()) == checkpoint['sha256']:
+                    result['evidence_checkpoint_path'] = _owner_path(target)
+                    windows = _wsl_windows_path(target)
+                    if windows:
+                        result['evidence_checkpoint_path_windows'] = windows
+            except OSError:
+                pass
+    if (data.get('research_contract') == 'D82_INTERACTION_V1'
+            and result.get('publication_status') == 'LOCALLY_VERIFIED'):
+        from .research_publication import verify_delivery
+        try:
+            document = json.loads((folder/'report.json').read_text(encoding='utf-8'))
+            marker = _read(folder/'publication.json')
+            artifact = under_work(folder/'report.md')
+            if (digest(artifact.read_bytes()) != marker['artifact_sha256']
+                    or marker['artifact_sha256'] != document['delivery_artifact']['sha256']
+                    or marker['revision'] != document['revision']):
+                raise ContractError('RUNNER_ARTIFACT_INTEGRITY')
+            from .file_transport import BOOT_ID
+            runtime = data['runtime']
+            if BOOT_ID != runtime['monotonic_boot_id'] or BOOT_ID != marker['monotonic_boot_id']:
+                host_readback = None
+            result.update(verify_delivery(host_readback=host_readback, job_id=key,
+                revision=document['revision'], expected_hash=marker['artifact_sha256'], owner_scope=owner_scope,
+                published_monotonic=marker['published_monotonic'],
+                deadline=runtime['started_monotonic']+runtime['absolute_runtime_seconds'],
+                boot_id=BOOT_ID))
+            result['research_state']=document['state']
+            result['revision']=document['revision']
+            result['artifact_sha256']=marker['artifact_sha256']
+            result['attachment_path']=_owner_path(artifact)
+            result['evidence_document_path']=_owner_path(folder/'report.json')
+            for name, path in (('attachment_path', artifact), ('evidence_document_path', folder/'report.json')):
+                windows = _wsl_windows_path(path)
+                if windows:
+                    result[name+'_windows'] = windows
+            return result
+        except (ContractError, OSError, ValueError, KeyError, TypeError):
+            result.update(publication_status='NOT_VERIFIED', delivery_status='NOT_VERIFIED',
+                          reason='RUNNER_ARTIFACT_INTEGRITY')
     if data.get('report_path'):
         path = under_work(data['report_path'])
         if path != under_work(folder/'report.json'):
             raise ContractError('RUNNER_REPORT_PATH_INVALID')
-        result['attachment_path'] = str(path)
-        parts = path.parts
-        if len(parts) > 3 and parts[1] == 'mnt' and len(parts[2]) == 1:
-            result['attachment_path'] = parts[2].upper() + ':\\' + '\\'.join(parts[3:])
+        result['attachment_path'] = _owner_path(path)
     return result
+
+
+def _owner_path(path):
+    parts = path.parts
+    if len(parts) > 3 and parts[1] == 'mnt' and len(parts[2]) == 1:
+        return parts[2].upper() + ':\\' + '\\'.join(parts[3:])
+    return str(path)
+
+
+def _wsl_windows_path(path):
+    mapped = _owner_path(path)
+    if mapped != str(path):
+        return mapped
+    distro = os.environ.get('WSL_DISTRO_NAME')
+    if distro and re.fullmatch(r'[A-Za-z0-9_. -]+', distro) and path.is_absolute() and os.name == 'posix':
+        return rf'\\wsl.localhost\{distro}' + '\\' + '\\'.join(path.parts[1:])
+    return None
 
 
 def run_file_job(key):
@@ -979,7 +1061,9 @@ def run_file_job(key):
         def file_progress(state, **fields):
             remaining=runtime_remaining()
             checkpoint=None
-            if state=='FILE_REVIEW_ACCEPTED' and fields.get('ai_stage') in {'DISCOVERY','SHORTLIST','REVALIDATION'}:
+            stage = fields.get('ai_stage')
+            if state=='FILE_REVIEW_ACCEPTED' and (stage in {'DISCOVERY','SHORTLIST','REVALIDATION'}
+                                                  or interaction_stage(stage)):
                 accepted=folder/'review'/fields['ai_stage'].lower()/'accepted.json'
                 if accepted.is_file():
                     checkpoint={'stage':fields['ai_stage'],'accepted_file_sha256':digest(accepted.read_bytes()),
@@ -996,33 +1080,86 @@ def run_file_job(key):
             remaining=runtime_remaining()
             if remaining is not None and remaining<=0:
                 raise ContractError('RUN_ABSOLUTE_RUNTIME_LIMIT')
-            if stage not in {'inventory_and_initial_context','basis_broad_and_causal_batches'}:
+            if stage == 'research_interaction':
+                name = evidence['requests'][-1]['id']
+                if not interaction_stage(name):
+                    raise ContractError('RUNNER_CHECKPOINT_INVALID')
+            elif stage in {'inventory_and_initial_context','basis_broad_and_causal_batches'}:
+                name = stage
+            else:
                 raise ContractError('RUNNER_CHECKPOINT_INVALID')
-            target=folder/'checkpoints'/(stage+'.json')
+            target=folder/'checkpoints'/(name+'.json')
             write_report(target,sanitize({'schema_version':'openbot.evidence-checkpoint.v1',
                 'job_id':key,'stage':stage,'captured_at_utc':now_utc(),
                 'trade_authorization':False,'evidence':evidence}))
             _transition(folder,None,last_durable_evidence_checkpoint={'stage':stage,
-                'sha256':digest(target.read_bytes())})
-        research = research_with_files(folder/'review', clock=now_utc, progress=file_progress,
-            provider_model=state.get('provider_model'),
-            absolute_started=runtime.get('started_monotonic') if runtime.get('monotonic_boot_id')==BOOT_ID else None,
-            absolute_runtime_seconds=runtime.get('absolute_runtime_seconds') if state.get('supervisor_required') else None)
+                'sha256':digest(target.read_bytes()), **({'request_id':name} if stage=='research_interaction' else {})})
+        ordinary = state.get('research_contract') == 'D82_INTERACTION_V1'
+        if ordinary:
+            from .agent_review import parse_reply
+            from .file_transport import publish, wait
+            from .research_loop import PACKET_BYTES
+            from .research_publication import render, seal
+            from .diagnostic_export import _publish
+
+            def exchange(request, remaining):
+                window = int(remaining)
+                stage = request['stage']
+                evidence = encode(request, compact=True)
+                publish(folder/'review', request, evidence, window)
+                file_progress('FILE_REVIEW_READY', ai_stage=stage)
+                raw = wait(folder/'review', stage, window, request=request, evidence=evidence)
+                file_progress('FILE_REVIEW_ACCEPTED', ai_stage=stage)
+                return parse_reply(raw, max_bytes=PACKET_BYTES), digest(raw.encode())
+            kwargs = {'research_exchange': exchange}
+        else:
+            research = research_with_files(folder/'review', clock=now_utc, progress=file_progress,
+                provider_model=state.get('provider_model'),
+                absolute_started=runtime.get('started_monotonic') if runtime.get('monotonic_boot_id')==BOOT_ID else None,
+                absolute_runtime_seconds=runtime.get('absolute_runtime_seconds') if state.get('supervisor_required') else None)
+            kwargs = {'ai_research': research}
         report = scan_market_research(ledger_path=BASE/'research.sqlite', progress=progress,
-                                      job_id=key, clock=now_utc, ai_research=research,
+                                      job_id=key, clock=now_utc,
                                       live_specialists=live_specialist_scope(),checkpoint=checkpoint,
-                                      runtime_remaining=runtime_remaining if state.get('supervisor_required') else None)
-        report['file_orchestration'] = {'job_id':key, 'commit':state['commit'],
+                                      runtime_remaining=runtime_remaining if state.get('supervisor_required') else None,
+                                      **kwargs)
+        provenance = {'job_id':key, 'commit':state['commit'],
             'owner_authorization_status':state['authorization'], 'provider_model':state['provider_model'],
             'provenance':'FILE_SUBMISSION; MODEL_AUTHORSHIP_NOT_INDEPENDENTLY_VERIFIED',
             'host_permissions':'NOT_ENFORCED_BY_FILE_TRANSPORT', 'trade_authorization':False}
-        target = folder/'report.json'
         if runtime_remaining() is not None and runtime_remaining()<=0:
             raise ContractError('RUN_ABSOLUTE_RUNTIME_LIMIT')
-        write_report(target, sanitize(report))
-        complete = report.get('ai_research', {}).get('state') == 'AI_RESEARCH_COMPLETE'
-        complete = complete and not bool(report.get('point_reconciliation',{}).get('source_faults'))
-        final_state='COMPLETED' if complete else 'PARTIAL'
+        target = folder/'report.json'
+        if ordinary:
+            from .research_loop import date_remaining_findings
+            research = report['market_research']
+            progress('rendering_and_publication', 0)
+            if report['mode'] == 'LIVE':
+                date_remaining_findings(research, now_utc())
+            document = seal({**research, **provenance, 'mode':report['mode']})
+            markdown = render(document)
+            if report['mode'] == 'LIVE':
+                # Serialization can straddle a candle close. Downgrade any
+                # dependent conclusions before writing the commit marker.
+                statements = [*research['findings'], *research.get('market_context', ())]
+                before = [row['freshness'] for row in statements]
+                date_remaining_findings(research, now_utc())
+                if before != [row['freshness'] for row in statements]:
+                    document = seal({**research, **provenance, 'mode':report['mode']})
+                    markdown = render(document)
+            _publish(under_work(folder/'report.md'), markdown)
+            _sync_directory(folder)
+            document['delivery_artifact'] = {'sha256':digest(markdown), 'revision':document['revision']}
+            write_report(target, document, compact=True)
+            state_map = {'COMPLETE':'COMPLETED', 'COMPLETE_EMPTY':'COMPLETED',
+                         'FAILED':'FAILED', 'INCOMPLETE':'PARTIAL', 'INTERRUPTED':'PARTIAL'}
+            final_state = state_map[document['state']]
+        else:
+            report['file_orchestration'] = provenance
+            write_report(target, sanitize(report))
+            complete = report.get('ai_research', {}).get('state') == 'AI_RESEARCH_COMPLETE'
+            complete = complete and not bool(report.get('point_reconciliation',{}).get('source_faults'))
+            final_state='COMPLETED' if complete else 'PARTIAL'
         _write_completion_checkpoint(folder,key,state['commit'],final_state,
             publication_receipt=bool(state.get('supervisor_required')))
         if runtime_remaining() is not None and runtime_remaining()<=0:
@@ -1910,7 +2047,7 @@ def main():
         'file-start','file-status','file-submit','_file_start','_file_worker','_file_supervisor'])
     parser.add_argument('--request-id');parser.add_argument('--job-id');parser.add_argument('--include-review',action='store_true')
     parser.add_argument('--material');parser.add_argument('--packet-sha256');parser.add_argument('--page',type=int)
-    parser.add_argument('--stage',choices=['DISCOVERY','SHORTLIST','REVALIDATION']);parser.add_argument('--batch-index',type=int,default=1)
+    parser.add_argument('--stage');parser.add_argument('--batch-index',type=int,default=1)
     parser.add_argument('--confirm');parser.add_argument('--end-frame')
     parser.add_argument('--configured-provider');parser.add_argument('--configured-model')
     parser.add_argument('--started-monotonic',type=float)
@@ -1937,7 +2074,7 @@ def main():
         elif args.action=='_file_start':
             if args.started_monotonic is None:raise ContractError('RUNNER_MONOTONIC_CLOCK_CHANGED')
             result=start_file(args.configured_provider,args.configured_model,args.request_id,
-                started_monotonic=args.started_monotonic)
+                started_monotonic=args.started_monotonic, research_loop=True)
         elif args.action=='file-status':result=file_status(args.job_id)
         elif args.action=='file-submit':
             result=submit_file(args.job_id,args.stage)

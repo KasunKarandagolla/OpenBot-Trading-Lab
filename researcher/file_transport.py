@@ -17,6 +17,7 @@ from pathlib import Path
 
 from .contracts import ContractError, digest, encode
 from .agent_review import parse_reply
+from .research_loop import PACKET_BYTES, interaction_stage
 from .native_identity import under_work
 
 STAGES = ('DISCOVERY', 'SHORTLIST', 'REVALIDATION')
@@ -49,7 +50,7 @@ BOOT_ID = _boot_id()
 
 
 def _folder(directory, stage):
-    if stage not in STAGES:
+    if stage not in STAGES and not interaction_stage(stage):
         raise ContractError('FILE_STAGE_INVALID')
     root = under_work(Path(directory))
     return under_work(root / stage.lower())
@@ -235,21 +236,21 @@ def _diagnostic(timing, *, started_wall, started_monotonic, now_wall,
     return value
 
 
-def _draft_bytes(folder):
+def _draft_bytes(folder, limit=MAX_REPLY):
     path = folder / 'draft.json'
     try:
         mtime = path.stat().st_mtime
     except OSError:
         return None, None
     try:
-        return _read(path, MAX_REPLY), mtime
+        return _read(path, limit), mtime
     except ContractError:
         return None, mtime
 
 
-def _complete_sha(raw):
+def _complete_sha(raw, limit=MAX_REPLY):
     try:
-        parse_reply(raw.decode('utf-8'))
+        parse_reply(raw.decode('utf-8'), max_bytes=limit)
     except (UnicodeDecodeError, ContractError):
         return None
     return digest(raw)
@@ -271,7 +272,7 @@ def _stage_inputs(folder, stage):
         ready = json.loads(_read(folder / 'ready.json', 8192))
         request_bytes = _read(folder / 'request.json', 2 * 1024 * 1024)
         evidence = _read(folder / 'evidence.txt', 2 * 1024 * 1024)
-        raw = _read(folder / 'draft.json', MAX_REPLY)
+        raw = _read(folder / 'draft.json', PACKET_BYTES if interaction_stage(stage) else MAX_REPLY)
         request = json.loads(request_bytes)
     except (ValueError, UnicodeDecodeError):
         raise ContractError('FILE_STAGE_INPUT_INVALID') from None
@@ -281,6 +282,12 @@ def _stage_inputs(folder, stage):
             ready.get('request_sha256') != digest(request_bytes) or
             ready.get('evidence_sha256') != digest(evidence)):
         raise ContractError('FILE_STAGE_INTEGRITY')
+    if interaction_stage(stage) and (
+            not BOOT_ID or ready.get('monotonic_boot_id') != BOOT_ID
+            or ready.get('timing_domain') != TIMING_DOMAIN
+            or not _number(ready.get('published_monotonic'))
+            or not _number(ready.get('deadline_monotonic'))):
+        raise ContractError('FILE_STAGE_CLOCK_UNCERTAINTY')
     return ready, request_bytes, evidence, raw, request
 
 
@@ -290,7 +297,7 @@ def _accept_locked(folder, stage, ready, request, raw, draft_mtime, *,
     from .ai_core import validate
     try:
         text = raw.decode('utf-8')
-        checked = validate(parse_reply(text), request)
+        checked = validate(parse_reply(text, max_bytes=PACKET_BYTES if interaction_stage(stage) else MAX_REPLY), request)
     except UnicodeDecodeError:
         raise ContractError('AGENT_REPLY_JSON') from None
     if stage == 'DISCOVERY' and checked['rejected_rows'] and not checked['accepted_rows']:
@@ -320,6 +327,7 @@ def _accept_locked(folder, stage, ready, request, raw, draft_mtime, *,
         'reply': text, 'reply_sha256': digest(raw), 'accepted_unix': accepted_unix,
         'draft_mtime_unix': draft_mtime, 'deadline_unix': ready['deadline_unix'],
         'accepted_by': accepted_by,
+        'request_sha256': ready['request_sha256'], 'evidence_sha256': ready['evidence_sha256'],
         'timeliness': timeliness or {'basis': 'LEGACY_WALL_MTIME'}}
     if absolute_deadline is not None and time.monotonic()>=absolute_deadline:
         raise ContractError('RUN_ABSOLUTE_RUNTIME_LIMIT')
@@ -376,13 +384,15 @@ def submit(directory, stage, *, absolute_deadline=None):
         if absolute_deadline is not None and time.monotonic()>=absolute_deadline:
             raise ContractError('RUN_ABSOLUTE_RUNTIME_LIMIT')
         try:
-            ready, _, _, raw, request = _stage_inputs(folder, stage)
+            ready, request_bytes, evidence, raw, request = _stage_inputs(folder, stage)
         except ContractError as error:
             _submission(folder, stage, 'REJECTED', reason=str(error))
             raise
         accepted = folder / 'accepted.json'
         if accepted.exists():
-            prior = json.loads(_read(accepted, 2 * MAX_REPLY + 8192))
+            prior = json.loads(_read(accepted, 6 * PACKET_BYTES + 8192 if interaction_stage(stage) else 2 * MAX_REPLY + 8192))
+            if interaction_stage(stage):
+                _verify_accepted(folder, stage, ready, request, evidence, request_bytes)
             try:
                 prior_reply = prior.get('reply')
             except AttributeError:
@@ -439,7 +449,7 @@ def submit(directory, stage, *, absolute_deadline=None):
 def _verify_accepted(folder, stage, ready, request, evidence_bytes, expected_request):
     request_bytes = _read(folder / 'request.json', 2 * 1024 * 1024)
     evidence = _read(folder / 'evidence.txt', 2 * 1024 * 1024)
-    accepted = json.loads(_read(folder / 'accepted.json', 2 * MAX_REPLY + 8192))
+    accepted = json.loads(_read(folder / 'accepted.json', 6 * PACKET_BYTES + 8192 if interaction_stage(stage) else 2 * MAX_REPLY + 8192))
     if (request_bytes != expected_request or evidence != evidence_bytes or
             ready['request_sha256'] != digest(request_bytes) or
             ready['evidence_sha256'] != digest(evidence)):
@@ -450,6 +460,9 @@ def _verify_accepted(folder, stage, ready, request, evidence_bytes, expected_req
     accepted_unix = accepted['accepted_unix']
     draft_mtime = accepted.get('draft_mtime_unix', accepted_unix)
     timeliness = accepted.get('timeliness')
+    if interaction_stage(stage) and (not BOOT_ID or ready.get('monotonic_boot_id') != BOOT_ID
+            or not isinstance(timeliness, dict) or timeliness.get('basis') not in MONOTONIC_BASES):
+        raise ContractError('FILE_STAGE_INTEGRITY')
     if isinstance(timeliness, dict) and timeliness.get('basis') in MONOTONIC_BASES:
         if (timeliness.get('stage') != stage
                 or timeliness.get('draft_sha256') != accepted['reply_sha256']
@@ -470,7 +483,10 @@ def _verify_accepted(folder, stage, ready, request, evidence_bytes, expected_req
             accepted['reply_sha256'] != digest(text.encode('utf-8'))):
         raise ContractError('FILE_STAGE_INTEGRITY')
     from .ai_core import validate
-    validate(parse_reply(text), request)
+    if interaction_stage(stage) and (accepted.get('request_sha256') != ready['request_sha256']
+            or accepted.get('evidence_sha256') != ready['evidence_sha256']):
+        raise ContractError('FILE_STAGE_INTEGRITY')
+    validate(parse_reply(text, max_bytes=PACKET_BYTES if interaction_stage(stage) else MAX_REPLY), request)
     return text
 
 
@@ -497,7 +513,8 @@ def wait(directory, stage, wait_seconds, *, request, evidence, notify=None):
     deadline = ready.get('deadline_unix')
     if not _number(deadline):
         raise ContractError('FILE_STAGE_INTEGRITY')
-    if timing['basis'] not in {'MONOTONIC', 'WALL_FALLBACK'}:
+    if (timing['basis'] not in {'MONOTONIC', 'WALL_FALLBACK'}
+            or interaction_stage(stage) and timing['basis'] != 'MONOTONIC'):
         diagnostic = _diagnostic(
             timing, started_wall=started_wall, started_monotonic=started_monotonic,
             now_wall=read_wall, now_monotonic=read_monotonic, ready=ready)
@@ -518,6 +535,7 @@ def wait(directory, stage, wait_seconds, *, request, evidence, notify=None):
     wait_end = min(wait_end, accept_until_monotonic)
     timely = None
     last = None
+    limit = PACKET_BYTES if interaction_stage(stage) else MAX_REPLY
 
     def signal(state, **fields):
         nonlocal last
@@ -538,13 +556,13 @@ def wait(directory, stage, wait_seconds, *, request, evidence, notify=None):
                     submission = json.loads(_read(folder / SUBMISSION, 16384))
                 except (ValueError, UnicodeDecodeError):
                     submission = {}
-            draft_raw, draft_mtime = _draft_bytes(folder)
+            draft_raw, draft_mtime = _draft_bytes(folder, limit)
             current_sha = digest(draft_raw) if draft_raw is not None else None
             if timing['basis'] == 'MONOTONIC' and draft_raw is not None:
                 observed_wall = time.time()
                 observed_monotonic = time.monotonic()
                 if observed_monotonic <= deadline_monotonic:
-                    complete_sha = _complete_sha(draft_raw)
+                    complete_sha = _complete_sha(draft_raw, limit)
                     if (complete_sha is not None and
                             (timely is None or timely['draft_sha256'] != complete_sha)):
                         timely = {
