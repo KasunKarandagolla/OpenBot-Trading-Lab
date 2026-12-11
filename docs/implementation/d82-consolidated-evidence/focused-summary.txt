@@ -1,0 +1,20 @@
+Baseline publication d50416e944cf5b4719eb65ed286fafde0069e90b
+Implementation 0ccc9a916b28cb5ed1d237aa910c5efb7e714d71
+Ordinary runtime test environment Ubuntu WSL; provider networking disabled.
+
+C01 baseline: TypeError argument of type 'Hypothesis' is not iterable
+C02 baseline: exact retained report binding is correct; FAILED checkpoint rejected.
+
+Broad aggregate-only rollover, identical synthetic 520-contract input per lane
+Baseline 1563 changed scopes, including 1560 contract scopes (0.0260 seconds).
+Implementation 3 aggregate scopes, zero contract scopes (0.0174 seconds).
+
+FAIL: test_scanner_investigates_file_selected_rivals_and_reports_zero_handoffs (test_file_transport.FileTransport.test_scanner_investigates_file_selected_rivals_and_reports_zero_handoffs)
+Ran 116 tests in 248.980s
+FAILED (failures=1)
+D82 rollover check 0.191s, 6 refresh calls
+D82 full offline workflow 66.163s, 1560 comparison rows, 1567 fixture history reads, 38781844 evidence bytes
+D82 incident: four original accepted bindings, nine equivalent METHODS answers, original failed Markdown and evidence sealed and discovered on copies
+RETAINED_METRICS {"exchanges": 2, "request_bytes": [767, 5506], "overview_bytes": 26430, "comparison_bytes": 511939, "inspection_calls": 0, "qualified_comparison_rows": 1560, "finding_statuses": {"btc-recovery": "CONDITIONAL", "historical-1000SHIBUSDT": "CONDITIONAL", "historical-YBUSDT": "CONDITIONAL"}, "research_result": "INCOMPLETE"}
+
+Stored timings measure scripted offline work. Live throughput and owner delivery are open.
