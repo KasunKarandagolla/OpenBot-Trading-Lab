@@ -368,19 +368,19 @@ class PublicationReliability(unittest.TestCase):
                         self.assertEqual(overview['eligible_contracts'],520)
                         self.assertTrue(overview['acquisition_complete'],overview['lanes'])
                         selected = next(row for row in rows if row['symbol']=='BTCUSDT' and row['timeframe']=='1h')
-                        benchmark = selected['evidence_id']
+                        benchmark = selected['evidence_ref']
                         end = closed_cutoff(at,'1h')
                         start = (utc(end)-timedelta(hours=180)).isoformat()
-                        assessments = [{'scope':tf,'evidence_ids':[lane['scope_evidence_id'],
-                            lane['distribution_evidence_id']], 'interpretation':'Fixture observations show a broad balance.'}
+                        assessments = [{'scope':tf,'evidence_ids':[lane['distribution_ref']], 'interpretation':'Fixture observations show a broad balance.'}
                             for tf,lane in overview['lanes'].items()]
-                        assessments.append({'scope':'universe','evidence_ids':[overview['universe_evidence_id'],benchmark],
+                        assessments.append({'scope':'universe','evidence_ids':[benchmark],
                                             'interpretation':'The benchmark and the sampled formation call for separate interpretations.'})
                         event = (utc(at)-timedelta(hours=90)).isoformat()
                         extras={'scope':'Sample exchange', 'units':'Announcements', 'estimate_status':'Reported',
                                 'asset_relevance':'Fixture contract sector'}
                         payload = {'assessments':assessments, 'findings':[finding(benchmark)],
-                            'investigate':[question('competing-methods',end,start,operation='METHODS',symbol='CONTROLUSDT')],
+                            'investigate':[{k:v for k,v in question('competing-methods',end,start,operation='METHODS',
+                                                                  symbol='CONTROLUSDT').items() if k!='id'}],
                             'external_context':contribution(source(event_at=event,published_at=event,
                                                                    retrieved_at=at,**extras))}
                     else:
@@ -389,7 +389,7 @@ class PublicationReliability(unittest.TestCase):
                         methods=[row for row in answer['observations'] if row['kind']=='METHOD']
                         self.assertGreater(len(methods),1)
                         self.assertTrue(any(row['kind']=='CANDIDATE' for row in answer['observations']))
-                        dated=overview['lanes']['15m']['distribution_evidence_id']
+                        dated=overview['lanes']['15m']['distribution_ref']
                         now[0]=(utc(at)+timedelta(minutes=15)).isoformat()
                         hour = next(row for row in assessments if row['scope']=='1h')
                         payload={'context':[{'text':'The benchmark remained in balance at its current cutoff.',
@@ -397,14 +397,14 @@ class PublicationReliability(unittest.TestCase):
                                             {'text':'The shortest lane is a dated distribution.',
                                              'evidence_ids':[dated],'historical':[dated]}],
                                  'assessments':[hour | {'evidence_ids':[*
-                                     hour['evidence_ids'],*answer['evidence_ids']]}],
-                                 'dispositions':[{'question_id':'competing-methods','resolution':'RESOLVED_BY_ALTERNATE',
+                                     hour['evidence_ids'],*(r['ref'] for r in answer['observations']
+                                                              if r['id'] in answer['evidence_ids'])]}],
+                                 'dispositions':[{'question_id':answer['question_id'],'resolution':'RESOLVED_BY_ALTERNATE',
                                      'reason':'The qualified history bounds price rotation while the formation alternatives remain conditional.',
-                                     'evidence_ids':[next(row['id'] for row in answer['observations'] if
+                                     'evidence_ids':[next(row['ref'] for row in answer['observations'] if
                                          row['kind']=='HISTORY_CALCULATION' and row['qualification']=='QUALIFIED')]}],
                                  'finalize':True}
-                    self.assertEqual(runner.submit_file(self.job,stage,payload=payload |
-                                     {'request_id':packet['request_id']})['status'],'ACCEPTED')
+                    self.assertEqual(runner.submit_file(self.job,stage,payload=payload)['status'],'ACCEPTED')
                     seen.add(stage)
                     self.assertLessEqual(len(seen),2,packet.get('feedback'))
                 thread.join(2)
@@ -423,7 +423,7 @@ class PublicationReliability(unittest.TestCase):
         processed = runner._read(self.folder/'checkpoints'/(first+'.json'))['evidence']
         self.assertEqual(early['assessments'],processed['assessments'])
         self.assertFalse(early['questions'])
-        self.assertEqual(processed['questions'][0]['question_id'],'competing-methods')
+        self.assertEqual(processed['questions'][0]['question_id'],f'q-{first[9:]}-1')
         self.assertEqual(report['market_context'][1]['freshness'],'SNAPSHOT_CONTEXT')
         self.assertEqual(report['findings'][0]['rival'],finding('')['rival'])
         self.assertEqual(set(report['external_context']['freshness'].values()),{'DATED'})

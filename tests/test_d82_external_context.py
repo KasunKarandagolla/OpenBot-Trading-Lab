@@ -85,6 +85,18 @@ class ExternalContextTests(unittest.TestCase):
                          'STALE_SCHEDULE')
         self.assertIn(b'Latest cited event or original publication 2026-11-14T03:13:00+00:00', render(seal(report)))
 
+    def test_offset_and_minimal_source_record_keep_exact_temporal_checks(self):
+        minimal = {'url':'https://example.org/release', 'publisher':'Fixture publisher',
+                   'retrieved_at':'2026-11-14T08:30:00+09:00', 'fact':'An event was reported.'}
+        _, records = external_context.accept(contribution(minimal), {}, AT, 'fixture')
+        row = next(iter(records.values()))
+        self.assertEqual(row['retrieved_at'], '2026-11-13T23:30:00+00:00')
+        self.assertEqual(row['event_kind'], 'UNKNOWN')
+        self.assertEqual(row['verification'], 'SOURCE_REPORTED')
+        with self.assertRaisesRegex(ContractError, 'EXTERNAL_CONTEXT_RETRIEVED_AT_IN_FUTURE'):
+            external_context.accept(contribution(minimal | {'retrieved_at':'2026-11-15T08:30:00+09:00'}),
+                                    {}, AT, 'fixture')
+
     def test_invalid_optional_context_does_not_block_complete_empty(self):
         for invalid in ([], {'status': ['AVAILABLE']}, contribution(source(url='https://local.internal/a')),
                         contribution(source(url='https://exchange.example/news?api_key=secret')),

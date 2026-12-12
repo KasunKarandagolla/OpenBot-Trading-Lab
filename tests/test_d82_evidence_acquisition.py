@@ -120,6 +120,15 @@ class ScalarCoverage(unittest.TestCase):
                     entry = comparison_measurement(index.items, broad, 'quiet_percentile', AT)
                     self.assertEqual(entry is not None, name == 'AAAUSDT')
 
+    def test_close_uses_the_aligned_single_bar_without_inventing_long_history(self):
+        from researcher.research_evidence import qualify_screen_reading
+        data, meta = response(self.names, self.pack, self.cutoff)
+        data['results'][1]['last'] = '100.00001'
+        _, observations = self.normalize(data, meta)
+        qualified = {(row['instrument']['native_symbol'], row['measurement_id']):
+                     qualify_screen_reading(row)['complete'] for row in observations}
+        self.assertEqual({key for key, complete in qualified.items() if complete}, {('AAAUSDT','close')})
+
     def test_partial_row_and_young_history_keep_independent_measurements(self):
         data,meta=response(self.names,self.pack,self.cutoff,{('AAAUSDT','quiet_percentile')})
         data['results'][1]['closedBars']=17
@@ -231,6 +240,49 @@ class Acquisition(unittest.TestCase):
             {tf:closed_cutoff(AT,tf) for tf in DISCOVERY_TIMEFRAMES})
         self.assertEqual(source.calls,1)
         self.assertTrue(all(not r['evaluated_symbols'] for r in results.values()))
+
+    def test_live_style_ordinary_routes_request_only_replacement_scopes(self):
+        from researcher.contracts import digest, encode
+        from researcher.pack_contracts import contracts
+        from researcher.research_evidence import BROAD_FIELDS
+        from test_d82_research_loop import reply
+
+        schema = {'type':'object'}
+        certificate = {'mode':'LIVE', 'venue':'BINANCE_USDM', 'authorized_read_only':True,
+            'rights_verified':True, 'oracle_receipt_hash':'FIXTURE', 'source_id':'BASIS',
+            'environment':'CODEX_LOCAL', 'independent_numeric_oracle':True, 'source_coverage_verified':True,
+            'exact_contracts':['AAAUSDT'], 'timeframes':['4h'], 'valid_from':'2026-01-01T00:00:00+00:00',
+            'valid_until':'2026-02-01T00:00:00+00:00', 'packs':['CORE_4H'], 'scalar_scope_only':True,
+            'screen_schema_sha256':digest(encode(schema).encode()),
+            'pack_contract_hashes':{'CORE_4H':digest(encode(contracts()['CORE_4H']).encode())}}
+
+        for fields, count, expected_remote, expected_native in (
+                (BROAD_FIELDS[:-1],159,False,True), (BROAD_FIELDS,159,True,False),
+                (BROAD_FIELDS,17,True,True)):
+            with self.subTest(fields=fields, count=count):
+                api = FakeAPI(names=('AAAUSDT','BBBUSDT'))
+                client = FakeClient()
+                client.tools = {'screener_run':{'inputSchema':schema}}
+                screened = Mock()
+                def screen(names, pack):
+                    screened(pack.timeframe, names)
+                    body, metadata = response(names, pack, closed_cutoff(AT,pack.timeframe))
+                    for row in body['results']:
+                        row['closedBars'] = count
+                    return body, metadata
+                sources = ResearchSources(mode='LIVE', screen_source=type(
+                    'FixtureScreen', (), {'screen':staticmethod(screen)})(),
+                    certificates=[certificate | {'qualified_columns':{'CORE_4H':fields}}])
+                result = scan_market_research(api=api, client=client, sources=sources,
+                    clock=lambda:AT, ledger_path=':memory:', job_id='offline-route',
+                    runtime_remaining=lambda:900, research_exchange=lambda request,_:reply(request,finalize=True))
+                self.assertEqual(screened.call_count, int(expected_remote))
+                if expected_remote:
+                    screened.assert_called_once_with('4h', ('AAAUSDT',))
+                self.assertEqual('AAAUSDT/4h' in result['broad_complement'], expected_native)
+                self.assertIn('BBBUSDT/4h', result['broad_complement'])
+                self.assertEqual(len(result['packs']), 3)
+                self.assertFalse(result['trade_authorization'])
 
     def test_ordinary_discovery_and_deeper_routes_for_each_interval(self):
         class Source:

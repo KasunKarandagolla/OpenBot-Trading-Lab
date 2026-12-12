@@ -428,6 +428,9 @@ def submit(directory, stage, *, absolute_deadline=None, payload=None):
             if stage!=request.get('request_id'):
                 raise ContractError('RESEARCH_REPLY_BINDING')
             overview_paths(folder.parent.parent,request)
+            # The caller already named this exact stage in the command.
+            if 'request_id' not in payload:
+                payload = {**payload, 'request_id':stage}
             bind_research_payload(payload,request)
             raw=(encode(payload,compact=True)+chr(10)).encode('utf-8')
             if len(raw)>PACKET_BYTES:

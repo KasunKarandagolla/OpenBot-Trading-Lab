@@ -1,5 +1,5 @@
 """Optional Researcher-reported context. This module performs no acquisition."""
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 import re
 from urllib.parse import parse_qsl, urlsplit
 
@@ -11,8 +11,8 @@ MAX_BYTES = 64 * 1024  # Compact file and sidecar envelope, independent of the r
 SCHEMA = 'openbot.external-context.rolling.v1'
 KIND = 'EXTERNAL_CONTEXT'
 SECTIONS = ('background', 'evolution', 'current', 'latest', 'upcoming', 'synthesis')
-SOURCE_FIELDS = {'url', 'publisher', 'event_kind', 'event_at', 'published_at',
-                 'retrieved_at', 'fact', 'verification', 'uncertainty'}
+SOURCE_FIELDS = {'url', 'publisher', 'retrieved_at', 'fact'}
+OPTIONAL_SOURCE_FIELDS = {'event_kind', 'event_at', 'published_at', 'verification', 'uncertainty'}
 
 
 SOURCE_CONTEXT_FIELDS = ('scope', 'units', 'estimate_status', 'asset_relevance')
@@ -29,8 +29,19 @@ def _text(value):
     return sanitize(' '.join(value.split()))
 
 
+def _timestamp(value, field):
+    try:
+        stamp = datetime.fromisoformat(value.replace('Z', '+00:00'))
+        if stamp.utcoffset() is not None:
+            return stamp.astimezone(timezone.utc)
+    except (AttributeError, ValueError, OverflowError):
+        pass
+    raise ContractError('EXTERNAL_CONTEXT_INVALID_' + field.upper())
+
+
 def _source(raw, as_of):
-    _require(isinstance(raw, dict) and SOURCE_FIELDS <= raw.keys() <= SOURCE_FIELDS | {'event_timezone', *SOURCE_CONTEXT_FIELDS})
+    _require(isinstance(raw, dict) and SOURCE_FIELDS <= raw.keys()
+             <= SOURCE_FIELDS | OPTIONAL_SOURCE_FIELDS | {'event_timezone', *SOURCE_CONTEXT_FIELDS})
     url = raw['url']
     _require(isinstance(url, str) and url.isascii() and
              not re.search(r'[\s\\<>"\x00-\x1f\x7f]', url) and sanitize(url) == url)
@@ -43,20 +54,26 @@ def _source(raw, as_of):
              and re.fullmatch(r'(?:[a-z0-9-]+\.)+[a-z][a-z0-9-]*', host)
              and not host.endswith(('.local', '.internal', '.localhost'))
              and not any(key.lower() in PRIVATE_KEYS for key, _ in parse_qsl(parsed.query)))
-    retrieved = utc(raw['retrieved_at'])
-    published = utc(raw['published_at']) if raw['published_at'] is not None else None
-    event = utc(raw['event_at']) if raw['event_at'] is not None else None
-    _require(raw['event_kind'] in ('OCCURRED', 'SCHEDULED', 'UNKNOWN') and
-             raw['verification'] in ('SOURCE_REPORTED', 'PRIMARY_SOURCE_CONFIRMED') and
-             retrieved <= utc(as_of) and (published is None or published <= retrieved) and
-             (event is None or event <= retrieved or raw['event_kind'] == 'SCHEDULED'))
+    retrieved = _timestamp(raw['retrieved_at'], 'retrieved_at')
+    published = _timestamp(raw['published_at'], 'published_at') if raw.get('published_at') is not None else None
+    event = _timestamp(raw['event_at'], 'event_at') if raw.get('event_at') is not None else None
+    kind = raw.get('event_kind', 'UNKNOWN')
+    verification = raw.get('verification', 'SOURCE_REPORTED')
+    _require(kind in ('OCCURRED', 'SCHEDULED', 'UNKNOWN') and
+             verification in ('SOURCE_REPORTED', 'PRIMARY_SOURCE_CONFIRMED'))
+    if retrieved > utc(as_of):
+        raise ContractError('EXTERNAL_CONTEXT_RETRIEVED_AT_IN_FUTURE')
+    if published is not None and published > retrieved:
+        raise ContractError('EXTERNAL_CONTEXT_PUBLISHED_AFTER_RETRIEVAL')
+    if event is not None and event > retrieved and kind != 'SCHEDULED':
+        raise ContractError('EXTERNAL_CONTEXT_FUTURE_EVENT_REQUIRES_SCHEDULED')
     zone = raw.get('event_timezone')
-    return {'url': url, 'publisher': _text(raw['publisher']), 'event_kind': raw['event_kind'],
+    return {'url': url, 'publisher': _text(raw['publisher']), 'event_kind': kind,
             'event_at': event.isoformat() if event is not None else None,
             'published_at': published.isoformat() if published is not None else None,
             'retrieved_at': retrieved.isoformat(), 'event_timezone': _text(zone) if zone is not None else None,
-            'fact': _text(raw['fact']), 'verification': raw['verification'],
-            'uncertainty': _text(raw['uncertainty']) if raw['uncertainty'] is not None else None,
+            'fact': _text(raw['fact']), 'verification': verification,
+            'uncertainty': _text(raw['uncertainty']) if raw.get('uncertainty') is not None else None,
             **{key:_text(raw[key]) for key in SOURCE_CONTEXT_FIELDS if key in raw}}
 
 
@@ -91,8 +108,11 @@ def accept(raw, known, as_of, request_id):
              isinstance(sources, list) and isinstance(reuse, list) and
              all(isinstance(key, str) and key in known for key in reuse))
     rows = {}
-    for item in sources:
-        row = _source(item, as_of)
+    for ordinal, item in enumerate(sources, 1):
+        try:
+            row = _source(item, as_of)
+        except ContractError as error:
+            raise ContractError(f'{error}:sources[{ordinal}]') from None
         rows[fact_id(KIND, row)] = row
     cited = list(dict.fromkeys([*rows, *reuse]))
     limitation = _text(raw['limitation']) if 'limitation' in raw else None

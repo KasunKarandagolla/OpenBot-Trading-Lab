@@ -59,6 +59,38 @@ def bind_research_payload(payload, request):
                            'trade_authorization':False},request)
 
 
+class EvidenceReferences:
+    """Project exact IDs into short references for one job's existing interface."""
+
+    def __init__(self, run_id):
+        self.run_id = run_id
+        self.ids = {}
+
+    def show(self, evidence_id):
+        ref = 'E' + fact_id(self.run_id, evidence_id)[:12]
+        if self.ids.setdefault(ref, evidence_id) != evidence_id:
+            self.ids[ref] = None
+            return evidence_id
+        return ref
+
+    def resolve(self, value):
+        if isinstance(value, str) and re.fullmatch(r'E[0-9a-f]{12}', value):
+            if value in self.ids and self.ids[value] is None:
+                raise ContractError('RESEARCH_REFERENCE_AMBIGUOUS')
+            return self.ids.get(value, value)
+        return value
+
+    def bind(self, row):
+        if not isinstance(row, dict):
+            return row
+        fields = {'evidence_id', 'room_evidence_id', 'candidate_evidence_id', 'after', 'within'}
+        lists = {'ids', 'evidence_ids', 'support', 'contradiction', 'historical', 'reuse'}
+        return {k: self.resolve(v) if k in fields else
+                   [self.resolve(i) for i in v] if k in lists and isinstance(v, list) else
+                   [self.bind(i) for i in v] if k == 'facts' and isinstance(v, list) else
+                   self.bind(v) if k in ('scenario', 'basis') else v for k, v in row.items()}
+
+
 class EvidenceIndex:
     def __init__(self):
         self.items = {}
@@ -443,6 +475,7 @@ def run_research(*, run_id, index, members, coverage, context, clock, remaining,
     requested, refreshed, question_ids = set(), {}, set()
     feedback, market_context, prepared = [], [], set()
     assessments, dispositions = {}, {}
+    context_from_assessment = False
     rolling_status, carried = rolling_context or ('EMPTY', {})
     context_rows, context_result = {}, None
     contribution = {'status': 'NOT_SUBMITTED', 'evidence_ids': []}
@@ -451,6 +484,15 @@ def run_research(*, run_id, index, members, coverage, context, clock, remaining,
     reconciliation_seen = set()
     presented_answers = {}
     inspected_answers = set()
+    references = EvidenceReferences(run_id) if publish_overview is not None else None
+
+    def bind(row):
+        return references.bind(row) if references else row
+
+    def show_items(view, key):
+        if references:
+            for row in view[key]:
+                row['ref'] = references.show(row['id'])
 
     def context_view(at):
         return {'rolling_status':rolling_status, 'last_submission':context_result,
@@ -462,7 +504,7 @@ def run_research(*, run_id, index, members, coverage, context, clock, remaining,
         from .research_evidence import research_overview
         at = clock()
         overview, observations, presented = research_overview(
-            run_id, index, members, coverage, context, context_view(at), at)
+            run_id, index, members, coverage, context, context_view(at), at, references=references)
         overview['evidence_revision'] = fact_id(run_id, sorted(index.items))
         overview_ref = publish_overview(overview, observations)
         exposed.update(presented)
@@ -520,6 +562,10 @@ def run_research(*, run_id, index, members, coverage, context, clock, remaining,
                 body['overview'] = overview_ref
                 if context_result:
                     body['external_context_status'] = context_result
+                if context_rows:
+                    body['external_source_refs'] = {references.show(i):i for i in context_rows}
+                body['remaining_assessments'] = [k for k in obligations if k not in assessments]
+                body['unresolved_questions'] = unresolved_questions()
             request = {**body, 'material_sha256': digest(encode(body, compact=True).encode())}
             try:
                 require(len(encode(request, compact=True).encode()) < PACKET_BYTES,
@@ -561,25 +607,33 @@ def run_research(*, run_id, index, members, coverage, context, clock, remaining,
                     eligible_context = {key: row for key, row in {**carried, **context_rows}.items()
                                         if overview_ref is not None or
                                         key in request.get('external_context', {}).get('items', {})}
-                    revised, rows = external_context.accept(reply['external_context'], eligible_context,
+                    revised, rows = external_context.accept(bind(reply['external_context']), eligible_context,
                                                             clock(), stage)
                     combined = {**context_rows, **rows}
                     require(len(encode(combined, compact=True).encode()) <= external_context.MAX_BYTES,
                             'EXTERNAL_CONTEXT_CAPACITY')
                     context_rows, contribution = combined, revised
                     context_result = 'ACCEPTED'
-                except ContractError:
+                except ContractError as error:
                     context_result = 'REJECTED'
-                    rejections.append({'action': 'EXTERNAL_CONTEXT', 'reason': 'EXTERNAL_CONTEXT_CONTRACT'})
+                    issue = {'action':'EXTERNAL_CONTEXT','reason':str(error)}
+                    if references:
+                        feedback.append({'external_context_rejection':issue})
+                    rejections.append(issue)
+            accepted_universe = False
             for row in reply.get('assessments', []):
                 try:
+                    row = bind(row)
                     require(isinstance(row, dict) and {'scope','evidence_ids','interpretation'} <= set(row)
                             <= {'scope','evidence_ids','interpretation','facts'}
                             and isinstance(row['scope'], str) and row['scope'] in obligations,
                             'RESEARCH_ASSESSMENT_CONTRACT')
                     scope = row['scope']
                     ids = citations(row['evidence_ids'], visible)
-                    require(obligations[scope]['id'] in ids, 'RESEARCH_ASSESSMENT_SCOPE')
+                    scope_id = obligations[scope]['id']
+                    if references and scope_id in visible and scope_id not in ids:
+                        ids.insert(0, scope_id)
+                    require(scope_id in ids, 'RESEARCH_ASSESSMENT_SCOPE')
                     scoped = [i for i in ids if visible[i]['qualification'] == 'QUALIFIED'
                               and (scope == 'universe' or visible[i]['timeframe'] == scope)]
                     require(scoped, 'RESEARCH_ASSESSMENT_QUALIFIED_EVIDENCE')
@@ -600,6 +654,7 @@ def run_research(*, run_id, index, members, coverage, context, clock, remaining,
                         'evidence_cutoffs':{tf:sorted({visible[i]['cutoff'] for i in scoped
                             if visible[i]['timeframe']==tf and visible[i]['cutoff']}) for tf in TIMEFRAMES}}
                     examined.update(ids)
+                    accepted_universe |= scope == 'universe'
                 except ContractError as error:
                     scope = row.get('scope') if isinstance(row, dict) else None
                     known_scope = scope if isinstance(scope, str) and scope in obligations else None
@@ -614,9 +669,16 @@ def run_research(*, run_id, index, members, coverage, context, clock, remaining,
                                 and visible[i]['qualification'] == 'QUALIFIED']
                             correction['qualified_examples'].extend(i for i in visible if
                                 visible[i]['kind']=='BROAD_DISTRIBUTION' and visible[i]['qualification']=='QUALIFIED')
+                        if references:
+                            lane = [i for i in visible if visible[i]['kind'] == 'BROAD_DISTRIBUTION'
+                                    and visible[i]['qualification'] == 'QUALIFIED'
+                                    and (known_scope == 'universe' or visible[i]['timeframe'] == known_scope)]
+                            correction['qualified_refs'] = [references.show(i) for i in
+                                sorted(lane or correction['qualified_examples'])]
                     errors.append(correction)
             for row in reply.get('dispositions', []):
                 try:
+                    row = bind(row)
                     require(isinstance(row, dict) and set(row) == {'question_id','resolution','reason','evidence_ids'}
                             and isinstance(row['question_id'], str)
                             and any(q['question_id'] == row['question_id'] for q in questions)
@@ -635,12 +697,12 @@ def run_research(*, run_id, index, members, coverage, context, clock, remaining,
                 except ContractError as error:
                     errors.append({'action':'DISPOSITION', 'reason':str(error)})
             try:
-                examined.update(citations(reply.get('examined', []), visible))
+                examined.update(citations(bind({'evidence_ids':reply.get('examined', [])})['evidence_ids'], visible))
             except ContractError as error:
                 errors.append({'action': 'EXAMINED', 'reason': str(error)})
             for raw in reply.get('findings', []):
                 try:
-                    entry = validate_finding(raw, visible, members, clock(), evidence=index.items)
+                    entry = validate_finding(bind(raw), visible, members, clock(), evidence=index.items)
                     original = findings.get(entry['id'])
                     require(original is None or (original['symbol'], original['timeframe']) ==
                             (entry['symbol'], entry['timeframe']), 'RESEARCH_FINDING_ID_COLLISION')
@@ -653,9 +715,13 @@ def run_research(*, run_id, index, members, coverage, context, clock, remaining,
                                    'reason': str(error)})
             if 'context' in reply:
                 try:
-                    require(isinstance(reply['context'], list), 'RESEARCH_CONTEXT_CONTRACT')
+                    rows = reply['context']
+                    if references and isinstance(rows, dict):
+                        rows = [rows]
+                    require(isinstance(rows, list), 'RESEARCH_CONTEXT_CONTRACT')
                     revised = []
-                    for row in reply['context']:
+                    for row in rows:
+                        row = bind(row)
                         require(isinstance(row, dict) and {'text','evidence_ids'} <= set(row)
                                 <= {'text','evidence_ids','historical'}, 'RESEARCH_CONTEXT_CONTRACT')
                         cites = citations(row['evidence_ids'], visible)
@@ -665,8 +731,16 @@ def run_research(*, run_id, index, members, coverage, context, clock, remaining,
                                         'historical': historical, 'accepted_as_of': clock()})
                         examined.update(cites)
                     market_context = revised
+                    context_from_assessment = False
                 except ContractError as error:
-                    errors.append({'action': 'CONTEXT', 'reason': str(error)})
+                    errors.append({'action':'CONTEXT', 'reason':str(error),
+                                   **({'field':'context', 'example':{'text':'Interpret the evidence',
+                                       'evidence_ids':['USE_A_DISPLAYED_REF']}} if references else {})})
+            elif references and accepted_universe and (context_from_assessment or not market_context):
+                context_from_assessment = True
+                universe = assessments['universe']
+                market_context = [{'text':universe['interpretation'],
+                    'evidence_ids':universe['evidence_ids'], 'historical':[], 'accepted_as_of':clock()}]
             last_completed = 'validate_research_content'
             operation = 'targeted_investigation'
             if reply.get('investigate'):
@@ -679,11 +753,13 @@ def run_research(*, run_id, index, members, coverage, context, clock, remaining,
                             'research_checkpoint', request_id=stage)
                 if progress:
                     progress(operation)
-            for question in reply.get('investigate', []):
+            for ordinal, question in enumerate(reply.get('investigate', []), 1):
                 if usable_time() <= 0:
                     errors.append({'action':'INVESTIGATE','reason':'RESEARCH_FINALIZATION_RESERVE'})
                     break
                 try:
+                    if references and isinstance(question, dict) and 'id' not in question:
+                        question = {**question, 'id':f'q-{stage[9:]}-{ordinal}'}
                     qid = question.get('id') if isinstance(question, dict) else None
                     require(isinstance(qid, str) and qid and qid not in question_ids,
                             'RESEARCH_QUESTION_ID_INVALID_OR_DUPLICATE')
@@ -701,6 +777,7 @@ def run_research(*, run_id, index, members, coverage, context, clock, remaining,
                     prepared.update(ids)
                     presented_answers[qid] = ids
                     answer['presented_ids'] = sorted(ids)
+                    show_items(view, 'observations')
                     feedback.append({'question':{**{k:v for k,v in answer.items() if k!='evidence_ids'}, **view,
                                                  'evidence_ids':view['presented_ids']}})
                 except ContractError as error:
@@ -709,18 +786,34 @@ def run_research(*, run_id, index, members, coverage, context, clock, remaining,
                     errors.append({'action': 'INVESTIGATE', 'reason': str(error)})
                 investigation = None
             operation = 'evidence_inspection'
-            for question in reply.get('inspect', []):
+            for ordinal, question in enumerate(reply.get('inspect', []), 1):
                 try:
                     free = PACKET_BYTES // 2 - len(encode(feedback, compact=True).encode())
                     require(free > 1024, 'RESEARCH_MODEL_PACKET_CAPACITY')
-                    page = index.inspect(question, free)
+                    page = index.inspect(bind(question), free)
                     requested.update(row['id'] for row in page['items'])
                     inspected = {row['id'] for row in page['items'] if 'payload' in row}
                     prepared.update(inspected)
                     inspected_answers.update(inspected)
+                    if references:
+                        page = {**page, 'items':[dict(row) for row in page['items']]}
+                        show_items(page, 'items')
+                        if page['after']:
+                            page['after_ref'] = references.show(page['after'])
                     feedback.append({'inspection': page})
                 except ContractError as error:
-                    errors.append({'action': 'INSPECT', 'reason': str(error)})
+                    correction = {'action':'INSPECT', 'reason':str(error)}
+                    if references and isinstance(question, dict):
+                        correction['entry'] = ordinal
+                        unknown = [value for key in ('ids','within','after')
+                            for value in (question[key] if isinstance(question.get(key), list)
+                                          else [question[key]] if key in question else [])
+                            if isinstance(value, str) and value not in index.items
+                            and value not in references.ids]
+                        if unknown:
+                            correction['unknown_references'] = [value[:80] for value in unknown[:10]]
+                        correction['retry'] = 'Use a displayed ref or inspect by symbol, timeframe and kind.'
+                    errors.append(correction)
             revise = False
             if reply.get('finalize'):
                 reconciling = True
@@ -755,6 +848,7 @@ def run_research(*, run_id, index, members, coverage, context, clock, remaining,
                             view = index.answer_view({**result,'scope':scope},now,
                                 max(0,PACKET_BYTES//2-len(encode(feedback,compact=True).encode())))
                             prepared.update(view['presented_ids'])
+                            show_items(view, 'observations')
                             feedback.append({'refresh':view})
                     feedback.append({'reconciliation':{
                         'finding_id':record['finding_id'],

@@ -51,7 +51,7 @@ def comparison_measurement(index, row, field, as_of):
     return item
 
 
-def research_overview(run_id, index, members, coverage, context, external, as_of):
+def research_overview(run_id, index, members, coverage, context, external, as_of, *, references=None):
     """Project the existing index into one overview and an all-contract CSV."""
     import csv
     import io
@@ -67,7 +67,8 @@ def research_overview(run_id, index, members, coverage, context, external, as_of
     text = io.StringIO(newline='')
     writer = csv.writer(text, lineterminator='\n')
     writer.writerow(('symbol', 'timeframe', 'cutoff', 'temporal_status', 'qualification',
-                     'evidence_id', 'close_vs_prior_range', 'progress16_divided_by_btc', *COMPARISON_FIELDS))
+                     'evidence_id', 'close_vs_prior_range', 'progress16_divided_by_btc', *COMPARISON_FIELDS,
+                     *(['evidence_ref'] if references else [])))
     lanes = {}
     presented = set(context) | {row['id'] for row in scope_rows.values()}
     for tf, scope in coverage.get('price_coverage', {}).items():
@@ -110,7 +111,8 @@ def research_overview(run_id, index, members, coverage, context, external, as_of
             writer.writerow((name, tf, cutoff, temporal, row['qualification'] if row else 'UNAVAILABLE',
                              row['id'] if values else '', position,
                              str(values['progress16']/btc_value) if btc_value and 'progress16' in values else '',
-                             *(str(values[k]) if k in values else '' for k in COMPARISON_FIELDS)))
+                             *(str(values[k]) if k in values else '' for k in COMPARISON_FIELDS),
+                             *([references.show(row['id']) if values else ''] if references else [])))
         descriptive = {}
         numbers = {}
         for field, values in distributions.items():
@@ -155,6 +157,14 @@ def research_overview(run_id, index, members, coverage, context, external, as_of
         claim = item['payload']
         context_view.append({'id':i, **{k:v for k,v in claim.items() if k not in ('missing','evidence_ids')},
                              'missing_count': len(claim.get('missing', ()))})
+    if references:
+        for lane in lanes.values():
+            key = lane['distribution_evidence_id']
+            if key in presented:
+                lane['distribution_ref'] = references.show(key)
+        for row in context_view:
+            row['ref'] = references.show(row['id'])
+        external = {**external, 'refs':{references.show(key):key for key in external['items']}}
     overview = {'run_id':run_id, 'as_of':as_of, 'universe_evidence_id':scope_rows.get('universe',{}).get('id'),
                 'eligible_contracts':len(names), 'acquisition_complete':coverage.get('acquisition_complete', False),
                 'lanes':lanes, 'benchmark_and_market_context':context_view,
@@ -173,16 +183,26 @@ def qualified_reading(scope):
 
 
 def qualify_screen_reading(observation):
-    """A source certificate does not turn an incomplete response into a fact."""
+    """A certificate still needs evidence for the individual closed-window reading."""
     o = observation
-    if (o.get('value') is not None and o.get('verdict') == 'SUPPORTED'
-            and type(o.get('observed_history_bars')) is int
-            and o['observed_history_bars'] >= o['required_closed_bars']
-            and utc(o['window_end_utc']) == utc(o['requested_cutoff_utc'])
-            and utc(o['received_at_utc']) >= utc(o['window_end_utc'])):
-        return {**o, 'complete': True, 'claim_qualification': 'QUALIFIED_REGISTERED_SCOPE',
-                'source_scope': 'REGISTERED_BINANCE_FUTURES_EXPRESSION_AND_WINDOW'}
-    return o
+    if (o.get('value') is None or o.get('verdict') != 'SUPPORTED'
+            or utc(o['window_end_utc']) != utc(o['requested_cutoff_utc'])
+            or utc(o['received_at_utc']) < utc(o['window_end_utc'])):
+        return o
+    count = o.get('observed_history_bars')
+    status = o.get('history_status')
+    if count is None and o.get('measurement_id') == 'close' and o['required_closed_bars'] == 1:
+        last = o.get('source_reported_closed_close')
+        try:
+            if last is not None and number(last, positive=True) == number(o['value'], positive=True):
+                count, status = 1, 'ALIGNED_OUTPUT_CLOSE'
+        except ContractError:
+            return o
+    if type(count) is not int or count < o['required_closed_bars']:
+        return o
+    return {**o, 'complete': True, 'claim_qualification': 'QUALIFIED_REGISTERED_SCOPE',
+            'observed_history_bars': count, 'history_status': status,
+            'source_scope': 'REGISTERED_BINANCE_FUTURES_EXPRESSION_AND_WINDOW'}
 
 
 class ResearchEvidence:

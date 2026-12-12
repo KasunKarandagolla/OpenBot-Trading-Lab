@@ -382,6 +382,11 @@ def normalize_columns(names,data,metadata,*,pack,instruments,cutoff):
         for name,reason in missing.items():
             if failures.get(name)=='INVALID_SCALAR_OR_CLOCK' and not receipt.truncated:
                 failures[name]=reason
+        if j in closes:
+            reported_closes = {row['symbol']:row['last'] for row in data['results']
+                               if row.get('symbol') in names and 'last' in row}
+            for o in values:
+                o['source_reported_closed_close'] = reported_closes.get(o['instrument']['native_symbol'])
         for o in values:
             if o['value'] is None:
                 failures[o['instrument']['native_symbol']]=o['null_reason']

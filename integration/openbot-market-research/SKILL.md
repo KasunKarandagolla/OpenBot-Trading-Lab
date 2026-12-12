@@ -2,7 +2,7 @@
 name: openbot-market-research
 description: Conduct independent, read-only market research on one owner request and deliver its evidence-linked report.
 metadata:
-  version: "8.5.0"
+  version: "8.6.0"
 ---
 
 ## One authorized job
@@ -52,10 +52,10 @@ questions to explore. Use approved methods and their evidential boundaries.
 Examine quiet, emerging, developing, continuation, reversal and countertrend
 structures as the evidence warrants. Submit useful supported assessments as
 soon as they are ready, then deepen or revise them as questions are resolved.
-Use displayed IDs directly. Inspect further only when new detail matters. For
-assessments cite the universe or timeframe scope ID plus a qualified lane
-distribution or comparison ID. Use feedback to correct rejected citations and
-continue from assessments already accepted.
+Cite the short refs displayed beside distributions, CSV rows and answers.
+Use scope names for assessments; the runner binds their scope evidence.
+Inspect by symbol, timeframe and kind when you need new evidence. Correct only
+the rejected item; accepted assessments and findings carry forward.
 
 Use quietness, narrowing range width, close position, relative strength and
 participation together to find structures with room to develop. Compare them with
@@ -80,26 +80,24 @@ first obstacle. Keep uncertainties and material unanswered questions visible.
 
 ## Submit research
 
-Write a UTF-8 JSON object containing the exact active request_id and the
-substantive reply. An atomic write to the status draft_path followed by the
-displayed submit command preserves the same timely-draft fallback. For a
-one-command write and submit, add --payload with a UTF-8 file path under the
-checkout's work directory, or --payload - for UTF-8 standard input. The caller
-must explicitly name the intended request in the payload. Leave envelope
-identities, hashes and trade authorization to the local submit command.
+Send one UTF-8 JSON object with the status submit command and `--payload -`
+(or a UTF-8 file under the checkout's work directory). The command's active
+stage binds the reply. If writing directly to the status draft_path as a
+timely fallback, include the exact active request_id and write atomically.
+Use displayed refs without editing or expanding them.
 
 Use the fields you need:
 
-- inspect takes filters such as kind, symbol, timeframe and ids. Continue via
-  the returned after cursor. Filter by the exact observation ID and use
-  page_bytes if needed. Use within with a parent ID for its dependencies.
-- investigate takes id, operation, symbol, timeframe, question and changes
+- inspect takes kind, symbol, timeframe or ids (short refs). Use the returned
+  after_ref as after. Use within with a parent ref for its dependencies.
+- investigate takes operation, symbol, timeframe, question and changes
   (two decision consequences). Use aligned start and end for closed history,
   range, methods, specialist evidence, bar flow, anchored value or relative
   strength. SPECIALIST_POINT instead uses an approved method and no time
-  window. The results give substantive observations and citable IDs. Read
-  deeper dependencies only where the question requires it. Keep a genuinely
-  material unavailable answer unresolved.
+  window. An explicit id is optional. When the answer arrives, cite its ref
+  and say what it supports, what still favors the rival, and whether a
+  conditional finding is ready. Add a further question only if its answer
+  could change the conclusion. Leave material unavailable answers unresolved.
 - FORMULA_EVALUATE uses an eligible native symbol and `formula` with `expression`,
   `units`, `minimum_bars` and optional numeric `parameters`. FORMULA_SCREEN uses
   a native symbol or `ALL` and `formula` with `rules`, optional `logic` (`all`
@@ -113,10 +111,11 @@ Use the fields you need:
   history. Provider-reported matches guide investigation. Confirm material facts
   with qualified measurements or an aligned independent history. Missing screen
   rows do not establish nonmatches.
-- assessments records scope (universe, 4h, 1h, 15m), evidence_ids and
-  interpretation. Cite the overview's scope ID and useful qualified evidence
-  from that scope. Findings, assessments and context may be revised as you
-  learn. Use context for concise evidence-linked executive conclusions.
+- assessments takes scope (universe, 4h, 1h, 15m), evidence_ids (short refs)
+  and interpretation. Cite a qualified distribution or comparison from that
+  scope. Use the universe assessment for the cross-timeframe executive read.
+  An optional context object with text and evidence_ids can add or replace
+  that read. Revise the specific assessment or finding as you learn.
 - findings takes id, symbol, timeframe, priority, status, structure, maturity,
   direction, trigger, invalidation, rival, uncertainty, support, contradiction,
   facts, scenario, room_evidence_id and method. Use empty evidence lists and
@@ -160,8 +159,9 @@ hypothesis and how much it supports that interpretation.
 
 Send context in external_context using status, sources and/or reuse of the
 overview's context IDs, sections, executive and limitation as applicable. Source
-records use url, publisher, event_kind, event_at, published_at, retrieved_at,
-fact, verification and uncertainty. Add scope, units, estimate_status and
+records require url, publisher, retrieved_at and fact. Add event_kind, event_at,
+published_at, verification and uncertainty as supported. Timestamps include
+an explicit UTC offset. Cite a prior source using its displayed ref in reuse. Add scope, units, estimate_status and
 asset_relevance when the information supports them. Include material context
 even when it supplies no qualified contract-level measurement. Submit useful
 sourced context with the first substantive reply and update it when later evidence

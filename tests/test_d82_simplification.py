@@ -54,7 +54,7 @@ class BoundSubmission(unittest.TestCase):
                         with self.assertRaisesRegex(ContractError,'RUNNER_OVERVIEW_INTEGRITY'):
                             transport.submit(root/'review',stage,payload=payload)
                         changed.write_bytes(saved)
-                        self.assertEqual(transport.submit(root/'review',stage,payload=payload)['status'],'ACCEPTED')
+                        self.assertEqual(transport.submit(root/'review',stage,payload={'finalize':True})['status'],'ACCEPTED')
                     else:
                         transport._publish(draft,encode(payload).encode())
                     accepted=transport.wait(root/'review',stage,1 if mode=='fallback' else 30,request=request,evidence=body)
@@ -63,6 +63,29 @@ class BoundSubmission(unittest.TestCase):
                     receipt=json.loads((draft.parent/'accepted.json').read_bytes())
                     self.assertEqual(receipt['accepted_by'],'submit' if mode=='explicit' else 'worker_deadline')
                     self.assertEqual(receipt['reply_sha256'],digest(accepted.encode()))
+
+
+class CompactReferences(unittest.TestCase):
+    def test_same_job_reconstruction_and_ambiguous_or_foreign_reference(self):
+        from researcher.research_loop import EvidenceReferences, citations
+
+        exact = 'a'*64
+        original = EvidenceReferences('job-one')
+        ref = original.show(exact)
+        reopened = EvidenceReferences('job-one')
+        self.assertEqual(reopened.show(exact), ref)
+        self.assertEqual(reopened.resolve(ref), exact)
+        second_job = EvidenceReferences('job-two')
+        self.assertNotEqual(second_job.show(exact), ref)
+        with self.assertRaisesRegex(ContractError, 'RESEARCH_CITATION_UNKNOWN'):
+            citations([second_job.resolve(ref)], {exact: {}})
+        with patch('researcher.research_loop.fact_id', return_value='b'*64):
+            collision = original.show(exact)
+            other = 'c'*64
+            self.assertEqual(original.show(other), other)
+            with self.assertRaisesRegex(ContractError, 'RESEARCH_REFERENCE_AMBIGUOUS'):
+                original.resolve(collision)
+            self.assertEqual(original.resolve(ref), exact)
 
 
 @unittest.skipUnless(os.environ.get('D82_RETAINED_ORIGINAL') and os.environ.get('D82_RETAINED_REPLAY')

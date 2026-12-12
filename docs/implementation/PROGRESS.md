@@ -1,3 +1,30 @@
+# D82 December 12 acquisition and Researcher interaction correction
+
+- Starting commit `3db50e37003698004194ffc95a6dc86cb0a37e41`. The ordinary
+  scanner plans remote core batches only for the exact scope where certified
+  Basis observations can replace a native closed window. It uses existing
+  native windows for the rest and repairs incomplete remote results selectively.
+  Optional remote participation stays available where no native repair is needed.
+- The retained 520-contract, three-timeframe job gave 12,478 agreements in 12,480
+  comparisons at absolute tolerance 1e-10. All 12,480 retained Basis readings lacked
+  a returned history count. The two 15M quiet-percentile differences concern
+  CYSUSDT and RAREUSDT. Matching current close and cutoff do not establish the
+  provider's full historical rank inputs. No new production certificate was activated.
+- Skill 8.6.0 uses deterministic job-local references for visible observations.
+  The active submit command supplies transport binding and the scoped assessment
+  supplies its own scope identifier. The loop preserves accepted work, allows
+  progressive interpretations and uses an accepted universe assessment as the
+  executive read until the Researcher supplies a separate one. The sealed report
+  continues to cite exact evidence. External timestamp normalization requires
+  an explicit offset and keeps original temporal validity checks.
+- Seven accepted replies were recovered and hash-verified. Their rejection
+  patterns include mistyped references, the prior UTC-only external input
+  parser and a plain-text context in place of a structured citation.
+- Full-market publication and Formula Lab follow-through are independently
+  exercised with scripted network-isolated fixtures. Model effectiveness,
+  provider history attestation, production timing and owner delivery remain
+  live acceptance items. No provider, account, expenditure or trading changes.
+
 # D82 December 12 consolidated reliability and Formula Lab
 
 - Read the accepted D82 consultation, the governing analytical blueprint and its

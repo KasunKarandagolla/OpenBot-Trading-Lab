@@ -147,6 +147,7 @@ def qualify_d82_basis(*, environment, samples, participation=False, contract_onl
     from .inventory import InventorySnapshot
     from .numerics import validate_bars
     from .pack_contracts import contracts, make_remote_pack
+    from .research_evidence import qualify_screen_reading
     from .screening import BasisScreenSource, PartitionEngine, RequestBudget
     from .settings import load_config, ordinary_basis_limit
 
@@ -201,7 +202,8 @@ def qualify_d82_basis(*, environment, samples, participation=False, contract_onl
         for pack in packs:
             result = results[pack.timeframe]
             observations = result.pop('observations')
-            by_symbol = {(o['instrument']['native_symbol'],o['measurement_id']):o for o in observations}
+            by_symbol = {(o['instrument']['native_symbol'],o['measurement_id']):qualify_screen_reading(o)
+                         for o in observations}
             result['pack_contract_sha256'] = digest(encode(specs[pack.id]).encode())
             checks = []
             column_specs = {row['id']:row for row in specs[pack.id]['columns']}

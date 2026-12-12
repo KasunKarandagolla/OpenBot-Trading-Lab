@@ -704,12 +704,16 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                             pid,n,tf,cutoffs[tf],as_of=at,schema_hash=schema_hash,contract_hash=contract_hash))
                     pack_hashes = {pid:digest(encode(p).encode()) for pid,p in pack_specs.items()}
                     if ordinary:
-                        from .research_evidence import qualify_screen_reading
+                        from .research_evidence import BROAD_FIELDS, qualify_screen_reading
+
+                        def qualified_column(pid, symbol, tf, cutoff, field, at):
+                            return sources.qualified_pack_column(pid, symbol, tf, cutoff, field,
+                                as_of=at, schema_hash=schema_hash, contract_hash=pack_hashes[pid])
+
                         def promote_registered(pid, observation):
-                            if sources.qualified_pack_column(pid, observation['instrument']['native_symbol'],
+                            if qualified_column(pid, observation['instrument']['native_symbol'],
                                     observation['timeframe'], observation['window_end_utc'],
-                                    observation['measurement_id'], as_of=evaluation_time(), schema_hash=schema_hash,
-                                    contract_hash=pack_hashes[pid]):
+                                    observation['measurement_id'], evaluation_time()):
                                 return qualify_screen_reading(observation)
                             return observation
                     qualified_members={pid:pack_members(pid) for pid,p in pack_specs.items()
@@ -862,10 +866,15 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                     for tf in broad_timeframes:
                         pid='CORE_'+tf.upper()
                         scope=qualified_members.get(pid,())
-                        if ordinary and mode == 'LIVE' and source_schema is not None:
-                            # Run remote analytics across eligible contracts. Only
-                            # certified and temporally valid readings replace native evidence.
-                            price_packs.append(make_remote_pack(pid,inventory.eligible_symbols))
+                        if ordinary and mode == 'LIVE':
+                            # A native window answers every missing essential field together.
+                            # Use a Basis core partition where its certified columns can
+                            # replace that window. Response omissions still get native repair.
+                            at = evaluation_time()
+                            remote_scope = tuple(n for n in scope if n not in quarantined and all(
+                                qualified_column(pid, n, tf, cutoffs[tf], field, at)
+                                for field in BROAD_FIELDS))
+                            price_packs.append(make_remote_pack(pid, remote_scope))
                         elif pid in qualified_packs or (ordinary and scope) or (tf=='4h' and scope):
                             price_packs.append(make_remote_pack(pid,scope))
                         else:
@@ -946,12 +955,19 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                             tuple(result['evaluated_symbols'])))
 
                     if ordinary:
-                        from .research_evidence import BROAD_FIELDS, qualified_reading
+                        from .research_evidence import qualified_reading
                         for tf in broad_timeframes:
                             pid = 'PARTICIPATION_'+tf.upper()
-                            if not qualified_members.get(pid):
+                            scope = qualified_members.get(pid, ())
+                            if mode == 'LIVE':
+                                # Native windows already contain quote volume. Only ask Basis
+                                # for participation where a remote core row needs no native repair.
+                                scope = tuple(n for n in scope if all(qualified_reading(
+                                    rows_by_tf[tf].get(n, {}).get('fields', {}).get(field, {}))
+                                    for field in BROAD_FIELDS))
+                            if not scope:
                                 continue
-                            optional = engine.run(screen_inventory,make_remote_pack(pid,qualified_members[pid]),cutoffs[tf])
+                            optional = engine.run(screen_inventory,make_remote_pack(pid,scope),cutoffs[tf])
                             for observation in optional.pop('observations'):
                                 include_observation(rows_by_tf[tf],promote_registered(pid,observation))
                             report['optional_packs'].append(optional)
@@ -1038,7 +1054,8 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                             if (n,tf) in history_status}
                         if result['local_complement_symbols'] and not result['requested_symbols']:
                             result.update(source_id='OFFICIAL_BINANCE_SELECTED_CANDLES',
-                                operating_scope='LOCAL_COMPLEMENT_SAMPLE; REMOTE_UNQUALIFIED')
+                                operating_scope=('BROAD_CLOSED_WINDOW; NO_SUFFICIENT_REMOTE_SCOPE' if ordinary
+                                                 else 'LOCAL_COMPLEMENT_SAMPLE; REMOTE_UNQUALIFIED'))
                         if ordinary:
                             result['column_units']['quote_rvol32'] = CORE['quote_rvol32'].units
                         from .screening import field_coverage
@@ -1102,10 +1119,12 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                         if not r['values'].get('progress16'):continue
                         if ordinary and not qualified_reading(r['fields'].get('progress16', {})):
                             continue
+                        reading = r['fields']['progress16']
+                        received = reading['received_at_utc']
                         f=Fact(fact_id(n,cutoffs['1h'],'RETURN16'),members[n],'CLOSED_LOG_RETURN_16',
                             D(str(r['values']['progress16'])).ln(),'LOG_RETURN','1h',cutoffs['1h'],
-                            r['received_at'],r['received_at'],r['received_at'],'BASIS_SAMPLED_QUALIFIED_PRICE',
-                            r['source_hashes'][0],'EXACT_REPORTED',True,'QUALIFIED',mode,7200)
+                            received,received,received,reading['source_scope'],
+                            reading['source_response_hash'],'EXACT_REPORTED',True,'QUALIFIED',mode,7200)
                         facts[f.id]=f;return_ids.append(f.id)
                     union={}
                     def nominate(n,tf,route,families,question):
