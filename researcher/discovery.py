@@ -422,11 +422,13 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
     import os
     cpu_start=os.times()
     spec=config['session5'];cutoffs={tf:closed_cutoff(start,tf) for tf in ('1h','15m','4h')}
-    # The archived and legacy two-stage scans retain their original broad
-    # price scope. Ordinary research and the current synthetic capture use
-    # three independent lanes. Targeted benchmark history can still use 4H.
-    three_lane_scope = mode == 'SYNTHETIC' and ai_research is None or ordinary and mode == 'LIVE'
-    broad_timeframes = DISCOVERY_TIMEFRAMES if three_lane_scope else ('15m', '1h')
+    # Retain the existing broad scope for both ordinary and native live
+    # research. Archived packets and the older direct diagnostics have their
+    # own two-lane price scope, with 4H available for targeted benchmarks.
+    legacy_direct = mode == 'LIVE' and not ordinary and ai_research is None
+    legacy_file_replay = mode == 'SYNTHETIC' and ai_research is not None
+    broad_timeframes = (('15m', '1h') if mode == 'AUTHENTIC_REPLAY' or legacy_direct or legacy_file_replay
+                        else DISCOVERY_TIMEFRAMES)
     partition_size=config['external_discovery']['partition_size']
     completion=config.get('session55',{})
     recovery=config.get('recovery',{}) if mode=='LIVE' else {}
