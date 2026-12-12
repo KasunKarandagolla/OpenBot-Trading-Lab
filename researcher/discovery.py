@@ -411,6 +411,7 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
     if type(native_max_cards) is not int or not 1<=native_max_cards<=12:raise ContractError('AGENT_INPUT_SIZE')
     if route_ablation is not None and (mode!='SYNTHETIC' or not set(route_ablation)<={'A','B','C'}):
         raise ContractError('OFFLINE_REPLAY_SCOPE')
+    from .ai_core import FILE_TRANSPORT
     ordinary = research_exchange is not None
     qualification_path = ROOT/'work/d82-source-qualifications.json'
     if sources is None and ordinary and mode == 'LIVE' and qualification_path.exists():
@@ -426,7 +427,8 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
     # research. Archived packets and the older direct diagnostics have their
     # own two-lane price scope, with 4H available for targeted benchmarks.
     legacy_direct = mode == 'LIVE' and not ordinary and ai_research is None
-    legacy_file_replay = mode == 'SYNTHETIC' and ai_research is not None
+    legacy_file_replay = (mode == 'SYNTHETIC' and ai_research is not None
+                          and ai_research.transport == FILE_TRANSPORT)
     broad_timeframes = (('15m', '1h') if mode == 'AUTHENTIC_REPLAY' or legacy_direct or legacy_file_replay
                         else DISCOVERY_TIMEFRAMES)
     partition_size=config['external_discovery']['partition_size']
@@ -866,7 +868,11 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                         if pid in qualified_packs or (ordinary and scope) or (tf=='4h' and scope):
                             price_packs.append(make_remote_pack(pid,scope))
                         else:
-                            scope=inventory.eligible_symbols if tf!='4h' and legacy_schema_qualified else ()
+                            # Synthetic archives contain independent 4H source
+                            # windows. Recompute them through the fixture screen
+                            # without treating the live Basis 4H path as qualified.
+                            can_screen = tf != '4h' or (mode == 'SYNTHETIC' and offline_graph is not None)
+                            scope = inventory.eligible_symbols if can_screen and legacy_schema_qualified else ()
                             price_packs.append(make_pack(tf,scope,legacy_columns))
                     eligible=set(inventory.eligible_symbols)
                     local_names=[n for n in screen_inventory.symbols if n in eligible
@@ -1984,7 +1990,7 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                 report['invalidation_counts']['archived_contradiction_records']=report['historical_case_disposition_counts'].get('PRIMARY_CAUSAL_CONTRADICTION',0)
             if ai_research is not None:
                 from copy import deepcopy
-                from .ai_core import (FILE_TRANSPORT, FINAL, REVALIDATION, _select_rows,
+                from .ai_core import (FINAL, REVALIDATION, _select_rows,
                     reconcile)
                 from .candidate_review import conditional_research
                 file_mode = ai_research.transport == FILE_TRANSPORT

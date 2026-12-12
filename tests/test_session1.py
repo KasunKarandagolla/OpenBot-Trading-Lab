@@ -225,7 +225,7 @@ class TransportAndBoundary(unittest.TestCase):
 
     def test_basis_transport_can_count_without_a_fixed_ceiling(self):
         opener = FakeOpener([FakeResponse(b'{}') for _ in range(45)])
-        http = PublicHTTP(max_requests=None, opener=opener)
+        http = PublicHTTP(max_requests=None, opener=opener, basis_anonymous=True)
         payload = {'jsonrpc': '2.0', 'method': 'tools/call',
                    'params': {'name': 'market_candles'}}
         for _ in range(45):
@@ -290,7 +290,8 @@ class TransportAndBoundary(unittest.TestCase):
             "protocolVersion": "2025-03-26", "capabilities": {"tools": {}}}}).encode(),
             headers={"Mcp-Session-Id": "private-session-canary"}), FakeResponse(b"", 202),
             FakeResponse(json.dumps({"jsonrpc": "2.0", "id": 3, "result": {"tools": tools}}).encode())]
-        opener = FakeOpener(responses); client = BasisMCP(PublicHTTP(opener=opener))
+        opener = FakeOpener(responses)
+        client = BasisMCP(PublicHTTP(opener=opener, basis_anonymous=True))
         client.connect()
         self.assertEqual(set(client.tools), READ_TOOLS)
         self.assertEqual(json.loads(opener.requests[1].data)["method"], "notifications/initialized")
