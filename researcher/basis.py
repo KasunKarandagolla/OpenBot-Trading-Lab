@@ -146,7 +146,23 @@ class BasisMCP:
         self.blocked_reason=None;self.blocked_receipt=None;self.cooldown_until=None
         return True
 
+    def _next_credential(self, error):
+        if str(error) != 'HTTP_401' or not getattr(self.http, 'next_basis_credential', lambda: False)():
+            return False
+        self.session = None
+        self.initialized = False
+        self.tools.clear()
+        return True
+
     def connect(self):
+        while True:
+            try:
+                return self._connect()
+            except ProviderError as error:
+                if not self._next_credential(error):
+                    raise
+
+    def _connect(self):
         result = self._rpc("initialize", {"protocolVersion": PROTOCOL, "capabilities": {},
                     "clientInfo": {"name": "openbot-readonly-research", "version": "0.1.0"}})
         if result.get("protocolVersion") != PROTOCOL or "tools" not in result.get("capabilities", {}):
@@ -176,7 +192,12 @@ class BasisMCP:
                 raise ProviderError("MCP_CURSOR_SCHEMA")
         raise ProviderError("TOOLS_LIST_PAGINATION_LIMIT")
 
-    def call(self, name, arguments):
+    def explore(self, name, arguments):
+        if name not in {'formula_evaluate', 'screener_run'}:
+            raise ContractError('RESEARCH_OPERATION_UNAUTHORIZED')
+        return self.call(name, arguments, exploratory=True)
+
+    def call(self, name, arguments, *, exploratory=False):
         if self.blocked_reason:
             raise ProviderError(self.blocked_reason,self.blocked_receipt)
         allowed=(name in READ_TOOLS
@@ -185,7 +206,7 @@ class BasisMCP:
         if not self.initialized or not allowed or name not in self.tools:
             raise ProviderError("RESEARCH_TOOL_NOT_ALLOWED")
         schema = self.tools[name]["inputSchema"]
-        if (self.session5 or self.session6a) and name=='formula_evaluate' and 'ref' not in arguments:
+        if not exploratory and (self.session5 or self.session6a) and name=='formula_evaluate' and 'ref' not in arguments:
             raise ContractError('TARGETED_BOUNDED_REF_REQUIRED')
         if set(arguments) - set(schema.get("properties", {})) or not set(schema.get("required", [])) <= set(arguments):
             raise ContractError("TOOL_ARGUMENT_SCHEMA")
@@ -194,7 +215,15 @@ class BasisMCP:
                 self._validate_live_specialist(name,arguments)
             else:
                 self._validate_specialist_probe(name,arguments)
-        if name in {"formula_evaluate", "screener_run"}:
+        if exploratory:
+            if (name not in {'formula_evaluate', 'screener_run'} or 'ref' in arguments
+                    or arguments.get('timeframe') not in {'4h', '1h', '15m'}):
+                raise ContractError('FORMULA_SCOPE_REQUIRED')
+            for field, value in arguments.items():
+                allowed_values = schema['properties'][field].get('enum')
+                if allowed_values is not None and value not in allowed_values:
+                    raise ContractError('TOOL_ARGUMENT_SCHEMA')
+        elif name in {"formula_evaluate", "screener_run"}:
             if not self.qualification:
                 raise ContractError("UNQUALIFIED_OPERATION_USE_EXPLICIT_PROBE")
             from .settings import load_config
@@ -232,14 +261,21 @@ class BasisMCP:
                 raise ContractError("CLOSED_FORMULA_REQUIRED")
             if name == "screener_run":
                 if (arguments.get("universeSize") not in {20, 50} or arguments.get("quote") != "USDT"
-                        or arguments.get("lookback") != 300 or arguments.get("limit") != 60):
+                        or arguments.get("lookback") not in ({300, 500, 1000, 1500} if exploratory else {300})
+                        or arguments.get("limit") != 60):
                     raise ContractError("BOUNDED_SCREEN_PROBE_REQUIRED")
                 names = arguments.get("manualSymbols", [])
                 if not 1 <= len(names) <= 50 or len(set(names)) != len(names):
                     raise ContractError("EXPLICIT_BOUNDED_PARTITION_REQUIRED")
                 for native in names:
                     symbol(native)
-        result = self._rpc("tools/call", {"name": name, "arguments": arguments})
+        try:
+            result = self._rpc("tools/call", {"name": name, "arguments": arguments})
+        except ProviderError as error:
+            if not self._next_credential(error):
+                raise
+            self.connect()
+            return self.call(name, arguments, exploratory=exploratory)
         return tool_object(result)
 
     def _validate_specialist_probe(self,name,args):

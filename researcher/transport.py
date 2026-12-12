@@ -7,7 +7,7 @@ import json
 import time
 import urllib.error
 import urllib.request
-from urllib.parse import urlencode
+from urllib.parse import parse_qsl, urlencode, urlsplit
 
 from .contracts import ContractError, digest, now_utc, symbol
 
@@ -105,8 +105,8 @@ class PublicHTTP:
             raise ContractError('BASIS_AUTH_CONFIGURATION_INVALID')
         self.basis_anonymous = basis_anonymous
         self.basis_auth_required = basis_auth_required
-        self._basis_token = None
-        self._basis_credentials_loaded = False
+        self._basis_keys = None
+        self._basis_key_index = 0
         self.binance_weighted = binance_weighted
         self.binance_weight_limit = None
         self.binance_weight_log = deque()
@@ -172,6 +172,30 @@ class PublicHTTP:
                 raise ProviderError('BINANCE_WEIGHT_DEFERRED', {'request_dispatched': False})
             time.sleep(delay)
 
+    def next_basis_credential(self):
+        """Advance only after an explicit credential rejection, never a rate limit."""
+        if not self._basis_keys or self._basis_key_index + 1 >= len(self._basis_keys):
+            return False
+        self._basis_key_index += 1
+        self.stopped.discard('basis')
+        return True
+
+    def _basis_secrets(self):
+        from .settings import basis_tokens
+        keys = []
+        for credential in basis_tokens(required=self.basis_auth_required):
+            if '://' in credential:
+                parts = urlsplit(credential)
+                params = parse_qsl(parts.query, keep_blank_values=True)
+                if (parts.scheme, parts.netloc, parts.path, parts.fragment) != (
+                        'https', 'www.basischarts.com', '/api/mcp', '') or len(params) != 1 or params[0][0] != 'key':
+                    raise ValueError('invalid keyed address')
+                credential = params[0][1]
+                if not credential or any(not 33 <= ord(c) <= 126 for c in credential):
+                    raise ValueError('invalid credential')
+            keys.append(credential)
+        return tuple(dict.fromkeys(keys))
+
     def request(self, endpoint, *, payload=None, headers=None, query=None):
         if endpoint not in ENDPOINTS or endpoint in self.stopped:
             raise ProviderError("ROUTE_DISABLED")
@@ -231,18 +255,18 @@ class PublicHTTP:
         url = ENDPOINTS[endpoint] + ("?" + urlencode(query) if query else "")
         secret = None
         if endpoint == 'basis' and not self.basis_anonymous:
-            if not self._basis_credentials_loaded:
-                from .settings import basis_token
+            if self._basis_keys is None:
                 try:
-                    self._basis_token = basis_token(required=self.basis_auth_required)
+                    self._basis_keys = self._basis_secrets()
                 except ContractError as error:
                     raise ProviderError(str(error), {'request_dispatched': False}) from None
-                self._basis_credentials_loaded = True
-            secret = self._basis_token
+                except ValueError:
+                    raise ProviderError('BASIS_AUTH_CONFIGURATION_INVALID', {'request_dispatched': False}) from None
+            if self._basis_keys:
+                secret = self._basis_keys[self._basis_key_index]
+                url += '?' + urlencode({'key': secret})
         req = urllib.request.Request(url, data=data, headers=headers or {},
                                      method="POST" if data is not None else "GET")
-        if secret:
-            req.add_unredirected_header('Authorization', 'Bearer ' + secret)
         weight = self._reserve_binance_weight(endpoint, query) if self.binance_weighted and endpoint.startswith("binance_") else None
         started_at_utc = now_utc()
         started = time.monotonic()
@@ -279,9 +303,12 @@ class PublicHTTP:
             self.receipts.append(receipt)
             raise ProviderError("NETWORK_OR_TLS_FAILURE", receipt) from None
         if secret:
-            representations = (secret, urlencode({'key': secret})[4:], json.dumps(secret)[1:-1])
-            if any(value.encode() in body or any(value in header for header in private_headers.values())
-                   for value in representations):
+            # A rejected request can echo its URL. Keep the classified denial
+            # but never return that body or the private headers to a caller.
+            representations = {value for key in self._basis_keys
+                for value in (key, urlencode({'key': key})[4:], json.dumps(key)[1:-1])}
+            if 200 <= status < 300 and any(value.encode() in body or any(
+                    value in header for header in private_headers.values()) for value in representations):
                 raise ProviderError('BASIS_SECRET_IN_RESPONSE')
         retry_after = safe_retry_after(private_headers.get("retry-after"))
         receipt = {"endpoint": ENDPOINTS[endpoint], "http_status": status,

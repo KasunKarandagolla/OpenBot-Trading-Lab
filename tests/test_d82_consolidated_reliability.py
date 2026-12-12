@@ -188,9 +188,9 @@ class InteractionReliability(unittest.TestCase):
             raise RuntimeError('private material from the response boundary')
 
         original = ResearchEvidence._card
-        def card(evidence, candidate, at):
+        def card(evidence, candidate, at, **scope):
             captured.extend(candidate.hypotheses)
-            return original(evidence, candidate, at)
+            return original(evidence, candidate, at, **scope)
 
         with patch.object(ResearchEvidence, '_card', card):
             result = scan_market_research(api=api, client=client, sources=sources, clock=lambda:at,
@@ -512,11 +512,12 @@ class PublicationReliability(unittest.TestCase):
 
 
 class BasisWorkload(unittest.TestCase):
-    def test_existing_allowance_is_explicit_and_range_checked(self):
+    def test_ordinary_allowance_defaults_to_free_policy_and_override_is_validated(self):
         from researcher import settings
         with TemporaryDirectory() as name, patch.object(settings,'ROOT',Path(name)), patch.dict(os.environ,{}):
             os.environ.pop('OPENBOT_D82_BASIS_HTTP_LIMIT', None)
             self.assertIsNone(settings.ordinary_basis_limit())
+            self.assertEqual(settings.ordinary_basis_limit(default=settings.BASIS_FREE_DAILY_CALLS),10_000)
             work = Path(name)/'work'
             work.mkdir()
             (work/'d82-basis-http-limit').write_text('1000\n',encoding='ascii')

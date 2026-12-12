@@ -456,14 +456,13 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
         max_sample_symbols=sample_symbol_limit,max_sample_calls=history_limit)
     basis_policy = None
     if ordinary and mode == 'LIVE' and client is None:
-        from .settings import ordinary_basis_limit
-        basis_policy = ordinary_basis_limit()
-    basis_enabled = not (ordinary and mode == 'LIVE' and client is None and basis_policy is None)
+        from .settings import BASIS_FREE_DAILY_CALLS, ordinary_basis_limit
+        # A per-run transport ceiling is independent of the provider's daily
+        # shared account meter. Unknown charged units do not prevent dispatch.
+        basis_policy = ordinary_basis_limit(default=BASIS_FREE_DAILY_CALLS)
     client=client or BasisMCP(PublicHTTP(max_requests=basis_policy,live_specialists=live_scope,
         runtime_remaining=source_remaining, basis_auth_required=ordinary and mode == 'LIVE'),
         qualification=True,session5=True,session6a=True,live_specialists=live_scope)
-    if not basis_enabled:
-        client.http.stopped.add('basis')
     basis_limit=getattr(client.http,'remaining',None)
     ledger=RunLedger(ledger_path or ROOT/'work/research-metadata.sqlite')
     report={'schema_version':'openbot.market-research.v5','environment':'CODEX_LOCAL' if mode=='LIVE' else 'OFFLINE_REPLAY_HOST','mode':mode,
@@ -686,8 +685,6 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                     report['basis_authentication']={'mode':authentication,
                         'server_account_or_quota_verified':False}
                     try:
-                        if not basis_enabled:
-                            raise ContractError('BASIS_WORKLOAD_NOT_AUTHORIZED')
                         client.connect()
                     except (ContractError,OSError,KeyError,TypeError,ValueError) as e:
                         basis_unavailable=safe_error(e)
@@ -865,7 +862,11 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                     for tf in broad_timeframes:
                         pid='CORE_'+tf.upper()
                         scope=qualified_members.get(pid,())
-                        if pid in qualified_packs or (ordinary and scope) or (tf=='4h' and scope):
+                        if ordinary and mode == 'LIVE' and source_schema is not None:
+                            # Run remote analytics across eligible contracts. Only
+                            # certified and temporally valid readings replace native evidence.
+                            price_packs.append(make_remote_pack(pid,inventory.eligible_symbols))
+                        elif pid in qualified_packs or (ordinary and scope) or (tf=='4h' and scope):
                             price_packs.append(make_remote_pack(pid,scope))
                         else:
                             # Synthetic archives contain independent 4H source
@@ -959,8 +960,9 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                         # survive this pass. Benchmarks and questions retain
                         # their own exact selected source windows.
                         timeframes = tuple(broad_timeframes)
-                        broad_fields = (*BROAD_FIELDS, 'quote_rvol32')
                         costs = []
+                        if mode == 'LIVE':
+                            fetch_selected(('BTCUSDT','ETHUSDT'))
                         complement = report['broad_complement'] = {}
                         total = sum(n not in quarantined for n in screen_inventory.symbols) * len(timeframes)
                         start_operation('binance_broad_acquisition', processed_contract_timeframes=0, total_contract_timeframes=total)
@@ -974,9 +976,11 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                                 visited += 1
                                 rows = rows_by_tf[tf]
                                 scoped = rows.get(n, {}).get('fields', {})
-                                missing = [f for f in broad_fields if not qualified_reading(scoped.get(f, {}))]
+                                missing = [f for f in BROAD_FIELDS if not qualified_reading(scoped.get(f, {}))]
                                 if not missing:
                                     continue
+                                if not qualified_reading(scoped.get('quote_rvol32', {})):
+                                    missing.append('quote_rvol32')
                                 estimate = sum(costs)/len(costs) if costs else 1.0
                                 if runtime_remaining() <= PUBLICATION_RESERVE_SECONDS + 120 + max(1, estimate):
                                     complement[f'{n}/{tf}'] = 'DEFERRED_FOR_INVESTIGATION_AND_FINALIZATION'

@@ -110,33 +110,39 @@ BASIS_TOKEN_ENV = 'OPENBOT_BASIS_TOKEN'
 BASIS_KEY_POINTER = '.config/openbot-trading-lab/basis-key-path'
 
 
-def basis_token(*, required=False):
-    """Use explicit environment configuration before the protected file pointer."""
-    token = os.environ.get(BASIS_TOKEN_ENV)
-    if token is None:
-        try:
-            key_path = (Path.home() / BASIS_KEY_POINTER).read_text(encoding='utf-8').strip()
-        except FileNotFoundError:
-            if required or (Path.home() / BASIS_KEY_POINTER).is_symlink():
-                raise ContractError('BASIS_AUTH_CONFIGURATION_UNAVAILABLE') from None
-            return None
-        except (OSError, ValueError):
-            raise ContractError('BASIS_AUTH_CONFIGURATION_UNAVAILABLE') from None
-        try:
-            if not Path(key_path).is_absolute():
+BASIS_FREE_DAILY_CALLS = 10_000
+BASIS_EXTRA_KEYS_PATH = 'OPENBOT_BASIS_EXTRA_KEYS_PATH'
+
+
+def basis_tokens(*, required=False):
+    """Read the existing primary credential and optional privately stored alternates."""
+    primary = os.environ.get(BASIS_TOKEN_ENV)
+    tokens = [primary] if primary is not None else []
+    try:
+        paths = []
+        if primary is None:
+            pointer = Path.home() / BASIS_KEY_POINTER
+            if pointer.exists() or pointer.is_symlink():
+                paths.append(pointer.read_text(encoding='utf-8').strip())
+        if BASIS_EXTRA_KEYS_PATH in os.environ:
+            paths.append(os.environ[BASIS_EXTRA_KEYS_PATH])
+        for path in paths:
+            if not Path(path).is_absolute():
                 raise ValueError('absolute credential file path required')
-            token = Path(key_path).read_text(encoding='utf-8').strip()
-        except (OSError, ValueError):
-            raise ContractError('BASIS_AUTH_CONFIGURATION_UNAVAILABLE') from None
-    if not token or len(token) > 4096 or any(not 33 <= ord(char) <= 126 for char in token):
+            tokens.extend(Path(path).read_text(encoding='utf-8').strip().splitlines() or [''])
+    except (OSError, ValueError):
+        raise ContractError('BASIS_AUTH_CONFIGURATION_UNAVAILABLE') from None
+    if not tokens and required:
+        raise ContractError('BASIS_AUTH_CONFIGURATION_UNAVAILABLE')
+    if any(not t or len(t) > 4096 or any(not 33 <= ord(c) <= 126 for c in t) for t in tokens):
         raise ContractError('BASIS_AUTH_CONFIGURATION_INVALID')
-    return token
+    return tuple(dict.fromkeys(tokens))
 
 
 def provider_status(config):
     # Only presence is exposed here; key values never enter status or logs.
     basis_configured = (BASIS_TOKEN_ENV in os.environ or
-                        (Path.home() / BASIS_KEY_POINTER).exists())
+                        (Path.home() / BASIS_KEY_POINTER).exists() or BASIS_EXTRA_KEYS_PATH in os.environ)
     return {"status_kind": "RECORDED_CAPABILITIES_NOT_LIVE_HEALTH",
             'readiness':{'deterministic_code':'IMPLEMENTED',
                 'new_core_source_qualified':False,'live_ready':False,
@@ -151,8 +157,8 @@ def provider_status(config):
             "basis_authentication_verified": False}
 
 
-def ordinary_basis_limit():
-    """Require an operator-approved HTTP allowance, independently of quota metering."""
+def ordinary_basis_limit(*, default=None):
+    """Read the optional physical HTTP attempt override, independently of quota metering."""
     raw = os.environ.get('OPENBOT_D82_BASIS_HTTP_LIMIT')
     policy = ROOT/'work/d82-basis-http-limit'
     if raw is None and (policy.exists() or policy.is_symlink()):
@@ -163,7 +169,7 @@ def ordinary_basis_limit():
         except (OSError, UnicodeError):
             raise ContractError('BASIS_HTTP_ALLOWANCE_INVALID') from None
     if raw is None:
-        return None
+        return default
     if not raw.isascii() or not raw.isdecimal() or len(raw) > 15 or int(raw) < 1:
         raise ContractError('BASIS_HTTP_ALLOWANCE_INVALID')
     return int(raw)

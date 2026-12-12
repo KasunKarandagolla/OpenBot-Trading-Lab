@@ -263,5 +263,144 @@ class Acquisition(unittest.TestCase):
         self.assertEqual({p['timeframe'] for p in qualified['selected_research'] if p['native_symbol']=='AAAUSDT'},set(broad))
 
 
+class FormulaInvestigations(unittest.TestCase):
+    def setUp(self):
+        import json
+        from pathlib import Path
+        from researcher.basis import BasisMCP
+        from researcher.replay import synthetic_6b
+        from researcher.research_evidence import ResearchEvidence
+        from researcher.settings import load_config
+
+        self.api, _, self.sources, self.at, _ = synthetic_6b()
+        self.cutoff = closed_cutoff(self.at,'1h')
+        self.client = BasisMCP(session6a=True)
+        self.client.initialized = True
+        schemas = Path(__file__).parent/'fixtures/session1/read_tools.json'
+        self.client.tools = {t['name']:t for t in json.loads(schemas.read_text(encoding='utf-8'))}
+        self.client._rpc = Mock(side_effect=self.response)
+        members = {i.native_symbol:i for i in self.api.instruments}
+        self.research = ResearchEvidence({'mode':'SYNTHETIC','nominations':[],'packs':[],
+            'causal_packs':[],'selected_research':[]},members=members, facts={}, cards=[], references=[],
+            histories=self.api.samples,api=self.api,client=self.client,sources=self.sources,
+            live_scope=(),clock=lambda:self.at,config=load_config(),quarantined=set())
+        self.minimum = 16
+        self.tail_offset = 0
+
+    def response(self, method, packet):
+        assert method == 'tools/call'
+        sent = packet['arguments']
+        self.client.http.receipts.append({'received_at_utc':self.at,'response_sha256':repr(sent),
+                                         'response_bytes':200,'elapsed_ms':1})
+        end = int(utc(self.cutoff).timestamp()) - WIDTHS['1h'] + self.tail_offset
+        result = {k:sent[k] for k in ('exchange','market','timeframe')}
+        if packet['name']=='formula_evaluate':
+            expression = sent['expression']
+            if expression=='unsupported(close)':
+                raise ProviderError('MCP_TOOL_ERROR')
+            if expression=='close':
+                close = self.api.samples['BTCUSDT','1h'][0][-1].close
+            else:
+                close = 0.3
+            result.update(symbol=sent['symbol'],expression=expression,bars=self.minimum,
+                          tailTimes=[end-3600,end],tail=[close,close])
+        else:
+            rules = [{**r,'id':f'rule{i}','right':{'kind':'constant','value':r['right']}}
+                     for i,r in enumerate(sent['rules'])]
+            values = [{'ruleId':r['id'],'left':r['right']['value'],'right':r['right']['value'],'matched':True}
+                      for r in rules]
+            result.update(quote='USDT',lookback=sent['lookback'],rules=rules,logic=sent['logic'],
+                screened=3,evaluated=3,returned=1,matched=1,couldNotEvaluate=0,truncated=False,
+                results=[{'symbol':'CONTROLUSDT','last':100,'observationTime':end,
+                          'closedBars':300,'values':values}])
+        return {'structuredContent':result}
+
+    def ask(self, name, formula, *, symbol='BTCUSDT', operation='FORMULA_EVALUATE', **extra):
+        return self.research.investigate({'id':name,'symbol':symbol,'timeframe':'1h','operation':operation,
+            'question':'Does compression persist around the old boundary?',
+            'changes':['Retain balance','Investigate expansion'],'formula':formula,**extra},
+            self.research.index,remaining=lambda:800)
+
+    def test_custom_query_preserves_scope_and_exact_text_with_no_local_execution(self):
+        custom = {'expression':'(highest(high,length)-lowest(low,length))/close',
+                  'parameters':{'length':16},'units':'FRACTION','minimum_bars':16}
+        result = self.ask('quiet-width',custom)
+        item = self.research.index.items[result['evidence_ids'][0]]
+        self.assertEqual((result['status'],item['qualification']),('ANSWERED','PROVIDER_REPORTED'))
+        self.assertFalse(item['numbers'])
+        self.assertEqual(item['payload']['formula'],custom)
+        sent = self.client._rpc.call_args.args[1]['arguments']
+        self.assertEqual(sent,{'exchange':'binance','market':'futures','timeframe':'1h','symbol':'BTCUSDT',
+                               'expression':custom['expression'],'parameters':{'length':16},
+                               'reduce':'tail','includeForming':False})
+        self.assertEqual(self.ask('repeat',custom)['evidence_ids'],result['evidence_ids'])
+        self.assertEqual(self.client._rpc.call_count,1)
+        hostile = custom | {'expression':'__import__("no_such_local_module")'}
+        self.assertEqual(self.ask('sent-as-text',hostile)['status'],'ANSWERED')
+        self.assertEqual(self.client._rpc.call_args.args[1]['arguments']['expression'], hostile['expression'])
+        self.assertEqual(self.api.sample_calls,0)
+
+    def test_registered_value_is_checked_against_existing_history_and_failure_is_local(self):
+        close = {'expression':'close','units':'USDT_PER_BASE','minimum_bars':1}
+        self.minimum = 1
+        # Return one closed result for the one-bar formula.
+        original = self.client._rpc.side_effect
+        def single(method,request):
+            response = original(method,request)
+            value = response['structuredContent']
+            value['tailTimes'], value['tail'] = value['tailTimes'][-1:], value['tail'][-1:]
+            return response
+        self.client._rpc.side_effect = single
+        result = self.ask('known-close',close)
+        item = self.research.index.items[result['evidence_ids'][0]]
+        self.assertEqual(item['qualification'],'QUALIFIED')
+        self.assertTrue(item['payload']['independent_check']['passed'])
+        self.assertEqual(self.research.index.items[item['depends_on'][0]]['payload']['bars'],1)
+        self.assertEqual(self.api.sample_calls,0)
+        self.assertEqual(self.ask('unsupported',close | {'expression':'unsupported(close)'})['reason'],
+                         'MCP_TOOL_ERROR')
+        self.assertEqual(self.ask('too-short',close | {'minimum_bars':2})['reason'],'INSUFFICIENT_HISTORY')
+        self.tail_offset = -3600
+        self.assertEqual(self.ask('stale',close | {'expression':'open'})['reason'],'FORMULA_CUTOFF_MISMATCH')
+
+    def test_multi_condition_screen_keeps_missing_ids_unknown_and_reuses_result(self):
+        first = {'expression':'(highest(high,16)-lowest(low,16))/close','units':'FRACTION','minimum_bars':16}
+        second = {'expression':'volume/sma(volume,32)','units':'RATIO','minimum_bars':32}
+        formula = {'rules':[{'formula':first,'operator':'below','threshold':0.04},
+                            {'formula':second,'operator':'atOrAbove','threshold':1.5}],
+                   'logic':'all','lookback':500}
+        result = self.ask('quiet-screen',formula, symbol='ALL', operation='FORMULA_SCREEN')
+        scope, match = [self.research.index.items[i] for i in result['evidence_ids']]
+        self.assertEqual(scope['payload']['reported_matches'],['CONTROLUSDT'])
+        self.assertEqual(set(scope['payload']['coverage_gaps']),{'BTCUSDT','ETHUSDT'})
+        self.assertEqual(match['qualification'],'PROVIDER_REPORTED')
+        self.assertEqual(scope['depends_on'],[match['id']])
+        self.assertEqual(self.ask('repeat',formula,symbol='ALL',operation='FORMULA_SCREEN')['evidence_ids'],
+                         result['evidence_ids'])
+        self.assertEqual(self.client._rpc.call_count,1)
+        self.assertEqual(self.api.sample_calls,0)
+        self.client._rpc.side_effect = ProviderError('HTTP_429')
+        failed = self.ask('rate-limited',formula | {'logic':'any'},symbol='ALL',operation='FORMULA_SCREEN')
+        self.assertEqual((failed['status'],failed['reason']),('UNANSWERED','HTTP_429'))
+        self.assertEqual(self.research.index.items[failed['evidence_ids'][0]]['qualification'],'UNAVAILABLE')
+
+
+class DerivedEvidenceIdentity(unittest.TestCase):
+    def test_material_dependencies_distinguish_equal_outputs_and_clock_reuse_is_stable(self):
+        from researcher.research_loop import EvidenceIndex
+        index = EvidenceIndex()
+        first = index.add('METHOD','AAAUSDT','4h',AT,{'value':7},dependencies=['history-a'],
+                          available_at=AT,evaluation=True)
+        repeat = index.add('METHOD','AAAUSDT','4h',AT,{'value':7},dependencies=['history-a'],
+                           available_at='2026-01-24T00:00:00+00:00',evaluation=True)
+        second = index.add('METHOD','AAAUSDT','4h',AT,{'value':7},dependencies=['history-b'],evaluation=True)
+        self.assertEqual(first,repeat)
+        self.assertEqual(index.items[first]['available_at'], AT)
+        self.assertNotEqual(first,second)
+        with self.assertRaisesRegex(ContractError,'RESEARCH_EVIDENCE_ID_COLLISION'):
+            index.add('METHOD','AAAUSDT','4h',AT,{'value':8},evidence_id=first,
+                      dependencies=['history-a'],evaluation=True)
+
+
 if __name__=='__main__':
     unittest.main()

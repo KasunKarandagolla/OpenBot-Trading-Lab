@@ -81,7 +81,9 @@ def analyze_selected(bars,tick,*,cutoff,as_of,benchmark=None,references=(),input
             tick=tick,atr_ref=1,source_complete=False))
     from .measurement_coverage import selected
     measurements=selected(bars,tick,methods,references,benchmark)
-    return {'families':families,'methods':methods,'shadow_methods':shadow,'measurements':measurements,'execution_scope':'BOUNDED_SELECTED_ORACLE_RECONSTRUCTION',
+    from .research import fact_id
+    return {'evaluation_inputs_sha256':fact_id(tick,current_episodes,references,inputs),
+        'families':families,'methods':methods,'shadow_methods':shadow,'measurements':measurements,'execution_scope':'BOUNDED_SELECTED_ORACLE_RECONSTRUCTION',
         'mode':'OFFLINE_OR_SOURCE_RECONSTRUCTION; NOT_PROSPECTIVE_LIVE_QUALIFICATION',
         'episode_selection':'LATEST_CAUSALLY_CONFIRMED_REFERENCE' if current_episodes else 'FIRST_RETAINED_EPISODE',
         'production_enabled':False,'new_orders_created':0,'remote_requests':0}

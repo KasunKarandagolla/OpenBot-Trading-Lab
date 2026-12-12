@@ -28,6 +28,9 @@ class CachedPublicHTTP:
         if configure is not None:
             configure(limits)
 
+    def discard(self, endpoint, query):
+        self.cache.pop((endpoint,tuple(sorted(query.items()))), None)
+
     def request(self,endpoint,*,query=None):
         key=(endpoint,tuple(sorted((query or {}).items())))
         now=self.clock()
@@ -121,8 +124,12 @@ class OfficialResearchAPI:
             response.receipt['selected_history_recovery_of']=error.receipt.get('response_sha256')
             response.receipt['selected_history_recovery_reason']=str(error)
             response.receipt['selected_history_recovery_wait_seconds']=delay
-        data=parse_klines(json_document(response.body),native_symbol=instrument.native_symbol,
-            timeframe=timeframe,cutoff=cutoff,receipt=response.receipt,requested_bars=bars)
+        try:
+            data=parse_klines(json_document(response.body),native_symbol=instrument.native_symbol,
+                timeframe=timeframe,cutoff=cutoff,receipt=response.receipt,requested_bars=bars)
+        except ContractError:
+            self.http.discard('binance_klines', query)
+            raise
         if instrument.onboard_at_utc and data[0].open_ms<int(utc(instrument.onboard_at_utc).timestamp()*1000):
             # The listing bar may open just before intrabar activation; older
             # complete bars must never be assigned to the current contract.

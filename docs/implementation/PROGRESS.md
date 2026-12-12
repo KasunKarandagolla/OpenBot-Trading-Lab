@@ -1,3 +1,38 @@
+# D82 December 12 consolidated reliability and Formula Lab
+
+- Read the accepted D82 consultation, the governing analytical blueprint and its
+  amendments. The current owner assignment governs ordinary research. Preserve
+  historical runner contracts and evidence. Starting commit is
+  `dbad3c053e52e3e23093fc15b8c7ad0058138e96`.
+- The retained BTCUSDT 4H 300-versus-64-bar collision is reproduced on that
+  commit. The corrected evaluations carry exact input scope, formula version,
+  material dependencies and first availability. All 39 questions from the
+  retained submission are processed offline. Nineteen are answered, including
+  the former failure and all fifteen previous answers. Twenty need source data
+  outside the archive. The replay preserves the two original citation rejections.
+- Ordinary Basis uses its existing configured key and the provider's keyed HTTPS
+  address. The free account policy supplies a default per-run transport ceiling
+  of 10,000 physical HTTP attempts. The provider meters chargeable usage and
+  applies shared and daily restrictions. Keep the optional existing workload
+  override. Additional authorized keys can be ordered in the protected credential
+  file, or supplied in a separate protected file named by
+  `OPENBOT_BASIS_EXTRA_KEYS_PATH`. A definite HTTP 401 can open a fresh keyed
+  session. Access denials, throttling and cooldown never cause key rotation.
+- The existing scanner uses Basis for remote analytics and Binance for native
+  candles and unqualified essential fields. Participation gaps are independently
+  reported. Already-qualified essential fields do not require a new native read
+  merely to fill optional participation. Exact retained benchmark windows can
+  answer contained requests and invalid candle responses leave the query cache.
+- Skill 8.5.0 exposes Basis exploratory evaluation and multi-condition screening
+  through the existing ordinary investigation channel. Finite registered formulas
+  can be independently checked with the necessary closed bars from available
+  history. Unsupported commands, missing rows and unattested histories stay
+  explicit. Keep existing scoped qualification and no-order authority.
+- Verify with `python3 -m unittest discover -s tests -v` in an offline environment,
+  `python3 -m researcher config validate`, and the separate retained evidence
+  replay. The independent review must precede installation and any separately
+  authorized provider or comprehensive owner-host acceptance.
+
 # D82 Session 05 — final contextual intelligence
 
 - The optional contextual contribution uses the ordinary keyed reply and final

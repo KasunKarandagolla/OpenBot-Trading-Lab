@@ -65,14 +65,21 @@ class EvidenceIndex:
 
     def add(self, kind, symbol, timeframe, cutoff, payload, *, evidence_id=None,
             numbers=None, dependencies=(), nominated=False, valid_until=None,
-            qualification=None, available_at=None, point_route=None):
-        evidence_id = evidence_id or fact_id(kind, symbol, timeframe, cutoff, payload)
+            qualification=None, available_at=None, point_route=None, evaluation=False):
+        dependencies = sorted(set(dependencies))
+        identity = (kind, symbol, timeframe, cutoff, payload)
+        if evaluation:
+            identity += (dependencies, numbers, qualification, valid_until)
+        evidence_id = evidence_id or fact_id(*identity)
         item = {'id': evidence_id, 'kind': kind, 'symbol': symbol, 'timeframe': timeframe,
                 'cutoff': cutoff, 'payload': payload, 'numbers': numbers or {},
-                'depends_on': sorted(set(dependencies)), 'nominated': nominated,
+                'depends_on': dependencies, 'nominated': nominated,
                 'valid_until': valid_until, 'qualification': qualification or ('QUALIFIED' if numbers else 'DESCRIPTIVE'),
                 'available_at': available_at, 'point_route': point_route}
         previous = self.items.setdefault(evidence_id, item)
+        if evaluation:
+            # A rerun of the same calculation keeps its first known availability.
+            item['available_at'] = previous['available_at']
         require(previous == item, 'RESEARCH_EVIDENCE_ID_COLLISION')
         return evidence_id
 
@@ -151,7 +158,8 @@ class EvidenceIndex:
                                   'causal sequence require the underlying bars.'},
                     numbers={k:{'value':v,'units':'USDT_PER_BASE'} for k,v in prices.items()},
                     dependencies=(r['id'] for r in ordered),
-                    available_at=max((r['available_at'] for r in ordered if r['available_at']), key=utc, default=None))
+                    available_at=max((r['available_at'] for r in ordered if r['available_at']), key=utc, default=None),
+                    evaluation=True)
                 rows = [self.items[key], *(r for r in rows if r['kind'] not in ('HISTORY','HISTORICAL_BAR'))]
         contents, presented = [], []
         used = 0
@@ -187,6 +195,9 @@ class EvidenceIndex:
                     payload['value'] = result['value']
                 if result.get('reason'):
                     payload['reason'] = result['reason']
+            if row['kind']=='FORMULA_SCREEN':
+                payload = {k:v for k,v in payload.items() if k not in ('coverage_gaps','provider_receipts')}
+                payload['coverage_gap_counts'] = dict(Counter(row['payload']['coverage_gaps'].values()))
             # Preserve a requestable pointer to detailed original data without sending dependencies.
             shown = {k:row[k] for k in ('id','kind','symbol','timeframe','cutoff','qualification','numbers')}
             shown['observations'] = payload
@@ -591,9 +602,19 @@ def run_research(*, run_id, index, members, coverage, context, clock, remaining,
                     examined.update(ids)
                 except ContractError as error:
                     scope = row.get('scope') if isinstance(row, dict) else None
-                    errors.append({'action': 'ASSESSMENT',
-                                   'scope': scope if isinstance(scope, str) and scope in obligations else None,
-                                   'reason': str(error)})
+                    known_scope = scope if isinstance(scope, str) and scope in obligations else None
+                    correction = {'action':'ASSESSMENT','scope':known_scope,'reason':str(error)}
+                    if known_scope is not None:
+                        obligation = obligations[known_scope]
+                        correction['scope_evidence_id'] = obligation['id']
+                        correction['qualified_examples'] = [i for i in obligation.get('representatives', ()) if i in visible
+                            and visible[i]['qualification'] == 'QUALIFIED']
+                        if known_scope == 'universe':
+                            correction['qualified_examples'] = [i for i in context if i in visible
+                                and visible[i]['qualification'] == 'QUALIFIED']
+                            correction['qualified_examples'].extend(i for i in visible if
+                                visible[i]['kind']=='BROAD_DISTRIBUTION' and visible[i]['qualification']=='QUALIFIED')
+                    errors.append(correction)
             for row in reply.get('dispositions', []):
                 try:
                     require(isinstance(row, dict) and set(row) == {'question_id','resolution','reason','evidence_ids'}
@@ -648,9 +669,20 @@ def run_research(*, run_id, index, members, coverage, context, clock, remaining,
                     errors.append({'action': 'CONTEXT', 'reason': str(error)})
             last_completed = 'validate_research_content'
             operation = 'targeted_investigation'
-            if reply.get('investigate') and progress:
-                progress(operation)
+            if reply.get('investigate'):
+                # Preserve the accepted interpretation before a slower source batch.
+                if any(k in reply for k in ('assessments','findings','context','external_context')):
+                    try:
+                        save_checkpoint()
+                    except OSError as error:
+                        checkpoint_diagnostic = failure_diagnostic(error, 'RESEARCH_STORAGE',
+                            'research_checkpoint', request_id=stage)
+                if progress:
+                    progress(operation)
             for question in reply.get('investigate', []):
+                if usable_time() <= 0:
+                    errors.append({'action':'INVESTIGATE','reason':'RESEARCH_FINALIZATION_RESERVE'})
+                    break
                 try:
                     qid = question.get('id') if isinstance(question, dict) else None
                     require(isinstance(qid, str) and qid and qid not in question_ids,
