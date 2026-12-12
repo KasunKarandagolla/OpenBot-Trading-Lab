@@ -1044,7 +1044,8 @@ def file_status(key, *, _start_guard_held=False, host_readback=None, owner_scope
         checkpoint = data.get('last_durable_evidence_checkpoint', {})
         name = checkpoint.get('request_id')
         if interaction_stage(name):
-            target = under_work(folder/'checkpoints'/(name+'.json'))
+            suffix = '-accepted' if checkpoint.get('phase') == 'ACCEPTED' else ''
+            target = under_work(folder/'checkpoints'/(name+suffix+'.json'))
             try:
                 if _file_checksum(target) == checkpoint['sha256']:
                     result['evidence_checkpoint_path'] = _owner_path(target)
@@ -1182,20 +1183,24 @@ def run_file_job(key):
             remaining=runtime_remaining()
             if remaining is not None and remaining<=0:
                 raise ContractError('RUN_ABSOLUTE_RUNTIME_LIMIT')
+            phase = None
             if stage == 'research_interaction':
-                name = evidence['requests'][-1]['id']
+                submitted = evidence['requests'][-1]
+                name = submitted['id']
+                phase = 'ACCEPTED' if submitted['processing_status'] == 'VALIDATING_CONTENT' else 'PROCESSED'
                 if not interaction_stage(name):
                     raise ContractError('RUNNER_CHECKPOINT_INVALID')
             elif stage in {'inventory_and_initial_context','basis_broad_and_causal_batches'}:
                 name = stage
             else:
                 raise ContractError('RUNNER_CHECKPOINT_INVALID')
-            target=folder/'checkpoints'/(name+'.json')
+            suffix = '-accepted' if phase == 'ACCEPTED' else ''
+            target=folder/'checkpoints'/(name+suffix+'.json')
             write_report(target,sanitize({'schema_version':'openbot.evidence-checkpoint.v1',
                 'job_id':key,'stage':stage,'captured_at_utc':now_utc(),
                 'trade_authorization':False,'evidence':evidence}))
             _transition(folder,None,last_durable_evidence_checkpoint={'stage':stage,
-                'sha256':digest(target.read_bytes()), **({'request_id':name} if stage=='research_interaction' else {})})
+                'sha256':digest(target.read_bytes()), **({'request_id':name,'phase':phase} if phase else {})})
         if ordinary:
             from . import external_context
             from .agent_review import parse_reply

@@ -418,6 +418,12 @@ class PublicationReliability(unittest.TestCase):
         self.assertEqual(result[0]['research_state'],'COMPLETE',
                          (report['completion_gaps'],report['rejections'],report['reconciliation']))
         self.assertEqual(set(report['assessments']),{'universe','4h','1h','15m'})
+        first = report['requests'][0]['id']
+        early = runner._read(self.folder/'checkpoints'/(first+'-accepted.json'))['evidence']
+        processed = runner._read(self.folder/'checkpoints'/(first+'.json'))['evidence']
+        self.assertEqual(early['assessments'],processed['assessments'])
+        self.assertFalse(early['questions'])
+        self.assertEqual(processed['questions'][0]['question_id'],'competing-methods')
         self.assertEqual(report['market_context'][1]['freshness'],'SNAPSHOT_CONTEXT')
         self.assertEqual(report['findings'][0]['rival'],finding('')['rival'])
         self.assertEqual(set(report['external_context']['freshness'].values()),{'DATED'})
