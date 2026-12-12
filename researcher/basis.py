@@ -210,7 +210,9 @@ class BasisMCP:
                 from .remote_structure import EXPRESSIONS as structure_expressions
                 registered.update(structure_expressions)
             if self.session6a:
-                from .pack_contracts import registered as registered_6a
+                from .pack_contracts import SCREEN_HISTORY_WITNESS, registered as registered_6a
+                if name == 'screener_run' and len(arguments.get('manualSymbols', ())) == 1:
+                    registered.add(SCREEN_HISTORY_WITNESS)
             else:
                 registered_6a = lambda expression: False
             expressions = ([arguments["expression"]] if name == "formula_evaluate" else

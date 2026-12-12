@@ -268,8 +268,8 @@ def normalize_screen(names, data, metadata, *, pack, instruments, cutoff):
                     failed[name]="INSUFFICIENT_HISTORY_SINCE_LISTING"
                     continue
             start = (utc(end) - timedelta(seconds=width)).isoformat()
-            # Output timestamp covers last closed bar. The 3-bar input history
-            # is requested but not individually attested by screener_run.
+            # The output timestamp is for the last closed bar. A requested
+            # lookback supplies no independent observation of input history.
             evidence = Evidence(id=digest((metadata["response_sha256"] + pack.formula_hash + name).encode()),
                 instrument=instrument, measurement_id=pack.column_id, value=value, units=pack.units,
                 timeframe=pack.timeframe, window_start_utc=start, window_end_utc=end,
@@ -281,7 +281,8 @@ def normalize_screen(names, data, metadata, *, pack, instruments, cutoff):
                 fidelity=Fidelity.EXACT_REPORTED, temporal_status="CLOSED_CURRENT")
             observed.append({**asdict(evidence), "formula_version": pack.version,
                 "implementation_feasibility": "NATIVE_REMOTE", "claim_qualification": "UNVERIFIED",
-                "independent_source_accuracy": "UNVERIFIED", "history_status": "UNVERIFIED_PROVIDER_LOOKBACK",
+                "independent_source_accuracy": "UNVERIFIED",
+                "history_status": "UNVERIFIED_PROVIDER_LOOKBACK" if returned_bars is None else "PROVIDER_REPORTED_CLOSED_BAR_COUNT",
                 "required_closed_bars": pack.required_closed_bars, "requested_history_bars": 300,
                 "observed_history_bars": returned_bars, "precision_absolute": pack.precision_absolute,
                 "requested_cutoff_utc":cutoff,"returned_history_start_utc":None,
@@ -752,7 +753,8 @@ def safe_error(error):
     code = str(error)
     allowed = {
         'REVALIDATION_CLOCK_REGRESSION', 'REVALIDATION_CUTOFF_CHANGED_DURING_FETCH',
-        'OBSTACLE_IDENTITY_MISMATCH', 'BASIS_FREE_WORKLOAD_NOT_AUTHORIZED', 'BASIS_HTTP_ALLOWANCE_INVALID',
+        'OBSTACLE_IDENTITY_MISMATCH', 'BASIS_WORKLOAD_NOT_AUTHORIZED', 'BASIS_HTTP_ALLOWANCE_INVALID',
+        'BASIS_AUTH_CONFIGURATION_UNAVAILABLE', 'BASIS_AUTH_CONFIGURATION_INVALID', 'BASIS_SECRET_IN_RESPONSE',
         'PRODUCTION_SPECIALIST_SCOPE', 'LIVE_SPECIALIST_SCOPE_REQUIRES_LIVE_MODE',
         'BINANCE_WEIGHT_LIMIT_UNVERIFIED', 'BINANCE_WEIGHT_DEFERRED', 'BINANCE_ENDPOINT_WEIGHT_EXCEEDS_LIMIT',
         'QUALIFIED_POINT_UNAVAILABLE', 'OFFICIAL_POINT_UNAVAILABLE',

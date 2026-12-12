@@ -89,6 +89,37 @@ class ScalarCoverage(unittest.TestCase):
     def normalize(self,data,meta):
         return normalize_screen(self.names,data,meta,pack=self.pack,instruments=self.instruments,cutoff=self.cutoff)
 
+    def test_registered_quietness_reaches_all_comparisons_only_with_warmup(self):
+        from researcher.pack_contracts import make_remote_pack
+        from researcher.research_evidence import COMPARISON_FIELDS, comparison_measurement, qualify_screen_reading
+        from researcher.research_loop import EvidenceIndex
+
+        units, _ = COMPARISON_FIELDS['quiet_percentile']
+        for tf in DISCOVERY_TIMEFRAMES:
+            with self.subTest(timeframe=tf):
+                pack = make_remote_pack('CORE_' + tf.upper(), self.names)
+                cutoff = closed_cutoff(AT, tf)
+                data, meta = response(self.names, pack, cutoff)
+                data['results'][0]['closedBars'] = 159
+                _, observations = normalize_screen(self.names,data,meta,pack=pack,
+                                                    instruments=self.instruments,cutoff=cutoff)
+                index = EvidenceIndex()
+                for row in observations:
+                    if row['measurement_id'] != 'quiet_percentile':
+                        continue
+                    row = qualify_screen_reading(row)
+                    name = row['instrument']['native_symbol']
+                    self.assertEqual(row['units'], units)
+                    self.assertEqual(row['complete'], name == 'AAAUSDT')
+                    eid = index.add('SCALAR', name, tf, cutoff, row,
+                        numbers={'quiet_percentile':{'value':row['value'], 'units':row['units']}},
+                        qualification='QUALIFIED' if row['complete'] else 'PROVIDER_REPORTED',
+                        available_at=AT)
+                    broad = {'symbol':name,'timeframe':tf,'cutoff':cutoff,
+                             'payload':{'field_ids':{'quiet_percentile':eid}}}
+                    entry = comparison_measurement(index.items, broad, 'quiet_percentile', AT)
+                    self.assertEqual(entry is not None, name == 'AAAUSDT')
+
     def test_partial_row_and_young_history_keep_independent_measurements(self):
         data,meta=response(self.names,self.pack,self.cutoff,{('AAAUSDT','quiet_percentile')})
         data['results'][1]['closedBars']=17

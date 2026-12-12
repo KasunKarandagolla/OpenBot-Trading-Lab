@@ -172,13 +172,19 @@ class EvidenceIndex:
             elif row['kind']=='METHOD':
                 result = payload.get('result', {})
                 payload = {k:payload[k] for k in ('method','status','qualification') if k in payload}
-                details = result.get('value')
-                if not isinstance(details,(dict,list)):
-                    payload['value'] = details
-                elif isinstance(details,dict):
-                    values = {k:v for k,v in details.items() if not isinstance(v,(dict,list))}
-                    if values:
-                        payload['value'] = values
+                if 'family' in result:
+                    payload.update({k:result[k] for k in ('family', 'stage', 'direction', 'verdict', 'rivals',
+                                                         'unknowns', 'origin', 'scope', 'formula_version')
+                                    if k in result})
+                    payload['value'] = result.get('details', {})
+                    events = result.get('timeline', ())
+                    payload['event_count'] = len(events)
+                    payload['timeline'] = [{k:e[k] for k in ('id', 'kind', 'stage', 'known_at', 'available_at', 'direction')
+                                            if k in e} for e in events]
+                    if payload.get('status') == 'NO_EVENT_IN_COMPLETE_WINDOW':
+                        payload['evaluated_window'] = {k:scope.get(k) for k in ('start', 'end')}
+                elif result.get('value') is not None:
+                    payload['value'] = result['value']
                 if result.get('reason'):
                     payload['reason'] = result['reason']
             # Preserve a requestable pointer to detailed original data without sending dependencies.
@@ -187,12 +193,26 @@ class EvidenceIndex:
             shown['temporal_status'] = ('DATED' if row['cutoff'] and row['timeframe'] in TIMEFRAMES
                 and utc(row['cutoff']) < utc(closed_cutoff(as_of,row['timeframe'])) else 'AT_REQUEST_CUTOFF')
             size = len(encode(shown,compact=True).encode())
+            if row['kind'] == 'METHOD' and size > min(8192, capacity-used):
+                # A large result stays available by ID. Retain its summary and
+                # recent events without sending embedded inputs and method graphs.
+                value = payload.pop('value', None)
+                if isinstance(value, dict):
+                    summary = {k:v for k,v in value.items() if not isinstance(v, (dict, list, tuple))}
+                    if summary:
+                        payload['value'] = summary
+                if len(payload.get('timeline', ())) > 6:
+                    payload['timeline'] = payload['timeline'][-6:]
+                payload['detail_omitted'] = True
+                size = len(encode(shown,compact=True).encode())
             if used + size > capacity:
                 continue
             used += size
             contents.append(shown)
-            # A method status alone is a pointer, not a method observation.
-            if row['kind']!='METHOD' or shown['numbers'] or payload.get('value') is not None:
+            if (row['kind'] != 'METHOD' or shown['numbers'] or
+                    (payload.get('status') == 'NO_EVENT_IN_COMPLETE_WINDOW' and 'evaluated_window' in payload)
+                    or (payload.get('status') == 'COMPUTED' and
+                        (payload.get('value') is not None or payload.get('timeline')))):
                 presented.append(row['id'])
         return {'observations':contents, 'presented_ids':presented,
                 'detail_access': {'symbol':scope.get('symbol'), 'timeframe':scope.get('timeframe'),
@@ -419,6 +439,7 @@ def run_research(*, run_id, index, members, coverage, context, clock, remaining,
     reconciling = False
     reconciliation_seen = set()
     presented_answers = {}
+    inspected_answers = set()
 
     def context_view(at):
         return {'rolling_status':rolling_status, 'last_submission':context_result,
@@ -442,7 +463,9 @@ def run_research(*, run_id, index, members, coverage, context, clock, remaining,
                            for i in row['evidence_ids']}
         return [q['question_id'] for q in questions if q.get('essential', True)
                 and q['question_id'] not in dispositions and
-                (q['status'] != 'ANSWERED' or not (presented_answers.get(q['question_id'], set()) | set(q['evidence_ids'])) & interpretations)]
+                (q['status'] != 'ANSWERED' or not (
+                    presented_answers.get(q['question_id'], set()) |
+                    (set(q['evidence_ids']) & inspected_answers)) & interpretations)]
 
     def save_checkpoint():
         if checkpoint:
@@ -660,7 +683,9 @@ def run_research(*, run_id, index, members, coverage, context, clock, remaining,
                     require(free > 1024, 'RESEARCH_MODEL_PACKET_CAPACITY')
                     page = index.inspect(question, free)
                     requested.update(row['id'] for row in page['items'])
-                    prepared.update(row['id'] for row in page['items'] if 'payload' in row)
+                    inspected = {row['id'] for row in page['items'] if 'payload' in row}
+                    prepared.update(inspected)
+                    inspected_answers.update(inspected)
                     feedback.append({'inspection': page})
                 except ContractError as error:
                     errors.append({'action': 'INSPECT', 'reason': str(error)})

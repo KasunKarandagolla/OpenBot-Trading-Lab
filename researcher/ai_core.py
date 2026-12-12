@@ -1279,6 +1279,10 @@ class AIResearch:
                                  and catalog[i].measurement == 'CAUSAL_SEQUENCE']
             room = review.get('research_room', review['room'])
             ref = asdict(card.reference)
+            dependencies = ref.pop('dependency_ids', ())
+            if dependencies:
+                ref['dependency_count'] = len(dependencies)
+                ref['dependency_sha256'] = digest(encode(dependencies).encode())
             if not self.model_view:
                 ref.pop('source_ids')
             rivals = [{'family': h.family, 'direction': h.direction, 'verdict': h.verdict,

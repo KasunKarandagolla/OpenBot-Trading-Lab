@@ -1694,6 +1694,7 @@ def _run_poll_test(key,folder,state,config,native_progress,*,compact=False):
 
 def _run_ai_smoke(key,folder,state,config,progress,native_progress):
     from .ai_core import research_with_native
+    from .ai_view import VIEW
     from .discovery import scan_market_research
     from .native_app import failure
     from .native_runtime import attest_smoke_discovery, integration_preflight
@@ -1706,7 +1707,7 @@ def _run_ai_smoke(key,folder,state,config,progress,native_progress):
         _transition(folder,'NATIVE_INTEGRATION_PREFLIGHT',integration_preflight=setup)
         api,client,sources,evidence_at,_=retained_session5()
         research=research_with_native(folder/'review',audit_config=PRIVATE,identity=state['native_identity'],
-            clock=now_utc,progress=lambda stage,**fields:native_progress(stage,
+            clock=now_utc,model_view=VIEW,progress=lambda stage,**fields:native_progress(stage,
                 review_scope='ARCHIVED_AI_CORE_SMOKE',**fields))
         report=scan_market_research(api=api,client=client,sources=sources,mode=sources.mode,
             clock=lambda:evidence_at,ledger_path=folder/'archived-replay.sqlite',progress=progress,
@@ -2010,8 +2011,22 @@ def review_page(key,material,fingerprint,page,*,stage=None,batch_index=1):
 def status(key,include_review=False,*,_allow_compact_dispatch=True):
     folder=_job(key)
     confirmed_result={}
-    with _file_guard(folder/'state.lock',deadline=time.monotonic()+1,
-                     timeout_error='RUNNER_ALREADY_ACTIVE'):
+    from contextlib import ExitStack
+    with ExitStack() as locks:
+        try:
+            locks.enter_context(_file_guard(folder/'state.lock', deadline=time.monotonic()+1,
+                                           timeout_error='RUNNER_ALREADY_ACTIVE'))
+        except ContractError as error:
+            if str(error) != 'RUNNER_ALREADY_ACTIVE' or not (folder/'state.json').is_file():
+                raise
+            snapshot = _read(folder/'state.json')
+            if snapshot.get('review_transport') != COMPACT_PAGES or snapshot.get('state') != 'REVIEW_READY':
+                raise
+            # State is atomically replaced. Observation is safe without the
+            # writer lock. Only the locked path can issue a dispatch ticket.
+            return {'job_id':key, 'state':snapshot['state'], 'review_transport':COMPACT_PAGES,
+                    'submission_permitted':False, 'reason':'NATIVE_DISPATCH_STATUS_BUSY',
+                    'trade_authorization':False}
         try:data=_read(folder/'state.json')
         except FileNotFoundError:
             reservation=_read(BASE/'active.json');initial=reservation.get('initial_state',{})

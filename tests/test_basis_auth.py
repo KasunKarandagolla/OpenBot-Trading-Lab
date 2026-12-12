@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import urlsplit
 
 from researcher.transport import PublicHTTP, ProviderError
 
@@ -41,14 +41,29 @@ class BasisAuth(unittest.TestCase):
             response = http.request('basis', payload={'jsonrpc':'2.0','method':'initialize'})
             parts = urlsplit(opener.requests[0].full_url)
             self.assertEqual((parts.scheme, parts.netloc, parts.path), ('https', 'www.basischarts.com', '/api/mcp'))
-            self.assertEqual(parse_qs(parts.query), {'key':['fixture-private-key']})
+            self.assertEqual(parts.query, '')
+            self.assertEqual(opener.requests[0].unredirected_hdrs['Authorization'], 'Bearer fixture-private-key')
             self.assertNotIn('fixture-private-key', json.dumps(response.receipt))
             http.request('binance_inventory')
-            self.assertNotIn('fixture-private-key', opener.requests[1].full_url)
+            self.assertFalse(opener.requests[1].has_header('Authorization'))
             key.unlink()
+            http.request('basis', payload={'jsonrpc':'2.0','method':'tools/list'})
+            self.assertEqual(opener.requests[2].unredirected_hdrs['Authorization'], 'Bearer fixture-private-key')
             with self.assertRaisesRegex(ProviderError, 'BASIS_AUTH_CONFIGURATION_UNAVAILABLE'):
-                http.request('basis', payload={'jsonrpc':'2.0','method':'initialize'})
-            self.assertEqual(len(opener.requests), 2)
+                PublicHTTP(opener=opener, basis_auth_required=True).request(
+                    'basis', payload={'jsonrpc':'2.0','method':'initialize'})
+            self.assertEqual(len(opener.requests), 3)
+
+    def test_auth_required_blocks_missing_or_invalid_credentials_before_dispatch(self):
+        opener = Opener()
+        with tempfile.TemporaryDirectory() as tmp, patch('pathlib.Path.home', return_value=Path(tmp)):
+            for credentials, reason in (({}, 'UNAVAILABLE'), ({'OPENBOT_BASIS_TOKEN':''}, 'INVALID')):
+                with self.subTest(reason=reason), patch.dict('os.environ', credentials, clear=True):
+                    transport = PublicHTTP(opener=opener, max_requests=1, basis_auth_required=True)
+                    with self.assertRaisesRegex(ProviderError, 'BASIS_AUTH_CONFIGURATION_' + reason):
+                        transport.request('basis', payload={'jsonrpc':'2.0','method':'initialize'})
+                    self.assertEqual(transport.remaining, 1)
+        self.assertFalse(opener.requests)
 
     def test_echoed_key_is_rejected(self):
         with patch.dict('os.environ', {'OPENBOT_BASIS_TOKEN':'fixture-private-key'}, clear=True):

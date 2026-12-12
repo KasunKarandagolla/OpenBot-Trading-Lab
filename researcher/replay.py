@@ -220,7 +220,7 @@ def synthetic_6b():
     return api,OfflineClient(),sources,at,provenance
 
 
-def offline_price_coverage(report, screen_source):
+def offline_price_coverage(report, screen_source, *, timeframes=()):
     """Account for the supplied scope separately from upstream source coverage."""
     supplied = report.get('inventory', {}).get('source_total_rows', 0)
     scopes = {}
@@ -241,7 +241,9 @@ def offline_price_coverage(report, screen_source):
     known_available = report.get('offline_source_provenance', {}).get('historical_eligible_denominator')
     if inventory.get('source_snapshot_complete'):
         known_available = supplied
-    completed = len(scopes) == 2 and all(s['status'] == 'COMPLETE' for s in scopes.values())
+    expected = set(timeframes or report.get('frozen_cutoffs') or scopes)
+    completed = bool(supplied and expected) and set(scopes) == expected and all(
+        scope['status'] == 'COMPLETE' for scope in scopes.values())
     return {'unit': 'INSTRUMENT_PER_PRICE_TIMEFRAME', 'source_records_available': known_available,
             'records_supplied': supplied, 'scope_status': 'COMPLETE' if completed else
             'PARTIAL' if any(s['processed'] for s in scopes.values()) else 'BLOCKED',

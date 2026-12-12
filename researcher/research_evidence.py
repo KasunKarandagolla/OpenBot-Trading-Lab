@@ -28,7 +28,7 @@ COMPARISON_FIELDS = {
     'prior_low16': ('USDT_PER_BASE', 'Lowest low of the preceding sixteen closed bars'),
     'prior_high16': ('USDT_PER_BASE', 'Highest high of the preceding sixteen closed bars'),
     'width16': ('FRACTION', 'High minus low over sixteen closed bars ending at cutoff, divided by last close'),
-    'tr_fraction': ('FRACTION', 'Last closed true range divided by its close'),
+    'tr_fraction': ('FRACTION', 'Last closed true range divided by the previous close'),
     'quiet_percentile': ('PERCENTILE_FRACTION', 'Width rank within the contract’s earlier closed-bar baseline'),
     'quote_rvol32': ('QUOTE_VOLUME_RATIO', 'Last closed quote volume divided by the previous thirty-two bars’ median'),
     'progress16': ('GROSS_PRICE_RATIO', 'Last close divided by the close sixteen bars earlier; unity is flat'),
@@ -208,6 +208,8 @@ class ResearchEvidence:
         self.inventory = inventory
         self.planner = QueryPlanner(budgets={'broad': 0, 'targeted': 1, 'exception': 0, 'watch': 0})
         self.point_answers = {}
+        self.pulse_points = {(batch['kind'], row['native_symbol']):row for batch in pulse
+                             if batch['kind'] in ('book', 'premium') for row in batch['observations']}
         self.history_answers = {}
         self.broad_records = {}
         self.invalidated_references = set(invalidated)
@@ -506,17 +508,26 @@ class ResearchEvidence:
         return [cid, rid, *[i for i in own if i in self.index.items]]
 
     def _load(self, symbol, tf, start, end, remaining):
-        if (symbol, tf, start, end) in self.history_answers:
-            return self.history_answers[symbol, tf, start, end]
-        previous = self.histories.get((symbol, tf))
-        if previous:
-            bars, source = previous
-            subset = [b for b in bars if utc(start).timestamp() * 1000 <= b.open_ms
-                      and utc(b.end) <= utc(end)]
-            if subset and subset[0].open_ms == utc(start).timestamp() * 1000 and utc(subset[-1].end) == utc(end):
-                return subset, source
+        key = (symbol, tf, start, end)
+        if key in self.history_answers:
+            return self.history_answers[key]
+        first = int(utc(start).timestamp() * 1000)
+        last = int(utc(end).timestamp() * 1000)
+        step = WIDTHS[tf] * 1000
+        count = (last - first) // step
+        windows = [self.histories.get((symbol, tf))]
+        windows.extend(result for scope, result in self.history_answers.items() if scope[:2] == (symbol, tf))
+        for window in windows:
+            if window is None:
+                continue
+            bars, source = window
+            if bars and bars[0].open_ms <= first and last <= bars[-1].end_ms:
+                offset = (first - bars[0].open_ms) // step
+                subset = bars[offset:offset+count]
+                if len(subset) == count and subset[0].open_ms == first and subset[-1].end_ms == last:
+                    validate_bars(subset, cutoff=end, require_current=True)
+                    return subset, source
         require(remaining() > 0, 'RESEARCH_SOURCE_TIME_BUDGET')
-        count = int((utc(end) - utc(start)).total_seconds() / WIDTHS[tf])
         member = self.members[symbol]
         query = Query('OFFICIAL_CLOSED_HISTORY', 'binance_klines', symbol, member.venue,
                       tf, start, end, 'RESEARCH_HISTORY', 'CLOSED_BARS', 'targeted',
@@ -630,7 +641,7 @@ class ResearchEvidence:
         route = f'{method}:{tf}' if method != 'BOOK' else 'BOOK'
         fact = points.get((n,method))
         if not fact or not fact.usable(as_of=self.clock(), native_symbol=n, qualified=True):
-            fact = self._official_point(n, tf, method, remaining)
+            fact = self._official_point(n, tf, method, remaining, force=force)
         facts = fact if isinstance(fact,list) else [fact]
         result = [self._fact(f, point_route=route) for f in facts
                   if f and f.usable(as_of=self.clock(), native_symbol=n, qualified=True)]
@@ -640,7 +651,7 @@ class ResearchEvidence:
         self.point_answers[key] = result
         return result
 
-    def _official_point(self, n, tf, method, remaining):
+    def _official_point(self, n, tf, method, remaining, *, force=False):
         from .economic_sources import depth_snapshot, oi_observation
         member = self.members[n]
         source = 'OFFICIAL_BINANCE_PUBLIC'
@@ -656,8 +667,15 @@ class ResearchEvidence:
         elif method in ('BOOK','M27'):
             require(self.inventory is not None, 'CURRENT_INVENTORY_UNAVAILABLE')
             kind = 'book' if method == 'BOOK' else 'premium'
-            snapshot = self.api.pulse(self.inventory, partial=True, kinds=(kind,))
-            obs = next((o for batch in snapshot for o in batch['observations'] if o['native_symbol']==n),None)
+            obs = self.pulse_points.get((kind, n))
+            now = utc(self.clock())
+            if (force or not obs or utc(obs['received_at_utc']) > now or
+                    now > utc(obs['source_time_utc']) + timedelta(seconds=30)):
+                snapshot = self.api.pulse(self.inventory, partial=True, kinds=(kind,))
+                self.pulse_points.update({(kind, row['native_symbol']):row for batch in snapshot
+                                          for row in batch['observations']})
+                obs = next((row for batch in snapshot for row in batch['observations']
+                            if row['native_symbol'] == n), None)
             require(obs is not None, 'OFFICIAL_POINT_UNAVAILABLE')
             v = obs['values']
             rows = ([('RESEARCH_PRICE',(v['bid']+v['ask'])/2,'USDT_PER_BASE'),('SPREAD_BPS',v['spread_bps'],'BPS')]

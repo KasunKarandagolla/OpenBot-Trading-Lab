@@ -144,9 +144,11 @@ class OfflineCoverage(unittest.TestCase):
                 api = ScenarioAPI(names=names)
                 api.max_sample_calls = 6
                 report, screen = self.scan('cooldown_after_' + suffix, api=api, ledger=suffix)
-                self.assertEqual([len(batch) for batch, _ in screen.calls],
-                                 ([50] * 10 + [19]) * 2 + [50] * (successful + 1))
-                self.assertEqual([pack.timeframe for _, pack in screen.calls[:22]], ['15m'] * 11 + ['1h'] * 11)
+                self.assertEqual(len(screen.calls), 22 + successful + 1)
+                for timeframe in ('15m', '1h'):
+                    batches = [batch for batch, pack in screen.calls[:22] if pack.timeframe == timeframe]
+                    self.assertCountEqual((name for batch in batches for name in batch), names)
+                    self.assertCountEqual((len(batch) for batch in batches), [50]*10 + [19])
                 self.assertTrue(all(pack.id.startswith('METHOD_STRUCTURE') for _, pack in screen.calls[22:]))
                 for pack in report['packs'][:2]:
                     self.assertEqual([pack[k] for k in ('dispatched', 'evaluated', 'deferred')], [519, 519, 0])
@@ -219,14 +221,17 @@ class OfflineCoverage(unittest.TestCase):
     def test_sampled_history_dispatch_validation_completion_and_warm_readback(self):
         report,_=self.scan('non_nominated_tail',schema=False)
         sample=report['prospective_audit']['sample'][0]
-        self.assertEqual(sample['symbol'],'AUDITUSDT')
+        audit = report['prospective_audit']
+        self.assertNotIn(sample['symbol'], {'BTCUSDT','ETHUSDT'})
         self.assertTrue(sample['from_non_nominated_tail'])
-        self.assertEqual(report['prospective_audit']['non_nominated_tail_denominator'],1)
+        self.assertGreaterEqual(audit['non_nominated_tail_denominator'], 1)
+        self.assertEqual(sample['selection_probability'], 1/audit['non_nominated_tail_denominator'])
         self.assertEqual(report['prospective_audit']['history_review_counts'],{
             'drawn':1,'selected':1,'completed':1,'incomplete_or_unreviewed':0})
         self.assertTrue(sample['price_history_reviewed'])
         warm,screen=self.scan('non_nominated_tail',schema=False)
         sample_warm=warm['prospective_audit']['sample'][0]
+        self.assertEqual(sample_warm['symbol'], sample['symbol'])
         self.assertEqual(sample_warm['history_review']['timeframes'],sample['history_review']['timeframes'])
         self.assertTrue(sample_warm['history_review']['snapshot_reused'])
         self.assertEqual(screen.calls,[])

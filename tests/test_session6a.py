@@ -475,6 +475,40 @@ class FamilyChronologyOracles(unittest.TestCase):
         self.assertEqual(shock_family(flat(50),TICK)['status'],'NO_EVENT_IN_COMPLETE_WINDOW')
         self.assertEqual(shock_family(mirror(b),TICK)['direction'],-1)
 
+    def test_family_answers_expose_actual_event_and_no_event_evidence(self):
+        from researcher.research_loop import EvidenceIndex
+        base = flat(170)
+        shock = bars([(100,112,99,111),(110,111,105,108),(108,110,106,109)],
+                     start=base[-1].end_ms//1000)
+        results = evaluate_families([*base,*shock], TICK,
+                                    cutoff=shock[-1].end, as_of=shock[-1].end)
+        flat_results = evaluate_families(base,TICK,cutoff=base[-1].end,as_of=base[-1].end)
+        for result in (next(row for row in flat_results if row['family'] == 'F1'),
+                       next(row for row in flat_results if row['family'] == 'F3'),
+                       next(row for row in results if row['family'] == 'F9')):
+            with self.subTest(family=result['family']):
+                window = base if result['family'] != 'F9' else [*base,*shock]
+                index = EvidenceIndex()
+                scope = {'start':iso_seconds(window[0].open_ms//1000),'end':window[-1].end,
+                         'symbol':window[0].native_symbol,'timeframe':'1h'}
+                eid = index.add('METHOD',scope['symbol'],'1h',scope['end'],
+                    {'method':result['family'],'status':result['status'],'qualification':'TRIAL','result':result},
+                    qualification='TRIAL')
+                answer = index.answer_view({'evidence_ids':[eid],'scope':scope},scope['end'],16000)
+                record = answer['observations'][0]
+                observation = record['observations']
+                self.assertEqual(answer['presented_ids'], [eid])
+                self.assertEqual(record['qualification'], 'TRIAL')
+                if result['family'] == 'F9':
+                    self.assertEqual(observation['status'],'COMPUTED')
+                    self.assertEqual(observation['direction'],result['direction'])
+                    self.assertEqual([event['id'] for event in observation['timeline']],
+                                     [event['id'] for event in result['timeline']])
+                    self.assertFalse(observation['value']['confirmed_liquidation'])
+                else:
+                    self.assertEqual(observation['status'],'NO_EVENT_IN_COMPLETE_WINDOW')
+                    self.assertEqual(observation['evaluated_window'],{'start':scope['start'],'end':scope['end']})
+
     def test_noisy_touches_do_not_manufacture_pressure_and_expiry(self):
         b=bars([(99,100,99,99.8)]*8)
         r=ref(b)

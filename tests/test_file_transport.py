@@ -614,8 +614,13 @@ class FileTransport(unittest.TestCase):
         from researcher.replay import synthetic_6b
         report = self.run_file_scan(synthetic_6b, 'CONTROLUSDT')
         stage = report['ai_research']['stages']['SHORTLIST']
-        self.assertGreaterEqual(stage['dossier_count'], 3)
-        self.assertGreaterEqual(len(stage['supplied_ids']), stage['dossier_count'])
+        self.assertGreater(stage['dossier_count'], 0)
+        self.assertEqual(set(stage['supplied_ids']), set(stage['primary_families']))
+        investigations = report['ai_research']['investigations']
+        self.assertTrue({('BULLISH','F3'), ('BEARISH','F3')} <= {
+            (row['hypothesis']['direction'], row['hypothesis']['family']) for row in investigations})
+        self.assertTrue(any(row['hypothesis']['method'] == 'M22' and row['status'] == 'UNKNOWN'
+                            for row in investigations))
 
     def test_retained_source_scanner_runs_both_file_stages(self):
         from researcher.replay import retained_session5

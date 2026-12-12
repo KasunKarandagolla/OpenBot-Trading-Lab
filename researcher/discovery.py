@@ -422,7 +422,11 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
     import os
     cpu_start=os.times()
     spec=config['session5'];cutoffs={tf:closed_cutoff(start,tf) for tf in ('1h','15m','4h')}
-    broad_timeframes=DISCOVERY_TIMEFRAMES if mode!='AUTHENTIC_REPLAY' else ('15m','1h')
+    # The archived and legacy two-stage scans retain their original broad
+    # price scope. Ordinary research and the current synthetic capture use
+    # three independent lanes. Targeted benchmark history can still use 4H.
+    three_lane_scope = mode == 'SYNTHETIC' and ai_research is None or ordinary and mode == 'LIVE'
+    broad_timeframes = DISCOVERY_TIMEFRAMES if three_lane_scope else ('15m', '1h')
     partition_size=config['external_discovery']['partition_size']
     completion=config.get('session55',{})
     recovery=config.get('recovery',{}) if mode=='LIVE' else {}
@@ -452,7 +456,7 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
         basis_policy = ordinary_basis_limit()
     basis_enabled = not (ordinary and mode == 'LIVE' and client is None and basis_policy is None)
     client=client or BasisMCP(PublicHTTP(max_requests=basis_policy,live_specialists=live_scope,
-        runtime_remaining=source_remaining, basis_anonymous=ordinary),
+        runtime_remaining=source_remaining, basis_auth_required=ordinary and mode == 'LIVE'),
         qualification=True,session5=True,session6a=True,live_specialists=live_scope)
     if not basis_enabled:
         client.http.stopped.add('basis')
@@ -673,13 +677,13 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                             active_watches=[w['native_symbol'] for w in previous.get('active_coin_watchlist',())] if previous else ())
                         screen_inventory=replace(inventory,instruments=tuple(members[n] for n in ordered))
                     basis_unavailable=None
-                    authentication = ('ANONYMOUS' if ordinary and mode == 'LIVE' else
+                    authentication = ('CONFIGURED_KEY_REQUIRED' if ordinary and mode == 'LIVE' else
                                       'OFFLINE_FIXTURE' if ordinary else provider_status(config)['basis_authentication_mode'])
                     report['basis_authentication']={'mode':authentication,
                         'server_account_or_quota_verified':False}
                     try:
                         if not basis_enabled:
-                            raise ContractError('BASIS_FREE_WORKLOAD_NOT_AUTHORIZED')
+                            raise ContractError('BASIS_WORKLOAD_NOT_AUTHORIZED')
                         client.connect()
                     except (ContractError,OSError,KeyError,TypeError,ValueError) as e:
                         basis_unavailable=safe_error(e)
@@ -1023,6 +1027,8 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                         if result['local_complement_symbols'] and not result['requested_symbols']:
                             result.update(source_id='OFFICIAL_BINANCE_SELECTED_CANDLES',
                                 operating_scope='LOCAL_COMPLEMENT_SAMPLE; REMOTE_UNQUALIFIED')
+                        if ordinary:
+                            result['column_units']['quote_rvol32'] = CORE['quote_rvol32'].units
                         from .screening import field_coverage
                         result['per_formula']=field_coverage(result,inventory.eligible_symbols)
                         result['complete_output_symbols']=[n for n,r in rows.items() if all(
@@ -1838,7 +1844,8 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
             report['request_receipts']=receipts;report['completed_at_utc']=evaluation_time()
             if mode != 'LIVE':
                 from .replay import offline_price_coverage
-                report['offline_price_coverage'] = offline_price_coverage(report, sources.screen_source)
+                report['offline_price_coverage'] = offline_price_coverage(
+                    report, sources.screen_source, timeframes=broad_timeframes)
             if report['shortlist'] and cards:
                 # Admission evidence may age while the remaining cards are
                 # reviewed. Validate the exported shortlist at completion too.

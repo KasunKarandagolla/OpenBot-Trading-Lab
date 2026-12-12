@@ -511,7 +511,7 @@ class PublicationReliability(unittest.TestCase):
               'original failed Markdown and evidence sealed and discovered on copies')
 
 
-class FreeBasisTransport(unittest.TestCase):
+class BasisWorkload(unittest.TestCase):
     def test_existing_allowance_is_explicit_and_range_checked(self):
         from researcher import settings
         with TemporaryDirectory() as name, patch.object(settings,'ROOT',Path(name)), patch.dict(os.environ,{}):
@@ -523,9 +523,12 @@ class FreeBasisTransport(unittest.TestCase):
             self.assertEqual(settings.ordinary_basis_limit(), 1000)
             os.environ['OPENBOT_D82_BASIS_HTTP_LIMIT'] = '500'
             self.assertEqual(settings.ordinary_basis_limit(), 500)
-            os.environ['OPENBOT_D82_BASIS_HTTP_LIMIT'] = '1001'
-            with self.assertRaisesRegex(ContractError,'BASIS_HTTP_ALLOWANCE_INVALID'):
-                settings.ordinary_basis_limit()
+            os.environ['OPENBOT_D82_BASIS_HTTP_LIMIT'] = '12000'
+            self.assertEqual(settings.ordinary_basis_limit(), 12000)
+            for invalid in ('0', '-1', '1.5'):
+                os.environ['OPENBOT_D82_BASIS_HTTP_LIMIT'] = invalid
+                with self.assertRaisesRegex(ContractError,'BASIS_HTTP_ALLOWANCE_INVALID'):
+                    settings.ordinary_basis_limit()
 
     def test_anonymous_budget_counts_physical_attempts_without_using_saved_key(self):
         seen=[]

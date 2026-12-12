@@ -4,8 +4,6 @@ from dataclasses import dataclass
 from email.utils import format_datetime, parsedate_to_datetime
 from datetime import timezone
 import json
-import os
-from pathlib import Path
 import time
 import urllib.error
 import urllib.request
@@ -97,12 +95,18 @@ def bounded_retry_delay(error, attempt, *, max_wait=MAX_TRANSIENT_RETRY_WAIT_SEC
 
 class PublicHTTP:
     def __init__(self, *, max_requests=8, timeout=25, opener=None, specialist_qualification=False,
-                 live_specialists=None,runtime_remaining=None, binance_weighted=False, basis_anonymous=False):
+                 live_specialists=None,runtime_remaining=None, binance_weighted=False, basis_anonymous=False,
+                 basis_auth_required=False):
         if (max_requests is not None and (type(max_requests) is not int or not 1 <= max_requests)) or not 1 <= timeout <= 35:
             raise ContractError("BOUNDED_HTTP_REQUIRED")
         if binance_weighted and (max_requests is not None or runtime_remaining is None):
             raise ContractError('BINANCE_WEIGHT_POLICY_REQUIRED')
+        if basis_anonymous and basis_auth_required:
+            raise ContractError('BASIS_AUTH_CONFIGURATION_INVALID')
         self.basis_anonymous = basis_anonymous
+        self.basis_auth_required = basis_auth_required
+        self._basis_token = None
+        self._basis_credentials_loaded = False
         self.binance_weighted = binance_weighted
         self.binance_weight_limit = None
         self.binance_weight_log = deque()
@@ -227,20 +231,18 @@ class PublicHTTP:
         url = ENDPOINTS[endpoint] + ("?" + urlencode(query) if query else "")
         secret = None
         if endpoint == 'basis' and not self.basis_anonymous:
-            secret = os.environ.get('OPENBOT_BASIS_TOKEN')
-            pointer = Path.home() / '.config/openbot-trading-lab/basis-key-path'
-            if secret is None and pointer.exists():
+            if not self._basis_credentials_loaded:
+                from .settings import basis_token
                 try:
-                    key_path = pointer.read_text(encoding='utf-8').strip()
-                    secret = Path(key_path).read_text(encoding='utf-8').strip()
-                except (OSError, ValueError, UnicodeError):
-                    raise ProviderError('BASIS_AUTH_CONFIGURATION_UNAVAILABLE') from None
-            if secret is not None:
-                if not secret or not secret.isascii() or len(secret) > 4096 or any(c.isspace() for c in secret):
-                    raise ProviderError('BASIS_AUTH_CONFIGURATION_INVALID')
-                url += '?' + urlencode({'key': secret})
+                    self._basis_token = basis_token(required=self.basis_auth_required)
+                except ContractError as error:
+                    raise ProviderError(str(error), {'request_dispatched': False}) from None
+                self._basis_credentials_loaded = True
+            secret = self._basis_token
         req = urllib.request.Request(url, data=data, headers=headers or {},
                                      method="POST" if data is not None else "GET")
+        if secret:
+            req.add_unredirected_header('Authorization', 'Bearer ' + secret)
         weight = self._reserve_binance_weight(endpoint, query) if self.binance_weighted and endpoint.startswith("binance_") else None
         started_at_utc = now_utc()
         started = time.monotonic()
@@ -278,11 +280,10 @@ class PublicHTTP:
             raise ProviderError("NETWORK_OR_TLS_FAILURE", receipt) from None
         if secret:
             representations = (secret, urlencode({'key': secret})[4:], json.dumps(secret)[1:-1])
-            if any(value.encode() in body for value in representations if value):
+            if any(value.encode() in body or any(value in header for header in private_headers.values())
+                   for value in representations):
                 raise ProviderError('BASIS_SECRET_IN_RESPONSE')
         retry_after = safe_retry_after(private_headers.get("retry-after"))
-        if secret and retry_after and secret in retry_after:
-            retry_after = None
         receipt = {"endpoint": ENDPOINTS[endpoint], "http_status": status,
                    "request_body_bytes":len(data) if data else 0,"request_url_bytes":len(url.encode()),
                    "received_at_utc": now_utc(), "local_request_started_at_utc": started_at_utc, "response_bytes": len(body),
@@ -301,7 +302,7 @@ class PublicHTTP:
         self.receipts.append(receipt)
         if len(body) > MAX_BYTES:
             raise ProviderError("RESPONSE_SIZE_LIMIT", receipt)
-        if status in {403, 418, 429, 451}:
+        if status in {403, 418, 429, 451} or (endpoint == 'basis' and status == 401):
             self.stopped.add(endpoint)
             if endpoint.startswith("binance_"):
                 self.stopped.update(e for e in ENDPOINTS if e.startswith("binance_"))

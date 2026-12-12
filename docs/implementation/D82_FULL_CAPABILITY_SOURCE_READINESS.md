@@ -1,5 +1,8 @@
 # D82 full-capability source readiness
 
+Historical release record for runtime `0ccc9a9`. The current authenticated
+Basis and Parallel procedures are in [D82 final readiness](D82_FINAL_READINESS.md).
+
 ## Basis anonymous route
 
 Use the existing `OPENBOT_D82_BASIS_HTTP_LIMIT` or

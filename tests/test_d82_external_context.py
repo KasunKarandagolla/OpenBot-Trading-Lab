@@ -34,7 +34,7 @@ def contribution(*sources, **updates):
 
 
 class ExternalContextTests(unittest.TestCase):
-    def research(self, exchange, *, job='fixture', rolling=None, remaining=lambda: 300):
+    def research(self, exchange, *, job='fixture', rolling=None, remaining=lambda: 300, at=AT):
         index = EvidenceIndex()
         scopes = ('universe', '15m', '1h', '4h')
         witnesses = {scope: index.add('BROAD_SCOPE', 'MARKET', scope, None, {'scope': scope},
@@ -42,7 +42,7 @@ class ExternalContextTests(unittest.TestCase):
         obligations = {scope: {'id': key, 'branches': {}} for scope, key in witnesses.items()}
         return run_research(run_id=job, index=index, members={'BTCUSDT'},
                             coverage={'acquisition_complete': True, 'assessment_obligations': obligations},
-                            context=list(witnesses.values()), clock=lambda: AT, remaining=remaining,
+                            context=list(witnesses.values()), clock=lambda: at, remaining=remaining,
                             exchange=exchange, investigate=None, refresh=None, rolling_context=rolling)
 
     def complete(self, request, **extras):
@@ -138,59 +138,59 @@ class ExternalContextTests(unittest.TestCase):
         key = report['external_context']['evidence_ids'][0]
         self.assertEqual(document['evidence'][key]['payload']['fact'], untrusted)
 
+    def run_file_fixture(self, suffix, build_reply, *, cache_status='UPDATED', at=AT):
+        job = '20261114T000000Z-' + suffix * 32
+        folder = runner._job(job)
+        started = time.monotonic()
+        runner._write(folder/'state.json', {'job_id': job, 'state': 'STARTING',
+            'review_transport': runner.FILE_TRANSPORT, 'research_contract': 'D82_INTERACTION_V1',
+            'commit': 'a'*40, 'authorization': 'FIXTURE', 'provider_model': {},
+            'trade_authorization': False, 'supervisor_required': True, 'runtime': {
+                'started_monotonic': started, 'absolute_runtime_seconds': 240, 'monotonic_boot_id': BOOT_ID}})
+        runner._write(folder/'process.json', runner._process_record(os.getppid()))
+
+        def scan(**kwargs):
+            research = self.research(kwargs['research_exchange'], job=job,
+                                     rolling=kwargs['rolling_context'], remaining=kwargs['runtime_remaining'], at=at)
+            return {'market_research': research, 'mode': 'SYNTHETIC'}
+
+        with patch('researcher.discovery.scan_market_research', side_effect=scan):
+            worker = Thread(target=runner.run_file_job, args=(job,), daemon=True)
+            worker.start()
+            while worker.is_alive() and time.monotonic() - started < 10:
+                try:
+                    state = runner._read(folder/'state.json')
+                except FileNotFoundError:
+                    time.sleep(.02)
+                    continue
+                if state['state'] == 'FILE_REVIEW_READY':
+                    info = runner.file_status(job)
+                    request = json.loads(Path(info['evidence_path']).read_bytes())
+                    Path(info['draft_path']).write_text(encode(build_reply(request)), encoding='utf-8')
+                    self.assertEqual(runner.submit_file(job, request['stage'])['status'], 'ACCEPTED')
+                    break
+                time.sleep(.02)
+            worker.join(timeout=10)
+            self.assertFalse(worker.is_alive())
+        status = runner.file_status(job)
+        self.assertEqual(status['state'], 'COMPLETED', status)
+        self.assertEqual(status['publication_status'], 'LOCALLY_VERIFIED')
+        self.assertEqual(status['delivery_status'], 'NOT_VERIFIED')
+        document = json.loads((folder/'report.json').read_bytes())
+        markdown = (folder/'report.md').read_bytes()
+        self.assertEqual(document['job_id'], job)
+        self.assertEqual(document['revision'], status['revision'])
+        self.assertIn(document['revision'].encode(), markdown)
+        self.assertEqual(digest(markdown), document['delivery_artifact']['sha256'])
+        self.assertEqual(document['requests'][0]['id'], document['external_context']['request_id'])
+        self.assertEqual(status['context_cache_status'], cache_status)
+        return document, markdown
+
     @unittest.skipUnless(BOOT_ID and os.name == 'posix', 'Requires the ordinary Linux file worker')
     def test_file_worker_commits_context_and_reuses_source_in_next_job(self):
         ROOT.joinpath('work').mkdir(exist_ok=True)
         with TemporaryDirectory(dir=ROOT/'work') as scratch, patch.object(runner, 'BASE', Path(scratch)):
-            def run_file(suffix, build_reply, *, cache_status='UPDATED'):
-                job = '20261114T000000Z-' + suffix * 32
-                folder = runner._job(job)
-                started = time.monotonic()
-                runner._write(folder/'state.json', {'job_id': job, 'state': 'STARTING',
-                    'review_transport': runner.FILE_TRANSPORT, 'research_contract': 'D82_INTERACTION_V1',
-                    'commit': 'a'*40, 'authorization': 'FIXTURE', 'provider_model': {},
-                    'trade_authorization': False, 'supervisor_required': True, 'runtime': {
-                        'started_monotonic': started, 'absolute_runtime_seconds': 240, 'monotonic_boot_id': BOOT_ID}})
-                runner._write(folder/'process.json', runner._process_record(os.getppid()))
-
-                def scan(**kwargs):
-                    research = self.research(kwargs['research_exchange'], job=job,
-                                             rolling=kwargs['rolling_context'], remaining=kwargs['runtime_remaining'])
-                    return {'market_research': research, 'mode': 'SYNTHETIC'}
-
-                with patch('researcher.discovery.scan_market_research', side_effect=scan):
-                    worker = Thread(target=runner.run_file_job, args=(job,), daemon=True)
-                    worker.start()
-                    while worker.is_alive() and time.monotonic() - started < 10:
-                        try:
-                            state = runner._read(folder/'state.json')
-                        except FileNotFoundError:
-                            time.sleep(.02)
-                            continue
-                        if state['state'] == 'FILE_REVIEW_READY':
-                            info = runner.file_status(job)
-                            request = json.loads(Path(info['evidence_path']).read_bytes())
-                            Path(info['draft_path']).write_text(encode(build_reply(request)), encoding='utf-8')
-                            self.assertEqual(runner.submit_file(job, request['stage'])['status'], 'ACCEPTED')
-                            break
-                        time.sleep(.02)
-                    worker.join(timeout=10)
-                    self.assertFalse(worker.is_alive())
-                status = runner.file_status(job)
-                self.assertEqual(status['state'], 'COMPLETED', status)
-                self.assertEqual(status['publication_status'], 'LOCALLY_VERIFIED')
-                self.assertEqual(status['delivery_status'], 'NOT_VERIFIED')
-                document = json.loads((folder/'report.json').read_bytes())
-                markdown = (folder/'report.md').read_bytes()
-                self.assertEqual(document['job_id'], job)
-                self.assertEqual(document['revision'], status['revision'])
-                self.assertIn(document['revision'].encode(), markdown)
-                self.assertEqual(digest(markdown), document['delivery_artifact']['sha256'])
-                self.assertEqual(document['requests'][0]['id'], document['external_context']['request_id'])
-                self.assertEqual(status['context_cache_status'], cache_status)
-                return document, markdown
-
-            first, example = run_file('b', lambda r: self.complete(r, external_context=contribution(source())))
+            first, example = self.run_file_fixture('b', lambda r: self.complete(r, external_context=contribution(source())))
             key = first['external_context']['evidence_ids'][0]
             cache_path = runner.BASE/'external-context.json'
             cache = runner._read(cache_path)
@@ -204,7 +204,7 @@ class ExternalContextTests(unittest.TestCase):
                 return self.complete(request, external_context=contribution(reuse=[key], status='PARTIAL',
                     limitation='No updated fictional listing statement was available.'))
 
-            second, _ = run_file('c', following)
+            second, _ = self.run_file_fixture('c', following)
             self.assertNotEqual(first['revision'], second['revision'])
             self.assertEqual(second['external_context']['evidence_ids'], [key])
             self.assertEqual(second['evidence'][key], first['evidence'][key])
@@ -218,7 +218,7 @@ class ExternalContextTests(unittest.TestCase):
                 return write(path, value, **options)
 
             with patch.object(runner, '_write', side_effect=cache_unavailable):
-                run_file('d', following, cache_status='UNAVAILABLE')
+                self.run_file_fixture('d', following, cache_status='UNAVAILABLE')
             self.assertEqual(runner._read(cache_path)['revision'], second['revision'])
             if os.environ.get('D82_KEEP_CONTEXT_SAMPLE') == '1':
                 (ROOT/'work'/'d82-context-example.md').write_bytes(example)

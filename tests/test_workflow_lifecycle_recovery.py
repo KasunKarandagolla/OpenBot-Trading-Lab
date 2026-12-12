@@ -133,7 +133,9 @@ class WorkflowLifecycleRecovery(unittest.TestCase):
         self.assertEqual(report['costs']['market_http_requests'],0)
         self.assertEqual(report['mode'],'AUTHENTIC_REPLAY')
         self.assertEqual(report['smoke_result']['status'],'VERIFIED_AI_CORE_REPLAY')
-        self.assertTrue(all(stage['reply']['schema_version'] == 'openbot.ai-research.reply.v1'
+        from researcher.ai_view import REPLY
+        self.assertEqual(set(report['ai_research']['stages']), {'DISCOVERY','SHORTLIST'})
+        self.assertTrue(all(stage['reply']['schema_version'] == REPLY
                             for stage in report['ai_research']['stages'].values()))
         self.assertFalse(report['ai_research']['current_market_interpretation'])
         self.assertEqual(len(w.app.submitted),2)
@@ -163,6 +165,14 @@ class WorkflowLifecycleRecovery(unittest.TestCase):
 
     def test_zero_candidate_market_can_complete_with_a_cited_null(self):
         self.w.api.names=('BTCUSDT','ETHUSDT')
+        # A quiet benchmark can still have conditional structures. Exercise
+        # the cited null decision explicitly with a fixture that selects none.
+        def null_reply(request, reply):
+            if request.get('stage') == 'SHORTLIST':
+                reply['rows'] = [{**row, 'decision':'WATCH'} for row in reply['rows']]
+                reply['assessment']['finding'] = 'NO_SUPPORTED_OPPORTUNITY'
+            return reply
+        self.w.app.reply_transform = null_reply
         _,state,report=self.w.run_workflow()
         self.assertEqual(state['state'],'COMPLETED',report['ai_research']['state'])
         self.assertEqual(report['coverage']['eligible_contracts'],2)

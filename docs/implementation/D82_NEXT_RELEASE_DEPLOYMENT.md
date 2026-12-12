@@ -1,5 +1,8 @@
 # D82 next release deployment and rollback
 
+Historical release procedure for runtime `0ccc9a9`. Use
+[D82 final readiness](D82_FINAL_READINESS.md) for the successor release.
+
 For a later deployment after independent acceptance and explicit owner
 authorization. This document does not authorize a live research run.
 

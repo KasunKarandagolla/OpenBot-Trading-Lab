@@ -106,10 +106,37 @@ def validate_config(config):
             'live_specialist_scope':sorted(live_specialist_scope(config))}
 
 
+BASIS_TOKEN_ENV = 'OPENBOT_BASIS_TOKEN'
+BASIS_KEY_POINTER = '.config/openbot-trading-lab/basis-key-path'
+
+
+def basis_token(*, required=False):
+    """Use explicit environment configuration before the protected file pointer."""
+    token = os.environ.get(BASIS_TOKEN_ENV)
+    if token is None:
+        try:
+            key_path = (Path.home() / BASIS_KEY_POINTER).read_text(encoding='utf-8').strip()
+        except FileNotFoundError:
+            if required or (Path.home() / BASIS_KEY_POINTER).is_symlink():
+                raise ContractError('BASIS_AUTH_CONFIGURATION_UNAVAILABLE') from None
+            return None
+        except (OSError, ValueError):
+            raise ContractError('BASIS_AUTH_CONFIGURATION_UNAVAILABLE') from None
+        try:
+            if not Path(key_path).is_absolute():
+                raise ValueError('absolute credential file path required')
+            token = Path(key_path).read_text(encoding='utf-8').strip()
+        except (OSError, ValueError):
+            raise ContractError('BASIS_AUTH_CONFIGURATION_UNAVAILABLE') from None
+    if not token or len(token) > 4096 or any(not 33 <= ord(char) <= 126 for char in token):
+        raise ContractError('BASIS_AUTH_CONFIGURATION_INVALID')
+    return token
+
+
 def provider_status(config):
     # Only presence is exposed here; key values never enter status or logs.
-    basis_configured = ('OPENBOT_BASIS_TOKEN' in os.environ or
-                        (Path.home() / '.config/openbot-trading-lab/basis-key-path').exists())
+    basis_configured = (BASIS_TOKEN_ENV in os.environ or
+                        (Path.home() / BASIS_KEY_POINTER).exists())
     return {"status_kind": "RECORDED_CAPABILITIES_NOT_LIVE_HEALTH",
             'readiness':{'deterministic_code':'IMPLEMENTED',
                 'new_core_source_qualified':False,'live_ready':False,
@@ -128,13 +155,16 @@ def ordinary_basis_limit():
     """Require an operator-approved HTTP allowance, independently of quota metering."""
     raw = os.environ.get('OPENBOT_D82_BASIS_HTTP_LIMIT')
     policy = ROOT/'work/d82-basis-http-limit'
-    if raw is None and (policy.is_file() or policy.is_symlink()):
-        if policy.is_symlink() or policy.parent.is_symlink() or policy.stat().st_size > 16:
-            raise ContractError('BASIS_HTTP_ALLOWANCE_INVALID')
-        raw = policy.read_text(encoding='ascii').strip()
+    if raw is None and (policy.exists() or policy.is_symlink()):
+        try:
+            if not policy.is_file() or policy.is_symlink() or policy.parent.is_symlink() or policy.stat().st_size > 16:
+                raise ContractError('BASIS_HTTP_ALLOWANCE_INVALID')
+            raw = policy.read_text(encoding='ascii').strip()
+        except (OSError, UnicodeError):
+            raise ContractError('BASIS_HTTP_ALLOWANCE_INVALID') from None
     if raw is None:
         return None
-    if not raw.isascii() or not raw.isdecimal() or not 1 <= int(raw) <= 1000:
+    if not raw.isascii() or not raw.isdecimal() or len(raw) > 15 or int(raw) < 1:
         raise ContractError('BASIS_HTTP_ALLOWANCE_INVALID')
     return int(raw)
 

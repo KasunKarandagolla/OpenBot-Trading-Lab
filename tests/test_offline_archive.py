@@ -148,6 +148,16 @@ class OfflineArchiveTests(unittest.TestCase):
 
 
 class OfflineCoverageTests(unittest.TestCase):
+    def test_completion_uses_exact_authorized_lanes(self):
+        for timeframes in (('15m','1h'), ('15m','1h','4h')):
+            report = {'inventory':{'source_total_rows':1}, 'packs':[
+                {'timeframe':tf,'evaluated_symbols':['TESTUSDT']} for tf in timeframes]}
+            self.assertEqual(offline_price_coverage(report, object(), timeframes=timeframes)['scope_status'],
+                             'COMPLETE')
+            report['packs'].pop()
+            self.assertEqual(offline_price_coverage(report, object(), timeframes=timeframes)['scope_status'],
+                             'PARTIAL')
+
     def test_variable_size_and_existing_request_limit(self):
         api, _, _, at, _ = synthetic_6b()
         template = api.instruments[0]

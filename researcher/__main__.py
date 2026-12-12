@@ -45,6 +45,8 @@ def main():
     analytics.add_argument('--timeframe',choices=['1h','15m'],default='1h')
     analytics.add_argument('--sample-symbol',action='append',default=[])
     analytics.add_argument('--participation',action='store_true')
+    analytics.add_argument('--contract-only',action='store_true',
+                           help='check one exact symbol across all three Basis screener windows')
     analytics.add_argument('--output',help='new JSON below work/; never overwrites')
     review = sub.add_parser('review')
     review.add_argument('action',choices=['replay-session3','probe-precursors'])
@@ -97,7 +99,7 @@ def main():
             elif args.action=='qualify-d82-basis':
                 from .analytical_probe import qualify_d82_basis
                 report=qualify_d82_basis(environment=args.environment,samples=args.sample_symbol,
-                                        participation=args.participation)
+                                        participation=args.participation, contract_only=args.contract_only)
             else:
                 from .analytical_probe import qualify_selected
                 report=qualify_selected(environment=args.environment,native_symbol=args.symbol,timeframe=args.timeframe)

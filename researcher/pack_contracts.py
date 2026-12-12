@@ -162,7 +162,7 @@ class Column:
 CORE_COLUMNS=(
     Column('close',C,'USDT_PER_BASE',1),Column('tr',TR,'USDT_PER_BASE',2),
     Column('atr14',ATR,'USDT_PER_BASE',15,dependencies=('tr',)),
-    Column('width16',W,'FRACTION',16),Column('quiet_percentile',QUIET,'FRACTION',159,dependencies=('width16',)),
+    Column('width16',W,'FRACTION',16),Column('quiet_percentile',QUIET,'PERCENTILE_FRACTION',159,dependencies=('width16',)),
     Column('efficiency16',positive_ratio(absolute(sub(C,lag(C,16))),PATH),'RATIO',17,
         'ZERO_PATH_UNKNOWN','POSITIVE_MINUS_ONE'),
     Column('progress16',div(C,lag(C,16)),'GROSS_PRICE_RATIO',17),
@@ -376,6 +376,9 @@ def contracts():
 def _registered_expressions():
     return frozenset(set(EARLY.values()) | set(QUIET_NEAR.values()) | set(CORRECTIONS.values()) | {v
         for c in (*CORE_COLUMNS,*OPTIONAL_COLUMNS) for v in (c.expression,export_expression(c.expression))})
+
+
+SCREEN_HISTORY_WITNESS = 'consecutive(close>0)'
 
 
 def registered(expression):

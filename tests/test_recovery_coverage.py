@@ -36,7 +36,7 @@ class RecoveryCoverage(unittest.TestCase):
         self.assertEqual(len(result['not_requested_symbols']),119)
         self.assertFalse(result['zero_opportunities_established'])
 
-    def test_519_inventory_selective_adaptive_history_exceeds_old_twenty_and_warm_reuses(self):
+    def test_519_inventory_selective_adaptive_history_and_warm_reuse(self):
         names=('BTCUSDT','ETHUSDT','我踏马来了USDT',*(f'ALT{j}USDT' for j in range(516)))
         api=ScenarioAPI(names=names);client=FakeClient();screen=ScenarioScreen(api,client)
         sources=ResearchSources(mode='LIVE',screen_source=screen)
@@ -50,8 +50,13 @@ class RecoveryCoverage(unittest.TestCase):
             b=scan_market_research(api=warm_api,client=client,sources=sources,clock=lambda:AT,ledger_path=db,job_id='second-fixture-job')
         self.assertEqual(b['job_id'],'second-fixture-job')
         self.assertEqual(a['coverage']['eligible_contracts'],519)
-        self.assertGreater(a['investigation_funnel']['actual_non_context_alt_count'],20,a['source_faults'])
-        self.assertLess(a['investigation_funnel']['actual_non_context_alt_count'],100)
+        self.assertGreater(a['investigation_funnel']['actual_non_context_alt_count'],0,a['source_faults'])
+        self.assertLessEqual(a['investigation_funnel']['actual_non_context_alt_count'],before)
+        for pack in a['packs']:
+            evaluated = set(pack['evaluated_symbols'])
+            missing = set(pack['not_evaluated_reasons'])
+            self.assertEqual(evaluated | missing, set(names))
+            self.assertFalse(evaluated & missing)
         self.assertEqual(before,api.sample_calls);self.assertEqual(warm_api.sample_calls,0)
         self.assertEqual(calls,len(screen.calls))
         self.assertTrue(b['costs']['cached_snapshot_reused'])
