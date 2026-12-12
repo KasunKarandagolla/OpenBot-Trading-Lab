@@ -83,6 +83,15 @@ def render(report):
             gaps = ', '.join(note for status, note in notes.items() if status in statuses)
             if gaps:
                 lines.append(f"  Cited context includes {gaps}.")
+            event_labels = {'OCCURRED':'Occurred', 'SCHEDULED':'Scheduled', 'UNKNOWN':'Event date'}
+            for key, row in zip(ids, rows, strict=True):
+                publisher = _external_text(row['publisher'])
+                url = escape(row['url'], quote=False)
+                event = row['event_at'] or 'unknown'
+                published = row['published_at'] or 'unknown'
+                lines.append(f"  - [{publisher}](<{url}>) [{refs([key])}]. "
+                             f"{event_labels[row['event_kind']]} {event}. "
+                             f"Published {published}. Retrieved {row['retrieved_at']}.")
         elif external['status'] == 'NOT_SUBMITTED':
             state = ('The optional contribution was rejected.' if external['last_submission'] == 'REJECTED'
                      else 'No external context was submitted.')
