@@ -1119,12 +1119,18 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                         if not r['values'].get('progress16'):continue
                         if ordinary and not qualified_reading(r['fields'].get('progress16', {})):
                             continue
-                        reading = r['fields']['progress16']
-                        received = reading['received_at_utc']
+                        if ordinary:
+                            reading = r['fields']['progress16']
+                            received = reading['received_at_utc']
+                            origin = reading['source_scope']
+                            response_hash = reading['source_response_hash']
+                        else:
+                            received = r['received_at']
+                            origin = 'BASIS_SAMPLED_QUALIFIED_PRICE'
+                            response_hash = r['source_hashes'][0]
                         f=Fact(fact_id(n,cutoffs['1h'],'RETURN16'),members[n],'CLOSED_LOG_RETURN_16',
                             D(str(r['values']['progress16'])).ln(),'LOG_RETURN','1h',cutoffs['1h'],
-                            received,received,received,reading['source_scope'],
-                            reading['source_response_hash'],'EXACT_REPORTED',True,'QUALIFIED',mode,7200)
+                            received,received,received,origin,response_hash,'EXACT_REPORTED',True,'QUALIFIED',mode,7200)
                         facts[f.id]=f;return_ids.append(f.id)
                     union={}
                     def nominate(n,tf,route,families,question):
