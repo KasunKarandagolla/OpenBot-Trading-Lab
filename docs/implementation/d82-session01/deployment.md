@@ -1,13 +1,13 @@
 # Stage and roll back Session 01
 
-GitHub tag `d82-session01-8.8.0` pins the source release on
+GitHub tag `d82-session01-8.8.0-review` pins the source release on
 `codex/d82-market-researcher`. Resolve and record the exact tag commit from
 GitHub before any later authorized staging.
 
 ```bash
-git fetch origin refs/tags/d82-session01-8.8.0:refs/tags/d82-session01-8.8.0
-git rev-parse 'd82-session01-8.8.0^{commit}'
-git show 'd82-session01-8.8.0:integration/openbot-market-research/SKILL.md' | sha256sum
+git fetch origin refs/tags/d82-session01-8.8.0-review:refs/tags/d82-session01-8.8.0-review
+git rev-parse 'd82-session01-8.8.0-review^{commit}'
+git show 'd82-session01-8.8.0-review:integration/openbot-market-research/SKILL.md' | sha256sum
 ```
 
 Use a separate inactive checkout at the exact commit. Run

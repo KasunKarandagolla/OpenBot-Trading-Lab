@@ -177,6 +177,8 @@ Use the fields you need:
   no longer affect the interpretation. Leave material unavailable evidence open.
 - finalize requests closure. Read any changed evidence and revise affected
   conclusions. Distinguish dated context from current opportunity.
+  Use unresolved_questions and question_followups to review the material gaps
+  and their available inspection or follow-up routes.
   For each material answer, link its evidence to what changed or held in the
   hypothesis, the strongest rival or the uncertainty. Treat a complete-window
   no-event result within the method, interval and qualification shown. Explain

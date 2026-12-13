@@ -666,6 +666,23 @@ def run_research(*, run_id, index, members, coverage, context, clock, remaining,
                 and q['question_id'] not in dispositions and
                 (q['status'] != 'ANSWERED' or not seen_answer(q) & interpretations)]
 
+    def question_followups(outstanding):
+        from .research_evidence import investigation_correction
+        followups = []
+        for q in questions:
+            if q['question_id'] not in outstanding:
+                continue
+            scope = q.get('scope')
+            next_step = investigation_correction(q.get('reason'), scope)
+            if not next_step:
+                next_step = ('Interpret the answer, record ANSWERED_INCONCLUSIVE, or test a rival.'
+                             if q['status'] == 'ANSWERED' else
+                             'Use qualified alternative evidence for this scope, or retain the gap.')
+            followups.append({**{k:q.get(k) for k in ('question_id', 'status', 'reason', 'scope')},
+                              'inspect':{'question_id':q['question_id']} if q['evidence_ids'] else None,
+                              'next':next_step})
+        return followups
+
     def save_checkpoint():
         if checkpoint:
             checkpoint({'run_id':run_id, 'revision':fact_id(run_id, sorted(index.items)),
@@ -713,6 +730,12 @@ def run_research(*, run_id, index, members, coverage, context, clock, remaining,
                     body['external_source_refs'] = {references.show(i):i for i in context_rows}
                 body['remaining_assessments'] = [k for k in obligations if k not in assessments]
                 body['unresolved_questions'] = unresolved_questions()
+                if body['unresolved_questions']:
+                    followups = question_followups(set(body['unresolved_questions']))
+                    # The IDs and inspection route remain usable if even the
+                    # compact guidance would exceed the existing packet limit.
+                    if wire_size({**body, 'question_followups':followups}) + 100 < PACKET_BYTES:
+                        body['question_followups'] = followups
             request = {**body, 'material_sha256': digest(encode(body, compact=True).encode())}
             try:
                 require(len(encode(request, compact=True).encode()) < PACKET_BYTES,
@@ -1094,7 +1117,7 @@ def run_research(*, run_id, index, members, coverage, context, clock, remaining,
                         and any(index.items[i]['qualification'] == 'QUALIFIED'
                                 for row in market_context for i in row['evidence_ids'])):
                     state = 'COMPLETE' if active else 'COMPLETE_EMPTY'
-                elif references and usable_time() > 0 and (
+                elif references and usable_time() > 0 and not finalization_reason and (
                         outstanding or unassessed or stale or stale_context or obligations and not market_context):
                     unknown = sorted(f['id'] for f in findings.values() if f['status'] == 'UNKNOWN')
                     signature = fact_id(outstanding, unassessed, stale, stale_context, unknown, bool(market_context))
@@ -1102,13 +1125,7 @@ def run_research(*, run_id, index, members, coverage, context, clock, remaining,
                         finalization_seen.add(signature)
                         feedback.append({'finalization': {'unassessed': unassessed, 'stale_findings': stale,
                             'current_market_context_unverified': stale_context, 'context_missing': not market_context,
-                            'essential_questions': [
-                                {**{k:q.get(k) for k in ('question_id', 'question', 'status', 'reason', 'scope')},
-                                 'inspect':{'question_id':q['question_id']} if q['evidence_ids'] else None,
-                                 'next':('Interpret the answer, record ANSWERED_INCONCLUSIVE, or test a rival.'
-                                         if q['status'] == 'ANSWERED' else
-                                         'Choose a qualified alternative for this scope, or retain the gap.')}
-                                for q in questions if q['question_id'] in outstanding],
+                            'essential_questions': question_followups(set(outstanding)),
                             'unresolved_hypotheses': unknown,
                             'next': 'Continue with a decision-changing question, revise the interpretation, '
                                     'or finalize with a reason why further work would add little.'}})

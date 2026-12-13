@@ -84,8 +84,8 @@
       "request_bytes": 1117542
     },
     "archived_stored_bytes": 1117543,
-    "local_peak_traced_python_bytes": 6549610,
-    "local_seconds_with_tracemalloc": 1.061936,
+    "local_peak_traced_python_bytes": 6551081,
+    "local_seconds_with_tracemalloc": 0.937424,
     "matched_envelope": {
       "questions": {
         "beamx-1h-f2": {
@@ -124,7 +124,7 @@
           "usable": 212
         }
       },
-      "request_bytes": 341925
+      "request_bytes": 342331
     },
     "scripted_request": {
       "questions": {
@@ -164,7 +164,7 @@
           "usable": 212
         }
       },
-      "request_bytes": 340352
+      "request_bytes": 340758
     }
   },
   "scripted_checks": {

@@ -133,6 +133,9 @@ class AnalyticalInteraction(unittest.TestCase):
             ref = {'reason':'The qualified ladder was mixed without a directional resolution.',
                    'evidence_ids':[observed], 'resolution':'ANSWERED_INCONCLUSIVE'}
             if len(counters) == 2:
+                followups = {row['question_id']:row for row in request['question_followups']}
+                self.assertEqual(followups['mixed']['inspect'], {'question_id':'mixed'})
+                self.assertEqual(followups['missing']['status'], 'UNANSWERED')
                 return reply(request, dispositions=[{**ref,'question_id':'mixed'},
                     {**ref,'question_id':'missing'},
                     {**ref,'question_id':'withdraw', 'resolution':'WITHDRAWN_NOT_DECISION_CHANGING',

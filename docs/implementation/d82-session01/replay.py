@@ -88,6 +88,8 @@ def replay(archive_path):
     assert len(requests) == 2, result.get('failure_diagnostic')
     assert all(index.items[i] == row for i, row in report['evidence'].items())
     matched = {**original, 'feedback': requests[1]['feedback']}
+    if 'question_followups' in requests[1]:
+        matched['question_followups'] = requests[1]['question_followups']
     matched['material_sha256'] = digest(encode({k: v for k, v in matched.items()
                                                if k != 'material_sha256'}, compact=True).encode())
     return {

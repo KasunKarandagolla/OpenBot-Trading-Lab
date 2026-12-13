@@ -4147,7 +4147,7 @@ replay used archived inputs and scripted researcher replies.
 
 - Starting commit `f9d72f46fe210ce96be97f43a513212fa3fce80a`. Retained live
   inputs reproduce the 1,117,542-byte wire packet. The revised matched
-  packet is 341,925 bytes. ETH duplicate entries fall from 196 to zero,
+  packet is 342,331 bytes. ETH duplicate entries fall from 196 to zero,
   and BEAMX and CC receive substantive evidence in the same response.
 - Short ref and field tokens bind exact numbers. Compatible room evidence
   binds its visible candidate and preserves the first obstacle and price
