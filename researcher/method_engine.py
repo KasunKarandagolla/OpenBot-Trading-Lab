@@ -20,6 +20,8 @@ from .specialists import (true_profile, profile_nodes, first_profile_revisit,
     footprint, aggression_attempts, liquidations, profile_analysis, SpecialistEnvelope,trade_delta)
 
 VERSION='method-engine-d82.1'
+TRANSITION_METHODS=frozenset({'M05','M16','M20','M29','M30'})
+TRANSITION_VERSION='method-engine-d82.2'
 DEPENDENCIES={
     'M14':'PRIMARY_SOURCE_TIMING_DEFINITION_AND_CRYPTO_APPLICABILITY',
     'M15':'KEEPSY_PRIMARY_SOURCE_EXACT_OPERATIONAL_RULES',
@@ -44,7 +46,8 @@ def result(method, value=None, *, status=None, reason=None):
         'value':value,'reason':reason or (DEPENDENCIES.get(method) if value is None else None),
         'implemented_code':method!='M15','source_supported':False,
         'method_formation_verified':False,'whole_universe_coverage':False,
-        'empirically_useful':False,'production_enabled':False,'version':VERSION}
+        'empirically_useful':False,'production_enabled':False,
+        'version':TRANSITION_VERSION if method in TRANSITION_METHODS else VERSION}
 
 
 def order_blocks(bars,tick,*,as_of,breaks=None):
@@ -378,7 +381,9 @@ def evaluate_methods(bars,tick,*,cutoff,as_of,benchmark=None,references=(),famil
     refs=tuple(r for r in references if utc(r.known_at)<=utc(cutoff) and utc(r.available_at)<=utc(as_of))
     if any(r.native_symbol!=bars[0].native_symbol or r.timeframe!=bars[0].timeframe for r in refs):
         raise ContractError('REFERENCE_BAR_IDENTITY')
-    swings=confirmed_swings(bars);breaks=swing_breaks(bars,tick,as_of=as_of)
+    swings=confirmed_swings(bars)
+    atr=wilder_atr(bars) if len(bars)>=15 else ()
+    breaks=swing_breaks(bars,tick,as_of=as_of,swings=swings,atr=atr)
     gaps=gap_lifecycle(bars,tick,as_of=as_of)
     ob=order_blocks(bars,tick,as_of=as_of,breaks=breaks) if len(bars)>=15 else []
     zones=[*refs,*(g['reference'] for g in gaps),*(o['reference'] for o in ob)]
@@ -389,7 +394,7 @@ def evaluate_methods(bars,tick,*,cutoff,as_of,benchmark=None,references=(),famil
         if e.kind!='CHOCH_CANDIDATE':continue
         i=next(j for j,b in enumerate(bars) if b.end==e.known_at)
         if i<15:continue
-        scale=wilder_atr(bars[:i])[-1]
+        scale=atr[i-1]
         if not scale:continue
         dp=displacement(bars[i-1],bars[i],scale,tick)
         sweeps=[x['available_at'] for r in refs if r.direction==-e.direction

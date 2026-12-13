@@ -1168,6 +1168,18 @@ def run_research(*, run_id, index, members, coverage, context, clock, remaining,
         contextual_index.add(external_context.KIND, 'MARKET', 'MARKET', row['event_at'], row,
                              evidence_id=key, qualification='CONTEXT_ONLY', available_at=row['retrieved_at'])
     contribution.update(rolling_status=rolling_status, last_submission=context_result)
+    if 'structure_complete' in coverage:
+        attempted = Counter((q['scope']['symbol'],q['scope']['timeframe']) for q in questions
+                            if q.get('scope') and q['scope']['operation'] in
+                            {'METHODS','CLOSED_HISTORY','HISTORICAL_RANGE','BAR_FLOW','ANCHORED_VALUE',
+                             'RELATIVE_STRENGTH','SPECIALIST_EVIDENCE','SPECIALIST_POINT'})
+        answered = {(q['scope']['symbol'],q['scope']['timeframe']) for q in questions
+                    if q.get('scope') and q.get('scope',{}).get('operation') not in {'FORMULA_SCREEN','FORMULA_EVALUATE'}
+                    and q.get('status')=='ANSWERED' and q.get('evidence_ids')}
+        coverage = {**coverage, 'detailed_investigation':{
+            'attempted_contract_timeframes':len(attempted),
+            'answered_contract_timeframes':len(answered),
+            'answered_by_timeframe':dict(Counter(tf for _,tf in answered))}}
     report = {'schema_version': 'openbot.market-research.d82.v1', 'run_id': run_id, 'as_of': as_of,
             'state': state, 'failure': failure, 'scope': coverage, 'market_context': market_context,
             **({'failure_diagnostic': diagnostic} if diagnostic else {}),

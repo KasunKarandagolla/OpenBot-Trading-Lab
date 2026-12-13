@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from statistics import median
 from functools import cached_property
+from json import dumps
 from .contracts import ContractError, digest, encode, number, symbol, utc
 from .observations import WIDTHS, iso_seconds
 
@@ -62,9 +63,13 @@ class Bar:
     @cached_property
     def id(self):
         # Stable across retrievals and appended future data, with exact identity.
-        return digest(encode([self.native_symbol, self.timeframe, self.open_ms,
-            self.open, self.high, self.low, self.close, self.base_volume,
-            self.quote_volume, self.buy_base, self.buy_quote, self.trades]).encode())
+        identity=[self.native_symbol,self.timeframe,self.open_ms,self.open,self.high,self.low,
+                  self.close,self.base_volume,self.quote_volume,self.buy_base,self.buy_quote,self.trades]
+        # Match encode's canonical two-space layout for this flat list
+        # while keeping the JSON encoder's accelerated path.
+        values=[str(value) if isinstance(value,D) else value for value in identity]
+        encoded=dumps(values,allow_nan=False,separators=(',\n  ',': '))
+        return digest(('[\n  '+encoded[1:-1]+'\n]').encode())
 
 
 def validate_bars(bars, *, cutoff=None, require_current=False):

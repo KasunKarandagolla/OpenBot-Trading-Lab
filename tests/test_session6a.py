@@ -20,7 +20,8 @@ from researcher.measurements import (tick_price,value_extension,flow_divergence,
 from researcher.specialists import (Trade,TapeWindow,adapt_tape,true_profile,profile_nodes,
     first_profile_revisit,footprint,aggression_attempts,liquidations,trade_value,trade_delta,SpecialistEnvelope,adapt_specialist)
 from researcher.family_engine import (boundary_family,continuation,compression_family,
-    balance_references,value_reversion,profile_rotation,relative_family,shock_family,evaluate_families,closed_prefix)
+    balance_references,value_reversion,profile_rotation,relative_family,shock_family,evaluate_families,closed_prefix,
+    VERSION as FAMILY_VERSION)
 from researcher.method_engine import (zone_lifecycle,order_blocks,ote,crt,amd,
     TimingDefinition,timed_subclass,auction,depth_walls,evaluate_methods,specialist_method,analyze_specialist_envelope)
 from researcher.pack_contracts import (CORE_COLUMNS,OPTIONAL_COLUMNS,Expr,Column,
@@ -420,7 +421,9 @@ class FamilyChronologyOracles(unittest.TestCase):
         early=compression_family(b[:-2],TICK,(r,))
         self.assertEqual(early['stage'],'EARLY')
         done=compression_family(b,TICK,(r,))
-        self.assertEqual(done['timeline'][-1]['kind'],'RETAINED_PROGRESS')
+        self.assertEqual(done['timeline'][-1]['kind'],'RETAINED_EXPANSION')
+        self.assertEqual(done['stage'],'DEVELOPING')
+        self.assertLess(done['details']['expansion_follow_through_atr'],0)
         self.assertEqual(compression_family(b,TICK,())['stage'],'UNKNOWN')
         news=bars(old+[(100,120,99,100)])
         self.assertEqual(compression_family(news,TICK,(r,))['stage'],'UNKNOWN')
@@ -514,7 +517,9 @@ class FamilyChronologyOracles(unittest.TestCase):
         r=ref(b)
         self.assertEqual(boundary_family('F2',r,b,as_of=b[-1].end)['details']['touch_episodes'],1)
         expired=replace(r,valid_until=b[4].end)
-        self.assertEqual(boundary_family('F2',expired,b,as_of=b[-1].end)['stage'],'INVALIDATED')
+        result=boundary_family('F2',expired,b,as_of=b[-1].end)
+        self.assertEqual((result['stage'],result['status'],result['verdict']),('UNKNOWN','STALE','UNKNOWN'))
+        self.assertEqual(result['timeline'][-1]['kind'],'EXPIRED')
         with self.assertRaises(ContractError):boundary_family('F2',r,[replace(x,native_symbol='OTHERUSDT') for x in b],as_of=b[-1].end)
 
     def test_append_future_cutoff_prefix_invariance_all_families(self):
@@ -905,7 +910,7 @@ class RemotePackAndRuntimeOracles(unittest.TestCase):
         self.assertEqual(qualified_route_a(bundle,None,native_symbol='TESTUSDT',timeframe='1h',cutoff=b[-1].end),[])
         cap={'production_enabled':True,'qualification':'QUALIFIED','venue':'BINANCE_USDM',
             'exact_contracts':['TESTUSDT'],'timeframes':['1h'],'cutoff':b[-1].end,
-            'formula_version':'families-d82.1','source_oracle_receipt_hash':'SYNTHETIC_QUALIFICATION_CONTRACT_TEST_ONLY','families':['F2']}
+            'formula_version':FAMILY_VERSION,'source_oracle_receipt_hash':'SYNTHETIC_QUALIFICATION_CONTRACT_TEST_ONLY','families':['F2']}
         nominated=qualified_route_a(bundle,cap,native_symbol='TESTUSDT',timeframe='1h',cutoff=b[-1].end)
         self.assertEqual(nominated[0]['family'],'F2')
         with self.assertRaises(ContractError):qualified_route_a(bundle,{**cap,'venue':'SPOT'},native_symbol='TESTUSDT',timeframe='1h',cutoff=b[-1].end)

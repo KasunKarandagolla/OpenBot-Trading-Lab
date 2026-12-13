@@ -56,6 +56,15 @@ Cite the frozen cutoff when describing market breadth. A later benchmark or
 asset update supports its own scope. Use current breadth only when it is verified.
 Cite the short refs displayed beside distributions, CSV rows and answers.
 Use scope names for assessments; the runner binds their scope evidence.
+Filter the comparison CSV by discovery channel and use the structure reference
+to inspect the closed-history transition. A row can appear in multiple channels.
+If the transition exceeds the default inspection page, request a larger
+page_bytes for that reference.
+Check the available window, actual receipt and source dependencies. Compatible
+higher-lane links supply context for the same symbol; each lane can lead
+independently. Use METHODS for a named reducer on the indicated window when
+a trial transition needs detailed verification. The structural status reports
+missing or deferred analysis separately from evaluated windows.
 Inspect by symbol, timeframe and kind when you need new evidence. Correct only
 the rejected item; accepted assessments and findings carry forward.
 

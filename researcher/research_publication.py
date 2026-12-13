@@ -115,11 +115,18 @@ def render(report):
         lines.append(f"- {tf.upper()} qualified broad observations for "
                      f"{row.get('qualified', row.get('evaluated', 0))} of {row['eligible']} eligible contracts. "
                      f"Closed cutoff {row.get('cutoff', 'unavailable')}.")
+        if 'chronology_evaluated_count' in row:
+            lines.append(f"  Chronology evaluated for {row['chronology_evaluated_count']} contracts. "
+                         f"All nine family views evaluated for {row['all_families_evaluated_count']}.")
         exceptions = row.get('exceptions', {})
         unavailable = row.get('participation_unavailable_count', 0)
         if exceptions or unavailable:
             lines.append(f"  {len(exceptions)} contracts with coverage exceptions. "
                          f"Participation unavailable for {unavailable} contracts.")
+    investigation = scope.get('detailed_investigation')
+    if investigation:
+        lines.append(f"Detailed investigations returned evidence for "
+                     f"{investigation['answered_contract_timeframes']} contract/timeframe combinations.")
     from .screening import closed_cutoff
     for tf, assessment in report.get('assessments', {}).items():
         dated = [f"{lane.upper()} {cutoff}" for lane,cutoffs in assessment.get('evidence_cutoffs',{}).items()

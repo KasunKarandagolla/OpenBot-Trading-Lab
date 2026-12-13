@@ -791,6 +791,7 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                             budget.stop(method_budget.stopped_reason)
                         report['causal_budget']={**method_budget.report(),'screen_request_limit':ceiling}
                     selected={};benchmark_ids=[]
+                    acquired_histories={}
                     investigation_started=time.monotonic();history_costs=[]
                     def fetch_selected(names, requested_tf=None):
                         for n in names:
@@ -972,9 +973,8 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                                 include_observation(rows_by_tf[tf],promote_registered(pid,observation))
                             report['optional_packs'].append(optional)
                         # Close gaps across all independent lanes before doing
-                        # work on particular cases. Only derived observations
-                        # survive this pass. Benchmarks and questions retain
-                        # their own exact selected source windows.
+                        # work on particular cases. Keep qualified windows
+                        # run-local for chronology and exact later questions.
                         timeframes = tuple(broad_timeframes)
                         costs = []
                         if mode == 'LIVE':
@@ -993,10 +993,10 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                                 rows = rows_by_tf[tf]
                                 scoped = rows.get(n, {}).get('fields', {})
                                 missing = [f for f in BROAD_FIELDS if not qualified_reading(scoped.get(f, {}))]
-                                if not missing:
-                                    continue
                                 if not qualified_reading(scoped.get('quote_rvol32', {})):
                                     missing.append('quote_rvol32')
+                                if not missing:
+                                    continue
                                 estimate = sum(costs)/len(costs) if costs else 1.0
                                 if runtime_remaining() <= PUBLICATION_RESERVE_SECONDS + 120 + max(1, estimate):
                                     complement[f'{n}/{tf}'] = 'DEFERRED_FOR_INVESTIGATION_AND_FINALIZATION'
@@ -1017,6 +1017,7 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                                             or source['source_response_sha256'] != receipt['response_sha256']):
                                         raise ContractError('ORACLE_SOURCE_IDENTITY')
                                     run_clock.observe(receipt['received_at_utc'])
+                                    acquired_histories[n,tf]=(bars,source)
                                     for observation in local_precursors(bars, members[n], source, missing):
                                         field = observation['measurement_id']
                                         if observation['complete'] or field not in scoped:
@@ -1820,9 +1821,10 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                             sources=sources, live_scope=live_scope, clock=evaluation_time,
                             config=config, quarantined=quarantined, supplemental=registered_results,
                             pulse=pulse, inventory=inventory,
-                            invalidated=(ref.id for ref, kind, _ in terminals if kind == 'INVALIDATED'))
+                            invalidated=(ref.id for ref, kind, _ in terminals if kind == 'INVALIDATED'),
+                            acquired_histories=acquired_histories, structural_time=acquisition_remaining)
                         research_scope = research_evidence.coverage(inventory.at(evaluation_time()))
-                        report['coverage']['all_market_structurally_covered'] = research_scope['acquisition_complete']
+                        report['coverage']['all_market_structurally_covered'] = research_scope['structure_complete']
                         mark_stage('evidence_available_for_research')
                         report['market_research'] = run_research(run_id=job_id, index=research_evidence.index,
                             members=eligible-quarantined, coverage=research_scope, context=research_evidence.context,
@@ -1839,6 +1841,8 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                             'basis_physical_requests': len(client.http.receipts),
                             'basis_http_allowance': basis_policy,
                             'basis_remaining_quota': None,
+                            'compatible_history_reuses': research_evidence.history_reuse,
+                            'broad_transition_analysis': report.get('broad_transition_resources', {}),
                         }
                         mark_stage('research_reconciled')
                     if offline_graph is not None:

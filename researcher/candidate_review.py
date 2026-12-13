@@ -194,8 +194,10 @@ def formation_cards(bundle, instrument, facts, *, cutoff, as_of, mode,
                 other=fams.get(f)
                 direction=('BULLISH' if other['direction']==1 else 'BEARISH' if other['direction']==-1 else 'UNDETERMINED') if other else (
                     'UNDETERMINED' if f=='NULL' else 'BEARISH' if side=='BULLISH' else 'BULLISH')
-                support=tuple(e['id'] for e in other['timeline'] if e['stage']!='INVALIDATED') if other else ()
-                against=tuple(e['id'] for e in other['timeline'] if e['stage']=='INVALIDATED') if other else ()
+                support=tuple(e['id'] for e in other['timeline']
+                              if e['stage']!='INVALIDATED' and e['kind']!='EXPIRED') if other else ()
+                against=tuple(e['id'] for e in other['timeline']
+                              if e['stage']=='INVALIDATED' and e['kind']!='EXPIRED') if other else ()
                 hys.append(Hypothesis(f,direction,other['verdict'] if other else 'UNKNOWN',support,against,
                     DISCRIMINATORS.get(f,'Can the NULL/no-economic-opportunity explanation survive current room and source checks?')))
             # The reference stays frozen. Its evaluation depends on the
@@ -380,10 +382,23 @@ def _sequence(card):
             'F8':('PERSISTENT_RESIDUAL_AT_LOCAL_DECISION','LOCAL_STRUCTURAL_CONSEQUENCE'),
             # Stabilization alone establishes neither directional recovery nor continuation.
             'F9':('POST_SHOCK','STABILIZATION_CANDIDATE','RENEWED_EXTREME_SECOND_LEG')}
-        path=paths[card.primary_family];cursor=0;ids=[]
-        for e in h['timeline']:
+        family=card.primary_family
+        path=paths[family]
+        timeline=h['timeline']
+        eligible=h['stage'] not in {'INVALIDATED','LATE','UNKNOWN'} and h['direction']!=0
+        if h.get('formula_version')=='families-d82.2':
+            if family=='F2':
+                path=('BUFFERED_OUTSIDE_CLOSE','LATER_OUTSIDE_ACCEPTANCE')
+                latest_break=max((i for i,e in enumerate(timeline) if e['kind']==path[0]),default=0)
+                timeline=timeline[latest_break:]
+            elif family=='F3':
+                path=(*path[:2],'DIRECTIONAL_ADVANCEMENT')
+            if family in {'F2','F3','F7'}:
+                eligible=eligible and h['stage']=='CONFIRMED'
+        cursor=0;ids=[]
+        for e in timeline:
             if cursor<len(path) and e['kind']==path[cursor]:ids.append(e['id']);cursor+=1
-        return cursor==len(path) and h['stage'] not in {'INVALIDATED','LATE'} and h['direction']!=0,ids
+        return eligible and cursor==len(path),ids
     sequence=SEQUENCES.get(card.primary_family)
     if sequence is None:return False,[]
     cursor=0;ids=[];last=None

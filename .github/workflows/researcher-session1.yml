@@ -1,7 +1,7 @@
 name: Read-only researcher contracts
 on:
   push:
-    branches: [feature/external-first-market-researcher, codex/d82-market-researcher]
+    branches: [feature/external-first-market-researcher, codex/d82-market-researcher, codex/d82-session02a]
   pull_request:
 permissions:
   contents: read
@@ -11,5 +11,7 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
       - name: Run offline regression
-        run: sudo unshare --net -- setpriv --reuid "$(id -u)" --regid "$(id -g)" --init-groups python3 -m unittest discover -s tests -v
+        run: |
+          mkdir -p work
+          sudo unshare --net -- setpriv --reuid "$(id -u)" --regid "$(id -g)" --init-groups --reset-env python3 -m unittest discover -s tests -v
       - run: python3 -m researcher config validate

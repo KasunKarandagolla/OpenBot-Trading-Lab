@@ -216,14 +216,24 @@ def boundary_events(ref,bars,*,as_of):
             "as_of":as_of,"reconstruction":"RETROSPECTIVE_SELECTED_SAMPLE; NOT_PROSPECTIVE_NOMINATION"}
 
 
-def swing_references(bars,tick,*,as_of,ttl_seconds=7*86400):
+def swing_references(bars,tick,*,as_of,ttl_seconds=7*86400, recent_from=None, swings=None, atr=None):
     from datetime import timedelta
     from .observations import iso_seconds
     bars=visible_bars(bars,as_of)
     if len(bars)<15:return []
-    atr=wilder_atr(bars)
+    atr=wilder_atr(bars) if atr is None else atr
+    swings=confirmed_swings(bars) if swings is None else swings
+    if recent_from is not None:
+        prior={}
+        recent=[]
+        for swing in swings:
+            if bars[swing['known_index']].end_ms<=recent_from:
+                prior[swing['kind']]=swing
+            else:
+                recent.append(swing)
+        swings=sorted((*prior.values(),*recent),key=lambda s:s['known_index'])
     refs=[]
-    for s in confirmed_swings(bars):
+    for s in swings:
         k=s["known_index"]
         if atr[k] is None or atr[k]<=0:continue
         b=bars[k];p=bars[s["index"]]
@@ -293,11 +303,17 @@ def swing_significance(bars,index,kind,atr):
     return leg/atr
 
 
-def swing_breaks(bars,tick,*,as_of):
+def outside_close(ref, bar):
+    level = ref.hi if ref.direction == 1 else ref.lo
+    return ref.direction * (bar.close - level) > ref.buffer
+
+
+def swing_breaks(bars,tick,*,as_of,swings=None,atr=None):
     bars=visible_bars(bars,as_of)
-    refs=swing_references(bars,tick,as_of=as_of)
-    events=[];broken={};scale=wilder_atr(bars) if len(bars)>=15 else ()
-    swings=confirmed_swings(bars) if bars else []
+    scale=(wilder_atr(bars) if len(bars)>=15 else ()) if atr is None else atr
+    swings=(confirmed_swings(bars) if bars else []) if swings is None else swings
+    refs=swing_references(bars,tick,as_of=as_of,swings=swings,atr=scale)
+    events=[];broken={}
     by_pivot={r.origin:r for r in refs}
     comparable=[];ladder='UNKNOWN'
     if scale:
@@ -314,8 +330,7 @@ def swing_breaks(bars,tick,*,as_of):
             and utc(by_pivot[s['id']].valid_until)>=utc(b.end)}
         for r in active.values():
             if r.id in broken:continue
-            outside=b.close>r.hi+r.buffer if r.direction==1 else b.close<r.lo-r.buffer
-            if outside:
+            if outside_close(r, b):
                 opposing=(ladder=='HH_HL' and r.direction==-1 or ladder=='LH_LL' and r.direction==1)
                 kind='CHOCH_CANDIDATE' if opposing else 'BOS' if ladder in {'HH_HL','LH_LL'} else 'SWING_BREAK_UNCLASSIFIED'
                 e=event(r,b,kind,evidence='PREKNOWN_COMPARABLE_SWING; CLOSE_BREAK_BEFORE_ACCEPTANCE')

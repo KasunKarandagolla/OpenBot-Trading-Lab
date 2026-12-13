@@ -257,7 +257,7 @@ class Acquisition(unittest.TestCase):
             'pack_contract_hashes':{'CORE_4H':digest(encode(contracts()['CORE_4H']).encode())}}
 
         for fields, count, expected_remote, expected_native in (
-                (BROAD_FIELDS[:-1],159,False,True), (BROAD_FIELDS,159,True,False),
+                (BROAD_FIELDS[:-1],159,False,True), (BROAD_FIELDS,159,True,True),
                 (BROAD_FIELDS,17,True,True)):
             with self.subTest(fields=fields, count=count):
                 api = FakeAPI(names=('AAAUSDT','BBBUSDT'))
@@ -281,6 +281,10 @@ class Acquisition(unittest.TestCase):
                     screened.assert_called_once_with('4h', ('AAAUSDT',))
                 self.assertEqual('AAAUSDT/4h' in result['broad_complement'], expected_native)
                 self.assertIn('BBBUSDT/4h', result['broad_complement'])
+                if fields == BROAD_FIELDS and count == 159:
+                    pack=next(p for p in result['packs'] if p['timeframe']=='4h')
+                    self.assertEqual(pack['measurements']['AAAUSDT']['fields']['close']['provider'],'basis')
+                    self.assertEqual(pack['measurements']['AAAUSDT']['fields']['quote_rvol32']['provider'],'binance')
                 self.assertEqual(len(result['packs']), 3)
                 self.assertFalse(result['trade_authorization'])
 

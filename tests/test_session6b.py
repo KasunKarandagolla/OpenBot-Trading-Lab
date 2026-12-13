@@ -275,7 +275,8 @@ class GraphAndPlanner(unittest.TestCase):
         benchmark=None
         if family=='F1':bars=fixture.continuation_sample();refs=swing_references(bars,TICK,as_of=bars[-1].end)
         elif family=='F3':
-            bars=make_bars([(100,105,95,100)]*159+[(100,100.2,99.8,100)]*20+[(100,105,100,104.8),(104,105,103,104)])
+            bars=make_bars([(100,105,95,100)]*159+[(100,100.2,99.8,100)]*20+
+                           [(100,105,100,104.8),(104,106,103,105.5)])
             refs=[ref(bars,known=158,atr=2)]
         elif family=='F6':bars=fixture.balance_sample();refs=swing_references(bars,TICK,as_of=bars[-1].end)
         elif family=='F7':

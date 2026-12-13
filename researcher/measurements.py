@@ -12,6 +12,38 @@ from .numerics import (validate_bars, anchored_value, confirmed_swings,
 VERSION = 'measurements-6a.1'
 
 
+def chronological_measurements(bars, tick, *, horizon=16, atr=None):
+    """Adjacent equal windows with one prior close and one prior ATR scale."""
+    from .numerics import normalized_width, wilder_atr
+    if len(bars)<horizon+1:
+        return {}
+    scale=wilder_atr(bars) if atr is None else atr
+    recent=bars[-horizon-1:]
+    width=normalized_width(recent,n=horizon,tick=tick)
+    logs=[(b.close/a.close).ln() for a,b in zip(recent,recent[1:])]
+    delta=recent[-1].close-recent[0].close
+    path=sum((abs(b.close-a.close) for a,b in zip(recent,recent[1:])),D(0))
+    prior_scale=scale[-horizon-1]
+    quote=sum((b.quote_volume for b in recent[1:]),D(0))
+    result={'horizon_bars':horizon, 'log_return':sum(logs,D(0)),
+            'signed_efficiency':delta/path if path else None,'range_width_fraction':width,
+            'realized_log_motion':sum((r*r for r in logs),D(0)).sqrt(),
+            'displacement_prior_atr':delta/prior_scale if prior_scale else None,
+            'quote_volume_usdt':quote,
+            'signed_taker_quote_fraction':sum((2*b.buy_quote-b.quote_volume for b in recent[1:]),D(0))/quote
+                if quote else None}
+    if len(bars)>=2*horizon+1:
+        prior=bars[-2*horizon-1:-horizon]
+        prior_width=normalized_width(prior,n=horizon,tick=tick)
+        previous=(prior[-1].close/prior[0].close).ln()
+        prior_quote=sum((b.quote_volume for b in prior[1:]),D(0))
+        result.update(previous_log_return=previous, previous_width_fraction=prior_width,
+                      log_pace_change_per_bar=(result['log_return']-previous)/horizon,
+                      width_log_change=(width/prior_width).ln() if width and prior_width else None,
+                      quote_volume_block_ratio=quote/prior_quote if prior_quote else None)
+    return result
+
+
 def tick_price(price, tick, *, rounding=ROUND_FLOOR):
     p, t = number(price, positive=True), number(tick, positive=True)
     return (p/t).to_integral_value(rounding=rounding)*t
@@ -77,8 +109,14 @@ def residual_series(asset,benchmark,*,n=32):
         y,x=ar[k-n:k],br[k-n:k];my=sum(y,D(0))/n;mx=sum(x,D(0))/n
         variance=sum(((v-mx)**2 for v in x),D(0))
         if not variance:continue
-        beta=sum(((v-mx)*(u-my) for v,u in zip(x,y)),D(0))/variance;alpha=my-beta*mx
+        covariance=sum(((v-mx)*(u-my) for v,u in zip(x,y)),D(0))
+        beta=covariance/variance;alpha=my-beta*mx
+        asset_variance=sum(((u-my)**2 for u in y),D(0))
+        fit_residuals=[u-alpha-beta*v for u,v in zip(y,x)]
         rows[k+1]={'beta':beta,'alpha':alpha,'residual':ar[k]-alpha-beta*br[k],
+            'raw_relative_log_return':ar[k]-br[k], 'asset_log_return':ar[k], 'benchmark_log_return':br[k],
+            'fit_r_squared':min(D(1),covariance**2/(variance*asset_variance)) if asset_variance else None,
+            'training_residuals':fit_residuals,
             'training_end':asset[k].end,'evaluation_end':asset[k+1].end,'n':n}
     return rows
 
@@ -94,8 +132,24 @@ def residual_persistence(rows):
         return {'status': 'SOURCE_UNKNOWN', 'reason': 'ZERO_BENCHMARK_VARIANCE', 'direction': 0, 'rows': rows}
     signs = [1 if r['residual'] > 0 else -1 if r['residual'] < 0 else 0 for r in rows]
     direction = signs[0] if len(set(signs)) == 1 else 0
-    return {'status': 'COMPUTED', 'direction': direction, 'rows': rows,
-            'independent_later_observations': len(rows), 'empirically_useful': False}
+    out={'status':'COMPUTED', 'direction':direction,
+         'rows':[{k:v for k,v in row.items() if k!='training_residuals'} for row in rows],
+         'later_observations':len(rows),'empirically_useful':False}
+    if not all('training_residuals' in row for row in rows):
+        return out
+    total=sum((r['residual'] for r in rows),D(0))
+    train=rows[0]['training_residuals']; width=len(rows)
+    blocks=[abs(sum(train[i:i+width],D(0))) for i in range(len(train)%width,len(train),width)]
+    typical=median(blocks)
+    asset_motion=sum((abs(r['asset_log_return']) for r in rows),D(0))
+    out.update(residual_sum_log=total,
+        raw_relative_sum_log=sum((r['raw_relative_log_return'] for r in rows),D(0)),
+        typical_prior_block_abs_residual_log=typical, prior_block_count=len(blocks),
+        magnitude_vs_typical_prior_block=abs(total)/typical if typical else None,
+        magnitude_share_of_asset_motion=abs(total)/asset_motion if asset_motion else None,
+        above_typical_prior_block=abs(total)>typical,
+        baseline_scope='NONOVERLAPPING_IN_FIT_RESIDUAL_BLOCKS_FROM_FIRST_LAGGED_FIT')
+    return out
 
 
 def sector_strength(native_symbol, residuals, memberships, *, at, minimum=5):

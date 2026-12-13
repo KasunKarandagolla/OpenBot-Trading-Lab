@@ -86,8 +86,8 @@ def analyze_selected(bars,tick,*,cutoff,as_of,benchmark=None,references=(),input
     family_source={f:inputs[k] for f,k in (('F6','true_profiles'),('F7','event_anchor'),
                                           ('F9','observed_liquidation')) if k in inputs}
     family_inputs={f:fact_id(tick,scope,current_episodes,
-        references if f in ('F2','F3','F4','F5','F8') else (),
-        bench_scope if f=='F8' else (),
+        references if f in ('F2','F3','F4','F5','F7','F8') else (),
+        bench_scope if f in ('F8','F9') else (),
         family_source.get(f))
         for f in FAMILY_PATHS if selection not in FAMILY_PATHS or selection==f}
     family_selection=selection if selection in FAMILY_PATHS else 'F6' if selection=='M32' else None

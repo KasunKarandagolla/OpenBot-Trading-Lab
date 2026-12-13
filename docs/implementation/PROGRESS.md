@@ -4157,3 +4157,18 @@ replay used archived inputs and scripted researcher replies.
   [acceptance register](d82-session01/acceptance.csv) and
   [staging and rollback instructions](d82-session01/deployment.md).
   Market, provider and model calls were outside this review release.
+
+## 2026-12-13 ? D82 Session 02A analytical foundation
+
+- Isolated implementation from the accepted review commit
+  ce7919fca713b78d61301609264958cce346d957. The operational archive at
+  f9d72f46fe210ce96be97f43a513212fa3fce80a remains a separate comparison.
+- Correct direct break admission, expansion follow-through, causal 4H anchors,
+  material residual context, native quantity/notional OI change exposure and
+  participation recovery. Reuse compatible captured windows and original receipts.
+- Native chronology now contributes to overlapping, searchable market
+  discovery across independently evaluated lanes. Scalar-only observations
+  and partial windows retain separate acquisition and evaluation scopes.
+- The [review package](d82-session02a/README.md) includes the decision register,
+  verification commands and results, requirement reconciliation, handoff and
+  rollback. No live market, model, execution or deployment action was performed.

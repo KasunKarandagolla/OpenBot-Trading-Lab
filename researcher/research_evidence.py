@@ -80,6 +80,52 @@ def comparison_measurement(index, row, field, as_of):
     return item
 
 
+DISCOVERY_EVENTS = {
+    'F1':'continuation', 'F2':'boundary', 'F3':'quiet_and_expansion',
+    'F4':'reversal_and_countertrend', 'F5':'failed_reversal',
+    'F6':'balance_and_rotation', 'F7':'value', 'F8':'relative_divergence', 'F9':'post_shock',
+}
+
+
+def discovery_channels(payload, values, position, *, nominated, new_listing):
+    families=payload.get('families',{})
+    m=payload.get('measurements',{})
+    views={DISCOVERY_EVENTS[f] for f,row in families.items()
+           if row['status']=='COMPUTED' and row['events']}
+    if any(row['stage']=='INVALIDATED' for row in families.values()):
+        views.add('structural_failure')
+    if 'DIRECT' in families.get('F2',{}).get('details',{}).get('break_types',()):
+        views.add('direct_break')
+    if 'PRESSURED' in families.get('F2',{}).get('details',{}).get('break_types',()):
+        views.add('pressure')
+    if values.get('quiet_percentile',Decimal(1))<=Decimal('.2'):
+        views.add('quiet')
+    if m.get('width_log_change') is not None and m['width_log_change']<0:
+        views.add('developing_contraction')
+    if m.get('log_pace_change_per_bar') is not None:
+        previous=m['previous_log_return']
+        if previous*m['log_pace_change_per_bar']<0:
+            views.add('weakening_previous_direction')
+    if position in {'ABOVE','BELOW'}:
+        views.add('outside_prior_scalar_range')
+    balance=payload.get('balance')
+    if (balance and not balance['established'] and balance['span_atr']>=2
+            and balance['efficiency'] is not None and balance['efficiency']<=Decimal('.35')
+            and min(balance['lower_touch_episodes'],balance['upper_touch_episodes'])>=1):
+        views.add('developing_balance')
+    if 'quote_rvol32' in values or m.get('signed_taker_quote_fraction') is not None:
+        views.add('participation')
+    if new_listing:
+        views.add('new_listing')
+    if not nominated:
+        views.add('outside_legacy_nominations')
+    if not (views - {'outside_legacy_nominations','participation','new_listing'}) and (
+            values.get('tr_fraction',0)>values.get('width16',1)
+            or m.get('log_return',0)*m.get('previous_log_return',0)<0):
+        views.add('unclassified_anomaly')
+    return sorted(views)
+
+
 def research_overview(run_id, index, members, coverage, context, external, as_of, *, references=None):
     """Project the existing index into one overview and an all-contract CSV."""
     import csv
@@ -95,9 +141,15 @@ def research_overview(run_id, index, members, coverage, context, external, as_of
     rows = {(r['symbol'], r['timeframe']): r for r in index.items.values() if r['kind'] == 'BROAD_SCOPE'}
     text = io.StringIO(newline='')
     writer = csv.writer(text, lineterminator='\n')
+    structural = any('structural_status_counts' in row for row in coverage.get('price_coverage',{}).values())
+    discovery = {(r['symbol'],r['timeframe']):r for r in index.items.values() if r['kind']=='DISCOVERY'}
+    transition_fields=('log_return','log_pace_change_per_bar','signed_efficiency','width_log_change',
+                       'realized_log_motion','signed_taker_quote_fraction','quote_volume_block_ratio')
     writer.writerow(('symbol', 'timeframe', 'cutoff', 'temporal_status', 'qualification',
                      'evidence_id', 'close_vs_prior_range', 'progress16_divided_by_btc', *COMPARISON_FIELDS,
-                     *(['evidence_ref'] if references else [])))
+                     *(['evidence_ref'] if references else []),
+                     *(('structural_status','structure_evidence_id','discovery_channels','legacy_nominated',
+                         *transition_fields,'structure_evidence_ref','closed_higher_lane_context') if structural else ())))
     lanes = {}
     presented = set(context) | {row['id'] for row in scope_rows.values()}
     for tf, scope in coverage.get('price_coverage', {}).items():
@@ -108,6 +160,9 @@ def research_overview(run_id, index, members, coverage, context, external, as_of
         relative = {}
         range_counts = Counter()
         evidence_ids = []
+        lane_payload=index.items.get(scope_rows.get(tf,{}).get('id'),{}).get('payload',{})
+        statuses=lane_payload.get('structure',{})
+        channel_counts=Counter()
         btc_row=rows.get(('BTCUSDT',tf))
         btc_value=None
         if btc_row and cutoffs_match(btc_row,cutoff):
@@ -137,11 +192,32 @@ def research_overview(run_id, index, members, coverage, context, external, as_of
                     distributions[field].append(values[field])
             if 'progress16' in values:
                 relative[name] = values['progress16']
+            extra=()
+            if structural:
+                status=statuses.get(name,{})
+                structural_id=status.get('evidence_id')
+                item=index.items.get(structural_id,{})
+                payload=item.get('payload',{}) if not item.get('available_at') or utc(item['available_at'])<=utc(as_of) else {}
+                nominated=bool(row and row['nominated'] or item.get('nominated'))
+                views=discovery_channels(payload,values,position,nominated=nominated,
+                    new_listing=scope.get('exceptions',{}).get(name,{}).get('reason')=='DOCUMENTED_NEW_LISTING_WARMUP')
+                channel_counts.update(views)
+                m=payload.get('measurements',{})
+                higher=[]
+                for interval in ('1h','4h'):
+                    other=discovery.get((name,interval))
+                    if (WIDTHS[interval]>WIDTHS[tf] and other and utc(other['cutoff'])<=utc(cutoff)
+                            and utc(other['available_at'])<=utc(as_of)):
+                        related=references.show(other['id']) if references else other['id']
+                        higher.append(f'{interval}={related}')
+                extra=(status.get('status'),structural_id,'|'.join(views),nominated,
+                       *(m.get(key) for key in transition_fields),
+                       references.show(structural_id) if references and structural_id else None,'|'.join(higher))
             writer.writerow((name, tf, cutoff, temporal, row['qualification'] if row else 'UNAVAILABLE',
                              row['id'] if values else '', position,
                              str(values['progress16']/btc_value) if btc_value and 'progress16' in values else '',
                              *(str(values[k]) if k in values else '' for k in COMPARISON_FIELDS),
-                             *([references.show(row['id']) if values else ''] if references else [])))
+                             *([references.show(row['id']) if values else ''] if references else []),*extra))
         descriptive = {}
         numbers = {}
         for field, values in distributions.items():
@@ -170,6 +246,12 @@ def research_overview(run_id, index, members, coverage, context, external, as_of
                    'relative_to_btc': {'benchmark_gross_close_ratio': btc,
                                        'outperformed': sum(v > btc for v in compared) if compared else 0,
                                        'compared': len(compared)}}
+        if structural:
+            progress=sorted(relative.values())
+            payload['breadth_and_dispersion']={'advancing':sum(v>1 for v in progress),
+                'declining':sum(v<1 for v in progress),'observed':len(progress),'eligible':len(names),
+                'gross_return_interquartile_range':progress[round((len(progress)-1)*.75)]-
+                    progress[round((len(progress)-1)*.25)] if progress else None}
         aggregate = index.add('BROAD_DISTRIBUTION', '', tf, cutoff, payload, numbers=numbers,
                               dependencies=evidence_ids, qualification='QUALIFIED' if numbers else 'UNAVAILABLE',
                               evaluation=True)
@@ -180,6 +262,8 @@ def research_overview(run_id, index, members, coverage, context, external, as_of
                      'coverage': {k:v for k,v in scope.items() if k not in ('routes','exceptions')},
                      'exception_counts': dict(Counter(row['reason'] for row in scope.get('exceptions', {}).values())),
                      **payload}
+        if structural:
+            lanes[tf]['discovery_channels'] = dict(channel_counts)
     context_view = []
     for i in context:
         item = index.items[i]
@@ -202,6 +286,12 @@ def research_overview(run_id, index, members, coverage, context, external, as_of
                 'comparison_notes':'CSV includes every eligible contract per lane. Empty cells are unavailable. '
                     'Range position uses close versus the two prior boundaries. The comparison ratio divides '
                     'same-cutoff gross close ratios and differs from structural relative-strength methods.',
+                **({'transition_notes':'Filter discovery_channels in observations.csv; each row can be in several. '
+                    'Inspect the structure_evidence_ref for reconstructed transitions and source scope. '
+                    'Use METHODS with the exact window for a detailed family or methodology inquiry. '
+                    'Widths and realized motion are fractions or log units; signed taker fraction is candle aggregate. '
+                    'Shared candle evidence and trial transitions do not establish a supported formation.'}
+                   if structural else {}),
                 'trade_authorization':False}
     return overview, text.getvalue(), presented
 
@@ -236,13 +326,17 @@ def qualify_screen_reading(observation):
 
 class ResearchEvidence:
     def __init__(self, report, *, members, facts, cards, references, histories, api, client, sources,
-                 live_scope, clock, config, quarantined, supplemental=(), pulse=(), inventory=None, invalidated=()):
+                 live_scope, clock, config, quarantined, supplemental=(), pulse=(), inventory=None, invalidated=(),
+                 acquired_histories=None, structural_time=None):
         self.report = report
         self.members = members
         self.facts = facts
         self.cards = tuple(cards)
         self.references = tuple(references)
         self.histories = dict(histories)
+        self.acquired_histories = acquired_histories or {}
+        self.broad_discovery = {}
+        self.history_reuse = 0
         self.api = api
         self.client = client
         self.live_scope = live_scope
@@ -343,6 +437,70 @@ class ResearchEvidence:
         for card in cards:
             self._card(card, clock())
 
+        if structural_time is not None:
+            self._catalogue_transitions(structural_time)
+
+    def _catalogue_transitions(self, remaining):
+        from time import monotonic
+        from .family_engine import VERSION, discovery_transitions
+        from .research_loop import PUBLICATION_RESERVE_SECONDS, DELIVERY_RESERVE_SECONDS
+
+        started = monotonic()
+        windows = {**self.acquired_histories, **self.histories}
+        as_of = self.clock()
+        # Allow the existing publication and research exchange reserve to
+        # take precedence. Calculations make no additional source requests.
+        reserve = PUBLICATION_RESERVE_SECONDS - DELIVERY_RESERVE_SECONDS
+        deferred = set()
+        faults = {}
+        for symbol, tf in sorted(windows, key=lambda key: (key[0], WIDTHS[key[1]])):
+            if symbol in self.quarantined:
+                continue
+            if remaining() <= reserve:
+                deferred.add((symbol,tf))
+                continue
+            bars, source = windows[symbol,tf]
+            cutoff = self.report['frozen_cutoffs'][tf]
+            if utc(bars[-1].end) != utc(cutoff) or utc(source['receipt']['received_at_utc']) > utc(as_of):
+                faults[symbol,tf] = 'CUTOFF_OR_RECEIPT_INCOMPATIBLE'
+                continue
+            name = 'ETHUSDT' if symbol == 'BTCUSDT' else 'BTCUSDT'
+            bench = windows.get((name,tf))
+            if bench and (len(bench[0])<len(bars) or bench[0][-1].end_ms!=bars[-1].end_ms
+                          or bench[0][-len(bars)].open_ms!=bars[0].open_ms
+                          or utc(bench[1]['receipt']['received_at_utc'])>utc(as_of)):
+                bench = None
+            opts = self.sources.inputs_for(symbol,tf,cutoff,as_of)
+            try:
+                snapshot = discovery_transitions(bars,self.members[symbol].tick_size,cutoff=cutoff,as_of=as_of,
+                    benchmark=bench[0][-len(bars):] if bench else None,event_anchor=opts.get('event_anchor'))
+            except (ContractError, ArithmeticError) as error:
+                if str(error) in TERMINAL_RESEARCH_CODES:
+                    raise
+                faults[symbol,tf] = safe_error(error)
+                continue
+            available = source['receipt']['received_at_utc']
+            window = {'start_ms':bars[0].open_ms,'end':cutoff,'bars':len(bars),'source':source,
+                      'seed_start_ms':bars[0].open_ms}
+            if bench:
+                bench_source = bench[1]
+                available = max((available,bench_source['receipt']['received_at_utc']),key=utc)
+                window['benchmark'] = {'symbol':name,'start_ms':bars[0].open_ms,'end':cutoff,'source':bench_source}
+            scope = self.index.add('DISCOVERY_INPUT',symbol,tf,cutoff,window,qualification='DESCRIPTIVE',
+                                   available_at=available)
+            record = self.index.add('DISCOVERY',symbol,tf,cutoff,
+                {**snapshot,'window_start':iso_seconds(bars[0].open_ms//1000),'version':VERSION,
+                 'scope':'CLOSED_HISTORY_RECONSTRUCTION','formation_qualification':'TRIAL',
+                 'nominated':(symbol,tf) in self.nominations}, dependencies=(scope,), qualification='TRIAL',
+                nominated=(symbol,tf) in self.nominations,available_at=available)
+            self.broad_discovery[symbol,tf] = record
+        self.discovery_deferred = deferred
+        self.discovery_faults = faults
+        self.report['broad_transition_resources'] = {'seconds':monotonic()-started,'history_windows':len(windows),
+            'input_bars':sum(len(bars) for bars,_ in windows.values()),'evaluated_windows':len(self.broad_discovery),
+            'deferred_windows':len(deferred),'unavailable_windows':len(faults),
+            'additional_physical_requests':0}
+
     def coverage(self, inventory):
         current = self.clock()
         names = set(inventory.eligible_symbols)
@@ -391,6 +549,34 @@ class ResearchEvidence:
                          'reported': len(observations), 'cutoff': cutoff, 'exceptions': exceptions,
                          'participation_unavailable_count': len(participation_gaps),
                          'selected': sum(interval == tf for _, interval in selected), 'routes': dict(routes)}
+            structure = {}
+            structural_states = Counter()
+            for n in sorted(names):
+                key = (n,tf)
+                row_id = self.broad_discovery.get(key)
+                families = self.index.items[row_id]['payload']['families'] if row_id else {}
+                states = Counter(f['status'] for f in families.values())
+                structural_states.update(states)
+                evaluated = states['COMPUTED']+states['NO_EVENT_IN_COMPLETE_WINDOW']+states['STALE']
+                if row_id:
+                    state = ('OBSERVED_TRANSITIONS' if states['COMPUTED'] else 'OBSERVED_NO_EVENT'
+                        if evaluated else 'INSUFFICIENT_HISTORY' if states['INSUFFICIENT_HISTORY'] else 'UNAVAILABLE')
+                elif key in getattr(self,'discovery_deferred',()) or self.report.get(
+                        'broad_complement',{}).get(f'{n}/{tf}') == 'DEFERRED_FOR_INVESTIGATION_AND_FINALIZATION':
+                    state = 'DEFERRED'
+                elif key in getattr(self,'discovery_faults',{}) or n not in observations or n in self.quarantined:
+                    state = 'UNAVAILABLE'
+                else:
+                    state = 'UNEVALUATED_NO_COMPATIBLE_HISTORY'
+                structure[n] = {'status':state,'evidence_id':row_id,'families_evaluated':evaluated,
+                                'source_qualified':bool(row_id or observations.get(n,(None,{}))[1])}
+            data = list(structure.values())
+            lanes[tf].update(qualified_source_count=sum(row['source_qualified'] for row in data),
+                analytical_measurement_count=sum(bool(observations.get(n,(None,{}))[1] or structure[n]['evidence_id']) for n in names),
+                chronology_evaluated_count=sum(row['families_evaluated']>0 for row in data),
+                all_families_evaluated_count=sum(row['families_evaluated']==9 for row in data),
+                structural_status_counts=dict(Counter(row['status'] for row in data)),
+                family_status_counts=dict(structural_states))
             # The model receives distribution witnesses for each independent
             # lane. Raw candles and redundant method variants remain on demand.
             def witness(field, reverse=False):
@@ -412,7 +598,7 @@ class ResearchEvidence:
             summary_id = self.index.add('RESEARCH_SCOPE', '', tf, None,
                 {'cutoff': cutoff, 'qualified_symbol_evidence': covered, 'exceptions': exceptions,
                  'participation_unavailable': participation_gaps, 'routes': dict(routes),
-                 'witnesses': branch, 'lead_symbols': leads}, dependencies=())
+                 'witnesses': branch, 'lead_symbols': leads, 'structure':structure}, dependencies=())
             obligations[tf] = {'id': summary_id,
                 'representatives': sorted({i for ids in branch.values() for i in ids}),
                 'branches': {k: sorted(set(ids)) for k, ids in branch.items()},
@@ -432,6 +618,7 @@ class ResearchEvidence:
         return {'eligible_contracts': len(names), 'timeframes': list(lanes),
                 'price_coverage': lanes, 'selected_symbol_timeframes': len(selected),
                 'acquisition_complete': exact and all(row['qualified'] == len(names) for row in lanes.values()),
+                'structure_complete': exact and all(row['all_families_evaluated_count'] == len(names) for row in lanes.values()),
                 'assessment_obligations': obligations, 'source_faults': source_faults,
                 'identity_quarantine': sorted(self.quarantined)}
 
@@ -537,11 +724,15 @@ class ResearchEvidence:
         ids = []
         for kind, entries in (('methods', engine['methods']), ('families', engine['families']),
                               ('shadow', engine['shadow_methods'])):
-            qualified = self.sources.qualified(symbol, tf, cutoff, field=kind, as_of=observed_at,
-                formula_version=method_version if kind=='methods' else family_version) \
-                if kind != 'shadow' else ()
+            qualification_by_version = {}
             for entry in entries:
                 method = entry.get('method_id') or entry.get('family') or entry.get('method') or entry.get('id')
+                version = (entry.get('version', method_version) if kind == 'methods' else
+                           entry.get('formula_version', family_version) if kind == 'families' else entry.get('version'))
+                if version not in qualification_by_version:
+                    qualification_by_version[version] = self.sources.qualified(
+                        symbol,tf,cutoff,field=kind,as_of=observed_at,formula_version=version) if kind!='shadow' else ()
+                qualified = qualification_by_version[version]
                 component = (kind == 'methods' and method == 'M01' and history is not None
                              and len(own[0]) >= 5 and entry.get('status') == 'COMPUTED')
                 qualification = ('QUALIFIED_SOURCE_SCOPE' if method in qualified else
@@ -557,16 +748,18 @@ class ResearchEvidence:
                     inputs = engine['m01_inputs_sha256']
                 elif kind == 'families':
                     inputs = engine['family_inputs_sha256'][method]
-                version = (entry.get('version', method_version) if kind == 'methods' else
-                           entry.get('formula_version', family_version) if kind == 'families' else
-                           entry.get('version'))
                 entry_info = {'method': method, 'status': entry.get('status', entry.get('state')), 'result': entry,
                               'source_response_sha256': source['source_response_sha256'],
                               'evaluation_window': scope, 'evaluation_inputs_sha256': inputs,
                               'formula_version': version, 'qualification': qualification}
                 if component:
                     entry_info['claim_scope'] = 'Confirmed pivots and their ladder in the bound closed window'
-                if method in ('M29', 'F8') and benchmark:
+                if method in ('M20','F7'):
+                    values = entry.get('details') if method == 'F7' else (entry.get('value') or {}).get('value')
+                    anchor_id = (values or {}).get('anchor_reference_id')
+                    if anchor_id in self.index.items:
+                        refs.append(anchor_id)
+                if method in ('M29','M30','F8','F9') and benchmark:
                     refs.append(benchmark)
                 evaluation_id = fact_id('METHOD_EVALUATION_V2',symbol,tf,cutoff,method,version,inputs,scope,
                     source['source_response_sha256'],entry.get('reference_id'),qualification,
@@ -638,13 +831,17 @@ class ResearchEvidence:
         last = int(utc(end).timestamp() * 1000)
         step = WIDTHS[tf] * 1000
         count = (last - first) // step
-        windows = [self.histories.get((symbol, tf))]
+        windows = [self.histories.get((symbol, tf)), self.acquired_histories.get((symbol, tf))]
         windows.extend(result for scope, result in self.history_answers.items() if scope[:2] == (symbol, tf))
         for window in windows:
             if window is None:
                 continue
             bars, source = window
-            if bars and bars[0].open_ms <= first and last <= bars[-1].end_ms:
+            if not bars or utc(source['receipt']['received_at_utc']) > utc(self.clock()):
+                continue
+            if (bars[0].native_symbol, bars[0].timeframe) != (symbol, tf):
+                raise ContractError('ORACLE_SOURCE_IDENTITY')
+            if count > 0 and bars[0].open_ms <= first and last <= bars[-1].end_ms:
                 offset = (first - bars[0].open_ms) // step
                 subset = bars[offset:offset+count]
                 if len(subset) == count and subset[0].open_ms == first and subset[-1].end_ms == last:
@@ -653,6 +850,7 @@ class ResearchEvidence:
                     # HISTORY records the exact evaluated window separately.
                     result = (subset, source)
                     self.history_answers[key] = result
+                    self.history_reuse += 1
                     return result
         return None
 
@@ -1035,13 +1233,14 @@ class ResearchEvidence:
             self.report['source_faults'].extend(faults)
         route = f'{method}:{tf}' if method != 'BOOK' else 'BOOK'
         fact = points.get((n,method))
+        extra = []
         if not fact or not fact.usable(as_of=self.clock(), native_symbol=n, qualified=True):
+            self.point_answers.pop(key, None)
             fact = self._official_point(n, tf, method, remaining, force=force)
+            extra = self.point_answers.get(key, [])
         facts = fact if isinstance(fact,list) else [fact]
         result = [self._fact(f, point_route=route) for f in facts
-                  if f and f.usable(as_of=self.clock(), native_symbol=n, qualified=True)]
-        if not result and method == 'M29':
-            result = self.point_answers.get(key, [])
+                  if f and f.usable(as_of=self.clock(), native_symbol=n, qualified=True)] + extra
         require(result, 'QUALIFIED_POINT_UNAVAILABLE')
         self.point_answers[key] = result
         return result
@@ -1101,9 +1300,25 @@ class ResearchEvidence:
             return []
         else:
             raise ContractError('OFFICIAL_POINT_UNAVAILABLE')
-        return [Fact(fact_id(n,m,stamp,response,received),member,m,v,u,'CURRENT',
+        facts = [Fact(fact_id(n,m,stamp,response,received),member,m,v,u,'CURRENT',
             stamp,stamp,received,received,source,response,'EXACT_REPORTED',True,'QUALIFIED',
             self.report['mode'],age,cluster='SPECIALIST_POINT') for m,v,u in rows]
+        if method == 'M26':
+            from .market import milliseconds
+            start = milliseconds(obs['times_ms'][0])
+            observations = {'native_quantity_change_fraction':obs['native_change_fraction'],
+                            'notional_value_change_fraction':obs['oi_value_usdt'][-1]/obs['oi_value_usdt'][0]-1}
+            if all(f.usable(as_of=self.clock(), native_symbol=n, qualified=True) for f in facts):
+                item = self.index.add('FACT',n,'CURRENT',stamp,
+                    {'measurement':'NATIVE_AGGREGATE_OPEN_INTEREST_CHANGE', 'value':observations,
+                     'window_start':start,'window_end':stamp,'source':source,'source_response_sha256':response,
+                     'receipt':obs['receipt'],'sample_interval_seconds':300,'sample_count':12,
+                     'interpretive_scope':obs['fidelity']},
+                    numbers={k:_number(v,'FRACTION') for k,v in observations.items()},
+                    qualification='QUALIFIED',available_at=received,point_route=f'M26:{tf}',
+                    valid_until=(utc(stamp)+timedelta(seconds=age)).isoformat(), producer='_official_point')
+                self.point_answers[n,tf,'M26'] = [item]
+        return facts
 
     def _specialist(self, n, tf, start, end, method, remaining):
         matches = []
@@ -1211,7 +1426,7 @@ class ResearchEvidence:
             self._reference(ref)
         bench_name = 'ETHUSDT' if n == 'BTCUSDT' else 'BTCUSDT'
         bench = (self._cached_history(bench_name, tf, iso_seconds(bars[0].open_ms // 1000), cutoff)
-                 if selection in (None,'F8','M29') else None)
+                 if selection in (None,'F8','F9','M29') else None)
         benchmark = bench[0] if bench else None
         inputs = self.sources.inputs_for(n, tf, cutoff, now) if selection != 'M01' else {}
         bundle = analyze_selected(bars, member.tick_size, cutoff=cutoff, as_of=now, benchmark=benchmark,
