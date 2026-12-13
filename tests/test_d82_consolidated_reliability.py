@@ -396,13 +396,23 @@ class PublicationReliability(unittest.TestCase):
                         dated=overview['lanes']['15m']['distribution_ref']
                         now[0]=(utc(at)+timedelta(minutes=15)).isoformat()
                         hour = next(row for row in assessments if row['scope']=='1h')
-                        payload={'context':[{'text':'The benchmark remained in balance at its current cutoff.',
+                        window=next(row for row in answer['observations'] if
+                                    row['kind']=='HISTORY_CALCULATION' and row['qualification']=='QUALIFIED')
+                        payload={'findings':[finding(window['ref'],id='control-rotation',symbol='CONTROLUSDT',
+                            priority=2,direction='TWO_SIDED',maturity='DEVELOPING',
+                            structure='Both sides remain plausible while price stays within the measured window.',
+                            prospective_view='A new rejection at an edge would make rotation worth revisiting. Acceptance beyond an edge would favor a different interpretation.',
+                            trigger='A confirmed rejection at either boundary.',
+                            rival='A sustained move beyond the range could mark repricing.',
+                            reassess_after_bars=2,
+                            scenario={'method':'HISTORICAL_RANGE_SCENARIO','basis':{'evidence_id':window['ref'],'field':'range'},
+                                'low_multiple':'0.1','high_multiple':'0.2','horizon_bars':None,
+                                'assumptions':'An illustrative part of the observed range if the rejection holds.'})],
+                                 'context':[{'text':'The benchmark remained in balance at its current cutoff.',
                                              'evidence_ids':[benchmark]},
                                             {'text':'The shortest lane is a dated distribution.',
                                              'evidence_ids':[dated],'historical':[dated]}],
-                                 'assessments':[hour | {'evidence_ids':[*
-                                     hour['evidence_ids'],*(r['ref'] for r in answer['observations']
-                                                              if r['id'] in answer['evidence_ids'])]}],
+                                 'assessments':[hour | {'evidence_ids':[*hour['evidence_ids'],window['ref']]}],
                                  'dispositions':[{'question_id':answer['question_id'],'resolution':'RESOLVED_BY_ALTERNATE',
                                      'reason':'The qualified history bounds price rotation while the formation alternatives remain conditional.',
                                      'evidence_ids':[next(row['ref'] for row in answer['observations'] if
@@ -435,8 +445,19 @@ class PublicationReliability(unittest.TestCase):
         self.assertEqual(report['evidence'][context_id]['payload']['asset_relevance'],'Fixture contract sector')
         self.assertIn('HTTP_429',[f['code'] for f in report['scope']['source_faults']])
         self.assertIs(report['trade_authorization'],False)
+        control = next(f for f in report['findings'] if f['id']=='control-rotation')
+        self.assertEqual(control['scenario']['status'],'CONDITIONAL_SCENARIO')
+        self.assertEqual(control['reassess_after_bars'],2)
+        if output := os.environ.get('D82_SESSION02B_EXAMPLE'):
+            Path(output).write_bytes((self.folder/'report.md').read_bytes())
+        packets = list(self.folder.glob('review/*/request.json'))
+        context_files = list(self.folder.glob('review/*/evidence.txt'))
         print(f'D82 full offline workflow {time.monotonic()-start_wall:.3f}s, {len(rows)} comparison rows, '
-              f'{api.sample_calls} fixture history reads, {(self.folder/"report.json").stat().st_size} evidence bytes')
+              f'{api.sample_calls} fixture history reads, {(self.folder/"report.json").stat().st_size} evidence bytes, '
+              f'{sum(p.stat().st_size for p in packets)} request bytes, '
+              f'{sum(p.stat().st_size for p in context_files)} evidence packet bytes, '
+              f'{Path(result[0]["overview_path"]).stat().st_size} overview bytes, '
+              f'{(self.folder/"observations.csv").stat().st_size} comparison bytes')
 
     @unittest.skipUnless(os.environ.get('D82_RETAINED_LATEST'),'needs retained incident files')
     def test_latest_incident_original_bindings_and_equivalent_methods(self):

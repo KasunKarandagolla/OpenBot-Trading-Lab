@@ -261,6 +261,18 @@ class Acquisition(unittest.TestCase):
                 (BROAD_FIELDS,17,True,True)):
             with self.subTest(fields=fields, count=count):
                 api = FakeAPI(names=('AAAUSDT','BBBUSDT'))
+                original_klines = api.klines
+                def klines(instrument,*,timeframe,cutoff,bars=300):
+                    history, source = original_klines(instrument,timeframe=timeframe,cutoff=cutoff,bars=bars)
+                    if instrument.native_symbol!='AAAUSDT' or timeframe!='4h' or bars!=175:
+                        return history,source
+                    from dataclasses import replace
+                    from decimal import Decimal as D
+                    prices = [(100,105,95,100)]*153+[(100,106,95,100)]+[(100,105,95,100)]*2
+                    prices += [(100,100.2,99.8,100)]*16+[(100,110,100,110),(110,111,100,101),(101,113,101,112)]
+                    return [replace(bar,**dict(zip(('open','high','low','close'),map(lambda x:D(str(x)),ohlc))))
+                            for bar,ohlc in zip(history,prices,strict=True)],source
+                api.klines = klines
                 client = FakeClient()
                 client.tools = {'screener_run':{'inputSchema':schema}}
                 screened = Mock()
@@ -285,6 +297,12 @@ class Acquisition(unittest.TestCase):
                     pack=next(p for p in result['packs'] if p['timeframe']=='4h')
                     self.assertEqual(pack['measurements']['AAAUSDT']['fields']['close']['provider'],'basis')
                     self.assertEqual(pack['measurements']['AAAUSDT']['fields']['quote_rvol32']['provider'],'binance')
+                    self.assertEqual(result['broad_history_acquisition']['source_reads'],6)
+                    self.assertEqual(result['broad_history_acquisition']['requested_bars'],6*175)
+                    payload=next(item['payload'] for item in result['market_research']['evidence'].values()
+                                 if item['kind']=='DISCOVERY' and (item['symbol'],item['timeframe'])==('AAAUSDT','4h'))
+                    self.assertEqual([e['kind'] for e in payload['families']['F3']['events']],
+                        ['QUIET_AT_KNOWN_DECISION','FIRST_DISPLACEMENT','RETAINED_EXPANSION','DIRECTIONAL_ADVANCEMENT'])
                 self.assertEqual(len(result['packs']), 3)
                 self.assertFalse(result['trade_authorization'])
 

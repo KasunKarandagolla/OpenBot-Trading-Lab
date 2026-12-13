@@ -5,6 +5,7 @@ from dataclasses import asdict, is_dataclass
 from decimal import Decimal, DecimalException
 
 from .contracts import ContractError, digest, encode, utc
+from .observations import WIDTHS
 from . import external_context
 from .research import EvidenceConflict, TERMINAL_RESEARCH_CODES, fact_id, same_evidence_value
 from .screening import closed_cutoff, failure_diagnostic
@@ -92,7 +93,7 @@ class EvidenceReferences:
     def bind(self, row):
         if not isinstance(row, dict):
             return row
-        fields = {'evidence_id', 'room_evidence_id', 'candidate_evidence_id', 'after', 'within'}
+        fields = {'evidence_id', 'room_evidence_id', 'higher_room_evidence_id', 'candidate_evidence_id', 'after', 'within'}
         lists = {'ids', 'evidence_ids', 'support', 'contradiction', 'historical', 'reuse'}
         return {k: self.resolve(v) if k in fields else
                    [self.resolve(i) for i in v] if k in lists and isinstance(v, list) else
@@ -476,6 +477,16 @@ def bind_room(room_id, candidate, direction, method, scope, as_of, visible, evid
             and utc(record['cutoff']) == utc(closed_cutoff(as_of, scope[1])),
             'RESEARCH_ROOM_BINDING')
     from .revalidation import changed_research_dependencies
+    if room.get('obstacle_scope')=='HIGHER_TIMEFRAME':
+        lane = obstacle['timeframe']
+        require(lane in WIDTHS and WIDTHS[lane]>WIDTHS[scope[1]]
+                and room['obstacle_timeframe']==lane
+                and utc(room['obstacle_cutoff'])==utc(closed_cutoff(record['cutoff'],lane))
+                and any((basis:=evidence.get(i)) and basis['kind']=='HISTORY'
+                    and basis['qualification']=='QUALIFIED' and basis['symbol']==scope[0]
+                    and basis['timeframe']==lane and utc(basis['cutoff'])==utc(room['obstacle_cutoff'])
+                    and set(obstacle['depends_on']) <= set(basis['depends_on']) for i in deps),
+                'RESEARCH_ROOM_BINDING')
     require(not changed_research_dependencies({'evidence_ids':[room_id], 'historical':[room_id]},
                                               evidence, as_of), 'RESEARCH_ROOM_BINDING')
     current_point = room['price_scope'] == 'CURRENT_POINT'
@@ -508,7 +519,8 @@ def validate_finding(raw, visible, members, as_of, *, evidence=None, resolve=Non
     fields = {'id', 'symbol', 'timeframe', 'status', 'priority', 'structure', 'maturity',
               'direction', 'trigger', 'invalidation', 'rival', 'uncertainty', 'support',
               'contradiction', 'scenario', 'room_evidence_id', 'method'}
-    require(isinstance(raw, dict) and fields <= set(raw) <= fields | {'facts', 'historical', 'candidate_evidence_id'},
+    optional = {'facts','historical','candidate_evidence_id','higher_room_evidence_id','prospective_view','reassess_after_bars'}
+    require(isinstance(raw, dict) and fields <= set(raw) <= fields | optional,
             'RESEARCH_FINDING_CONTRACT')
     key, symbol, tf = (raw[k] for k in ('id', 'symbol', 'timeframe'))
     require(isinstance(key, str) and re.fullmatch(r'[A-Za-z][A-Za-z0-9_-]{0,79}', key)
@@ -537,21 +549,35 @@ def validate_finding(raw, visible, members, as_of, *, evidence=None, resolve=Non
         return numeric_claim(fact, evidence, as_of=as_of, historical=fact['evidence_id'] in historical)
 
     claims = [bind_claim(fact, explicit=True) for fact in facts]
-    texts = [raw[k] for k in FINDING_NARRATIVE]
+    narrative_keys = (*FINDING_NARRATIVE, *(['prospective_view'] if 'prospective_view' in raw else []))
+    texts = [raw[k] for k in narrative_keys]
     if isinstance(raw['scenario'], dict):
         texts.extend(raw['scenario'].get(k) for k in ('assumptions', 'rationale'))
     inline = inline_measurements(texts, resolve or (lambda value:value), bind_claim)
     require(set(historical) <= set(support + contradiction) | {f['evidence_id'] for f in
             (*claims, *inline.values())}, 'RESEARCH_HISTORICAL_CITATION')
     forecast = scenario(raw['scenario'], visible, evidence, claims, (symbol, tf), as_of, inline=inline)
+    reassess = raw.get('reassess_after_bars')
+    require(reassess is None or type(reassess) is int and reassess>0 and
+            forecast.get('horizon_bars') in (None,reassess), 'RESEARCH_REASSESSMENT_HORIZON')
     room_id = raw['room_evidence_id']
+    higher_id = raw.get('higher_room_evidence_id')
     candidate = raw.get('candidate_evidence_id')
     require(candidate is None or isinstance(candidate, str), 'RESEARCH_ROOM_BINDING')
     room = None
+    higher_room = None
     if room_id is not None:
         candidate, room = bind_room(room_id, candidate, raw['direction'], raw['method'],
                                     (symbol, tf), as_of, visible, evidence)
         require(not ({candidate, room_id} & (set(historical) | set(contradiction))),
+                'RESEARCH_ROOM_BINDING')
+        if candidate not in support:
+            support.append(candidate)
+    if higher_id is not None:
+        candidate, higher_room = bind_room(higher_id,candidate,raw['direction'],raw['method'],
+                                          (symbol,tf),as_of,visible,evidence)
+        require(higher_room.get('obstacle_scope')=='HIGHER_TIMEFRAME'
+                and higher_id!=room_id and not ({candidate,higher_id} & (set(historical)|set(contradiction))),
                 'RESEARCH_ROOM_BINDING')
         if candidate not in support:
             support.append(candidate)
@@ -576,22 +602,27 @@ def validate_finding(raw, visible, members, as_of, *, evidence=None, resolve=Non
                     and evidence[i]['timeframe'] == tf and evidence[i]['payload'].get('method') == raw['method']
                     and evidence[i]['payload'].get('status') == 'COMPUTED'
                     and evidence[i]['qualification'] == 'QUALIFIED'
-                    and (evidence[i]['payload'].get('qualification') == 'QUALIFIED_SOURCE_SCOPE'
-                         or raw['method'] == 'M01' and evidence[i]['payload'].get('qualification') ==
-                         'QUALIFIED_CLOSED_HISTORY_COMPONENT' and
-                         evidence[i]['payload']['result']['value']['swings'])
+                    and (raw['method'] not in ('F1','F2','F4','M01','M02') and
+                         evidence[i]['payload'].get('qualification') == 'QUALIFIED_SOURCE_SCOPE'
+                         or raw['method'] in ('F1','F2','F4','M02') and
+                         evidence[i]['payload'].get('qualification') == 'QUALIFIED_CLOSED_STRUCTURAL_PREDICATE'
+                         and evidence[i]['payload'].get('qualified_event_ids')
+                         or raw['method']=='M01' and evidence[i]['payload'].get('qualification') in
+                         ('QUALIFIED_CLOSED_HISTORY_COMPONENT','QUALIFIED_SOURCE_SCOPE') and
+                         (evidence[i]['payload'].get('result',{}).get('value') or {}).get('swings'))
                     and i not in historical for i in support), 'RESEARCH_METHOD_SUPPORT_REQUIRED')
     facts_by_field = {(f['evidence_id'], f['field']):f for f in (*claims, *inline.values())}
     ids = list(dict.fromkeys([*support, *contradiction, *(i for i, _ in facts_by_field),
                              *([forecast['basis']['evidence_id']] if raw['scenario'] else []),
-                             *([room_id] if room_id else [])]))
-    narrative = {k: prose(raw[k], claims, symbol, symbols=members, inline=inline) for k in FINDING_NARRATIVE}
+                             *(i for i in (room_id,higher_id) if i)]))
+    narrative = {k: prose(raw[k], claims, symbol, symbols=members, inline=inline) for k in narrative_keys}
     return {**raw, **narrative, 'support': support, 'contradiction': contradiction,
             **({'candidate_evidence_id':candidate} if candidate else {}),
             'facts': list(facts_by_field.values()),
             'inline_fact_ids': sorted({(f['evidence_id'], f['field']) for f in inline.values()}),
             'historical': historical,
             'scenario': forecast, 'evidence_ids': ids, 'accepted_as_of': as_of,
+            **({'higher_room':higher_room} if higher_room else {}),
             'analytical_historical_ids': [forecast['basis']['evidence_id']] if raw['scenario'] and
             forecast['basis']['evidence_id'] not in (set(support + contradiction) | {
                 claim['evidence_id'] for claim in facts_by_field.values() if claim['temporal_use']=='CURRENT'}) else [],
@@ -1169,17 +1200,34 @@ def run_research(*, run_id, index, members, coverage, context, clock, remaining,
                              evidence_id=key, qualification='CONTEXT_ONLY', available_at=row['retrieved_at'])
     contribution.update(rolling_status=rolling_status, last_submission=context_result)
     if 'structure_complete' in coverage:
-        attempted = Counter((q['scope']['symbol'],q['scope']['timeframe']) for q in questions
-                            if q.get('scope') and q['scope']['operation'] in
-                            {'METHODS','CLOSED_HISTORY','HISTORICAL_RANGE','BAR_FLOW','ANCHORED_VALUE',
-                             'RELATIVE_STRENGTH','SPECIALIST_EVIDENCE','SPECIALIST_POINT'})
-        answered = {(q['scope']['symbol'],q['scope']['timeframe']) for q in questions
-                    if q.get('scope') and q.get('scope',{}).get('operation') not in {'FORMULA_SCREEN','FORMULA_EVALUATE'}
-                    and q.get('status')=='ANSWERED' and q.get('evidence_ids')}
+        groups = {'METHODS':'closed_history','CLOSED_HISTORY':'closed_history',
+                  'HISTORICAL_RANGE':'closed_history','BAR_FLOW':'closed_history',
+                  'ANCHORED_VALUE':'closed_history','RELATIVE_STRENGTH':'closed_history',
+                  'SPECIALIST_EVIDENCE':'specialist','SPECIALIST_POINT':'specialist',
+                  'FORMULA_EVALUATE':'targeted_formula','FORMULA_SCREEN':'broad_formula'}
+        attempted, answered, by_kind = set(), set(), {}
+        for q in questions:
+            scope = q.get('scope') or {}
+            kind = groups.get(scope.get('operation'))
+            if not kind:
+                continue
+            key = (scope['symbol'],scope['timeframe'])
+            stats = by_kind.setdefault(kind,Counter())
+            stats['requested'] += 1
+            if kind != 'broad_formula':
+                attempted.add(key)
+            if q['status']=='ANSWERED' and q.get('evidence_ids'):
+                stats['answered'] += 1
+                if kind != 'broad_formula':
+                    answered.add(key)
+            disposition = dispositions.get(q['question_id'],{}).get('resolution')
+            if disposition:
+                stats[disposition.lower()] += 1
         coverage = {**coverage, 'detailed_investigation':{
             'attempted_contract_timeframes':len(attempted),
             'answered_contract_timeframes':len(answered),
-            'answered_by_timeframe':dict(Counter(tf for _,tf in answered))}}
+            'answered_by_timeframe':dict(Counter(tf for _,tf in answered)),
+            'inquiries_by_kind':{kind:dict(counts) for kind,counts in by_kind.items()}}}
     report = {'schema_version': 'openbot.market-research.d82.v1', 'run_id': run_id, 'as_of': as_of,
             'state': state, 'failure': failure, 'scope': coverage, 'market_context': market_context,
             **({'failure_diagnostic': diagnostic} if diagnostic else {}),

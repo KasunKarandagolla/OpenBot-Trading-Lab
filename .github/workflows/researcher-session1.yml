@@ -1,7 +1,7 @@
 name: Read-only researcher contracts
 on:
   push:
-    branches: [feature/external-first-market-researcher, codex/d82-market-researcher, codex/d82-session02a]
+    branches: [feature/external-first-market-researcher, codex/d82-market-researcher, codex/d82-session02a, codex/d82-session02b]
   pull_request:
 permissions:
   contents: read

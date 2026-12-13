@@ -2,7 +2,7 @@
 name: openbot-market-research
 description: Conduct independent, read-only market research on one owner request and deliver its evidence-linked report.
 metadata:
-  version: "8.8.0"
+  version: "8.9.0"
 ---
 
 ## One authorized job
@@ -58,6 +58,10 @@ Cite the short refs displayed beside distributions, CSV rows and answers.
 Use scope names for assessments; the runner binds their scope evidence.
 Filter the comparison CSV by discovery channel and use the structure reference
 to inspect the closed-history transition. A row can appear in multiple channels.
+Use the lane's formation examples to start a comparison, then look across the
+CSV for earlier, weaker or opposing cases. Adjusted relative behaviour and its
+change can warrant inquiry without a named F8 lead. Check benchmark fit and
+compare it with the raw relative return.
 If the transition exceeds the default inspection page, request a larger
 page_bytes for that reference.
 Check the available window, actual receipt and source dependencies. Compatible
@@ -166,6 +170,11 @@ Use the fields you need:
   references. For measured room cite room_evidence_id. The runner binds the
   corresponding candidate from the room when both have been shown. Choose the
   room with the relevant reference, direction and first compatible obstacle.
+  Use higher_room_evidence_id for a separate verified higher-lane obstacle on
+  the same candidate. Include prospective_view when it explains how much of
+  the development remains or what would change its priority. Use the optional
+  reassess_after_bars when the trigger has a meaningful review interval even
+  if magnitude is unknown.
 - In finding prose or an assessment's interpretation use
   `{number:DISPLAYED_REF.field}` to select a verified measurement. The runner
   supplies the value, units, symbol and timeframe. Assessments also cite the

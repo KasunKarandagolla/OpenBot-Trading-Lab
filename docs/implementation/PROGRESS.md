@@ -1,3 +1,16 @@
+# D82 Session 02B integrated review
+
+- Started from published Session 02A `732a0d9bb89659c31cc778d277af5c954cfa1e19`
+  above accepted Session 01 `ce7919fca713b78d61301609264958cce346d957`.
+- Corrected ordinary F3 history and quiet-run chronology, stale coverage,
+  targeted formula counts and external anchor dependencies. Added scoped
+  positive predicates, competing witnesses, independent higher-lane geometry,
+  prospective reassessment and targeted publication-time checks.
+- The [review package](d82-session02b/README.md) records the ordinary synthetic
+  publication example, replay results, resource measures and acceptance gaps.
+  The three attempted private legacy checks still need compatible original
+  evidence. Owner-host activation, deployment and live acceptance remain separate.
+
 # D82 December 12 acquisition and Researcher interaction correction
 
 - Starting commit `3db50e37003698004194ffc95a6dc86cb0a37e41`. The ordinary

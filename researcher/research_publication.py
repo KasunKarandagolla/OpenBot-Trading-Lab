@@ -118,6 +118,10 @@ def render(report):
         if 'chronology_evaluated_count' in row:
             lines.append(f"  Chronology evaluated for {row['chronology_evaluated_count']} contracts. "
                          f"All nine family views evaluated for {row['all_families_evaluated_count']}.")
+            states = row.get('structural_status_counts', {})
+            historical = states.get('HISTORICAL_STALE',0)+states.get('MIXED_STALE_AND_NO_EVENT',0)
+            if historical:
+                lines.append(f"  {historical} contracts had stale structural observations without a current transition.")
         exceptions = row.get('exceptions', {})
         unavailable = row.get('participation_unavailable_count', 0)
         if exceptions or unavailable:
@@ -147,15 +151,19 @@ def render(report):
         lines.extend(['', f'## {title}', ''])
         for finding in group:
             method = f" · {finding['method']}" if finding['method'] else ''
+            direction = finding['direction'].replace('_',' ').capitalize()
             lines.extend([f"### {finding['symbol']} · {finding['timeframe'].upper()}{method}", '',
                           f"{finding['status'].title()} · {finding['maturity'].title()} · "
-                          f"{finding['direction'].title()}. {finding['structure']}", '',
+                          f"{direction}. {finding['structure']}", '',
                           f"**Trigger.** {finding['trigger']}",
                           f"**Invalidation.** {finding['invalidation']}",
                           f"**Rival.** {finding['rival']}",
                           f"**Uncertainty.** {finding['uncertainty']}"])
-            if finding['freshness'] != 'CURRENT':
+            current = finding['freshness']=='CURRENT'
+            if not current:
                 lines.append(f"**Last interpreted.** {finding['accepted_as_of']}. Current applicability is unknown.")
+            if finding.get('prospective_view'):
+                lines.append(f"**Prospective interpretation.** {finding['prospective_view']}")
             scenario = finding['scenario']
             if scenario['status'] == 'CONDITIONAL_SCENARIO':
                 basis = scenario['basis']
@@ -171,26 +179,30 @@ def render(report):
                              f"Scenario scale {first}–{last}. [{refs([basis['evidence_id']])}]")
                 if scenario.get('rationale'):
                     lines.append(f"**Estimation basis.** {scenario['rationale']}")
-                if scenario['horizon_bars']:
-                    lines.append(f"**Reassessment.** After {scenario['horizon_bars']} "
-                                 f"closed {finding['timeframe'].upper()} bars from the trigger.")
-                else:
-                    lines.append('**Reassessment horizon.** Unestablished.')
             elif group is active:
-                lines.append('**Conditional magnitude and timing.** Unestablished.')
-            room = finding['room']
-            if room['status'] in ('ROOM_OBSERVED', 'ROOM_EXHAUSTED'):
+                lines.append('**Conditional magnitude.** Unestablished.')
+            horizon = finding.get('reassess_after_bars') or scenario.get('horizon_bars')
+            if horizon:
+                lines.append(f"**Reassessment.** After {horizon} closed {finding['timeframe'].upper()} bars from the trigger.")
+            elif group is active:
+                lines.append('**Reassessment horizon.** Unestablished.')
+            room_shown = False
+            for room, evidence_id in ((finding['room'],finding['room_evidence_id']),
+                                      (finding.get('higher_room'),finding.get('higher_room_evidence_id'))):
+                if not current or not room or room['status'] not in ('ROOM_OBSERVED','ROOM_EXHAUSTED'):
+                    continue
+                room_shown = True
                 percent = (f" ({Decimal(str(room['room_bps'])) / 100:.2f}%)" if 'room_bps' in room else '')
                 cutoff = f" at {room['price_cutoff']}" if 'price_cutoff' in room else ''
                 distance = measurement_text(room['gross_room'], room['units'])
                 level = measurement_text(room['level'], room['units']) if 'level' in room else 'unavailable'
-                price_scope = ('evaluated close' if room['price_scope'] == 'LATEST_CLOSED_CUTOFF'
-                               else 'point price')
-                prefix = 'First opposing obstacle exhausted. ' if room['status'] == 'ROOM_EXHAUSTED' else ''
-                lines.append(f"**Remaining structural room.** {prefix}{distance}{percent} "
-                             f"from the {price_scope}{cutoff} to the first opposing obstacle at {level} "
-                             f"[{refs([finding['room_evidence_id']])}].")
-            elif group is active:
+                price_scope = 'evaluated close' if room['price_scope']=='LATEST_CLOSED_CUTOFF' else 'point price'
+                prefix = 'First opposing obstacle exhausted. ' if room['status']=='ROOM_EXHAUSTED' else ''
+                lane = room.get('obstacle_timeframe')
+                label = f'{lane.upper()} structural obstacle' if lane else 'Remaining structural room'
+                lines.append(f"**{label}.** {prefix}{distance}{percent} from the {price_scope}{cutoff} "
+                             f"to the first opposing obstacle at {level} [{refs([evidence_id])}].")
+            if group is active and not room_shown:
                 lines.append('**Remaining structural room.** Unknown.')
             inline = {tuple(pair) for pair in finding.get('inline_fact_ids', ())}
             for fact in finding['facts']:

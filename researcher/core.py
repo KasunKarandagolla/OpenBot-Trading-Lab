@@ -148,8 +148,9 @@ def local_precursors(bars, instrument, source, labels):
         out.append({**asdict(evidence),'source_closed_close':last.close,'formula_version':REVISION,
             'claim_qualification':'QUALIFIED_SELECTED_INPUTS' if reason is None else 'UNAVAILABLE',
             'required_closed_bars':feature.history,'requested_history_bars':source.get('requested_bars'),
-            'observed_history_bars':len(bars),'requested_cutoff_utc':source['cutoff'],
-            'returned_history_start_utc':iso_seconds(bars[0].open_ms//1000),
+            'observed_history_bars':source.get('returned_bars',len(bars)),
+            'requested_cutoff_utc':source['cutoff'],
+            'returned_history_start_utc':source.get('returned_start_utc',iso_seconds(bars[0].open_ms//1000)),
             'returned_history_end_utc':last.end,
             'availability_basis':'ACTUAL' if actual else 'CONSERVATIVE_RECEIPT_KNOWN_BY',
             'dependency_first_bar_id':prefix[0].id,'dependency_last_bar_id':last.id})

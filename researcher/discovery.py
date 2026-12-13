@@ -956,6 +956,7 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                             tuple(result['evaluated_symbols'])))
 
                     if ordinary:
+                        from .family_engine import DISCOVERY_HISTORY_BARS
                         from .research_evidence import qualified_reading
                         for tf in broad_timeframes:
                             pid = 'PARTICIPATION_'+tf.upper()
@@ -980,6 +981,9 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                         if mode == 'LIVE':
                             fetch_selected(('BTCUSDT','ETHUSDT'))
                         complement = report['broad_complement'] = {}
+                        history_work = report['broad_history_acquisition'] = {
+                            'source_reads':0, 'selected_window_reuses':0,
+                            'scalar_only_bars':0, 'requested_bars':0, 'returned_bars':0}
                         total = sum(n not in quarantined for n in screen_inventory.symbols) * len(timeframes)
                         start_operation('binance_broad_acquisition', processed_contract_timeframes=0, total_contract_timeframes=total)
                         visited = 0
@@ -1005,10 +1009,20 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                                 try:
                                     count = max(CORE[f].history for f in missing)
                                     previous = selected.get((n, tf))
-                                    if previous and len(previous[0]) >= count:
+                                    requested = max(count, DISCOVERY_HISTORY_BARS)
+                                    if previous and (len(previous[0]) >= requested or
+                                                     previous[1].get('requested_bars', 0) >= requested):
                                         bars, source = previous
+                                        scalar_bars = bars
+                                        history_work['selected_window_reuses'] += 1
                                     else:
-                                        bars, source = api.klines(members[n], timeframe=tf, cutoff=cutoffs[tf], bars=count)
+                                        history_work['source_reads'] += 1
+                                        history_work['scalar_only_bars'] += count
+                                        history_work['requested_bars'] += requested
+                                        bars, source = api.klines(members[n], timeframe=tf, cutoff=cutoffs[tf], bars=requested)
+                                        history_work['returned_bars'] += len(bars)
+                                        # Keep the previous scalar calculation window and seed.
+                                        scalar_bars = bars[-count:]
                                     validate_bars(bars, cutoff=cutoffs[tf], require_current=True)
                                     receipt = source['receipt']
                                     if (bars[0].native_symbol != n or bars[0].timeframe != tf
@@ -1018,7 +1032,7 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                                         raise ContractError('ORACLE_SOURCE_IDENTITY')
                                     run_clock.observe(receipt['received_at_utc'])
                                     acquired_histories[n,tf]=(bars,source)
-                                    for observation in local_precursors(bars, members[n], source, missing):
+                                    for observation in local_precursors(scalar_bars, members[n], source, missing):
                                         field = observation['measurement_id']
                                         if observation['complete'] or field not in scoped:
                                             if field in scoped:

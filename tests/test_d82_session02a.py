@@ -188,6 +188,113 @@ class BroadIntegration(unittest.TestCase):
             self.assertEqual(lane['structural_status_counts'],{'DEFERRED':1,'UNAVAILABLE':1})
             self.assertEqual(lane['chronology_evaluated_count'],0)
 
+    def test_stale_mixed_and_no_event_keep_separate_current_counts(self):
+        for family_states, expected, evaluated in (
+                (['STALE']*9,'HISTORICAL_STALE',0),
+                (['STALE']*8+['NO_EVENT_IN_COMPLETE_WINDOW'],'MIXED_STALE_AND_NO_EVENT',1),
+                (['NO_EVENT_IN_COMPLETE_WINDOW']*9,'OBSERVED_NO_EVENT',9),
+                (['INSUFFICIENT_HISTORY']*9,'INSUFFICIENT_HISTORY',0)):
+            with self.subTest(expected=expected):
+                _,inv,_,_,broker=self.setup_evidence()
+                for record in broker.broad_discovery.values():
+                    families=broker.index.items[record]['payload']['families']
+                    for family,state in zip(families.values(),family_states,strict=True):
+                        family.update(status=state,stage='UNKNOWN')
+                scope=broker.coverage(inv)
+                lane=scope['price_coverage']['1h']
+                self.assertEqual(lane['structural_status_counts'][expected],1)
+                self.assertEqual(lane['all_families_evaluated_count'],int(evaluated==9))
+                self.assertEqual(lane['historical_chronology_evaluated_count'],int(expected!='INSUFFICIENT_HISTORY'))
+
+    def test_exact_warmup_cannot_claim_no_expansion(self):
+        source=bars([(100,105,95,100)]*143+[(100,100.2,99.8,100)]*16)
+        early=compression_family(source,TICK,())
+        self.assertEqual(early['status'],'INSUFFICIENT_HISTORY')
+        self.assertEqual(early['details']['reason'],'NO_POST_QUIET_OBSERVATION_WINDOW')
+        self.assertIsNotNone(early['details']['past_only_quiet_percentile'])
+        self.assertEqual(compression_family(source[-33:],TICK,())['details']['reason'],'QUIET_BASELINE_INCOMPLETE')
+
+    def test_external_anchor_binds_source_receipt_and_exact_reducer_inputs(self):
+        _,_,_,windows,broker=self.setup_evidence()
+        history,source=windows['AAAUSDT','4h']
+        cutoff=history[-1].end
+        start=history[-20].open_ms
+        receipt={**source['receipt'],'response_sha256':'a'*64}
+        supplied={'native_symbol':'AAAUSDT','timeframe':'4h','anchor_ms':start,
+                  'anchor_known_at':iso_seconds(start//1000),'anchor_reference_id':'fixture-event',
+                  'selection_scope':{'kind':'PREDECLARED_EVENT'},'source_id':'FIXTURE_M19',
+                  'source_response_sha256':receipt['response_sha256'],
+                  'receipt':receipt,'available_at':receipt['received_at_utc']}
+        broker.sources.inputs_for=lambda n,tf,*_: {'event_anchor':supplied} if tf=='4h' else {}
+        broker._catalogue_transitions(lambda:900)
+        result=broker.index.items[broker.broad_discovery['AAAUSDT','4h']]
+        scope=broker.index.items[result['depends_on'][0]]
+        anchor=broker.index.items[scope['payload']['external_anchor_id']]
+        self.assertEqual(scope['depends_on'],[anchor['id']])
+        self.assertEqual(anchor['payload']['receipt'],receipt)
+        self.assertEqual(anchor['payload']['anchor_reference_id'],'fixture-event')
+        self.assertEqual(scope['payload']['seed_start_ms'],history[0].open_ms)
+        self.assertEqual(scope['cutoff'],cutoff)
+        self.assertEqual(result['qualification'],'TRIAL')
+        broker.sources.inputs_for=lambda *_: {'event_anchor':{**supplied,'available_at':'2027-01-01T00:00:00Z'}}
+        broker._catalogue_transitions(lambda:900)
+        result=broker.index.items[broker.broad_discovery['AAAUSDT','4h']]
+        self.assertIn('EXTERNAL_ANCHOR_PROVENANCE',result['payload']['external_anchor_status'])
+
+    def test_closed_predicate_requires_ordered_same_reference_with_bound_history(self):
+        from researcher.engine_capabilities import analyze_selected
+        _,_,_,windows,broker=self.setup_evidence()
+        origin,source=windows['AAAUSDT','1h']
+        history=bars([(98,99,97,98)]*16+[(99,102,99,101),(101,103,100,102),(102,104,101,103)],
+                     name='AAAUSDT',start=origin[-19].open_ms//1000)
+        cutoff=history[-1].end
+        root=ref(history,known=15)
+        broker._reference(root)
+        history_id=broker._history('AAAUSDT','1h',history,source)
+        bundle=analyze_selected(history,TICK,cutoff=cutoff,as_of=broker.clock(),
+                                references=(root,),selection='F2',current_episodes=True)
+        results=broker._methods('AAAUSDT','1h',cutoff,bundle,source,{('AAAUSDT','1h'):(history,source)},history=history_id)
+        accepted=broker.index.items[results[0]]
+        self.assertEqual(accepted['payload']['qualification'],'QUALIFIED_CLOSED_STRUCTURAL_PREDICATE')
+        self.assertEqual(accepted['payload']['qualified_reference_id'],root.id)
+        self.assertEqual(len(accepted['payload']['qualified_event_ids']),2)
+        entry=bundle['families'][0]
+        incomplete=set(broker.index.items[history_id]['depends_on'])-{history[-1].id}
+        self.assertIsNone(broker._positive_predicate('F2',entry,incomplete,cutoff,broker.clock()))
+
+    def test_higher_lane_room_binds_same_candidate_and_closes(self):
+        from researcher.research import Fact
+        from researcher.research_loop import bind_room
+        _,_,members,windows,broker=self.setup_evidence()
+        native, source=windows['AAAUSDT','4h']
+        high=bars([(100,101,99,100)]*6+[(100,104,99,100)]+[(100,101,99,100)]*8,
+                  name='AAAUSDT',tf='4h',start=native[-15].open_ms//1000)
+        scope=('AAAUSDT','1h')
+        broker.acquired_histories['AAAUSDT','4h']=(high,source)
+        cutoff=windows[scope][0][-1].end
+        local=ref(windows[scope][0],lo=98,hi=98,known=150)
+        higher=replace(ref(high,lo=104,hi=104,known=6,kind='SWING_HIGH'),dependency_ids=(high[6].id,))
+        broker.references=(local,higher)
+        local_id=broker._reference(local)
+        candidate_id=broker.index.add('CANDIDATE',*scope,cutoff,
+            {'reference_id':local_id,'primary_family':'F2'},dependencies=(local_id,),qualification='TRIAL')
+        # Bind the defining local candle, just as the ordinary card writer does.
+        broker._history(*scope,*windows[scope])
+        price=Fact('local-fixture-close',members['AAAUSDT'],'STRUCTURAL_CUTOFF_PRICE',D(100),'USDT_PER_BASE',
+                   '1h',cutoff,cutoff,cutoff,cutoff,'OFFICIAL_CLOSED_HISTORY','a'*64,'EXACT_REPORTED',
+                   True,'QUALIFIED','SYNTHETIC',3600)
+        broker.facts[price.id]=price
+        card=SimpleNamespace(native_symbol='AAAUSDT',timeframe='1h',reference=local,cutoff=cutoff,
+                             evidence_ids=(price.id,),primary_family='F2',method_ids=('M02',))
+        room_id=broker._higher_structural_room(card,candidate_id,'BULLISH',broker.clock())
+        bound,room=bind_room(room_id,candidate_id,'BULLISH','F2',scope,broker.clock(),broker.index.items,broker.index.items)
+        self.assertEqual(bound,candidate_id)
+        self.assertEqual(room['obstacle_timeframe'],'4h')
+        self.assertEqual(room['gross_room'],D(4))
+        self.assertEqual(room['room_bps'],D(400))
+        broker.invalidated_references.add(higher.id)
+        self.assertIsNone(broker._higher_structural_room(card,candidate_id,'BULLISH',broker.clock()))
+
     def test_oi_native_change_is_existing_history_with_quantity_and_value(self):
         api,_,_,_,broker=self.setup_evidence()
         end_ms=int(utc(broker.clock()).timestamp()*1000)

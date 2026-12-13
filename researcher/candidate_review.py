@@ -246,7 +246,7 @@ def _one(card, facts, measurement, as_of, units, *, qualified=True):
     return rows[0] if rows else None
 
 
-def first_opposing_obstacle(card,references,origin,direction,*,observed_at=None):
+def first_opposing_obstacle(card,references,origin,direction,*,observed_at=None,obstacle_timeframes=None):
     """Find the nearest compatible opposing reference known in the chosen window."""
     choices=[]
     for r in references:
@@ -262,7 +262,7 @@ def first_opposing_obstacle(card,references,origin,direction,*,observed_at=None)
         if observed_at is None:
             if (utc(r.known_at)>utc(card.window_start) or utc(r.available_at)>utc(card.window_start)
                     or utc(r.valid_until)<utc(card.window_start)):continue
-        elif (r.timeframe != card.timeframe or utc(r.known_at) > utc(card.cutoff)
+        elif (r.timeframe not in (obstacle_timeframes or (card.timeframe,)) or utc(r.known_at) > utc(card.cutoff)
               or not utc(r.available_at) <= utc(observed_at) <= utc(r.valid_until)):
             continue
         edge=r.lo if direction==1 else r.hi

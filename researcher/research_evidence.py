@@ -22,6 +22,11 @@ BROAD_FIELDS = ('close', 'width16', 'quiet_percentile', 'progress16',
                 'prior_high16', 'prior_low16', 'tr_fraction', 'body_fraction')
 POINT_METHODS = ('M25', 'M26', 'M27', 'M29')
 EXECUTED_FLOW_METHODS = ('M21', 'M22')
+STRUCTURAL_PREDICATES = {
+    'F1': (('CONTROLLED_COUNTERLEG','DEFENDED_RESPONSE'), 'Controlled counterleg followed by a defended response'),
+    'F2': (('BUFFERED_OUTSIDE_CLOSE','LATER_OUTSIDE_ACCEPTANCE'), 'Buffered break with later outside acceptance of the same boundary'),
+    'F4': (('RECLAIM','OPPOSING_INITIATIVE'), 'Boundary reclaim followed by opposing initiative'),
+}
 
 
 def investigation_correction(reason, question):
@@ -45,6 +50,11 @@ def investigation_correction(reason, question):
     if reason == 'FORMULA_ARGUMENTS_REQUIRED':
         return ('FORMULA_EVALUATE takes expression, units and minimum_bars. '
                 'FORMULA_SCREEN takes rules with formula, operator and threshold.')
+    if operation in ('FORMULA_EVALUATE','FORMULA_SCREEN'):
+        if reason and any(code in reason for code in ('403','429','451','COOLDOWN','ROUTE_DISABLED')):
+            return 'Respect the source restriction and check retained or native evidence for this question.'
+        return ('Check the formula scope and available source support. If the operation cannot answer, '
+                'test the same distinction with a simpler expression or compatible closed history.')
     return None
 
 
@@ -92,7 +102,8 @@ def discovery_channels(payload, values, position, *, nominated, new_listing):
     m=payload.get('measurements',{})
     views={DISCOVERY_EVENTS[f] for f,row in families.items()
            if row['status']=='COMPUTED' and row['events']}
-    if any(row['stage']=='INVALIDATED' for row in families.values()):
+    if any(witness['status']=='COMPUTED' and witness['stage']=='INVALIDATED'
+           for row in families.values() for witness in (row, *row.get('alternatives', ()))):
         views.add('structural_failure')
     if 'DIRECT' in families.get('F2',{}).get('details',{}).get('break_types',()):
         views.add('direct_break')
@@ -106,6 +117,12 @@ def discovery_channels(payload, values, position, *, nominated, new_listing):
         previous=m['previous_log_return']
         if previous*m['log_pace_change_per_bar']<0:
             views.add('weakening_previous_direction')
+    relative=families.get('F8',{}).get('details',{}).get('latest_relative',{})
+    if relative.get('raw_relative_sum_log') is not None:
+        views.add('relative_context')
+        change=relative.get('residual_change_log')
+        if change:
+            views.add('adjusted_relative_strengthening' if change>0 else 'adjusted_relative_weakening')
     if position in {'ABOVE','BELOW'}:
         views.add('outside_prior_scalar_range')
     balance=payload.get('balance')
@@ -145,11 +162,13 @@ def research_overview(run_id, index, members, coverage, context, external, as_of
     discovery = {(r['symbol'],r['timeframe']):r for r in index.items.values() if r['kind']=='DISCOVERY'}
     transition_fields=('log_return','log_pace_change_per_bar','signed_efficiency','width_log_change',
                        'realized_log_motion','signed_taker_quote_fraction','quote_volume_block_ratio')
+    relative_fields=('raw_relative_sum_log','residual_sum_log','residual_change_log')
     writer.writerow(('symbol', 'timeframe', 'cutoff', 'temporal_status', 'qualification',
                      'evidence_id', 'close_vs_prior_range', 'progress16_divided_by_btc', *COMPARISON_FIELDS,
                      *(['evidence_ref'] if references else []),
                      *(('structural_status','structure_evidence_id','discovery_channels','legacy_nominated',
-                         *transition_fields,'structure_evidence_ref','closed_higher_lane_context') if structural else ())))
+                         *transition_fields,*relative_fields,'structure_evidence_ref',
+                         'closed_higher_lane_context') if structural else ())))
     lanes = {}
     presented = set(context) | {row['id'] for row in scope_rows.values()}
     for tf, scope in coverage.get('price_coverage', {}).items():
@@ -163,6 +182,7 @@ def research_overview(run_id, index, members, coverage, context, external, as_of
         lane_payload=index.items.get(scope_rows.get(tf,{}).get('id'),{}).get('payload',{})
         statuses=lane_payload.get('structure',{})
         channel_counts=Counter()
+        examples={}
         btc_row=rows.get(('BTCUSDT',tf))
         btc_value=None
         if btc_row and cutoffs_match(btc_row,cutoff):
@@ -203,6 +223,20 @@ def research_overview(run_id, index, members, coverage, context, external, as_of
                     new_listing=scope.get('exceptions',{}).get(name,{}).get('reason')=='DOCUMENTED_NEW_LISTING_WARMUP')
                 channel_counts.update(views)
                 m=payload.get('measurements',{})
+                families=payload.get('families',{})
+                relative_view=families.get('F8',{}).get('details',{}).get('latest_relative',{})
+                for family, primary in families.items():
+                    for witness in (primary,*primary.get('alternatives',())):
+                        if witness['status']!='COMPUTED' or not witness['events']:
+                            continue
+                        group=(family,witness['stage'])
+                        age=witness['structural_age_bars']
+                        example={'family':family,'stage':witness['stage'],'symbol':name,
+                            'direction':witness['direction'],'age_bars':age,
+                            'latest_event':witness['events'][-1]['kind'],
+                            'ref':references.show(structural_id) if references else structural_id}
+                        if group not in examples or age<examples[group]['age_bars']:
+                            examples[group]=example
                 higher=[]
                 for interval in ('1h','4h'):
                     other=discovery.get((name,interval))
@@ -212,6 +246,7 @@ def research_overview(run_id, index, members, coverage, context, external, as_of
                         higher.append(f'{interval}={related}')
                 extra=(status.get('status'),structural_id,'|'.join(views),nominated,
                        *(m.get(key) for key in transition_fields),
+                       *(relative_view.get(key) for key in relative_fields),
                        references.show(structural_id) if references and structural_id else None,'|'.join(higher))
             writer.writerow((name, tf, cutoff, temporal, row['qualification'] if row else 'UNAVAILABLE',
                              row['id'] if values else '', position,
@@ -264,6 +299,7 @@ def research_overview(run_id, index, members, coverage, context, external, as_of
                      **payload}
         if structural:
             lanes[tf]['discovery_channels'] = dict(channel_counts)
+            lanes[tf]['formation_examples'] = [examples[key] for key in sorted(examples)]
     context_view = []
     for i in context:
         item = index.items[i]
@@ -289,6 +325,9 @@ def research_overview(run_id, index, members, coverage, context, external, as_of
                 **({'transition_notes':'Filter discovery_channels in observations.csv; each row can be in several. '
                     'Inspect the structure_evidence_ref for reconstructed transitions and source scope. '
                     'Use METHODS with the exact window for a detailed family or methodology inquiry. '
+                    'Formation examples illustrate phases in this lane. The CSV retains all eligible rows. '
+                    'Relative columns show log-return blocks against an aligned benchmark with a prior-only fit. '
+                    'The named F8 condition uses descriptive conventions. '
                     'Widths and realized motion are fractions or log units; signed taker fraction is candle aggregate. '
                     'Shared candle evidence and trial transitions do not establish a supported formation.'}
                    if structural else {}),
@@ -442,7 +481,7 @@ class ResearchEvidence:
 
     def _catalogue_transitions(self, remaining):
         from time import monotonic
-        from .family_engine import VERSION, discovery_transitions
+        from .family_engine import DISCOVERY_VERSION, VERSION, discovery_transitions
         from .research_loop import PUBLICATION_RESERVE_SECONDS, DELIVERY_RESERVE_SECONDS
 
         started = monotonic()
@@ -471,9 +510,17 @@ class ResearchEvidence:
                           or utc(bench[1]['receipt']['received_at_utc'])>utc(as_of)):
                 bench = None
             opts = self.sources.inputs_for(symbol,tf,cutoff,as_of)
+            anchor = opts.get('event_anchor')
+            anchor_parameters = anchor_scope = None
+            anchor_reason = None
+            if anchor is not None:
+                try:
+                    anchor_parameters, anchor_scope = self._discovery_anchor(anchor,symbol,tf,cutoff,as_of)
+                except (ContractError, ValueError, TypeError, KeyError, OverflowError):
+                    anchor_reason = 'EXTERNAL_ANCHOR_PROVENANCE_UNAVAILABLE_OR_INCOMPATIBLE'
             try:
                 snapshot = discovery_transitions(bars,self.members[symbol].tick_size,cutoff=cutoff,as_of=as_of,
-                    benchmark=bench[0][-len(bars):] if bench else None,event_anchor=opts.get('event_anchor'))
+                    benchmark=bench[0][-len(bars):] if bench else None,event_anchor=anchor_parameters)
             except (ContractError, ArithmeticError) as error:
                 if str(error) in TERMINAL_RESEARCH_CODES:
                     raise
@@ -486,13 +533,23 @@ class ResearchEvidence:
                 bench_source = bench[1]
                 available = max((available,bench_source['receipt']['received_at_utc']),key=utc)
                 window['benchmark'] = {'symbol':name,'start_ms':bars[0].open_ms,'end':cutoff,'source':bench_source}
+            dependencies = ()
+            if anchor_scope:
+                available = max((available,anchor_scope['operationally_available_at']),key=utc)
+                anchor_id = self.index.add('EVENT_ANCHOR',symbol,tf,cutoff,anchor_scope,
+                    qualification='QUALIFIED',available_at=anchor_scope['operationally_available_at'])
+                window['external_anchor_id'] = anchor_id
+                dependencies = (anchor_id,)
+            if anchor_reason:
+                snapshot['external_anchor_status'] = anchor_reason
             scope = self.index.add('DISCOVERY_INPUT',symbol,tf,cutoff,window,qualification='DESCRIPTIVE',
-                                   available_at=available)
+                                   dependencies=dependencies,available_at=available)
             record = self.index.add('DISCOVERY',symbol,tf,cutoff,
                 {**snapshot,'window_start':iso_seconds(bars[0].open_ms//1000),'version':VERSION,
+                 'discovery_version':DISCOVERY_VERSION,'evaluated_at':as_of,'inputs_available_at':available,
                  'scope':'CLOSED_HISTORY_RECONSTRUCTION','formation_qualification':'TRIAL',
                  'nominated':(symbol,tf) in self.nominations}, dependencies=(scope,), qualification='TRIAL',
-                nominated=(symbol,tf) in self.nominations,available_at=available)
+                nominated=(symbol,tf) in self.nominations,available_at=as_of)
             self.broad_discovery[symbol,tf] = record
         self.discovery_deferred = deferred
         self.discovery_faults = faults
@@ -500,6 +557,31 @@ class ResearchEvidence:
             'input_bars':sum(len(bars) for bars,_ in windows.values()),'evaluated_windows':len(self.broad_discovery),
             'deferred_windows':len(deferred),'unavailable_windows':len(faults),
             'additional_physical_requests':0}
+
+    @staticmethod
+    def _discovery_anchor(anchor,symbol,tf,cutoff,as_of):
+        # inputs_for has already restricted this route to certified M19 scope.
+        params = {key:anchor[key] for key in ('anchor_ms','anchor_known_at','anchor_reference_id')}
+        receipt = anchor['receipt']
+        received = receipt['received_at_utc']
+        available = anchor['available_at']
+        response = anchor['source_response_sha256']
+        require((anchor['native_symbol'],anchor['timeframe']) == (symbol,tf)
+                and type(params['anchor_ms']) is int
+                and utc(params['anchor_known_at']).timestamp()*1000 <= params['anchor_ms']
+                and params['anchor_ms'] < utc(cutoff).timestamp()*1000
+                and params['anchor_ms'] % (WIDTHS[tf]*1000) == 0
+                and isinstance(params['anchor_reference_id'],str) and params['anchor_reference_id']
+                and isinstance(anchor['selection_scope'],dict) and anchor['selection_scope']
+                and isinstance(anchor['source_id'],str) and anchor['source_id']
+                and isinstance(response,str) and re.fullmatch(r'[0-9a-f]{64}',response)
+                and response == receipt['response_sha256']
+                and utc(params['anchor_known_at']) <= utc(available) <= utc(as_of)
+                and utc(params['anchor_known_at']) <= utc(received) <= utc(as_of),
+                'DISCOVERY_ANCHOR_SCOPE')
+        return params, {**params,'source_id':anchor['source_id'],'source_response_sha256':response,
+            'receipt':receipt,'available_at':available,'selection_scope':anchor['selection_scope'],
+            'operationally_available_at':max((available,received),key=utc)}
 
     def coverage(self, inventory):
         current = self.clock()
@@ -556,11 +638,19 @@ class ResearchEvidence:
                 row_id = self.broad_discovery.get(key)
                 families = self.index.items[row_id]['payload']['families'] if row_id else {}
                 states = Counter(f['status'] for f in families.values())
-                structural_states.update(states)
-                evaluated = states['COMPUTED']+states['NO_EVENT_IN_COMPLETE_WINDOW']+states['STALE']
+                invalidated = sum(f['status']=='COMPUTED' and f['stage']=='INVALIDATED' for f in families.values())
+                active = states['COMPUTED']-invalidated
+                states['COMPUTED'] = active
+                if invalidated:
+                    states['INVALIDATED'] = invalidated
+                structural_states.update({k:v for k,v in states.items() if v})
+                no_event = states['NO_EVENT_IN_COMPLETE_WINDOW']
+                evaluated = active+invalidated+no_event
                 if row_id:
-                    state = ('OBSERVED_TRANSITIONS' if states['COMPUTED'] else 'OBSERVED_NO_EVENT'
-                        if evaluated else 'INSUFFICIENT_HISTORY' if states['INSUFFICIENT_HISTORY'] else 'UNAVAILABLE')
+                    state = ('OBSERVED_TRANSITIONS' if active else 'OBSERVED_INVALIDATION' if invalidated else
+                        'MIXED_STALE_AND_NO_EVENT' if no_event and states['STALE'] else 'OBSERVED_NO_EVENT' if no_event else
+                        'HISTORICAL_STALE' if states['STALE'] else 'INSUFFICIENT_HISTORY' if states['INSUFFICIENT_HISTORY']
+                        else 'UNAVAILABLE')
                 elif key in getattr(self,'discovery_deferred',()) or self.report.get(
                         'broad_complement',{}).get(f'{n}/{tf}') == 'DEFERRED_FOR_INVESTIGATION_AND_FINALIZATION':
                     state = 'DEFERRED'
@@ -569,11 +659,14 @@ class ResearchEvidence:
                 else:
                     state = 'UNEVALUATED_NO_COMPATIBLE_HISTORY'
                 structure[n] = {'status':state,'evidence_id':row_id,'families_evaluated':evaluated,
+                                'historically_evaluated_families':evaluated+states['STALE'],
+                                'family_status_counts':{k:v for k,v in states.items() if v},
                                 'source_qualified':bool(row_id or observations.get(n,(None,{}))[1])}
             data = list(structure.values())
             lanes[tf].update(qualified_source_count=sum(row['source_qualified'] for row in data),
                 analytical_measurement_count=sum(bool(observations.get(n,(None,{}))[1] or structure[n]['evidence_id']) for n in names),
                 chronology_evaluated_count=sum(row['families_evaluated']>0 for row in data),
+                historical_chronology_evaluated_count=sum(row['historically_evaluated_families']>0 for row in data),
                 all_families_evaluated_count=sum(row['families_evaluated']==9 for row in data),
                 structural_status_counts=dict(Counter(row['status'] for row in data)),
                 family_status_counts=dict(structural_states))
@@ -722,6 +815,7 @@ class ResearchEvidence:
         benchmark = (self._history(bench_name, tf, *bench) if bench and own
                      and len(bench[0]) == len(own[0]) and utc(bench[0][-1].end) == utc(cutoff) else None)
         ids = []
+        history_bars = set(self.index.items[history]['depends_on']) if history else set()
         for kind, entries in (('methods', engine['methods']), ('families', engine['families']),
                               ('shadow', engine['shadow_methods'])):
             qualification_by_version = {}
@@ -754,6 +848,13 @@ class ResearchEvidence:
                               'formula_version': version, 'qualification': qualification}
                 if component:
                     entry_info['claim_scope'] = 'Confirmed pivots and their ladder in the bound closed window'
+                predicate = self._positive_predicate(method,entry,history_bars,cutoff,observed_at)
+                if predicate:
+                    entry_info['qualification'] = qualification = 'QUALIFIED_CLOSED_STRUCTURAL_PREDICATE'
+                    entry_info['claim_scope'], witnesses, root = predicate
+                    entry_info['qualified_event_ids'] = [event['id'] for event in witnesses]
+                    entry_info['qualified_reference_id'] = root['id']
+                    refs.extend([root['id'],*(eid for event in witnesses for eid in event['source_ids'])])
                 if method in ('M20','F7'):
                     values = entry.get('details') if method == 'F7' else (entry.get('value') or {}).get('value')
                     anchor_id = (values or {}).get('anchor_reference_id')
@@ -772,8 +873,52 @@ class ResearchEvidence:
                                           qualification=('QUALIFIED' if qualification != 'TRIAL' else 'TRIAL')
                                           if entry_info['status'] in ('COMPUTED', 'NO_EVENT_IN_COMPLETE_WINDOW')
                                           else 'UNAVAILABLE', available_at=observed_at, evaluation=True,
+                                          valid_until=root['valid_until'] if predicate else None,
                                           producer='_methods'))
         return ids
+
+    def _positive_predicate(self, method, entry, history_bars, cutoff, as_of):
+        if not history_bars or entry.get('status')!='COMPUTED':
+            return None
+        if method=='M02':
+            candidates = [((event,), 'First buffered close beyond a preknown comparable swing')
+                          for event in (entry.get('value') or {}).get('breaks', ())
+                          if event['kind'] in ('BOS','CHOCH_CANDIDATE','SWING_BREAK_UNCLASSIFIED')]
+        elif method in STRUCTURAL_PREDICATES and entry.get('stage') not in ('UNKNOWN','INVALIDATED'):
+            kinds, scope = STRUCTURAL_PREDICATES[method]
+            if method=='F2' and not entry['details'].get('acceptance_verified'):
+                return None
+            timeline = entry['timeline']
+            # A rebreak must establish its own acceptance after the previous failure.
+            last_failure=max((i for i,event in enumerate(timeline) if event['stage']=='INVALIDATED'),default=-1)
+            events={event['kind']:event for event in timeline[last_failure+1:]}
+            candidates = [(tuple(events[k] for k in kinds), scope)] if all(k in events for k in kinds) else []
+        else:
+            return None
+        for events, scope in reversed(candidates):
+            root = self.index.items.get(events[0]['reference_id'])
+            if (not root or root['kind']!='REFERENCE' or root['qualification']=='INVALIDATED'
+                    or not set(root['depends_on']) <= history_bars
+                    or not root['depends_on'] or utc(root['valid_until'])<utc(as_of)
+                    or utc(root['available_at'])>utc(as_of)):
+                continue
+            if (all(event['reference_id']==root['id'] and set(event['source_ids']) <= history_bars
+                    and utc(root['payload']['known_at'])<=utc(event['occurred_from'])
+                    and utc(event['known_at'])<=utc(cutoff) and utc(event['available_at'])<=utc(as_of)
+                    for event in events)
+                    and all(utc(a['known_at'])<utc(b['known_at']) for a,b in zip(events,events[1:]))):
+                if method=='M02':
+                    event = events[0]
+                    ref = root['payload']
+                    bar = self.index.items[event['source_ids'][0]]['payload']
+                    side = ref['direction']
+                    edge = number(ref['hi' if side==1 else 'lo'])
+                    buffer = max(2*number(ref['tick']),Decimal('.15')*number(ref['atr']))
+                    if (event['direction']!=side or utc(root['available_at'])>utc(event['occurred_from'])
+                            or side*(number(bar['close'])-edge)<=buffer):
+                        continue
+                return scope, events, root
+        return None
 
     def _card(self, card, as_of, *, history=None):
         from .candidate_review import remaining_room, research_room
@@ -821,7 +966,64 @@ class ResearchEvidence:
                               'family': card.primary_family, 'methods': card.method_ids, **room}, numbers=numbers,
                              qualification='QUALIFIED' if numbers else 'UNAVAILABLE', available_at=as_of,
                              dependencies=(cid, *room_deps), valid_until=card.reference.valid_until, evaluation=True)
-        return [cid, rid, *[i for i in own if i in self.index.items]]
+        higher = self._higher_structural_room(card,cid,side,as_of)
+        return [cid, rid, *([higher] if higher else []), *[i for i in own if i in self.index.items]]
+
+    def _higher_structural_room(self, card, candidate_id, side, as_of):
+        from .candidate_review import first_opposing_obstacle
+        from .structures import outside_close
+
+        direction = {'BULLISH':1,'BEARISH':-1}.get(side)
+        name, tf = card.native_symbol, card.timeframe
+        price = next((self.facts[i] for i in card.evidence_ids if i in self.facts
+            and self.facts[i].measurement=='STRUCTURAL_CUTOFF_PRICE'
+            and utc(self.facts[i].window_end)==utc(card.cutoff)
+            and self.facts[i].usable(as_of=as_of,native_symbol=name,qualified=True)),None)
+        if not direction or not price or price.timeframe!=tf or tf=='4h':
+            return None
+        close = number(price.value,positive=True)
+        lanes = {lane for lane in WIDTHS if WIDTHS[lane]>WIDTHS[tf]}
+        windows = {}
+        for lane in lanes:
+            cutoff = closed_cutoff(card.cutoff,lane)
+            candidates = [self.histories.get((name,lane)),self.acquired_histories.get((name,lane))]
+            candidates.extend(value for key,value in self.history_answers.items() if key[:2]==(name,lane))
+            compatible = [window for window in candidates if window
+                and utc(window[0][-1].end)==utc(cutoff)
+                and utc(window[1]['receipt']['received_at_utc'])<=utc(as_of)]
+            if compatible:
+                bars, source = max(compatible,key=lambda window:len(window[0]))
+                windows[lane] = bars, source, {bar.id for bar in bars}
+        eligible = []
+        for ref in self.references:
+            if ref.native_symbol!=name or ref.timeframe not in windows or ref.id in self.invalidated_references:
+                continue
+            bars, _, bar_ids = windows[ref.timeframe]
+            if (not ref.dependency_ids or not set((*ref.source_ids,*ref.dependency_ids)) <= bar_ids
+                    or utc(ref.known_at)>utc(bars[-1].end)):
+                continue
+            if not any(outside_close(ref,bar) for bar in bars if utc(ref.known_at)<utc(bar.end)):
+                eligible.append(ref)
+        obstacle = first_opposing_obstacle(card,eligible,close,direction,
+            observed_at=as_of,obstacle_timeframes=lanes)
+        if obstacle is None:
+            return None
+        gross, rid, edge, ref = obstacle
+        bars, source, _ = windows[ref.timeframe]
+        history = self._history(name,ref.timeframe,bars,source)
+        self._reference(ref)
+        price_id = self._fact(price)
+        numbers = {'gross_room':_number(gross,'USDT_PER_BASE'),'room_fraction':_number(gross/close,'FRACTION')}
+        payload = {'candidate_id':candidate_id,'reference_id':card.reference.id,'family':card.primary_family,
+            'direction':side,'methods':card.method_ids,'status':'ROOM_OBSERVED','first_obstacle_id':rid,
+            'obstacle_scope':'HIGHER_TIMEFRAME','obstacle_timeframe':ref.timeframe,'obstacle_cutoff':bars[-1].end,
+            'obstacle_known_at':ref.known_at,'obstacle_available_at':ref.available_at,'level':edge,
+            'gross_room':gross,'room_bps':gross/close*10000,'units':'USDT_PER_BASE',
+            'reference_price':close,'price_cutoff':price.window_end,'price_evidence_id':price_id,
+            'price_scope':'LATEST_CLOSED_CUTOFF'}
+        return self.index.add('STRUCTURAL_ROOM',name,tf,card.cutoff,payload,numbers=numbers,
+            dependencies=(candidate_id,rid,price_id,history),qualification='QUALIFIED',
+            available_at=as_of,valid_until=ref.valid_until,evaluation=True,producer='_card/higher_room')
 
     def _cached_history(self, symbol, tf, start, end):
         key = (symbol, tf, start, end)
@@ -1436,7 +1638,7 @@ class ResearchEvidence:
         if bench:
             evaluation_histories[bench_name, tf] = bench
         history = history or self._history(n, tf, bars, source)
-        if selection:
+        if selection is None or selection in STRUCTURAL_PREDICATES or selection=='M01':
             from .structures import Reference
             for entry in (*bundle['families'], *bundle.get('reference_candidates', ())):
                 if entry['reference'] and entry['reference_id'] not in ref_by_id:
@@ -1444,6 +1646,7 @@ class ResearchEvidence:
                     ref_by_id[derived.id] = derived
                     self._reference(derived)
             self.references = tuple({r.id:r for r in (*ref_by_id.values(), *self.references)}.values())
+        if selection:
             return self._methods(n, tf, cutoff, bundle, source, evaluation_histories, history=history)
 
         ids = self._methods(n, tf, cutoff, bundle, source, evaluation_histories, history=history)
@@ -1576,6 +1779,7 @@ class ResearchEvidence:
         ref_ids = {r['payload'].get('reference_id') for r in usable
                    if r['kind'] in ('CANDIDATE', 'STRUCTURAL_ROOM', 'METHOD')}
         ref_ids.update(r['payload'].get('result', {}).get('reference_id') for r in usable if r['kind'] == 'METHOD')
+        ref_ids.update(r['payload'].get('first_obstacle_id') for r in usable if r['kind']=='STRUCTURAL_ROOM')
         boundaries = []
         for rid in sorted(ref_ids - {None}):
             ref = index.items.get(rid)
@@ -1587,12 +1791,54 @@ class ResearchEvidence:
             after = [b for b in bars if utc(b.end) > max(earliest, utc(ref['payload']['known_at']))]
             above = sum(b.close > high for b in after)
             below = sum(b.close < low for b in after)
-            boundaries.append({'evidence_id': rid, 'low': low, 'high': high,
-                               'closes_above': above, 'closes_below': below, 'closes_inside': len(after) - above - below})
-        anchors = [r['evidence_id'] for r in (*changes, *boundaries)]
+            direction = ref['payload']['direction']
+            edge = high if direction==1 else low
+            buffer = max(2*number(ref['payload']['tick']), Decimal('.15')*number(ref['payload']['atr']))
+            signed_closes = [direction*(b.close-edge) for b in after]
+            boundaries.append({'evidence_id':rid,'low':low,'high':high,
+                'closes_above':above,'closes_below':below,'closes_inside':len(after)-above-below,
+                'buffered_break_after_prior_cutoff':any(value>buffer for value in signed_closes),
+                'reclaimed_after_buffered_break':any(value < -buffer for value in signed_closes[
+                    next((i+1 for i,value in enumerate(signed_closes) if value>buffer),len(signed_closes)):]),
+                'latest_signed_close_distance':direction*(bars[-1].close-edge),
+                'reference_expired':utc(ref['valid_until'])<utc(self.clock())})
+        rooms = []
+        for row in usable:
+            room = row['payload']
+            if row['kind']!='STRUCTURAL_ROOM' or room.get('obstacle_scope')=='HIGHER_TIMEFRAME':
+                continue
+            check = next((check for check in boundaries if check['evidence_id']==room.get('first_obstacle_id')),None)
+            if not check or check['reference_expired'] or room['status'] not in ('ROOM_OBSERVED','ROOM_EXHAUSTED'):
+                continue
+            side = 1 if room['direction']=='BULLISH' else -1
+            gross = max(Decimal(0),side*(number(room['level'])-bars[-1].close))
+            consumed = check['buffered_break_after_prior_cutoff'] or room['status']=='ROOM_EXHAUSTED'
+            rooms.append({'prior_room_id':row['id'],'obstacle_id':check['evidence_id'],
+                'status':'ROOM_EXHAUSTED' if consumed or not gross else 'ROOM_OBSERVED',
+                'consumed_or_previously_exhausted':consumed,'distance_usdt_per_base':gross,
+                'distance_fraction_of_close':gross/bars[-1].close})
+        compact_checks = []
+        for row in usable:
+            if row['kind']!='DISCOVERY' or (row['symbol'],row['timeframe'])!=(n,tf):
+                continue
+            seen = set()
+            after = [bar for bar in bars if utc(bar.end)>utc(row['cutoff'])]
+            for witness in row['payload']['families'].values():
+                for case in (witness,*witness.get('alternatives',())):
+                    reference = case.get('reference')
+                    if not reference or reference['id'] in seen:
+                        continue
+                    seen.add(reference['id'])
+                    low, high = number(reference['lo']), number(reference['hi'])
+                    compact_checks.append({'discovery_id':row['id'],'reference_id':reference['id'],
+                        'closes_above':sum(bar.close>high for bar in after),
+                        'closes_below':sum(bar.close<low for bar in after),
+                        'updated_closed_bars':len(after),'reference_expired':utc(reference['valid_until'])<utc(self.clock())})
+        anchors = [r['evidence_id'] for r in (*changes, *boundaries)] + [r['discovery_id'] for r in compact_checks]
         result = index.add('HISTORY_CALCULATION', n, tf, cutoff,
             {'calculation': 'CUTOFF_REFRESH', 'prior_cutoffs': sorted({d.isoformat() for d in prior}),
              'history_id': history, 'prior_comparisons': changes, 'reference_checks': boundaries, 'bars': len(bars),
+             'room_rechecks':rooms,'trial_reference_rechecks':compact_checks,
              'historical_dependencies': anchors, 'window_start': start,
              'limitation': 'Closed price and requested local measurements. Reassess the original hypothesis. '
                            'Method, formula and specialist claims require their own evidence if still material.'},

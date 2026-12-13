@@ -15,6 +15,10 @@ from .structures import Reference, stable_id, event, is_opposing_initiative, out
 from .measurements import residual_series, residual_persistence, value_extension
 
 VERSION = 'families-d82.2'
+DISCOVERY_VERSION = 'd82-discovery.2'
+QUIET_WARMUP_BARS = 159
+# Use the existing 16-bar comparison scale for the post-baseline chronology.
+DISCOVERY_HISTORY_BARS = QUIET_WARMUP_BARS + 16
 RIVALS = {'F1':('F7','F4','NULL'),'F2':('F4','F5','F6','NULL'),
     'F3':('F4','F9','NULL'),'F4':('F2','F5','F6','NULL'),
     'F5':('F4','F2','NULL'),'F6':('F2','F4','F7','NULL'),
@@ -297,14 +301,15 @@ def continuation(bars,tick,*,latest=False,swings=None,atr=None):
 
 
 def compression_family(bars,tick,refs,*,latest=False,atr=None):
-    if len(bars)<159:return hypothesis('F3')
+    if len(bars)<QUIET_WARMUP_BARS:
+        return hypothesis('F3', details={'reason':'QUIET_BASELINE_INCOMPLETE'})
     atr_series=wilder_atr(bars) if atr is None else atr
     widths = [None]*15 + [
         (max(b.high for b in bars[i-16:i])-min(b.low for b in bars[i-16:i]))/max(bars[i-1].close,tick)
         for i in range(16,len(bars)+1)]
     quiet_at = [False]*len(bars)
     percentiles = [None]*len(bars)
-    for end in range(159,len(bars)+1):
+    for end in range(QUIET_WARMUP_BARS,len(bars)+1):
         prior=widths[end-144:end-16]
         value=widths[end-1]
         rank=(sum(x<value for x in prior)+D('.5')*sum(x==value for x in prior))/128
@@ -314,9 +319,20 @@ def compression_family(bars,tick,refs,*,latest=False,atr=None):
     for flag in reversed(quiet_at):
         if not flag:break
         live_quiet+=1
+    warmup_only=len(bars)==QUIET_WARMUP_BARS
+    quiet_runs=[]
+    for i in range(QUIET_WARMUP_BARS,len(bars)+1):
+        if not quiet_at[i-1]:
+            continue
+        if not quiet_runs or quiet_runs[-1][-1]+1!=i:
+            quiet_runs.append([])
+        quiet_runs[-1].append(i)
+    # Prefer the newest quiet episode, keeping the first eligible anchor
+    # within each run. A wide directional bar can still rank quiet against
+    # the old baseline and must not relabel the following retrace as expansion.
+    runs=reversed(quiet_runs) if latest else quiet_runs
     early=None
-    for i in (range(len(bars),158,-1) if latest else range(159,len(bars)+1)):
-        if not quiet_at[i-1]:continue
+    for i in (endpoint for run in runs for endpoint in run):
         b=bars[i-1]
         candidates=[r for r in refs if r.availability_basis!='ARCHIVED_SCALE_UNVERIFIED'
                     and utc(r.known_at).timestamp()*1000<=b.open_ms and utc(b.end)<=utc(r.valid_until)
@@ -355,15 +371,19 @@ def compression_family(bars,tick,refs,*,latest=False,atr=None):
             else:
                 transition(tl,r,later,'RETAINED_EXPANSION' if follow_through<=0 else 'ADVANCE_RETAINED',
                            'DEVELOPING' if follow_through<=0 else 'CONFIRMED',available_by=available)
-        outcome=hypothesis('F3',r,state='COMPUTED',direction=side,timeline=tl,details={
+        outcome=hypothesis('F3',r,state='INSUFFICIENT_HISTORY' if warmup_only else 'COMPUTED',
+            direction=side,timeline=tl,details={
             'past_only_quiet_percentile':percentiles[i-1], 'quiet_duration_bars':live_quiet,
+            'post_quiet_bars':len(bars)-i,
             'expansion_retention_fraction':retention,'expansion_follow_through_atr':follow_through,
             'favorable_excursion_atr':favorable,'adverse_excursion_atr':adverse,
-            'reference_available_at_formation':utc(r.available_at).timestamp()*1000<=b.open_ms})
+            'reference_available_at_formation':utc(r.available_at).timestamp()*1000<=b.open_ms,
+            **({'reason':'NO_POST_QUIET_OBSERVATION_WINDOW'} if warmup_only else {})})
         if expanded is not None or not latest:return outcome
         if early is None:early=outcome
-    return early or hypothesis('F3',state='NO_EVENT_IN_COMPLETE_WINDOW',
-        details={'quiet_duration_bars':live_quiet,'past_only_quiet_percentile':percentiles[-1]})
+    return early or hypothesis('F3',state='INSUFFICIENT_HISTORY' if warmup_only else 'NO_EVENT_IN_COMPLETE_WINDOW',
+        details={'quiet_duration_bars':live_quiet,'past_only_quiet_percentile':percentiles[-1],
+                 **({'reason':'NO_POST_QUIET_OBSERVATION_WINDOW'} if warmup_only else {})})
 
 
 def balance_geometry(bars,tick,*,window=32,baseline_end=None,atr=None):
@@ -500,6 +520,9 @@ def relative_family(bars,benchmark,refs,*,latest=False,reconstruct=False,tick=No
         return hypothesis('F8',state='SOURCE_UNKNOWN',details={'reason':str(error)})
     latest_reading=residual_persistence(rows[-3:])
     previous_reading=residual_persistence(rows[-6:-3])
+    # Matched close returns remain observable when a flat benchmark defeats the fit.
+    latest_reading.setdefault('raw_relative_sum_log',
+        (bars[-1].close/bars[-4].close).ln()-(benchmark[-1].close/benchmark[-4].close).ln())
     if 'residual_sum_log' in latest_reading and 'residual_sum_log' in previous_reading:
         latest_reading['previous_block_residual_log']=previous_reading['residual_sum_log']
         latest_reading['residual_change_log']=latest_reading['residual_sum_log']-previous_reading['residual_sum_log']
@@ -662,7 +685,8 @@ def evaluate_families(bars,tick,*,cutoff,as_of,benchmark=None,references=(),prof
                 anchor={'anchor_ms':int(utc(root.known_at).timestamp()*1000),
                         'anchor_known_at':root.known_at,'anchor_reference_id':root.id}
         result.append(value_reversion(bars,tick,balance,latest=current_episodes,
-                                      expose_extension=expose_context or bool(anchor),**(anchor or {})))
+            expose_extension=expose_context or bool(anchor),**{k:v for k,v in (anchor or {}).items()
+                if k in ('anchor_ms','anchor_known_at','anchor_reference_id')}))
     if 'F8' in wanted:
         # The compact view needs the current and preceding nonoverlapping
         # three-return blocks, plus the existing 32-return fit.
@@ -711,12 +735,8 @@ def discovery_transitions(bars,tick,*,cutoff,as_of,benchmark=None,event_anchor=N
     by_family={}
     for row in rows:
         by_family.setdefault(row['family'],[]).append(row)
-    families={}
-    for name, rows in by_family.items():
-        # One recent witness per family. A named inquiry can reconstruct all
-        # compatible roots; the witness never controls which symbols can be asked about.
-        witness=max(rows,key=lambda r:(r['timeline'][-1]['known_at'] if r['timeline'] else '',
-                                      r['status']=='NO_EVENT_IN_COMPLETE_WINDOW',r['id']))
+
+    def compact_witness(witness):
         events=witness['timeline']
         # Keep both ends and the last observation of each transition kind.
         points={e['kind']:e for e in events}
@@ -732,13 +752,33 @@ def discovery_transitions(bars,tick,*,cutoff,as_of,benchmark=None,event_anchor=N
             if reading.get('rows') and reading['rows'][-1] is not None:
                 latest_fit=reading['rows'][-1]
                 details['latest_relative'].update({k:latest_fit[k] for k in ('beta','fit_r_squared','training_end')})
-        families[name]={'status':witness['status'],'stage':witness['stage'],'direction':witness['direction'],
+        return {'status':witness['status'],'stage':witness['stage'],'direction':witness['direction'],
             'reference':{'id':witness['reference_id'],**bounds} if raw_ref else None,
             'structural_age_bars':(bars[-1].end_ms-int(utc(events[0]['known_at']).timestamp()*1000))
                 //(bars[-1].end_ms-bars[-1].open_ms) if events else None,
             'events':[{k:e[k] for k in ('id','kind','occurred_from','known_at','available_at','stage')}
                       | {'bar_id':e['source_ids'][0]} for e in events if e['id'] in chosen],
-            'details':details,'rivals':witness['rivals'],
-            'reference_count':sum(r['reference_id'] is not None for r in rows)}
+            'details':details,'rivals':witness['rivals']}
+
+    def witness_order(row):
+        current = row['status']=='COMPUTED' and row['stage']!='INVALIDATED'
+        substantive = current and row['stage'] in ('DEVELOPING','CONFIRMED')
+        return (current, substantive, bool(row['timeline']), row['status']=='NO_EVENT_IN_COMPLETE_WINDOW',
+                row['timeline'][-1]['known_at'] if row['timeline'] else '', row['id'])
+
+    families={}
+    for name, rows in by_family.items():
+        primary=max(rows,key=witness_order)
+        witness=compact_witness(primary)
+        witness['reference_count']=sum(r['reference_id'] is not None for r in rows)
+        if primary['status']=='COMPUTED' and primary['stage']!='INVALIDATED':
+            # Preserve evidence that can change how the primary is interpreted.
+            alternatives=[max(group,key=witness_order,default=None) for group in (
+                (r for r in rows if r['status']=='COMPUTED' and r['stage']!='INVALIDATED'
+                 and r['direction'] and r['direction']==-primary['direction']),
+                (r for r in rows if r['status']=='COMPUTED' and r['stage']=='INVALIDATED'))]
+            if any(alternatives):
+                witness['alternatives']=[compact_witness(r) for r in alternatives if r is not None]
+        families[name]=witness
     return {'families':families,'measurements':chronological_measurements(bars,tick,atr=atr),
             'balance':balance_geometry(bars,tick,baseline_end=len(bars),atr=atr) if len(bars)>=32 else None}
