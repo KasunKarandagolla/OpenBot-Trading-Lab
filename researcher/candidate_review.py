@@ -240,8 +240,8 @@ def _one(card, facts, measurement, as_of, units, *, qualified=True):
     return rows[0] if rows else None
 
 
-def first_opposing_obstacle(card,references,origin,direction):
-    """Frozen first obstacle using only knowledge available at initiation."""
+def first_opposing_obstacle(card,references,origin,direction,*,observed_at=None):
+    """Find the nearest compatible opposing reference known in the chosen window."""
     choices=[]
     for r in references:
         if r.id==card.reference.id:continue
@@ -253,12 +253,45 @@ def first_opposing_obstacle(card,references,origin,direction):
         if r.kind not in opposing_kinds and not (r.kind in {'FVG_CANDIDATE','IFVG_CANDIDATE',
                 'ORDER_BLOCK_CANDIDATE','SUPPLY_DEMAND_CANDIDATE'}
                 and r.direction==-direction) and not profile_edge and not profile_node:continue
-        if (utc(r.known_at)>utc(card.window_start) or utc(r.available_at)>utc(card.window_start)
-                or utc(r.valid_until)<utc(card.window_start)):continue
+        if observed_at is None:
+            if (utc(r.known_at)>utc(card.window_start) or utc(r.available_at)>utc(card.window_start)
+                    or utc(r.valid_until)<utc(card.window_start)):continue
+        elif (r.timeframe != card.timeframe or utc(r.known_at) > utc(card.cutoff)
+              or not utc(r.available_at) <= utc(observed_at) <= utc(r.valid_until)):
+            continue
         edge=r.lo if direction==1 else r.hi
         if direction*(edge-origin)>0:
             choices.append((direction*(edge-origin),r.id,edge,r))
     return min(choices,key=lambda x:(x[0],x[1])) if choices else None
+
+
+def research_room(card, facts, references, *, as_of):
+    """Measure geometry at the evaluated close using observed, same-lane structure."""
+    price = _one(card, facts, 'STRUCTURAL_CUTOFF_PRICE', as_of, 'USDT_PER_BASE')
+    side = next(h.direction for h in card.hypotheses if h.family == card.primary_family)
+    direction = {'BULLISH': 1, 'BEARISH': -1}.get(side)
+    if not price or not direction or not utc(card.reference.known_at) <= utc(card.cutoff):
+        return {'status': 'ROOM_UNKNOWN', 'reason': 'BOUND_CLOSED_PRICE_OR_DIRECTION_UNAVAILABLE',
+                'evidence_ids': []}
+    close = number(price.value, positive=True)
+    obstacle = first_opposing_obstacle(card, references, close, direction, observed_at=as_of)
+    if obstacle is None:
+        return {'status': 'ROOM_UNKNOWN', 'reason': 'NO_COMPATIBLE_OPPOSING_OBSTACLE',
+                'evidence_ids': [price.id]}
+    gross, rid, edge, ref = obstacle
+    inputs = set((*ref.source_ids, *ref.dependency_ids))
+    if not all(i in facts and facts[i].timeframe == card.timeframe
+               and utc(facts[i].window_end) <= utc(card.cutoff)
+               and facts[i].usable(as_of=as_of, native_symbol=card.native_symbol, qualified=True)
+               for i in inputs):
+        return {'status': 'ROOM_UNKNOWN', 'reason': 'OPPOSING_OBSTACLE_INPUTS_UNAVAILABLE',
+                'first_obstacle_id': rid, 'evidence_ids': [price.id]}
+    return {'status': 'ROOM_OBSERVED', 'reason': None, 'first_obstacle_id': rid, 'level': edge,
+            'obstacle_known_at': ref.known_at, 'obstacle_available_at': ref.available_at,
+            'gross_room': gross, 'units': 'USDT_PER_BASE', 'room_bps': gross / close * 10000,
+            'reference_price': close, 'price_cutoff': price.window_end, 'price_evidence_id': price.id,
+            'evidence_ids': [price.id, *sorted(inputs)], 'price_scope': 'LATEST_CLOSED_CUTOFF',
+            'interpretation': 'DISTANCE_AT_EVALUATED_CLOSE'}
 
 
 def remaining_room(card, facts, references, *, as_of):

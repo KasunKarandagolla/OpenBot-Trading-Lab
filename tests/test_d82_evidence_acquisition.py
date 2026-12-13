@@ -339,6 +339,32 @@ class FormulaInvestigations(unittest.TestCase):
         self.minimum = 16
         self.tail_offset = 0
 
+    def test_m01_pivot_component_can_support_bounded_research(self):
+        from researcher.research_loop import validate_finding
+        from researcher.family_engine import closed_prefix
+        from test_d82_research_loop import finding
+
+        original, source = self.api.samples['BTCUSDT', '1h']
+        bars = list(original[-5:])
+        bars[2] = replace(bars[2], high=max(bar.high for bar in bars) + D('1'))
+        cutoff = bars[-1].end
+        prefix = closed_prefix(bars, cutoff=cutoff, as_of=self.at)
+        method = next(i for i in self.research._analyze('BTCUSDT', '1h', cutoff, bars, source)
+                      if self.research.index.items[i]['kind'] == 'METHOD'
+                      and self.research.index.items[i]['payload']['method'] == 'M01')
+        item = self.research.index.items[method]
+        self.assertEqual(item['payload']['qualification'], 'QUALIFIED_CLOSED_HISTORY_COMPONENT')
+        self.assertEqual(item['payload']['result']['value']['swings'], confirmed_swings(prefix))
+        self.assertFalse(item['payload']['result']['production_enabled'])
+        self.assertFalse(item['payload']['result']['empirically_useful'])
+        evidence = self.research.index.items
+        value = validate_finding(finding(method, method='M01', status='SUPPORTED'), evidence,
+                                 self.research.members, self.at)
+        self.assertEqual(value['status'], 'SUPPORTED')
+        with self.assertRaisesRegex(ContractError, 'RESEARCH_METHOD_SUPPORT_REQUIRED'):
+            validate_finding(finding(method, method='M02', status='SUPPORTED'), evidence,
+                             self.research.members, self.at)
+
     def response(self, method, packet):
         assert method == 'tools/call'
         sent = packet['arguments']

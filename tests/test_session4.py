@@ -11,7 +11,7 @@ from researcher.contracts import ContractError,Instrument,encode,utc,Evidence,Fi
 from researcher.research import Fact,fact_id
 from researcher.context import (build_context,ContextCard,investigation_order,matched_budget_study,benchmark_fact)
 from researcher.candidate_review import (boundary_card,review_card,shortlist,union_cards,remaining_room,
-    STAGE_REQUIREMENTS)
+    research_room, STAGE_REQUIREMENTS)
 from researcher.query_planner import QueryPlanner,Question,Query
 from researcher.precursors import (FEATURES,expected_feature,compare_feature,reproduce_atr_failures,
                                    verify_retained_precursors,precursor_questions)
@@ -76,6 +76,27 @@ def context(labels=(),eth=None):
 
 
 class EvidenceAndContext(unittest.TestCase):
+    def test_closed_research_room_without_preknown_origin(self):
+        for family, price, side in [('F2', D(106), 1), ('F4', D(84), -1)]:
+            with self.subTest(family=family):
+                card, facts, refs, _ = case(family=family)
+                cutoff = card.cutoff
+                facts['STRUCTURAL_CUTOFF_PRICE'] = fact('STRUCTURAL_CUTOFF_PRICE', price, 'USDT_PER_BASE', cutoff)
+                card = replace(card, evidence_ids=('STRUCTURAL_CUTOFF_PRICE',))
+                room = research_room(card, facts, refs, as_of=cutoff)
+                self.assertEqual(room['status'], 'ROOM_OBSERVED')
+                self.assertEqual(room['gross_room'], side * (room['level'] - price))
+                self.assertEqual(room['room_bps'], room['gross_room'] / price * 10000)
+                self.assertEqual(room['price_evidence_id'], 'STRUCTURAL_CUTOFF_PRICE')
+                self.assertEqual(room['first_obstacle_id'], refs[1].id)
+                self.assertEqual(research_room(card, facts, refs[:1], as_of=cutoff)['status'], 'ROOM_UNKNOWN')
+                later = iso(int(utc(cutoff).timestamp() * 1000) + 3600000)
+                incompatible = replace(refs[1], known_at=later, available_at=later, valid_until=later)
+                self.assertEqual(research_room(card, facts, [refs[0], incompatible], as_of=cutoff)['status'],
+                                 'ROOM_UNKNOWN')
+                del facts['OBSTACLE_SOURCE']
+                self.assertEqual(research_room(card, facts, refs, as_of=cutoff)['status'], 'ROOM_UNKNOWN')
+
     def test_unknown_context_preserves_all_four_htf_slots(self):
         c=build_context({},as_of=iso(BASE),eligible_symbols=('BTCUSDT','ETHUSDT'),eligible_known=True)
         self.assertEqual(len([x for x in c.claims if x.name.endswith(('_1h','_4h'))]),4)

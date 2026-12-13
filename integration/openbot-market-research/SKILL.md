@@ -2,7 +2,7 @@
 name: openbot-market-research
 description: Conduct independent, read-only market research on one owner request and deliver its evidence-linked report.
 metadata:
-  version: "8.6.0"
+  version: "8.7.0"
 ---
 
 ## One authorized job
@@ -52,6 +52,8 @@ questions to explore. Use approved methods and their evidential boundaries.
 Examine quiet, emerging, developing, continuation, reversal and countertrend
 structures as the evidence warrants. Submit useful supported assessments as
 soon as they are ready, then deepen or revise them as questions are resolved.
+Cite the frozen cutoff when describing market breadth. A later benchmark or
+asset update supports its own scope. Use current breadth only when it is verified.
 Cite the short refs displayed beside distributions, CSV rows and answers.
 Use scope names for assessments; the runner binds their scope evidence.
 Inspect by symbol, timeframe and kind when you need new evidence. Correct only
@@ -74,9 +76,25 @@ Investigate a hypothesis when more evidence could change its interpretation.
 Compare alternatives, consider qualification and freshness, and state what
 would confirm or invalidate each meaningful finding. Give direction,
 conditional magnitude, a justified horizon, and remaining structural room
-only where the evidence supports them. A historical window range gives scale.
-Room needs a matched candidate, reference, direction, known price and valid
-first obstacle. Keep uncertainties and material unanswered questions visible.
+only where the evidence supports them. Tie the horizon to the trigger, and say
+what would make the scenario fail. Use a bound closed price and a compatible
+opposing obstacle for remaining room. Keep room, expected movement and
+predictive validation distinct. A trial result can guide an inquiry. A verified
+method component supports the stated observation within its bound window.
+
+Choose an operation by the evidence the rival explanations need.
+
+| Question | Existing operations and evidence |
+| --- | --- |
+| Does a breakout hold or return inside? | `CLOSED_HISTORY` gives ordered closes and wicks. Inspect the underlying bars or use `METHODS` with the relevant family or method to test acceptance, retests or reversal. `HISTORICAL_RANGE` measures high minus low for scenario scale. |
+| Is compression easing or participation strengthening? | Use width, quote relative volume and Formula Lab. `BAR_FLOW` gives closed-bar taker aggregates. Use `SPECIALIST_EVIDENCE` for qualified executed flow or price bins. Displayed depth is a point observation. |
+| Is positioning or relative strength supportive? | Use `SPECIALIST_POINT` for qualified funding, open interest or displayed depth. `RELATIVE_STRENGTH` compares aligned history with a benchmark. Relative price performance alone does not establish structural strength. |
+| Is there a different explanation for the move? | Compare the native structure and participation, then use Parallel for relevant primary catalyst evidence when it could change the interpretation. |
+
+When an answer is too coarse, inspect the linked inputs or ask for the specific
+missing observation. If the source cannot answer, revise, withdraw, or leave
+the hypothesis explicitly unresolved. Use `essential: false` for exploratory
+questions that do not affect completeness.
 
 ## Submit research
 
@@ -113,9 +131,10 @@ Use the fields you need:
   rows do not establish nonmatches.
 - assessments takes scope (universe, 4h, 1h, 15m), evidence_ids (short refs)
   and interpretation. Cite a qualified distribution or comparison from that
-  scope. Use the universe assessment for the cross-timeframe executive read.
-  An optional context object with text and evidence_ids can add or replace
-  that read. Revise the specific assessment or finding as you learn.
+  scope. The universe assessment supplies the dated cross-timeframe executive
+  read. An optional context object with text and evidence_ids can replace it.
+  Set historical to its dated citations. Revise the assessment or finding as
+  you learn.
 - findings takes id, symbol, timeframe, priority, status, structure, maturity,
   direction, trigger, invalidation, rival, uncertainty, support, contradiction,
   facts, scenario, room_evidence_id and method. Use empty evidence lists and
@@ -132,13 +151,15 @@ Use the fields you need:
   A conditional scenario uses method HISTORICAL_RANGE_SCENARIO or
   EVIDENCE_SCALED_SCENARIO, basis (a qualified field reference), low_multiple,
   high_multiple, horizon_bars, assumptions and rationale for a scaled case.
-- finalize closes substantive research. Read any changed evidence and revise
-  affected conclusions. Distinguish dated context from current opportunity.
+- finalize requests closure. Read any changed evidence and revise affected
+  conclusions. Distinguish dated context from current opportunity.
   For each material answer, link its evidence to what changed or held in the
   hypothesis, the strongest rival or the uncertainty. Treat a complete-window
   no-event result within the method, interval and qualification shown. Explain
-  material unresolved or withdrawn questions. Submit partial research if
-  essential evidence remains unresolved.
+  material unresolved or withdrawn questions. Use the displayed research time
+  to continue the same job when the feedback identifies useful work. If material
+  gaps remain and further work would add little, finalize with finalization_reason.
+  A completed assessment can have no supported current opportunity.
 
 ## External intelligence and delivery
 

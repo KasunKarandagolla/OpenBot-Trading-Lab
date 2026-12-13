@@ -113,7 +113,7 @@ class FlexibleContract(unittest.TestCase):
                 crossed = changed_research_dependencies({'evidence_ids': [old, current]}, index.items, after)
                 self.assertEqual(list(crossed), [('BTCUSDT', tf, closed_cutoff(after, tf))])
                 refresh_calls = []
-                def refresh(scope, index, *, remaining):
+                def refresh(scope, index, *, remaining, dependencies):
                     refresh_calls.append(scope)
                     return {'status': 'UNANSWERED', 'reason': 'FIXTURE_SOURCE_UNAVAILABLE'}
                 result = run_research(run_id='offline', index=index, members={'BTCUSDT', 'ETHUSDT'},
@@ -134,7 +134,7 @@ class FlexibleContract(unittest.TestCase):
         old = self.close
         new = []
         calls = []
-        def refresh(scope, index, *, remaining):
+        def refresh(scope, index, *, remaining, dependencies):
             new.append(index.add('METHOD', *scope,
                        {'method': 'M08', 'status': 'COMPUTED', 'qualification': 'QUALIFIED_SOURCE_SCOPE'},
                        qualification='QUALIFIED'))
@@ -171,10 +171,53 @@ class FlexibleContract(unittest.TestCase):
                 break
         self.assertEqual(len(seen), 550)
 
-    def test_formal_gap_refresh_uses_the_original_reducer_on_all_intervals(self):
+    def test_dated_snapshot_and_material_question_continue_to_complete_empty(self):
+        later = '2026-11-14T04:00:05+00:00'
+        market = self.index.add('BROAD_DISTRIBUTION', '', '1h', closed_cutoff(AT, '1h'),
+                                {}, qualification='QUALIFIED')
+        requests = []
+        def investigate(raw, index, *, remaining):
+            if raw['id'] == 'original':
+                return {'question_id': 'original', 'question': 'Did the breakout hold?', 'essential': True,
+                        'scope': {'symbol': 'BTCUSDT', 'timeframe': '1h'}, 'status': 'UNANSWERED',
+                        'reason': 'HISTORY_NOT_AVAILABLE_FROM_FIRST_SOURCE', 'evidence_ids': []}
+            evidence = index.add('HISTORY_CALCULATION', 'BTCUSDT', '1h', closed_cutoff(later, '1h'),
+                                 {'calculation': 'CLOSED_WINDOW_PRICE_PATH_SUMMARY'}, qualification='QUALIFIED')
+            return {'question_id': 'alternate', 'scope': {'symbol': 'BTCUSDT', 'timeframe': '1h'},
+                    'status': 'ANSWERED', 'evidence_ids': [evidence], 'essential': False}
+
+        def exchange(request, _):
+            requests.append(request)
+            if len(requests) == 1:
+                return reply(request, assessments=[{'scope': 'universe', 'evidence_ids': [market],
+                             'interpretation': 'The frozen breadth reading showed balance.'}],
+                             investigate=[{'id': 'original'}])
+            if len(requests) == 2:
+                return reply(request, finalize=True)
+            if len(requests) == 3:
+                gap = request['feedback'][-1]['finalization']
+                self.assertEqual(gap['essential_questions'][0]['question_id'], 'original')
+                self.assertGreater(request['research_seconds_remaining'], 0)
+                return reply(request, investigate=[{'id': 'alternate'}])
+            evidence = request['feedback'][0]['question']['evidence_ids']
+            return reply(request, finalize=True, dispositions=[{'question_id': 'original',
+                         'resolution': 'RESOLVED_BY_ALTERNATE', 'evidence_ids': evidence,
+                         'reason': 'The ordered closes support continued balance.'}])
+
+        result = run_research(run_id='dated-market', index=self.index, members={'BTCUSDT'},
+            coverage={'acquisition_complete': True, 'assessment_obligations': {'universe': {'id': market}}},
+            context=[market], clock=lambda: later, remaining=lambda: 300, exchange=exchange,
+            investigate=investigate, refresh=lambda *a, **kw: self.fail('Unexpected market refresh'),
+            publish_overview=lambda *_: {'test': 'overview'})
+        self.assertEqual(len(requests), 4)
+        self.assertEqual(result['state'], 'COMPLETE_EMPTY')
+        self.assertEqual(result['market_context'][0]['freshness'], 'SNAPSHOT_CONTEXT')
+        self.assertFalse(result['completion_gaps'])
+
+    def test_formal_gap_refresh_exposes_price_and_allows_explicit_method_followup(self):
         from researcher.structures import gap_lifecycle
         from test_session6a import bars, START, TICK
-        from researcher.observations import WIDTHS
+        from researcher.observations import WIDTHS, iso_seconds
 
         for tf in ('15m', '1h', '4h'):
             with self.subTest(interval=tf):
@@ -207,12 +250,23 @@ class FlexibleContract(unittest.TestCase):
                 self.assertEqual(old_method['payload']['result']['value'][0]['status'], 'ACTIVE')
                 # Keep the defining gap and append a consuming bar. The existing
                 # source adapter must still satisfy the exact requested window.
-                broker.windows[n, tf, before] = len(series)
                 api.samples[n, tf] = (series, receipt(series, after))
                 clock[0] = after
-                answer = broker.refresh((n,tf,after), broker.index, remaining=lambda:300)
+                deps = [{'id': old_method['id'], 'prior_cutoff': before}]
+                # The source adapter normally returns the exact requested slice.
+                broker.histories[n, tf] = api.samples[n, tf]
+                with patch.object(broker, '_analyze', side_effect=AssertionError('full analysis during refresh')):
+                    answer = broker.refresh((n,tf,after), broker.index, remaining=lambda:300, dependencies=deps)
                 self.assertEqual(answer['status'], 'ANSWERED', answer)
-                current = next(broker.index.items[i] for i in answer['evidence_ids']
+                self.assertEqual(len(answer['evidence_ids']), 1)
+                current_price = broker.index.items[answer['evidence_ids'][0]]
+                self.assertEqual(current_price['numbers']['close']['value'], series[-1].close)
+                self.assertEqual(current_price['payload']['bars'], 2)
+                self.assertFalse(changed_research_dependencies({'evidence_ids': answer['evidence_ids']},
+                                                                broker.index.items, after))
+                targeted = broker._answer(n, tf, iso_seconds(series[0].open_ms // 1000), after,
+                                          'METHODS', 'M08', lambda:300)
+                current = next(broker.index.items[i] for i in targeted
                     if broker.index.items[i]['kind']=='METHOD' and broker.index.items[i]['payload']['method']=='M08')
                 oracle = gap_lifecycle(series, TICK, as_of=after)[0]
                 self.assertEqual(oracle['status'], 'CONSUMED')
@@ -371,7 +425,7 @@ class OrdinaryWorkflow(unittest.TestCase):
             measured = next(row for row in details if row['observations']['calculation']=='MAX_HIGH_MINUS_MIN_LOW')
         else:
             self.assertEqual(packet['feedback'][-1]['rejections'][0]['reason'],'RESEARCH_NUMERIC_BINDING')
-            return reply(packet,finalize=True,context=[
+            return reply(packet,finalize=True,finalization_reason='The fixture lacks the full analytical scope.',context=[
                 {'text':'The fixture benchmark remained in a narrow balance.','evidence_ids':[source]}])
         basis = number(measured['id'], '2', field='range')
         prospective = {'method':'HISTORICAL_RANGE_SCENARIO', 'basis':basis,

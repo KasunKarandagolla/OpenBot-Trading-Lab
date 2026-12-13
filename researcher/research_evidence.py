@@ -214,7 +214,6 @@ class ResearchEvidence:
         self.cards = cards
         self.references = references
         self.histories = dict(histories)
-        self.windows = {}
         self.api = api
         self.client = client
         self.live_scope = live_scope
@@ -389,10 +388,22 @@ class ResearchEvidence:
                 'representatives': sorted({i for ids in branch.values() for i in ids}),
                 'branches': {k: sorted(set(ids)) for k, ids in branch.items()},
                 'lead_count': len(leads), 'lead_symbols': leads}
+        source_faults = []
+        for fault in self.report['source_faults']:
+            symbol, tf = fault.get('symbol'), fault.get('timeframe')
+            recovered = self.histories.get((symbol, tf))
+            if fault.get('phase') == 'targeted_history' and recovered:
+                bars, source = recovered
+                cutoff = self.report['frozen_cutoffs'].get(tf)
+                if (cutoff and len(bars) == source.get('requested_bars') == 300 and utc(bars[-1].end) == utc(cutoff)
+                        and utc(source['receipt']['received_at_utc']) <= utc(current)):
+                    fault = {**fault, 'resolution': 'EXACT_FROZEN_HISTORY_AVAILABLE',
+                             'recovered_cutoff': cutoff, 'history_evidence_id': self._history(symbol, tf, bars, source)}
+            source_faults.append(fault)
         return {'eligible_contracts': len(names), 'timeframes': list(lanes),
                 'price_coverage': lanes, 'selected_symbol_timeframes': len(selected),
                 'acquisition_complete': exact and all(row['qualified'] == len(names) for row in lanes.values()),
-                'assessment_obligations': obligations, 'source_faults': list(self.report['source_faults']),
+                'assessment_obligations': obligations, 'source_faults': source_faults,
                 'identity_quarantine': sorted(self.quarantined)}
 
     @staticmethod
@@ -488,6 +499,10 @@ class ResearchEvidence:
                 if kind != 'shadow' else ()
             for entry in entries:
                 method = entry.get('method_id') or entry.get('family') or entry.get('method') or entry.get('id')
+                component = (kind == 'methods' and method == 'M01' and history is not None
+                             and len(own[0]) >= 5 and entry.get('status') == 'COMPUTED')
+                qualification = ('QUALIFIED_SOURCE_SCOPE' if method in qualified else
+                                 'QUALIFIED_CLOSED_HISTORY_COMPONENT' if component else 'TRIAL')
                 refs = [history] if history else []
                 if entry.get('reference_id'):
                     refs.append(entry['reference_id'])
@@ -502,18 +517,20 @@ class ResearchEvidence:
                               'evaluation_inputs_sha256': engine.get('evaluation_inputs_sha256'),
                               'formula_version': (method_version if kind == 'methods' else family_version
                                                   if kind == 'families' else entry.get('version')),
-                              'qualification': 'QUALIFIED_SOURCE_SCOPE' if method in qualified else 'TRIAL'}
+                              'qualification': qualification}
+                if component:
+                    entry_info['claim_scope'] = 'Confirmed pivots and their ladder in the bound closed window'
                 if method in ('M29', 'F8') and benchmark:
                     refs.append(benchmark)
                 ids.append(self.index.add('METHOD', symbol, tf, cutoff, entry_info,
                                           dependencies=refs, nominated=(symbol, tf) in self.nominations,
-                                          qualification=('QUALIFIED' if method in qualified else 'TRIAL')
+                                          qualification=('QUALIFIED' if qualification != 'TRIAL' else 'TRIAL')
                                           if entry_info['status'] in ('COMPUTED', 'NO_EVENT_IN_COMPLETE_WINDOW')
                                           else 'UNAVAILABLE', available_at=observed_at, evaluation=True))
         return ids
 
     def _card(self, card, as_of, *, history=None):
-        from .candidate_review import remaining_room
+        from .candidate_review import remaining_room, research_room
         ref = self._reference(card.reference)
         own = [self._fact(self.facts[i]) for i in card.evidence_ids if i in self.facts]
         event_ids = []
@@ -534,11 +551,18 @@ class ResearchEvidence:
                              qualification='QUALIFIED' if card.qualification == 'QUALIFIED' else 'TRIAL',
                              valid_until=card.reference.valid_until, nominated=True)
         room = remaining_room(card, self.facts, self.references, as_of=as_of)
+        if ref not in self.invalidated_references and room.get('reason') in (
+                'DECISION_PRICE_NOT_PREKNOWN', 'FRESH_PRICE_OR_FROZEN_DECISION_PRICE_UNAVAILABLE'):
+            room = research_room(card, self.facts,
+                                 [r for r in self.references if r.id not in self.invalidated_references],
+                                 as_of=as_of)
         room_deps = list(room.get('evidence_ids', ()))
-        if room.get('first_obstacle_id') in self.index.items:
-            room_deps.append(room['first_obstacle_id'])
+        obstacle = next((r for r in self.references if r.id == room.get('first_obstacle_id')), None)
+        if obstacle is not None:
+            room_deps.append(self._reference(obstacle))
         if room['status'] in ('ROOM_OBSERVED', 'ROOM_EXHAUSTED'):
-            numbers = {'gross_room': _number(room['gross_room'], room['units'])}
+            numbers = {'gross_room': _number(room['gross_room'], room['units']),
+                       'room_fraction': _number(room['room_bps'] / 10000, 'FRACTION')}
         else:
             numbers = {}
         side = next(h.direction for h in card.hypotheses if h.family == card.primary_family)
@@ -1034,7 +1058,6 @@ class ResearchEvidence:
             return self._specialist(n, tf, start, end, method, remaining)
         bars, source = self._load(n, tf, start, end, remaining)
         history = self._history(n, tf, bars, source)
-        self.windows[n, tf, end] = len(bars)
         if operation == 'CLOSED_HISTORY':
             return [history]
         if operation == 'HISTORICAL_RANGE':
@@ -1146,7 +1169,7 @@ class ResearchEvidence:
             ids.extend(self._card(card, now, history=history))
         return ids
 
-    def refresh(self, scope, index, *, remaining):
+    def refresh(self, scope, index, *, remaining, dependencies=()):
         n, tf, cutoff = scope
         if tf == 'CURRENT' and n in self.members and n not in self.quarantined:
             method, _, interval = cutoff.partition(':')
@@ -1158,15 +1181,90 @@ class ResearchEvidence:
                     return {'status':'UNANSWERED','reason':safe_error(error),'scope':'POINT'}
         if tf not in WIDTHS or n not in self.members or n in self.quarantined:
             return {'status': 'UNANSWERED', 'reason': 'CURRENT_SOURCE_NOT_AVAILABLE'}
-        now = self.clock()
-        prior = self.histories.get((n, tf))
-        prior_windows = [size for (symbol, timeframe, _), size in self.windows.items()
-                         if (symbol, timeframe) == (n, tf)]
-        count = max([len(prior[0]) if prior else 0, *prior_windows]) or 300
-        end = closed_cutoff(now, tf)
-        start = (utc(end) - timedelta(seconds=count * WIDTHS[tf])).isoformat()
-        return self.investigate({'id': fact_id('refresh', scope), 'operation': 'METHODS',
-            'symbol': n, 'timeframe': tf, 'start': start, 'end': end,
-            'question': 'Check current dependencies using the original methodology',
-            'changes': ['Retain current interpretation', 'Revise or invalidate']},
-            index, remaining=remaining)
+        if utc(cutoff) != utc(closed_cutoff(cutoff, tf)) or utc(cutoff) > utc(closed_cutoff(self.clock(), tf)):
+            return {'status': 'UNANSWERED', 'reason': 'CURRENT_CUTOFF_UNAVAILABLE'}
+        from .core import CORE, oracle_value
+
+        rows = [index.items[d['id']] for d in dependencies if d['id'] in index.items]
+        usable = [r for r in rows if r['qualification'] not in ('UNAVAILABLE', 'INVALIDATED')
+                  and r['available_at'] and utc(r['available_at']) <= utc(self.clock())]
+        prior = [utc(d['prior_cutoff']) for d in dependencies if d.get('prior_cutoff')]
+        # For a broad comparison use its original range as the reference. A
+        # standalone scalar only needs its own exact reducer and warm-up.
+        comparison_ids = [r['payload'].get('field_ids', {}).get('quote_rvol32')
+                          for r in usable if r['kind'] == 'BROAD_SCOPE']
+        for fid in dict.fromkeys(comparison_ids):
+            row = index.items.get(fid)
+            if row and row['qualification'] == 'QUALIFIED' and row['available_at'] and \
+                    utc(row['available_at']) <= utc(self.clock()) and row not in usable:
+                usable.append(row)
+        fields = {r['payload']['measurement'] for r in usable if r['kind'] == 'SCALAR'
+                  and r['payload'].get('measurement') in (*BROAD_FIELDS, 'quote_rvol32')}
+        if comparison_ids and not any(d.get('direct') and index.items.get(d['id'], {}).get('payload', {}).get(
+                'measurement') == 'quiet_percentile' for d in dependencies):
+            fields.discard('quiet_percentile')  # The original comparison keeps the dated percentile.
+        close_fields = fields | {'close'}
+        width = WIDTHS[tf]
+        count = max(CORE[field].history for field in close_fields)
+        earliest = min(prior, default=utc(cutoff))
+        # Include the close before the rollover when it fits in the native window.
+        count = min(300, max(count, int((utc(cutoff) - earliest).total_seconds()) // width + 1))
+        start = (utc(cutoff) - timedelta(seconds=count * width)).isoformat()
+        scope_view = {'symbol': n, 'timeframe': tf, 'start': start, 'end': cutoff,
+                      'operation': 'CUTOFF_REFRESH'}
+        try:
+            bars, source = self._load(n, tf, start, cutoff, remaining)
+        except (ContractError, OSError) as error:
+            if str(error) == 'RESEARCH_EVIDENCE_ID_COLLISION':
+                raise
+            return {'status': 'UNANSWERED', 'reason': safe_error(error), 'scope': scope_view}
+        history = self._history(n, tf, bars, source)
+        numbers = {}
+        for field in sorted(close_fields):
+            value = oracle_value(field, bars[-CORE[field].history:])
+            if value is not None:
+                numbers[field] = _number(value, CORE[field].units)
+
+        changes = []
+        for row in usable:
+            if row['kind'] != 'SCALAR' or not row['cutoff']:
+                continue
+            field = row['payload'].get('measurement')
+            old = row['numbers'].get(field)
+            if old is None or field not in close_fields:
+                continue
+            change = {'evidence_id': row['id'], 'field': field, 'cutoff': row['cutoff'],
+                      'prior_value': old['value']}
+            if field in ('prior_high16', 'prior_low16'):
+                level = number(old['value'])
+                after = [b for b in bars if utc(b.end) > utc(row['cutoff'])]
+                change.update(closes_above=sum(b.close > level for b in after),
+                              closes_below=sum(b.close < level for b in after),
+                              closes_at=sum(b.close == level for b in after))
+            changes.append(change)
+        ref_ids = {r['payload'].get('reference_id') for r in usable
+                   if r['kind'] in ('CANDIDATE', 'STRUCTURAL_ROOM', 'METHOD')}
+        ref_ids.update(r['payload'].get('result', {}).get('reference_id') for r in usable if r['kind'] == 'METHOD')
+        boundaries = []
+        for rid in sorted(ref_ids - {None}):
+            ref = index.items.get(rid)
+            if not ref or ref['kind'] != 'REFERENCE' or ref['qualification'] == 'INVALIDATED':
+                continue
+            if (ref['symbol'], ref['timeframe']) != (n, tf) or utc(ref['available_at']) > utc(self.clock()):
+                continue
+            low, high = (number(ref['payload'][key]) for key in ('lo', 'hi'))
+            after = [b for b in bars if utc(b.end) > max(earliest, utc(ref['payload']['known_at']))]
+            above = sum(b.close > high for b in after)
+            below = sum(b.close < low for b in after)
+            boundaries.append({'evidence_id': rid, 'low': low, 'high': high,
+                               'closes_above': above, 'closes_below': below, 'closes_inside': len(after) - above - below})
+        anchors = [r['evidence_id'] for r in (*changes, *boundaries)]
+        result = index.add('HISTORY_CALCULATION', n, tf, cutoff,
+            {'calculation': 'CUTOFF_REFRESH', 'prior_cutoffs': sorted({d.isoformat() for d in prior}),
+             'history_id': history, 'prior_comparisons': changes, 'reference_checks': boundaries, 'bars': len(bars),
+             'historical_dependencies': anchors, 'window_start': start,
+             'limitation': 'Closed price and requested local measurements. Reassess the original hypothesis. '
+                           'Method, formula and specialist claims require their own evidence if still material.'},
+            numbers=numbers, dependencies=(history, *anchors), qualification='QUALIFIED',
+            available_at=source['receipt']['received_at_utc'], evaluation=True)
+        return {'status': 'ANSWERED', 'scope': scope_view, 'evidence_ids': [result]}

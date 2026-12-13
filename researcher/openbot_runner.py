@@ -711,7 +711,7 @@ def start_file(configured_provider=None, configured_model=None, request_id=None,
             'authorization':('OWNER_SUPPLIED_INVOCATION_TOKEN; HOST_TURN_NOT_ATTESTED' if research_loop
                              else 'OWNER_REQUEST_REQUIRED; NOT_INDEPENDENTLY_ATTESTED'),
             'provider_model':{'provider':configured_provider, 'model':configured_model,
-                'status':'REPORTED_CONFIGURATION_NOT_INDEPENDENTLY_VERIFIED'},
+                'status':'REPORTED_CONFIGURATION_NOT_INDEPENDENTLY_VERIFIED', 'effective':None},
             'lifecycle':[{'state':'OWNER_REQUEST_REQUIRED','at_utc':now_utc()}]}
         _write(folder/'state.json', initial)
         _write(active, {'job_id':key})

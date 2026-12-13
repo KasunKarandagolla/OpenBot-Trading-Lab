@@ -158,7 +158,11 @@ class InteractionReliability(unittest.TestCase):
             coverage={'acquisition_complete':True}, context=[*aggregates,*direct], clock=lambda:later,
             remaining=lambda:600, exchange=model, investigate=None, refresh=refresh)
         print(f'D82 rollover check {time.monotonic()-started:.3f}s, {len(calls)} refresh calls')
-        self.assertEqual(len(calls), 6)
+        self.assertEqual(len(calls), 3)
+        self.assertTrue(all(symbol == 'TEST0USDT' for symbol, _, _ in calls))
+        self.assertIn('CURRENT_MARKET_CONTEXT_UNVERIFIED', result['completion_gaps'])
+        self.assertEqual({r['reason'] for record in result['reconciliation'] for r in record['refresh']},
+                         {'CURRENT_SOURCE_NOT_AVAILABLE', 'CURRENT_MARKET_SCOPE_UNAVAILABLE'})
         self.assertEqual([row['freshness'] for row in result['market_context']],
                          ['SNAPSHOT_CONTEXT','DATED_CONTEXT','DATED_CONTEXT'])
         self.index.items[direct[0]]['qualification'] = 'INVALIDATED'

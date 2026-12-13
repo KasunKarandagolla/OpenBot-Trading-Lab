@@ -4086,3 +4086,33 @@ This entry continues the existing implementation on `codex/operational-timing-co
 - One frozen overview and full three-horizon comparison, citable compact answers, bound substantive draft and reusable timed acceptance, fewer mandatory witness mechanics, and streaming publication/recovery for large verified reports.
 - Focused WSL verification: 103 passed and one legacy fixture failure reproduced on the baseline. Retained cases, history and statuses, and the actual large sealed artifact passed the focused checks. No new model run, source request, deployment or live qualification.
 - See the [implementation and requirement reconciliation](D82_PHASE_B.md), [focused verification](D82_PHASE_B_VERIFICATION.md), and [staged deployment and rollback](D82_PHASE_B_DEPLOYMENT.md).
+
+## 2026-12-13 · D82 8.7.0 evidence and finalization
+
+Baseline `1b7c5eaa91862ac180aea72d451da19385b835ef`. The supplied 8.6.0
+evidence archive, manifest and 56 constituent files matched their SHA-256
+values. The historical source and operational records were preserved. The
+replay used archived inputs and scripted researcher replies.
+
+- The universe assessment is explicitly dated to the evidence it cites.
+  Only material current claims enter cutoff reconciliation. An unsupported
+  aggregate refresh stays visible as a scope limitation.
+- Targeted refresh uses the original price levels, updated closed bars and
+  the relevant local reducers. In the retained POWR comparison the executed
+  baseline returned 3,154 and 1,785 records for 15M and 1H. The revised
+  path returned one citable update per interval. A matched offline request
+  fell from 1,112,590 to 9,890 bytes. Both scopes retained inspectable bars.
+- Finalization reports usable time and material gaps. The same job can
+  continue a decision-changing inquiry or preserve a reasoned partial result.
+  The retained replay dated the broad context, revised the conditional POWR
+  assessment and preserved the unresolved TRX and LIT questions.
+- M01 can support a scoped interpretation of confirmed pivots from bound
+  closed history. Production and empirical flags still express their own
+  evidence. Nearby-obstacle distance can use an exact closed price and a
+  compatible sourced structure when formation-time pricing is unavailable.
+- ETH 1H recorded a targeted acquisition fault. The archive also contains
+  300 verified bars through the exact frozen cutoff. The report can identify
+  that recovery. The earlier rejected response body was unavailable.
+- Release skill 8.7.0 improves operation selection and the interpretation of
+  answers. Effective model identity, owner receipt and prospective live
+  behavior require separate evidence. Trading remained disabled throughout.

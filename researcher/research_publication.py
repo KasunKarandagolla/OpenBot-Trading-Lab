@@ -1,4 +1,5 @@
 """Render and verify the ordinary report and its optional evidence document."""
+from decimal import Decimal
 from html import escape
 import re
 
@@ -44,8 +45,8 @@ def render(report):
              f"Evidence as of {report['as_of']}. Mode {report.get('mode', 'UNKNOWN')}.",
              f"Revision `{report['revision']}`.", '']
     if type(report.get('research_duration_seconds')) in (float,int):
-        lines.extend([f"Research and reconciliation took {report['research_duration_seconds']:.1f} seconds.",
-                      'Owner delivery time is recorded separately.', ''])
+        lines.extend([f"Runner time through report preparation was {report['research_duration_seconds']:.1f} seconds.",
+                      'Owner delivery time depends on a verified host receipt.', ''])
     if report.get('failure'):
         lines.extend([f"Run status detail `{report['failure']}`.", ''])
     scope_complete = scope.get('acquisition_complete')
@@ -57,7 +58,15 @@ def render(report):
         lines.extend(['The evidence document identifies the submission that was only partially processed.', ''])
     lines.extend(['## Executive market assessment', ''])
     for note in report.get('market_context', ()):
-        dated = '' if note['freshness'] == 'CURRENT' else f"Snapshot or dated context from {note['accepted_as_of']}. "
+        cutoffs = sorted({(report['evidence'][i]['timeframe'], report['evidence'][i]['cutoff'])
+                          for i in note['evidence_ids'] if i in report['evidence']
+                          and report['evidence'][i]['cutoff']})
+        cutoffs = ', '.join(f'{tf.upper()} {value}' for tf, value in cutoffs)
+        dated = (f'Snapshot evidence at {cutoffs}. ' if cutoffs else 'Dated context. ')
+        if note['freshness'] == 'CURRENT':
+            dated = ''
+        elif note['freshness'] == 'EVIDENCE_UNAVAILABLE':
+            dated = 'Evidence availability could not be verified. ' + dated
         lines.append(f"- {dated}{note['text']} [{refs(note['evidence_ids'])}]")
     if not report.get('market_context'):
         lines.append('No source-linked market assessment was submitted.')
@@ -158,8 +167,11 @@ def render(report):
                 lines.append('**Expected magnitude and timing.** Unknown.')
             room = finding['room']
             if room['status'] in ('ROOM_OBSERVED', 'ROOM_EXHAUSTED'):
-                lines.append(f"**Remaining structural room.** {room['gross_room']} {room['units']} "
-                             f"to the first opposing obstacle. Price scope `{room['price_scope']}` "
+                percent = (f" ({Decimal(str(room['room_bps'])) / 100:.2f}%)" if 'room_bps' in room else '')
+                cutoff = f" at {room['price_cutoff']}" if 'price_cutoff' in room else ''
+                lines.append(f"**Remaining structural room.** {room['gross_room']} {room['units']}{percent} "
+                             f"to the first opposing obstacle. "
+                             f"Price scope `{room['price_scope']}`{cutoff} "
                              f"[{refs([finding['room_evidence_id']])}].")
             else:
                 lines.append('**Remaining structural room.** Unknown.')
@@ -185,8 +197,15 @@ def render(report):
             lines.append(f"- {q['question']} Unanswered. `{q.get('reason','UNKNOWN')}`.")
     for gap in report.get('completion_gaps', []):
         lines.append(f"- `{gap}`.")
-    if scope.get('source_faults'):
-        lines.append('The evidence document records material source and coverage gaps.')
+    if report.get('finalization_reason'):
+        lines.append(f"- Researcher's reason for stopping. {report['finalization_reason']}")
+    faults = scope.get('source_faults', ())
+    for fault in faults:
+        if fault.get('resolution') == 'EXACT_FROZEN_HISTORY_AVAILABLE':
+            lines.append(f"- {fault['symbol']} {fault['timeframe'].upper()} had an acquisition fault. "
+                         f"Verified history covers the frozen cutoff at {fault['recovered_cutoff']}.")
+    if any(fault.get('resolution') != 'EXACT_FROZEN_HISTORY_AVAILABLE' for fault in faults):
+        lines.append('The evidence document records remaining source and coverage gaps.')
     lines.extend(['', 'Evidence labels resolve to exact observations in the JSON document for this revision.', ''])
     return '\n'.join(lines).encode()
 

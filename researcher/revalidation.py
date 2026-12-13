@@ -340,5 +340,8 @@ def changed_research_dependencies(finding, evidence, as_of):
         # Constituents attest to the aggregate's original observation cutoff.
         # Direct citations to the same rows still have their own freshness.
         snapshot = historical or row['kind'] == 'BROAD_DISTRIBUTION'
-        pending.extend((i, snapshot) for i in row['depends_on'] if i in evidence)
+        anchors = (set(row['payload'].get('historical_dependencies', ()))
+                   if row['kind'] == 'HISTORY_CALCULATION' and
+                   row['payload'].get('calculation') == 'CUTOFF_REFRESH' else set())
+        pending.extend((i, snapshot or i in anchors) for i in row['depends_on'] if i in evidence)
     return affected

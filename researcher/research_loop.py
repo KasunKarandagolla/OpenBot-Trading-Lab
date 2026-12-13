@@ -38,9 +38,12 @@ def validate_reply(reply, request):
             and reply.get('trade_authorization') is False, 'RESEARCH_REPLY_BINDING')
     arrays = ('examined', 'inspect', 'investigate', 'findings', 'assessments', 'dispositions')
     require(set(reply) <= {*binding, *arrays, 'schema_version', 'trade_authorization', 'context',
-                           'external_context', 'finalize'}
+                           'external_context', 'finalize', 'finalization_reason'}
             and all(isinstance(reply.get(k, []), list) for k in arrays)
             and type(reply.get('finalize', False)) is bool
+            and ('finalization_reason' not in reply or reply.get('finalize') is True
+                 and isinstance(reply['finalization_reason'], str)
+                 and 0 < len(reply['finalization_reason'].strip()) <= 1200)
             and (any(reply.get(k) for k in arrays) or 'context' in reply or
                  'external_context' in reply or reply.get('finalize')),
             'RESEARCH_REPLY_CONTRACT')
@@ -135,6 +138,8 @@ class EvidenceIndex:
                     for k, v in filters.items()), 'RESEARCH_INSPECT_CONTRACT')
         chosen = [key for key in (dict.fromkeys(ids) if ids is not None else sorted(self.items))
                   if all(self.items[key][k] == v for k, v in filters.items())]
+        if within is not None and chosen and all(self.items[key]['kind'] == 'HISTORICAL_BAR' for key in chosen):
+            chosen.sort(key=lambda key: self.items[key]['payload']['open_ms'])
         if question.get('after') is not None:
             require(question['after'] in chosen, 'RESEARCH_CURSOR_UNKNOWN')
             chosen = chosen[chosen.index(question['after']) + 1:]
@@ -183,11 +188,16 @@ class EvidenceIndex:
                           'close':quantity(ordered[-1]['payload']['close']),
                           'low':quantity(lo['payload']['low']), 'high':quantity(hi['payload']['high'])}
                 prices['range'] = prices['high'] - prices['low']
+                progression = {}
+                if scope.get('operation') == 'CLOSED_HISTORY':
+                    progression['recent_closes'] = [{'end': r['payload']['end'], 'close': r['payload']['close'],
+                                                     'low': r['payload']['low'], 'high': r['payload']['high']}
+                                                    for r in ordered[-12:]]
                 key = self.add('HISTORY_CALCULATION', scope['symbol'], scope['timeframe'], end,
                     {'calculation':'CLOSED_WINDOW_PRICE_PATH_SUMMARY','start':start,'end':end,
                      'bars':len(ordered),'high_bar_end':hi['payload']['end'],'low_bar_end':lo['payload']['end'],
-                     'limitation':'Price-path extrema describe the observed window. Timing of retracements and '
-                                  'causal sequence require the underlying bars.'},
+                     **progression, 'limitation': 'Window extrema give scale. Use the ordered bars or a scoped '
+                                                   'method to assess acceptance, retests and structural events.'},
                     numbers={k:{'value':v,'units':'USDT_PER_BASE'} for k,v in prices.items()},
                     dependencies=(r['id'] for r in ordered),
                     available_at=max((r['available_at'] for r in ordered if r['available_at']), key=utc, default=None),
@@ -211,7 +221,7 @@ class EvidenceIndex:
                     for row in hypotheses]
             elif row['kind']=='METHOD':
                 result = payload.get('result', {})
-                payload = {k:payload[k] for k in ('method','status','qualification') if k in payload}
+                payload = {k:payload[k] for k in ('method','status','qualification','claim_scope') if k in payload}
                 if 'family' in result:
                     payload.update({k:result[k] for k in ('family', 'stage', 'direction', 'verdict', 'rivals',
                                                          'unknowns', 'origin', 'scope', 'formula_version')
@@ -259,9 +269,10 @@ class EvidenceIndex:
                 presented.append(row['id'])
         return {'observations':contents, 'presented_ids':presented,
                 'detail_access': {'symbol':scope.get('symbol'), 'timeframe':scope.get('timeframe'),
-                                  'within':next((r['id'] for r in rows
+                                  'within':next((r['payload'].get('history_id', r['id']) for r in rows
                                                  if r['kind']=='HISTORY_CALCULATION'
-                                                 and r['payload'].get('calculation')=='CLOSED_WINDOW_PRICE_PATH_SUMMARY'),None)},
+                                                 and r['payload'].get('calculation') in
+                                                 ('CLOSED_WINDOW_PRICE_PATH_SUMMARY', 'CUTOFF_REFRESH')),None)},
                 'detail_records':sum(r['id'] not in presented for r in rows),
                 'limitation':answer.get('reason') or ('Inspect the cited scope for details and raw dependencies'
                                                      if rows else None)}
@@ -441,7 +452,11 @@ def validate_finding(raw, visible, members, as_of, *, evidence=None):
                 any(evidence[i]['kind'] == 'METHOD' and evidence[i]['symbol'] == symbol
                     and evidence[i]['timeframe'] == tf and evidence[i]['payload'].get('method') == raw['method']
                     and evidence[i]['payload'].get('status') == 'COMPUTED'
-                    and evidence[i]['payload'].get('qualification') == 'QUALIFIED_SOURCE_SCOPE'
+                    and evidence[i]['qualification'] == 'QUALIFIED'
+                    and (evidence[i]['payload'].get('qualification') == 'QUALIFIED_SOURCE_SCOPE'
+                         or raw['method'] == 'M01' and evidence[i]['payload'].get('qualification') ==
+                         'QUALIFIED_CLOSED_HISTORY_COMPONENT' and
+                         evidence[i]['payload']['result']['value']['swings'])
                     and i not in historical for i in support), 'RESEARCH_METHOD_SUPPORT_REQUIRED')
     ids = list(dict.fromkeys([*support, *contradiction, *(f['evidence_id'] for f in claims),
                              *([forecast['basis']['evidence_id']] if raw['scenario'] else []),
@@ -464,6 +479,12 @@ def _current_freshness(changed):
     return 'DATED_CONTEXT' if changed else 'CURRENT'
 
 
+def _context_freshness(note, changed):
+    if changed:
+        return _current_freshness(changed)
+    return ('SNAPSHOT_CONTEXT' if set(note['evidence_ids']) <= set(note.get('historical', ())) else 'CURRENT')
+
+
 def run_research(*, run_id, index, members, coverage, context, clock, remaining, exchange,
                  investigate, refresh, checkpoint=None, reserve=PUBLICATION_RESERVE_SECONDS,
                  rolling_context=None, publish_overview=None, progress=None):
@@ -481,7 +502,8 @@ def run_research(*, run_id, index, members, coverage, context, clock, remaining,
     contribution = {'status': 'NOT_SUBMITTED', 'evidence_ids': []}
     obligations = coverage.get('assessment_obligations', {})
     reconciling = False
-    reconciliation_seen = set()
+    reconciliation_seen, finalization_seen = set(), set()
+    finalization_reason = None
     presented_answers = {}
     inspected_answers = set()
     references = EvidenceReferences(run_id) if publish_overview is not None else None
@@ -512,7 +534,7 @@ def run_research(*, run_id, index, members, coverage, context, clock, remaining,
     def usable_time():
         return remaining() - (delivery_reserve if reconciling else reserve)
     def unresolved_questions():
-        interpretations = {i for row in (*findings.values(), *assessments.values())
+        interpretations = {i for row in (*findings.values(), *assessments.values()) if row.get('status') != 'UNKNOWN'
                            for i in row['evidence_ids']}
         return [q['question_id'] for q in questions if q.get('essential', True)
                 and q['question_id'] not in dispositions and
@@ -547,6 +569,7 @@ def run_research(*, run_id, index, members, coverage, context, clock, remaining,
             body = {'schema_version': REQUEST, 'stage': stage, 'run_id': run_id, 'revision': revision,
                     'request_id': stage, 'as_of': clock(), 'feedback': feedback,
                     'accepted_assessments': sorted(assessments),
+                    'research_seconds_remaining': max(0, int(usable_time())),
                     'findings': {key: {'status': row['status'], 'freshness': row.get('freshness'),
                                        'priority': row['priority'], 'evidence_ids': row['evidence_ids']}
                                  for key, row in findings.items()},
@@ -740,7 +763,8 @@ def run_research(*, run_id, index, members, coverage, context, clock, remaining,
                 context_from_assessment = True
                 universe = assessments['universe']
                 market_context = [{'text':universe['interpretation'],
-                    'evidence_ids':universe['evidence_ids'], 'historical':[], 'accepted_as_of':clock()}]
+                    'evidence_ids':universe['evidence_ids'], 'historical':universe['evidence_ids'],
+                    'evidence_cutoffs':universe['evidence_cutoffs'], 'accepted_as_of':clock()}]
             last_completed = 'validate_research_content'
             operation = 'targeted_investigation'
             if reply.get('investigate'):
@@ -815,23 +839,43 @@ def run_research(*, run_id, index, members, coverage, context, clock, remaining,
                         correction['retry'] = 'Use a displayed ref or inspect by symbol, timeframe and kind.'
                     errors.append(correction)
             revise = False
-            if reply.get('finalize'):
+            if reply.get('finalize') and not (errors or reply.get('inspect') or reply.get('investigate')):
+                finalization_reason = None
+                if 'finalization_reason' in reply:
+                    try:
+                        finalization_reason = prose(reply['finalization_reason'], symbols=members)
+                    except ContractError as error:
+                        errors.append({'action': 'FINALIZE', 'reason': str(error)})
                 reconciling = True
                 operation = 'freshness_reconciliation'
                 if progress:
                     progress(operation)
                 now = clock()
+                refresh_views = []
                 for finding in [*findings.values(), *market_context]:
                     changed = changed_research_dependencies(finding, index.items, now)
-                    finding['freshness'] = _current_freshness(changed)
+                    finding['freshness'] = (_current_freshness(changed) if 'id' in finding else
+                                            _context_freshness(finding, changed))
                     if not changed or finding.get('status') in ('REJECTED', 'UNKNOWN'):
                         continue
                     results = []
                     for scope in sorted(changed):
-                        if scope not in refreshed:
-                            refreshed[scope] = refresh(scope, index, remaining=usable_time)
-                            revise |= refreshed[scope].get('status') == 'ANSWERED'
-                        results.append(refreshed[scope])
+                        deps = [{**d, 'direct': d['id'] in finding['evidence_ids']}
+                                for d in changed[scope]['dependencies']]
+                        refresh_key = (scope, tuple(sorted((d['id'], d['direct']) for d in deps)))
+                        if refresh_key not in refreshed:
+                            if scope[0] not in members:
+                                result = {'status': 'UNANSWERED', 'reason': 'CURRENT_MARKET_SCOPE_UNAVAILABLE'}
+                            elif refresh is None or usable_time() <= 0:
+                                result = {'status': 'UNANSWERED', 'reason': 'CURRENT_REFRESH_UNAVAILABLE'}
+                            else:
+                                result = refresh(scope, index, remaining=usable_time, dependencies=deps)
+                            refreshed[refresh_key] = result
+                            if result.get('status') == 'ANSWERED':
+                                revise = True
+                                requested.update(result.get('evidence_ids', ()))
+                                refresh_views.append((result, scope))
+                        results.append(refreshed[refresh_key])
                     record = {'finding_id': finding.get('id'), 'changed_dependencies': list(changed.values()),
                               'refresh': results}
                     signature = fact_id(record)
@@ -839,17 +883,6 @@ def run_research(*, run_id, index, members, coverage, context, clock, remaining,
                         continue
                     reconciliation_seen.add(signature)
                     reconciliations.append(record)
-                    for result in results:
-                        if result.get('status') == 'ANSWERED':
-                            matching = next(scope for scope in changed if refreshed.get(scope) is result)
-                            scope = result.get('scope')
-                            if not isinstance(scope,dict):
-                                scope={'symbol':matching[0], 'timeframe':matching[1]}
-                            view = index.answer_view({**result,'scope':scope},now,
-                                max(0,PACKET_BYTES//2-len(encode(feedback,compact=True).encode())))
-                            prepared.update(view['presented_ids'])
-                            show_items(view, 'observations')
-                            feedback.append({'refresh':view})
                     feedback.append({'reconciliation':{
                         'finding_id':record['finding_id'],
                         'changed_scopes':[{'symbol':scope['symbol'],'timeframe':scope['timeframe'],
@@ -857,6 +890,15 @@ def run_research(*, run_id, index, members, coverage, context, clock, remaining,
                             'reasons':sorted({d['reason'] for d in scope['dependencies']})}
                             for scope in changed.values()],
                         'refresh':[{'status':r['status'],'reason':r.get('reason')} for r in results]}})
+                capacity = max(0, PACKET_BYTES // 2 - len(encode(feedback, compact=True).encode()))
+                for result, (symbol, timeframe, _) in refresh_views:
+                    scope_view = result.get('scope')
+                    if not isinstance(scope_view, dict):
+                        scope_view = {'symbol': symbol, 'timeframe': timeframe}
+                    view = index.answer_view({**result, 'scope': scope_view}, now, capacity // len(refresh_views))
+                    prepared.update(view['presented_ids'])
+                    show_items(view, 'observations')
+                    feedback.append({'refresh': view})
             rejections.extend(errors)
             if errors:
                 feedback.append({'rejections': errors})
@@ -866,12 +908,29 @@ def run_research(*, run_id, index, members, coverage, context, clock, remaining,
             last_completed = 'research_checkpoint'
             if reply.get('finalize') and not (errors or revise or reply.get('inspect') or reply.get('investigate')):
                 active = [f for f in findings.values() if f['status'] in ('SUPPORTED', 'CONDITIONAL')]
+                outstanding = unresolved_questions()
+                unassessed = sorted(obligations.keys() - assessments.keys())
+                stale = sorted(f['id'] for f in active if f['freshness'] != 'CURRENT')
+                stale_context = any(f['freshness'] not in ('CURRENT', 'SNAPSHOT_CONTEXT') for f in market_context)
                 if (coverage.get('acquisition_complete') is True and obligations and assessments.keys() == obligations.keys()
-                        and not unresolved_questions() and market_context
-                        and all(f['freshness'] == 'CURRENT' for f in [*active, *market_context])
-                        and any(index.items[i]['qualification'] == 'QUALIFIED' and i not in row['historical']
+                        and not outstanding and market_context and not stale and not stale_context
+                        and any(index.items[i]['qualification'] == 'QUALIFIED'
                                 for row in market_context for i in row['evidence_ids'])):
                     state = 'COMPLETE' if active else 'COMPLETE_EMPTY'
+                elif references and usable_time() > 0 and not finalization_reason and (
+                        outstanding or unassessed or stale or stale_context or obligations and not market_context):
+                    unknown = sorted(f['id'] for f in findings.values() if f['status'] == 'UNKNOWN')
+                    signature = fact_id(outstanding, unassessed, stale, stale_context, unknown, bool(market_context))
+                    if signature not in finalization_seen:
+                        finalization_seen.add(signature)
+                        feedback.append({'finalization': {'unassessed': unassessed, 'stale_findings': stale,
+                            'current_market_context_unverified': stale_context, 'context_missing': not market_context,
+                            'essential_questions': [{k: q.get(k) for k in ('question_id', 'question', 'status', 'reason')}
+                                                    for q in questions if q['question_id'] in outstanding],
+                            'unresolved_hypotheses': unknown,
+                            'next': 'Continue with a decision-changing question, revise the interpretation, '
+                                    'or finalize with a reason why further work would add little.'}})
+                        continue
                 break
         else:
             state, failure = 'INTERRUPTED', 'RESEARCH_FINALIZATION_RESERVE'
@@ -916,6 +975,7 @@ def run_research(*, run_id, index, members, coverage, context, clock, remaining,
             **({'checkpoint_diagnostic': checkpoint_diagnostic} if checkpoint_diagnostic else {}),
             **({'overview': overview_ref} if overview_ref else {}),
             'external_context': contribution,
+            **({'finalization_reason': finalization_reason} if finalization_reason else {}),
             'assessments': assessments, 'question_dispositions': dispositions, 'completion_gaps': gaps,
             'market_context_evidence_ids': context, 'findings': selected, 'reconciliation': reconciliations,
             'requests': requests, 'questions': questions, 'rejections': rejections,
@@ -936,14 +996,13 @@ def date_remaining_findings(report, as_of):
     for finding in report['findings']:
         changed = changed_research_dependencies(finding, report['evidence'], as_of)
         finding['freshness'] = _current_freshness(changed)
-        if changed and finding['status'] in ('SUPPORTED', 'CONDITIONAL') and report['state'] == 'COMPLETE':
-            report['state'] = 'INCOMPLETE'
+        if changed and finding['status'] in ('SUPPORTED', 'CONDITIONAL'):
+            _record_completion_gap(report, 'CURRENT_FINDING_UNVERIFIED:' + finding['id'])
     for context in report.get('market_context', ()):
         changed = changed_research_dependencies(context, report['evidence'], as_of)
-        context['freshness'] = _current_freshness(changed) if changed else (
-            'SNAPSHOT_CONTEXT' if set(context['evidence_ids']) <= set(context.get('historical', ())) else 'CURRENT')
-        if changed and report['state'] in ('COMPLETE', 'COMPLETE_EMPTY'):
-            report['state'] = 'INCOMPLETE'
+        context['freshness'] = _context_freshness(context, changed)
+        if changed:
+            _record_completion_gap(report, 'CURRENT_MARKET_CONTEXT_UNVERIFIED')
     if 'external_context' in report:
         contribution = report['external_context']
         contribution['freshness'] = {
@@ -951,3 +1010,11 @@ def date_remaining_findings(report, as_of):
             for key, row in report['evidence'].items() if row['kind'] == external_context.KIND}
     report['as_of'] = as_of
     return report
+
+
+def _record_completion_gap(report, gap):
+    gaps = report.setdefault('completion_gaps', [])
+    if gap not in gaps:
+        gaps.append(gap)
+    if report['state'] in ('COMPLETE', 'COMPLETE_EMPTY'):
+        report['state'] = 'INCOMPLETE'
