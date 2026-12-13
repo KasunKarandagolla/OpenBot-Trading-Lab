@@ -1,0 +1,27 @@
+Requirement,Classification,Evidence,Boundary
+A1 exact ETH duplicate removal,Verified,baseline.json and retained.json retained_presentation,Archived bytes and executed serialization
+A1 BEAMX and CC usable answers,Verified,retained.json matched_envelope,Retained same order and windows
+A1 original detail access and short references,Verified,verify_retained.py page and ref checks,Exact room and candidate plus 270 dependencies
+A1 fair answer and inspection allocation,Verified,test_d82_session01.py test_limited_feedback_retains_siblings_and_exact_inspection,Constrained synthetic packet and retained sequence
+A1 oversized individual record,Partial,research_loop.py EvidenceIndex.inspect detail_omitted,An exact record larger than a single packet requires access outside that page
+A2 original unbound and comparison-scope failures,Verified,verify_retained.py numerical_replays,Original AGT and BEAMX drafts plus scripted corrected tokens
+A2 same lane cross lane and cross asset precision,Verified,test_d82_session01.py test_direct_tokens_bind_and_render_only_verified_scope,Synthetic values and authentic ref-field replay
+A2 historical stale wrong unit wrong value missing unknown or unseen,Verified,test_d82_session01.py test_direct_tokens_bind_and_render_only_verified_scope,Negative controls retain deterministic rejection
+A3 exact room and implied visible candidate,Verified,verify_retained.py original draft and candidate support checks,Original ETH geometry and exact first obstacle
+A3 wrong direction lane candidate reference or dependency,Verified,retained.json scripted_checks.room_rejections,Archived records with scripted negative changes
+A3 unavailable and stale price,Verified,retained.json scripted_checks.room_rejections,Unseen pair and later closed cutoff
+A4 unsupported specialist and working alternative,Verified,verify_retained.py specialist_error and exact CC identity,Closed-window routing and original candle values
+A4 source entitlement and actual live specialist behavior,Not independently testable from available evidence,Existing route guards and no live provider calls,Qualified exact retained inputs checked separately from live entitlements
+A5 BTC qualified mixed and inconclusive disposition,Verified,retained.json scripted_checks.btc_inconclusive,Matched retained evidence and scripted closure
+A5 unresolved material optional and legitimate withdrawal,Verified,test_d82_session01.py test_meaningful_dispositions_and_reasoned_partial,Same-job synthetic controls
+A5 alternative same-job continuation and COMPLETE_EMPTY,Verified,test_d82_research_loop.py test_dated_snapshot_and_material_question_continue_to_complete_empty,Existing synthetic regression
+A6 evidence-linked scenario and room arithmetic,Verified,retained.json scenario and report_excerpt,Historical inputs and scripted scenario
+A6 calibrated forecast and delivery-time predictive utility,Not independently testable from available evidence,README Evidence and comparison design,Missing matched broad cutoffs and post-cutoff observations
+A7 report state distinctions precision seal and publication,Verified,test_d82_consolidated_reliability.py PublicationReliability and retained.json report checks,Local software verification
+A7 owner-visible receipt and real 30-60 minute timing,Not independently testable from available evidence,Existing verify_delivery and offline controls,Requires authorized owner-side observation
+Regression CAKE evidence conflict staged writes named M01 F2,Verified,test_d82_evidence_identity.py and test_d82_method_intelligence.py,Existing correction fixtures
+Regression full universe Formula Lab freshness and transport,Verified,Existing full suite and test_d82_consolidated_reliability.py,Offline fixtures
+Regression original retained sealed report and incident binding,Verified,test_d82_simplification.py historical report and test_d82_consolidated_reliability.py retained incident,Unchanged prior private inputs
+Regression private older comparison assertion,Failed,test_d82_simplification.py test_comparison_and_substantive_answer,Reproduced on both revisions with the same retained inputs
+Session 02 discovery and acquisition work,Not applicable,README Session 02 compatibility,Deferred pending independent review and owner authorization
+Autonomous trading and production activation,Not applicable,Existing trade_authorization false and deployment boundary,Research-only release

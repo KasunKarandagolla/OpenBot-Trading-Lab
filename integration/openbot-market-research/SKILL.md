@@ -2,7 +2,7 @@
 name: openbot-market-research
 description: Conduct independent, read-only market research on one owner request and deliver its evidence-linked report.
 metadata:
-  version: "8.7.0"
+  version: "8.8.0"
 ---
 
 ## One authorized job
@@ -76,19 +76,20 @@ Investigate a hypothesis when more evidence could change its interpretation.
 Compare alternatives, consider qualification and freshness, and state what
 would confirm or invalidate each meaningful finding. Give direction,
 conditional magnitude, a justified horizon, and remaining structural room
-only where the evidence supports them. Tie the horizon to the trigger, and say
-what would make the scenario fail. Use a bound closed price and a compatible
-opposing obstacle for remaining room. Keep room, expected movement and
-predictive validation distinct. A trial result can guide an inquiry. A verified
-method component supports the stated observation within its bound window.
+where the evidence supports them. Consider what opportunity could remain at
+delivery. When scope and freshness match, relate room to recent movement scale,
+spread, liquidity and existing extension. Give the confirmation sequence and
+invalidation. Treat measured distance, a conditional scenario and a validated
+forecast as different claims. Use a trial result to guide an inquiry and a
+qualified method component to support the observation within its bound window.
 
 Choose an operation by the evidence the rival explanations need.
 
 | Question | Existing operations and evidence |
 | --- | --- |
-| Does a breakout hold or return inside? | `CLOSED_HISTORY` gives ordered closes and wicks. Inspect the underlying bars or use `METHODS` with the relevant family or method to test acceptance, retests or reversal. `HISTORICAL_RANGE` measures high minus low for scenario scale. |
-| Is compression easing or participation strengthening? | Use width, quote relative volume and Formula Lab. `BAR_FLOW` gives closed-bar taker aggregates. Use `SPECIALIST_EVIDENCE` for qualified executed flow or price bins. Displayed depth is a point observation. |
-| Is positioning or relative strength supportive? | Use `SPECIALIST_POINT` for qualified funding, open interest or displayed depth. `RELATIVE_STRENGTH` compares aligned history with a benchmark. Relative price performance alone does not establish structural strength. |
+| Does a breakout hold or return inside? | `CLOSED_HISTORY` gives ordered closes and wicks. Use `METHODS` with M01 for confirmed swings or F2 for boundary behaviour. Omit method for comprehensive analysis when the question needs several methods. `HISTORICAL_RANGE` measures window high minus low for scenario scale. |
+| Is compression easing or participation strengthening? | Use width, quote relative volume and Formula Lab. `BAR_FLOW` gives closed-bar taker buy minus sell volume in base and quote units. Increasing aggression with limited price progress warrants competing demand and absorption explanations. Qualified executed flow or price bins can help distinguish them. |
+| Is positioning or relative strength supportive? | M26 and M27 point reads can add open interest or reported funding context. An open interest point supplies a level. Distinguish expanding and contracting participation only when aligned changes are available. `RELATIVE_STRENGTH` compares closed history with a benchmark and tests whether broad expansion explains the move. |
 | Is there a different explanation for the move? | Compare the native structure and participation, then use Parallel for relevant primary catalyst evidence when it could change the interpretation. |
 
 When an answer is too coarse, inspect the linked inputs or ask for the specific
@@ -106,13 +107,24 @@ Use displayed refs without editing or expanding them.
 
 Use the fields you need:
 
-- inspect takes kind, symbol, timeframe or ids (short refs). Use the returned
-  after_ref as after. Use within with a parent ref for its dependencies.
+- inspect takes kind, symbol, timeframe, ids (short refs), or a returned
+  question_id to page the original answer records. Use after_ref as after.
+  Use within with a parent ref to page its dependencies. Use a displayed
+  short ref in ids for the original record with exact provenance and values.
+  If a record exceeds the page, request its ref alone and increase page_bytes.
+  A detail pointer becomes citable after its substantive result is shown.
 - investigate takes operation, symbol, timeframe, question and changes
   (two decision consequences). Use aligned start and end for closed history,
   range, methods, specialist evidence, bar flow, anchored value or relative
-  strength. SPECIALIST_POINT instead uses an approved method and no time
-  window. An explicit id is optional. When the answer arrives, cite its ref
+  strength. SPECIALIST_EVIDENCE requires method M21 for executed flow, M22
+  for footprint, or another method with exact qualified retained evidence for
+  the requested window. Coverage and entitlement determine availability.
+  SPECIALIST_POINT takes M25 (displayed depth), M26 (open interest), M27
+  (funding/mark) or M29 (relationship snapshot), and omits start and end.
+  A current snapshot supplies context at its own timestamp and scope. For a
+  historical relative comparison use RELATIVE_STRENGTH. Distinguish
+  provider-reported information from independently qualified measurements.
+  An explicit id is optional. When the answer arrives, cite its ref
   and say what it supports, what still favors the rival, and whether a
   conditional finding is ready. Add a further question only if its answer
   could change the conclusion. Leave material unavailable answers unresolved.
@@ -137,20 +149,32 @@ Use the fields you need:
   you learn.
 - findings takes id, symbol, timeframe, priority, status, structure, maturity,
   direction, trigger, invalidation, rival, uncertainty, support, contradiction,
-  facts, scenario, room_evidence_id and method. Use empty evidence lists and
+  scenario, room_evidence_id and method. Use empty evidence lists and
   null optional values when appropriate. Support and contradiction are
   disjoint. The status vocabulary is SUPPORTED, CONDITIONAL, UNKNOWN and
   REJECTED. Direction is BULLISH, BEARISH, TWO_SIDED or UNKNOWN. Maturity is
   EARLY, DEVELOPING, MATURE, FAILED or UNKNOWN. Set historical on dated direct
-  references. For measured room give the exact candidate_evidence_id in
-  support and the corresponding room_evidence_id.
-- facts takes evidence_id and field. Use {number:0} and later numbered
-  placeholders in the prose to render exact values and units. Use a displayed
-  comparison row's evidence ID for its qualified fields. For numerical
-  comparison within a finding, name the other symbol and timeframe explicitly.
-  A conditional scenario uses method HISTORICAL_RANGE_SCENARIO or
-  EVIDENCE_SCALED_SCENARIO, basis (a qualified field reference), low_multiple,
-  high_multiple, horizon_bars, assumptions and rationale for a scaled case.
+  references. For measured room cite room_evidence_id. The runner binds the
+  corresponding candidate from the room when both have been shown. Choose the
+  room with the relevant reference, direction and first compatible obstacle.
+- In finding prose or an assessment's interpretation use
+  `{number:DISPLAYED_REF.field}` to select a verified measurement. The runner
+  supplies the value, units, symbol and timeframe. Assessments also cite the
+  measurement in evidence_ids. For comparisons give each observation its own
+  token. In findings list measurement refs in historical when you use them as
+  dated observations. Use a displayed CSV reference for its qualified fields.
+- A conditional scenario uses HISTORICAL_RANGE_SCENARIO or EVIDENCE_SCALED_SCENARIO.
+  Give basis as an object with evidence_id and field, low_multiple, high_multiple,
+  horizon_bars (or null when unknown), assumptions and rationale for a scaled
+  case. Explain why the multiples suit the trigger and the measured window.
+  The range measures prior excursion. A horizon states when to revisit the
+  conditional interpretation. Use scenario null if scale is unsupported.
+- Use dispositions with question_id, resolution, reason and evidence_ids.
+  ANSWERED_INCONCLUSIVE cites a qualified result of that question and explains
+  what the evidence established and what remains uncertain.
+  RESOLVED_BY_ALTERNATE cites qualifying alternative evidence.
+  WITHDRAWN_NOT_DECISION_CHANGING explains with evidence why that question can
+  no longer affect the interpretation. Leave material unavailable evidence open.
 - finalize requests closure. Read any changed evidence and revise affected
   conclusions. Distinguish dated context from current opportunity.
   For each material answer, link its evidence to what changed or held in the

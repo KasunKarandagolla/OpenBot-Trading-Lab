@@ -4142,3 +4142,18 @@ replay used archived inputs and scripted researcher replies.
   Skill 8.7.0, revision 23, requires no analytical instruction changes.
   Implementation and verification were offline. Live acceptance, serving-model
   attestation and owner delivery remain separate gates.
+
+## 2026-12-13 · D82 Session 01 analytical interaction
+
+- Starting commit `f9d72f46fe210ce96be97f43a513212fa3fce80a`. Retained live
+  inputs reproduce the 1,117,542-byte wire packet. The revised matched
+  packet is 341,925 bytes. ETH duplicate entries fall from 196 to zero,
+  and BEAMX and CC receive substantive evidence in the same response.
+- Short ref and field tokens bind exact numbers. Compatible room evidence
+  binds its visible candidate and preserves the first obstacle and price
+  scope. The existing in-job dispositions now accept an evidenced
+  inconclusive answer without clearing unanswered material gaps.
+- See the [measurement and implementation report](d82-session01/README.md),
+  [acceptance register](d82-session01/acceptance.csv) and
+  [staging and rollback instructions](d82-session01/deployment.md).
+  Market, provider and model calls were outside this review release.

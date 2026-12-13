@@ -19,11 +19,17 @@ PUBLICATION_RESERVE_SECONDS = 180
 DELIVERY_RESERVE_SECONDS = 60
 NUMBER = re.compile(r'(?<![A-Za-z0-9_])[+-]?(?:\d+(?:[.,]\d+)*|\.\d+)(?![A-Za-z0-9_])')
 MARKER = re.compile(r'\{number:([0-9]+)\}')
+MEASUREMENT = re.compile(r'\{number:([A-Za-z0-9_-]{1,128})\.([A-Za-z_][A-Za-z0-9_]{0,127})\}')
+FINDING_NARRATIVE = ('structure', 'trigger', 'invalidation', 'rival', 'uncertainty')
 
 
 def require(condition, reason):
     if not condition:
         raise ContractError(reason)
+
+
+def wire_size(value):
+    return len(encode(value, compact=True).encode())
 
 
 def interaction_stage(value):
@@ -124,7 +130,7 @@ class EvidenceIndex:
                                        previous, item, producer=producer)
         return evidence_id
 
-    def inspect(self, question, capacity):
+    def inspect(self, question, capacity, *, references=None):
         require(isinstance(question, dict) and
                 set(question) <= {'ids', 'symbol', 'timeframe', 'kind', 'nominated',
                                   'after', 'page_bytes', 'within'}, 'RESEARCH_INSPECT_CONTRACT')
@@ -150,29 +156,35 @@ class EvidenceIndex:
             require(question['after'] in chosen, 'RESEARCH_CURSOR_UNKNOWN')
             chosen = chosen[chosen.index(question['after']) + 1:]
         rows, details = [], []
-        used = 0
+        page = {'items': rows, 'remaining': len(chosen), 'after': None, 'detail_omitted': details}
+        longest = max(chosen, key=len, default='')
+        used = wire_size({'inspection': {**page, 'after':longest,
+                         **({'after_ref':longest} if references else {})}})
         for key in chosen:
             row = self.items[key]
-            length = len(encode(row, compact=True).encode())
-            if not rows and length > min(size, capacity):
-                details.append({'id': key, 'bytes': length})
-                rows.append({k: v for k, v in row.items() if k not in ('payload', 'numbers', 'depends_on')})
-                break
+            if references:
+                row = {**row, 'ref':references.show(key)}
+            length = wire_size(row) + bool(rows)
             if used + length > min(size, capacity):
+                if not rows:
+                    details.append({'id': key, 'bytes': length,
+                                    **({'ref':row['ref']} if references else {})})
                 break
             rows.append(row)
             used += length
-        return {'items': rows, 'remaining': len(chosen) - len(rows),
-                'after': rows[-1]['id'] if rows and len(rows) < len(chosen) else None,
-                'detail_omitted': details}
+        page.update(remaining=len(chosen) - len(rows),
+                    after=rows[-1]['id'] if rows and len(rows) < len(chosen) else None)
+        if references and page['after']:
+            page['after_ref'] = references.show(page['after'])
+        return page
 
 
-    def answer_view(self, answer, as_of, capacity):
+    def answer_view(self, answer, as_of, capacity, *, references=None):
         """Present meaningful records before making their IDs citable."""
         ids = answer.get('evidence_ids', ())
         scope = answer.get('scope', {})
         scope = scope if isinstance(scope,dict) else {}
-        rows = [self.items[i] for i in ids if i in self.items]
+        rows = [self.items[i] for i in dict.fromkeys(ids) if i in self.items]
         # Historical replay can answer with exact child bars; live mode returns their parent.
         bars = [r for r in rows if r['kind'] == 'HISTORICAL_BAR']
         for parent in (r for r in rows if r['kind'] == 'HISTORY'):
@@ -208,16 +220,28 @@ class EvidenceIndex:
                     dependencies=(r['id'] for r in ordered),
                     available_at=max((r['available_at'] for r in ordered if r['available_at']), key=utc, default=None),
                     evaluation=True)
-                rows = [self.items[key], *(r for r in rows if r['kind'] not in ('HISTORY','HISTORICAL_BAR'))]
+                rows = [self.items[key], *(r for r in rows if r['id'] != key
+                                           and r['kind'] not in ('HISTORY','HISTORICAL_BAR'))]
         contents, presented = [], []
-        used = 0
+        history = next((r['payload'].get('history_id', r['id']) for r in rows
+                        if r['kind']=='HISTORY_CALCULATION' and r['payload'].get('calculation') in
+                        ('CLOSED_WINDOW_PRICE_PATH_SUMMARY', 'CUTOFF_REFRESH')), None)
+        view = {'observations':contents, 'presented_ids':presented,
+                'detail_access': {'symbol':scope.get('symbol'), 'timeframe':scope.get('timeframe'),
+                                  'within':references.show(history) if references and history else history},
+                'detail_records':len(set(ids) | {r['id'] for r in rows}),
+                'limitation':answer.get('reason')}
+        if answer.get('question_id'):
+            view['detail_access']['question_id'] = answer['question_id']
+        unpresented = 'No substantive result fit. Inspect this question or request its evidence by scope.'
+        used = wire_size({**view, 'limitation':view['limitation'] or unpresented})
         for row in rows:
             if row['kind'] in ('HISTORY','HISTORICAL_BAR'):
                 continue
             payload = row['payload']
             if row['kind']=='CANDIDATE':
                 payload = {k:payload[k] for k in (
-                    'primary_family','method_ids','reference_id','qualification','window_start',
+                    'primary_family','method_ids','reference_id','qualification','window_start','event_ids',
                     'trigger_to_investigate','invalidating_evidence','hypotheses') if k in payload}
                 hypotheses = (asdict(row) if is_dataclass(row) else row
                               for row in payload.get('hypotheses', ()))
@@ -225,6 +249,10 @@ class EvidenceIndex:
                     {key: row[key] for key in ('family', 'direction', 'verdict', 'next_discriminator')
                      if key in row}
                     for row in hypotheses]
+            elif row['kind']=='STRUCTURAL_ROOM':
+                payload = {k:v for k,v in payload.items() if k != 'evidence_ids'}
+                if references:
+                    payload['candidate_ref'] = references.show(payload['candidate_id'])
             elif row['kind']=='METHOD':
                 result = payload.get('result', {})
                 payload = {k:payload[k] for k in ('method','status','qualification','claim_scope') if k in payload}
@@ -237,21 +265,26 @@ class EvidenceIndex:
                     payload['event_count'] = len(events)
                     payload['timeline'] = [{k:e[k] for k in ('id', 'kind', 'stage', 'known_at', 'available_at', 'direction')
                                             if k in e} for e in events]
-                    if payload.get('status') == 'NO_EVENT_IN_COMPLETE_WINDOW':
-                        payload['evaluated_window'] = {k:scope.get(k) for k in ('start', 'end')}
                 elif result.get('value') is not None:
                     payload['value'] = result['value']
+                if payload.get('status') == 'NO_EVENT_IN_COMPLETE_WINDOW':
+                    payload['evaluated_window'] = {k:scope.get(k) for k in ('start', 'end')}
                 if result.get('reason'):
                     payload['reason'] = result['reason']
+            elif row['kind']=='HISTORY_CALCULATION' and payload.get('calculation') == 'BAR_FLOW':
+                payload = {**payload, 'limitation':'Candle-reported taker buy minus sell volume. '
+                           'The aggregates do not establish executed price bins, trade sequence or absorption.'}
             if row['kind']=='FORMULA_SCREEN':
                 payload = {k:v for k,v in payload.items() if k not in ('coverage_gaps','provider_receipts')}
                 payload['coverage_gap_counts'] = dict(Counter(row['payload']['coverage_gaps'].values()))
             # Preserve a requestable pointer to detailed original data without sending dependencies.
             shown = {k:row[k] for k in ('id','kind','symbol','timeframe','cutoff','qualification','numbers')}
+            if references:
+                shown['ref'] = references.show(row['id'])
             shown['observations'] = payload
             shown['temporal_status'] = ('DATED' if row['cutoff'] and row['timeframe'] in TIMEFRAMES
                 and utc(row['cutoff']) < utc(closed_cutoff(as_of,row['timeframe'])) else 'AT_REQUEST_CUTOFF')
-            size = len(encode(shown,compact=True).encode())
+            size = wire_size(shown)
             if row['kind'] == 'METHOD' and size > min(8192, capacity-used):
                 # A large result stays available by ID. Retain its summary and
                 # recent events without sending embedded inputs and method graphs.
@@ -263,25 +296,23 @@ class EvidenceIndex:
                 if len(payload.get('timeline', ())) > 6:
                     payload['timeline'] = payload['timeline'][-6:]
                 payload['detail_omitted'] = True
-                size = len(encode(shown,compact=True).encode())
+                size = wire_size(shown)
+            citable = (row['kind'] != 'METHOD' or shown['numbers'] or
+                    (payload.get('status') == 'NO_EVENT_IN_COMPLETE_WINDOW' and 'evaluated_window' in payload)
+                    or (payload.get('status') == 'COMPUTED' and
+                        (payload.get('value') is not None or payload.get('timeline'))))
+            # The investigation response repeats presented_ids as evidence_ids.
+            size += bool(contents) + (2 * (wire_size(row['id']) + 1) if citable else 0)
             if used + size > capacity:
                 continue
             used += size
             contents.append(shown)
-            if (row['kind'] != 'METHOD' or shown['numbers'] or
-                    (payload.get('status') == 'NO_EVENT_IN_COMPLETE_WINDOW' and 'evaluated_window' in payload)
-                    or (payload.get('status') == 'COMPUTED' and
-                        (payload.get('value') is not None or payload.get('timeline')))):
+            if citable:
                 presented.append(row['id'])
-        return {'observations':contents, 'presented_ids':presented,
-                'detail_access': {'symbol':scope.get('symbol'), 'timeframe':scope.get('timeframe'),
-                                  'within':next((r['payload'].get('history_id', r['id']) for r in rows
-                                                 if r['kind']=='HISTORY_CALCULATION'
-                                                 and r['payload'].get('calculation') in
-                                                 ('CLOSED_WINDOW_PRICE_PATH_SUMMARY', 'CUTOFF_REFRESH')),None)},
-                'detail_records':sum(r['id'] not in presented for r in rows),
-                'limitation':answer.get('reason') or ('Inspect the cited scope for details and raw dependencies'
-                                                     if rows else None)}
+        view['detail_records'] = len((set(ids) | {r['id'] for r in rows}) - set(presented))
+        if rows and not presented and not view['limitation']:
+            view['limitation'] = unpresented
+        return view
 
     def summary(self):
         counts = Counter((row['timeframe'], row['kind']) for row in self.items.values())
@@ -334,30 +365,58 @@ def numeric_claim(raw, evidence, *, as_of=None, historical=False):
             'temporal_use': 'HISTORICAL' if historical else 'CURRENT'}
 
 
-def prose(value, claims=(), symbol='', symbols=()):
+def measurement_text(value, units):
+    number = Decimal(str(value))
+    if units in ('FRACTION', 'PERCENTILE_FRACTION', 'FUNDING_RATE_FRACTION'):
+        number = number.scaleb(2)
+        units = '%'
+    units = {'USDT_PER_BASE':'USDT per base unit', 'BASE':'base units', 'BPS':'bps',
+             'COUNT':'', 'QUOTE_VOLUME_RATIO':'×', 'GROSS_PRICE_RATIO':'×'}.get(units, units)
+    value = str(number.normalize()) if number == 0 else format(number, '.7g')
+    if 'e' not in value.lower() and '.' in value:
+        value = value.rstrip('0').rstrip('.')
+    return f'{value}{units}' if units in ('%', '×') else f'{value} {units}'.rstrip()
+
+
+def inline_measurements(texts, resolve, bind):
+    tokens = {match[0]: (match[1], match[2]) for text in texts if isinstance(text, str)
+              for match in MEASUREMENT.finditer(text)}
+    return {token:bind({'evidence_id':resolve(ref), 'field':field})
+            for token, (ref, field) in tokens.items()}
+
+
+def prose(value, claims=(), symbol='', symbols=(), inline=None):
     require(isinstance(value, str) and bool(value.strip()), 'RESEARCH_TEXT_REQUIRED')
-    scrubbed = MARKER.sub('', value)
+    scrubbed = MARKER.sub('', MEASUREMENT.sub('', value))
     for name in {symbol, *symbols} - {''}:
         scrubbed = re.sub(r'(?<!\w)' + re.escape(name) + r'(?!\w)', '', scrubbed, flags=re.I)
     scrubbed = re.sub(r'\b(?:M(?:0[1-9]|[12][0-9]|3[0-3])|F[1-9]|15M|1H|4H)\b', '', scrubbed, flags=re.I)
     require(not NUMBER.search(scrubbed) and not re.search(r'\{number:', scrubbed)
-            and not (claims and re.search(r'\b(?:probabilit\w*|odds)\b.*\{number:', value, flags=re.I)),
+            and not ('{number:' in value and re.search(r'\b(?:probabilit\w*|odds)\b', scrubbed, flags=re.I)),
             'RESEARCH_UNBOUND_NUMERIC_PROSE')
 
-    def substitute(match):
-        token = match[1]
-        require(len(token) < 10 and int(token) < len(claims), 'RESEARCH_NUMERIC_BINDING')
-        claim = claims[int(token)]
+    def describe(claim, formatted):
         label = ' '.join(filter(None, (claim['symbol'], claim['timeframe'].upper(),
                                        claim['field'].replace('_',' '))))
         if claim['temporal_use'] == 'HISTORICAL':
             label = f"historical {label} at {claim['cutoff'] or claim['available_at']}"
-        return f"{claim['value']} {claim['units']} ({label})"
+        return f"{formatted} ({label})"
 
-    return MARKER.sub(substitute, ' '.join(value.split()))
+    def indexed(match):
+        token = match[1]
+        require(len(token) < 10 and int(token) < len(claims), 'RESEARCH_NUMERIC_BINDING')
+        claim = claims[int(token)]
+        return describe(claim, f"{claim['value']} {claim['units']}")
+
+    def direct(match):
+        require(inline and match[0] in inline, 'RESEARCH_NUMERIC_BINDING')
+        claim = inline[match[0]]
+        return describe(claim, measurement_text(claim['value'], claim['units']))
+
+    return MEASUREMENT.sub(direct, MARKER.sub(indexed, ' '.join(value.split())))
 
 
-def scenario(raw, visible, evidence, claims, scope, as_of):
+def scenario(raw, visible, evidence, claims, scope, as_of, *, inline=None):
     if raw is None:
         return {'status': 'UNKNOWN'}
     required = {'method', 'basis', 'low_multiple', 'high_multiple', 'horizon_bars', 'assumptions'}
@@ -380,19 +439,76 @@ def scenario(raw, visible, evidence, claims, scope, as_of):
     require(0 <= low <= high and (raw['horizon_bars'] is None or
             type(raw['horizon_bars']) is int and raw['horizon_bars'] > 0), 'RESEARCH_SCENARIO_RANGE')
     return {'status': 'CONDITIONAL_SCENARIO', 'method': raw['method'], 'basis': basis,
-            'assumptions': prose(raw['assumptions'], claims, scope[0]),
-            'rationale': prose(raw['rationale'], claims, scope[0]) if 'rationale' in raw else None,
+            'assumptions': prose(raw['assumptions'], claims, scope[0], inline=inline),
+            'rationale': prose(raw['rationale'], claims, scope[0], inline=inline) if 'rationale' in raw else None,
             'low_multiple': str(low), 'high_multiple': str(high),
             'low': str(quantity(basis['value']) * low), 'high': str(quantity(basis['value']) * high),
             'units': basis['units'], 'horizon_bars': raw['horizon_bars'], 'timeframe': scope[1]}
 
 
-def validate_finding(raw, visible, members, as_of, *, evidence=None):
+def bind_room(room_id, candidate, direction, method, scope, as_of, visible, evidence):
+    require(isinstance(room_id, str) and room_id in visible, 'RESEARCH_ROOM_BINDING')
+    record = visible[room_id]
+    room = record['payload']
+    paired = room.get('candidate_id')
+    require(record['kind'] == 'STRUCTURAL_ROOM' and record['qualification'] == 'QUALIFIED'
+            and (record['symbol'], record['timeframe']) == scope
+            and isinstance(paired, str) and paired in visible and (candidate is None or candidate == paired),
+            'RESEARCH_ROOM_BINDING')
+    card = visible[paired]
+    deps = set(record['depends_on'])
+    obstacle_id = room.get('first_obstacle_id')
+    obstacle = evidence.get(obstacle_id)
+    require(card['kind'] == 'CANDIDATE' and (card['symbol'], card['timeframe']) == scope
+            and card['cutoff'] == record['cutoff'] and paired in deps
+            and room['reference_id'] == card['payload']['reference_id']
+            and room['reference_id'] in card['depends_on']
+            and room['family'] == card['payload']['primary_family']
+            and room['direction'] == direction and direction in ('BULLISH','BEARISH')
+            and (method is None or method in (*room['methods'], room['family']))
+            and room['status'] in ('ROOM_OBSERVED','ROOM_EXHAUSTED')
+            and room['price_scope'] in ('CURRENT_POINT','LATEST_CLOSED_CUTOFF')
+            and obstacle_id in deps and obstacle and obstacle['kind'] == 'REFERENCE'
+            and obstacle['symbol'] == scope[0] and obstacle_id != room['reference_id']
+            and utc(room['obstacle_known_at']) <= utc(record['cutoff'])
+            and (not obstacle['valid_until'] or utc(as_of) <= utc(obstacle['valid_until']))
+            and (not record['valid_until'] or utc(as_of) <= utc(record['valid_until']))
+            and utc(record['cutoff']) == utc(closed_cutoff(as_of, scope[1])),
+            'RESEARCH_ROOM_BINDING')
+    from .revalidation import changed_research_dependencies
+    require(not changed_research_dependencies({'evidence_ids':[room_id], 'historical':[room_id]},
+                                              evidence, as_of), 'RESEARCH_ROOM_BINDING')
+    current_point = room['price_scope'] == 'CURRENT_POINT'
+    price_field = 'RESEARCH_PRICE' if current_point else 'STRUCTURAL_CUTOFF_PRICE'
+    price_id = room.get('price_evidence_id')
+    if price_id is None:
+        # Older measured-room records carry the qualified price as a
+        # dependency without a redundant price pointer in the payload.
+        prices = [i for i in deps if i in evidence and price_field in evidence[i]['numbers']]
+        require(len(prices) == 1, 'RESEARCH_ROOM_BINDING')
+        price_id = prices[0]
+    require(price_id in deps and (price := evidence.get(price_id))
+            and price['symbol'] == scope[0] and price['timeframe'] == ('CURRENT' if current_point else scope[1]),
+            'RESEARCH_ROOM_BINDING')
+    measurement = numeric_claim({'evidence_id':price_id, 'field':price_field, 'units':'USDT_PER_BASE'},
+                                evidence, as_of=as_of)
+    value = quantity(measurement['value'])
+    sign = 1 if direction == 'BULLISH' else -1
+    edge = quantity(obstacle['payload']['lo' if sign > 0 else 'hi'])
+    require(value > 0 and ('reference_price' not in room or quantity(room['reference_price']) == value)
+            and ('price_cutoff' not in room or utc(room['price_cutoff']) == utc(price['cutoff']))
+            and edge == quantity(room['level'])
+            and max(Decimal(0), sign * (edge - value)) == quantity(room['gross_room']),
+            'RESEARCH_ROOM_BINDING')
+    return paired, room
+
+
+def validate_finding(raw, visible, members, as_of, *, evidence=None, resolve=None):
     evidence = evidence if evidence is not None else visible
     fields = {'id', 'symbol', 'timeframe', 'status', 'priority', 'structure', 'maturity',
               'direction', 'trigger', 'invalidation', 'rival', 'uncertainty', 'support',
-              'contradiction', 'facts', 'scenario', 'room_evidence_id', 'method'}
-    require(isinstance(raw, dict) and fields <= set(raw) <= fields | {'historical', 'candidate_evidence_id'},
+              'contradiction', 'scenario', 'room_evidence_id', 'method'}
+    require(isinstance(raw, dict) and fields <= set(raw) <= fields | {'facts', 'historical', 'candidate_evidence_id'},
             'RESEARCH_FINDING_CONTRACT')
     key, symbol, tf = (raw[k] for k in ('id', 'symbol', 'timeframe'))
     require(isinstance(key, str) and re.fullmatch(r'[A-Za-z][A-Za-z0-9_-]{0,79}', key)
@@ -407,37 +523,38 @@ def validate_finding(raw, visible, members, as_of, *, evidence=None):
     support = citations(raw['support'], visible)
     contradiction = citations(raw['contradiction'], visible)
     historical = citations(raw.get('historical', []), visible)
-    require(set(historical) <= set(support + contradiction), 'RESEARCH_HISTORICAL_CITATION')
     require(not set(support) & set(contradiction), 'RESEARCH_CITATION_CONFLICT')
-    require(isinstance(raw['facts'], list), 'RESEARCH_NUMERIC_CONTRACT')
-    claims = []
-    for fact in raw['facts']:
+    facts = raw.get('facts', [])
+    require(isinstance(facts, list), 'RESEARCH_NUMERIC_CONTRACT')
+
+    def bind_claim(fact, *, explicit=False):
         require(isinstance(fact, dict) and isinstance(fact.get('evidence_id'), str)
                 and fact['evidence_id'] in visible, 'RESEARCH_NUMERIC_BINDING')
         item = evidence[fact['evidence_id']]
-        if (item['symbol'], item['timeframe']) != (symbol, tf):
+        if explicit and (item['symbol'], item['timeframe']) != (symbol, tf):
             require(fact.get('symbol') == item['symbol'] and fact.get('timeframe') == item['timeframe'],
                     'RESEARCH_NUMERIC_COMPARISON_SCOPE')
-        claims.append(numeric_claim(fact, evidence, as_of=as_of, historical=fact['evidence_id'] in historical))
-    forecast = scenario(raw['scenario'], visible, evidence, claims, (symbol, tf), as_of)
+        return numeric_claim(fact, evidence, as_of=as_of, historical=fact['evidence_id'] in historical)
+
+    claims = [bind_claim(fact, explicit=True) for fact in facts]
+    texts = [raw[k] for k in FINDING_NARRATIVE]
+    if isinstance(raw['scenario'], dict):
+        texts.extend(raw['scenario'].get(k) for k in ('assumptions', 'rationale'))
+    inline = inline_measurements(texts, resolve or (lambda value:value), bind_claim)
+    require(set(historical) <= set(support + contradiction) | {f['evidence_id'] for f in
+            (*claims, *inline.values())}, 'RESEARCH_HISTORICAL_CITATION')
+    forecast = scenario(raw['scenario'], visible, evidence, claims, (symbol, tf), as_of, inline=inline)
     room_id = raw['room_evidence_id']
     candidate = raw.get('candidate_evidence_id')
     require(candidate is None or isinstance(candidate, str), 'RESEARCH_ROOM_BINDING')
     room = None
     if room_id is not None:
-        require(isinstance(room_id, str) and room_id in visible and isinstance(candidate,str) and candidate in support
-                and candidate not in historical and evidence[candidate]['kind'] == 'CANDIDATE'
-                and evidence[room_id]['kind'] == 'STRUCTURAL_ROOM', 'RESEARCH_ROOM_BINDING')
-        room_record = evidence[room_id]
-        room = room_record['payload']
-        require((room_record['symbol'], room_record['timeframe']) == (symbol, tf)
-                and room['candidate_id'] == candidate and room['direction'] == raw['direction']
-                and room['reference_id'] == evidence[candidate]['payload']['reference_id']
-                and (raw['method'] is None or raw['method'] in (*room['methods'], room['family']))
-                and room['status'] in ('ROOM_OBSERVED','ROOM_EXHAUSTED')
-                and room['price_scope'] in ('CURRENT_POINT','LATEST_CLOSED_CUTOFF')
-                and room.get('first_obstacle_id') in room_record['depends_on'],
+        candidate, room = bind_room(room_id, candidate, raw['direction'], raw['method'],
+                                    (symbol, tf), as_of, visible, evidence)
+        require(not ({candidate, room_id} & (set(historical) | set(contradiction))),
                 'RESEARCH_ROOM_BINDING')
+        if candidate not in support:
+            support.append(candidate)
     active = raw['status'] in ('SUPPORTED', 'CONDITIONAL')
     if candidate is not None:
         require(candidate in support and evidence[candidate]['kind'] == 'CANDIDATE'
@@ -464,17 +581,20 @@ def validate_finding(raw, visible, members, as_of, *, evidence=None):
                          'QUALIFIED_CLOSED_HISTORY_COMPONENT' and
                          evidence[i]['payload']['result']['value']['swings'])
                     and i not in historical for i in support), 'RESEARCH_METHOD_SUPPORT_REQUIRED')
-    ids = list(dict.fromkeys([*support, *contradiction, *(f['evidence_id'] for f in claims),
+    facts_by_field = {(f['evidence_id'], f['field']):f for f in (*claims, *inline.values())}
+    ids = list(dict.fromkeys([*support, *contradiction, *(i for i, _ in facts_by_field),
                              *([forecast['basis']['evidence_id']] if raw['scenario'] else []),
                              *([room_id] if room_id else [])]))
-    narrative = {k: prose(raw[k], claims, symbol, symbols=members) for k in
-                 ('structure', 'trigger', 'invalidation', 'rival', 'uncertainty')}
-    return {**raw, **narrative, 'support': support, 'contradiction': contradiction, 'facts': claims,
+    narrative = {k: prose(raw[k], claims, symbol, symbols=members, inline=inline) for k in FINDING_NARRATIVE}
+    return {**raw, **narrative, 'support': support, 'contradiction': contradiction,
+            **({'candidate_evidence_id':candidate} if candidate else {}),
+            'facts': list(facts_by_field.values()),
+            'inline_fact_ids': sorted({(f['evidence_id'], f['field']) for f in inline.values()}),
             'historical': historical,
             'scenario': forecast, 'evidence_ids': ids, 'accepted_as_of': as_of,
             'analytical_historical_ids': [forecast['basis']['evidence_id']] if raw['scenario'] and
             forecast['basis']['evidence_id'] not in (set(support + contradiction) | {
-                claim['evidence_id'] for claim in claims if claim['temporal_use']=='CURRENT'}) else [],
+                claim['evidence_id'] for claim in facts_by_field.values() if claim['temporal_use']=='CURRENT'}) else [],
             'room': room if room is not None else {'status': 'UNKNOWN'}}
 
 
@@ -517,11 +637,6 @@ def run_research(*, run_id, index, members, coverage, context, clock, remaining,
     def bind(row):
         return references.bind(row) if references else row
 
-    def show_items(view, key):
-        if references:
-            for row in view[key]:
-                row['ref'] = references.show(row['id'])
-
     def context_view(at):
         return {'rolling_status':rolling_status, 'last_submission':context_result,
                 'items':{key:{**row, 'freshness':external_context.freshness(row, at)}
@@ -539,14 +654,17 @@ def run_research(*, run_id, index, members, coverage, context, clock, remaining,
     delivery_reserve = min(reserve, DELIVERY_RESERVE_SECONDS)
     def usable_time():
         return remaining() - (delivery_reserve if reconciling else reserve)
+
+    def seen_answer(question):
+        return (presented_answers.get(question['question_id'], set()) |
+                (set(question['evidence_ids']) & inspected_answers))
+
     def unresolved_questions():
         interpretations = {i for row in (*findings.values(), *assessments.values()) if row.get('status') != 'UNKNOWN'
                            for i in row['evidence_ids']}
         return [q['question_id'] for q in questions if q.get('essential', True)
                 and q['question_id'] not in dispositions and
-                (q['status'] != 'ANSWERED' or not (
-                    presented_answers.get(q['question_id'], set()) |
-                    (set(q['evidence_ids']) & inspected_answers)) & interpretations)]
+                (q['status'] != 'ANSWERED' or not seen_answer(q) & interpretations)]
 
     def save_checkpoint():
         if checkpoint:
@@ -669,17 +787,21 @@ def run_research(*, run_id, index, members, coverage, context, clock, remaining,
                     facts = row.get('facts', [])
                     require(isinstance(facts, list), 'RESEARCH_NUMERIC_CONTRACT')
                     at = clock()
-                    claims = []
-                    for fact in facts:
-                        require(isinstance(fact,dict) and fact.get('evidence_id') in scoped,
+                    def assessment_claim(fact):
+                        require(isinstance(fact,dict) and isinstance(fact.get('evidence_id'), str)
+                                and fact['evidence_id'] in scoped,
                                 'RESEARCH_NUMERIC_BINDING')
                         bound = visible[fact['evidence_id']]
                         dated = (bound['timeframe'] in TIMEFRAMES and bound['cutoff'] and
                                  utc(bound['cutoff']) < utc(closed_cutoff(at,bound['timeframe'])))
-                        claims.append(numeric_claim(fact, index.items, as_of=at,
-                                                    historical=bool(dated) or bound['kind']=='HISTORICAL_BAR'))
-                    assessments[scope] = {**row, 'evidence_ids':ids, 'facts':claims,
-                        'interpretation':prose(row['interpretation'],claims,symbols=members),
+                        return numeric_claim(fact, index.items, as_of=at,
+                                             historical=bool(dated) or bound['kind']=='HISTORICAL_BAR')
+                    claims = [assessment_claim(fact) for fact in facts]
+                    inline = inline_measurements([row['interpretation']],
+                        references.resolve if references else lambda value:value, assessment_claim)
+                    bound_facts = {(f['evidence_id'], f['field']):f for f in (*claims, *inline.values())}
+                    assessments[scope] = {**row, 'evidence_ids':ids, 'facts':list(bound_facts.values()),
+                        'interpretation':prose(row['interpretation'],claims,symbols=members,inline=inline),
                         'evidence_cutoffs':{tf:sorted({visible[i]['cutoff'] for i in scoped
                             if visible[i]['timeframe']==tf and visible[i]['cutoff']}) for tf in TIMEFRAMES}}
                     examined.update(ids)
@@ -711,15 +833,23 @@ def run_research(*, run_id, index, members, coverage, context, clock, remaining,
                     require(isinstance(row, dict) and set(row) == {'question_id','resolution','reason','evidence_ids'}
                             and isinstance(row['question_id'], str)
                             and any(q['question_id'] == row['question_id'] for q in questions)
-                            and row['resolution'] in ('RESOLVED_BY_ALTERNATE','WITHDRAWN_NOT_DECISION_CHANGING'),
+                            and row['resolution'] in ('ANSWERED_INCONCLUSIVE', 'RESOLVED_BY_ALTERNATE',
+                                                      'WITHDRAWN_NOT_DECISION_CHANGING'),
                             'RESEARCH_QUESTION_DISPOSITION_CONTRACT')
                     ids = citations(row['evidence_ids'], visible)
                     target = next(q for q in questions if q['question_id'] == row['question_id'])
                     subject = target.get('scope', {})
-                    require(ids and all(visible[i]['qualification'] == 'QUALIFIED' for i in ids)
-                            and any(visible[i]['symbol'] == subject.get('symbol') and
-                                    visible[i]['timeframe'] in (subject.get('timeframe'),'CURRENT') for i in ids),
+                    scoped = {i for i in ids if visible[i]['symbol'] == subject.get('symbol')
+                              and visible[i]['timeframe'] in (subject.get('timeframe'),'CURRENT')}
+                    require(scoped and all(visible[i]['qualification'] == 'QUALIFIED' for i in ids)
+                            and not changed_research_dependencies({'evidence_ids':ids, 'historical':ids},
+                                                                 index.items, clock()),
                             'RESEARCH_QUESTION_DISPOSITION_EVIDENCE')
+                    if row['resolution'] == 'ANSWERED_INCONCLUSIVE':
+                        require(target['status'] == 'ANSWERED' and scoped & seen_answer(target),
+                                'RESEARCH_QUESTION_DISPOSITION_EVIDENCE')
+                    elif row['resolution'] == 'RESOLVED_BY_ALTERNATE':
+                        require(scoped - set(target['evidence_ids']), 'RESEARCH_QUESTION_DISPOSITION_EVIDENCE')
                     dispositions[row['question_id']] = {**row, 'evidence_ids':ids,
                                                         'reason':prose(row['reason'], symbols=members)}
                     examined.update(ids)
@@ -731,7 +861,8 @@ def run_research(*, run_id, index, members, coverage, context, clock, remaining,
                 errors.append({'action': 'EXAMINED', 'reason': str(error)})
             for raw in reply.get('findings', []):
                 try:
-                    entry = validate_finding(bind(raw), visible, members, clock(), evidence=index.items)
+                    entry = validate_finding(bind(raw), visible, members, clock(), evidence=index.items,
+                                             resolve=references.resolve if references else None)
                     original = findings.get(entry['id'])
                     require(original is None or (original['symbol'], original['timeframe']) ==
                             (entry['symbol'], entry['timeframe']), 'RESEARCH_FINDING_ID_COLLISION')
@@ -773,6 +904,9 @@ def run_research(*, run_id, index, members, coverage, context, clock, remaining,
                     'evidence_cutoffs':universe['evidence_cutoffs'], 'accepted_as_of':clock()}]
             last_completed = 'validate_research_content'
             operation = 'targeted_investigation'
+            slots = len(reply.get('investigate', ())) + len(reply.get('inspect', ()))
+            presentation_left = max(0, PACKET_BYTES // 2 - wire_size(feedback) - 256)
+            deferred = 0
             if reply.get('investigate'):
                 # Preserve the accepted interpretation before a slower source batch.
                 if any(k in reply for k in ('assessments','findings','context','external_context')):
@@ -784,7 +918,10 @@ def run_research(*, run_id, index, members, coverage, context, clock, remaining,
                 if progress:
                     progress(operation)
             for ordinal, question in enumerate(reply.get('investigate', []), 1):
+                budget = presentation_left // slots
+                slots -= 1
                 if usable_time() <= 0:
+                    slots -= len(reply['investigate']) - ordinal
                     errors.append({'action':'INVESTIGATE','reason':'RESEARCH_FINALIZATION_RESERVE'})
                     break
                 try:
@@ -799,38 +936,68 @@ def run_research(*, run_id, index, members, coverage, context, clock, remaining,
                     question_ids.add(qid)
                     questions.append(answer)
                     requested.update(answer.get('evidence_ids', ()))
-                    # Keep raw IDs in the audit question. Only present substantive summaries on the wire.
-                    budget = max(0, PACKET_BYTES // 2 - len(encode(feedback,compact=True).encode()))
                     last_completed, operation = 'targeted_investigation', 'investigation_presentation'
-                    view = index.answer_view(answer,clock(),budget)
+                    question_meta = {k:answer[k] for k in ('question_id', 'question', 'decision_effects',
+                                                          'status', 'reason', 'scope', 'essential') if k in answer}
+                    if answer.get('reason'):
+                        from .research_evidence import investigation_correction
+                        correction = investigation_correction(answer['reason'], question)
+                        if correction:
+                            question_meta['retry'] = correction
+                    view = index.answer_view(answer, clock(),
+                                             budget - wire_size({'question':question_meta}) - 20,
+                                             references=references)
+                    entry = {'question':{**question_meta, **view, 'evidence_ids':view['presented_ids']}}
+                    size = wire_size(entry) + 1
+                    if size > budget:
+                        view['presented_ids'] = []
+                        entry = {'question':{'question_id':qid, 'status':answer['status'],
+                            'detail_access':{'question_id':qid},
+                            'limitation':answer.get('reason') or 'Presentation capacity. Inspect this question.'}}
+                        size = wire_size(entry) + 1
+                    if size <= budget:
+                        feedback.append(entry)
+                        presentation_left -= size
+                    else:
+                        deferred += 1
                     ids = set(view['presented_ids'])
                     prepared.update(ids)
                     presented_answers[qid] = ids
                     answer['presented_ids'] = sorted(ids)
-                    show_items(view, 'observations')
-                    feedback.append({'question':{**{k:v for k,v in answer.items() if k!='evidence_ids'}, **view,
-                                                 'evidence_ids':view['presented_ids']}})
                 except ContractError as error:
                     if operation == 'investigation_presentation' or str(error) in TERMINAL_RESEARCH_CODES:
                         raise
-                    errors.append({'action': 'INVESTIGATE', 'reason': str(error)})
+                    from .research_evidence import investigation_correction
+                    issue = {'action': 'INVESTIGATE', 'reason': str(error)}
+                    if correction := investigation_correction(issue['reason'], question):
+                        issue['question_id'] = qid
+                        issue['retry'] = correction
+                    errors.append(issue)
                 investigation = None
             operation = 'evidence_inspection'
             for ordinal, question in enumerate(reply.get('inspect', []), 1):
+                budget = presentation_left // slots
+                slots -= 1
                 try:
-                    free = PACKET_BYTES // 2 - len(encode(feedback, compact=True).encode())
-                    require(free > 1024, 'RESEARCH_MODEL_PACKET_CAPACITY')
-                    page = index.inspect(bind(question), free)
+                    query = bind(question)
+                    if isinstance(query, dict) and 'question_id' in query:
+                        query = dict(query)
+                        key = query.pop('question_id')
+                        original = next((q for q in questions if q['question_id'] == key), None)
+                        require(original is not None and 'ids' not in query, 'RESEARCH_INSPECT_QUESTION')
+                        query['ids'] = original.get('evidence_ids', [])
+                    page = index.inspect(query, budget, references=references)
+                    entry = {'inspection':page}
+                    size = wire_size(entry) + 1
+                    if size > budget:
+                        deferred += 1
+                        continue
                     requested.update(row['id'] for row in page['items'])
                     inspected = {row['id'] for row in page['items'] if 'payload' in row}
                     prepared.update(inspected)
                     inspected_answers.update(inspected)
-                    if references:
-                        page = {**page, 'items':[dict(row) for row in page['items']]}
-                        show_items(page, 'items')
-                        if page['after']:
-                            page['after_ref'] = references.show(page['after'])
-                    feedback.append({'inspection': page})
+                    feedback.append(entry)
+                    presentation_left -= size
                 except ContractError as error:
                     correction = {'action':'INSPECT', 'reason':str(error)}
                     if references and isinstance(question, dict):
@@ -844,6 +1011,10 @@ def run_research(*, run_id, index, members, coverage, context, clock, remaining,
                             correction['unknown_references'] = [value[:80] for value in unknown[:10]]
                         correction['retry'] = 'Use a displayed ref or inspect by symbol, timeframe and kind.'
                     errors.append(correction)
+            if deferred:
+                feedback.append({'presentation_deferred':deferred,
+                                 'retry':'Inspect a submitted question_id or request the symbol, timeframe and kind '
+                                         'with fewer simultaneous inspection requests.'})
             revise = False
             if reply.get('finalize') and not (errors or reply.get('inspect') or reply.get('investigate')):
                 finalization_reason = None
@@ -901,9 +1072,9 @@ def run_research(*, run_id, index, members, coverage, context, clock, remaining,
                     scope_view = result.get('scope')
                     if not isinstance(scope_view, dict):
                         scope_view = {'symbol': symbol, 'timeframe': timeframe}
-                    view = index.answer_view({**result, 'scope': scope_view}, now, capacity // len(refresh_views))
+                    view = index.answer_view({**result, 'scope': scope_view}, now,
+                                             capacity // len(refresh_views), references=references)
                     prepared.update(view['presented_ids'])
-                    show_items(view, 'observations')
                     feedback.append({'refresh': view})
             rejections.extend(errors)
             if errors:
@@ -923,7 +1094,7 @@ def run_research(*, run_id, index, members, coverage, context, clock, remaining,
                         and any(index.items[i]['qualification'] == 'QUALIFIED'
                                 for row in market_context for i in row['evidence_ids'])):
                     state = 'COMPLETE' if active else 'COMPLETE_EMPTY'
-                elif references and usable_time() > 0 and not finalization_reason and (
+                elif references and usable_time() > 0 and (
                         outstanding or unassessed or stale or stale_context or obligations and not market_context):
                     unknown = sorted(f['id'] for f in findings.values() if f['status'] == 'UNKNOWN')
                     signature = fact_id(outstanding, unassessed, stale, stale_context, unknown, bool(market_context))
@@ -931,8 +1102,13 @@ def run_research(*, run_id, index, members, coverage, context, clock, remaining,
                         finalization_seen.add(signature)
                         feedback.append({'finalization': {'unassessed': unassessed, 'stale_findings': stale,
                             'current_market_context_unverified': stale_context, 'context_missing': not market_context,
-                            'essential_questions': [{k: q.get(k) for k in ('question_id', 'question', 'status', 'reason')}
-                                                    for q in questions if q['question_id'] in outstanding],
+                            'essential_questions': [
+                                {**{k:q.get(k) for k in ('question_id', 'question', 'status', 'reason', 'scope')},
+                                 'inspect':{'question_id':q['question_id']} if q['evidence_ids'] else None,
+                                 'next':('Interpret the answer, record ANSWERED_INCONCLUSIVE, or test a rival.'
+                                         if q['status'] == 'ANSWERED' else
+                                         'Choose a qualified alternative for this scope, or retain the gap.')}
+                                for q in questions if q['question_id'] in outstanding],
                             'unresolved_hypotheses': unknown,
                             'next': 'Continue with a decision-changing question, revise the interpretation, '
                                     'or finalize with a reason why further work would add little.'}})

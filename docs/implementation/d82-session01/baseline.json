@@ -1,0 +1,110 @@
+{
+  "archived": {
+    "questions": {
+      "beamx-1h-f2": {
+        "distinct": 0,
+        "duplicates": 0,
+        "kinds": {},
+        "observation_bytes": 2,
+        "observations": 0,
+        "usable": 0
+      },
+      "cc-4h-barflow": {
+        "distinct": 0,
+        "duplicates": 0,
+        "kinds": {},
+        "observation_bytes": 2,
+        "observations": 0,
+        "usable": 0
+      },
+      "eth-4h-methods-full": {
+        "distinct": 234,
+        "duplicates": 196,
+        "kinds": {
+          "CANDIDATE": 31,
+          "FACT": 280,
+          "HISTORY_CALCULATION": 1,
+          "METHOD": 87,
+          "STRUCTURAL_ROOM": 31
+        },
+        "observation_bytes": 1057953,
+        "observations": 430,
+        "usable": 207
+      }
+    },
+    "request_bytes": 1117542
+  },
+  "archived_stored_bytes": 1117543,
+  "local_peak_traced_python_bytes": 8306029,
+  "local_seconds_with_tracemalloc": 1.468548,
+  "matched_envelope": {
+    "questions": {
+      "beamx-1h-f2": {
+        "distinct": 0,
+        "duplicates": 0,
+        "kinds": {},
+        "observation_bytes": 2,
+        "observations": 0,
+        "usable": 0
+      },
+      "cc-4h-barflow": {
+        "distinct": 0,
+        "duplicates": 0,
+        "kinds": {},
+        "observation_bytes": 2,
+        "observations": 0,
+        "usable": 0
+      },
+      "eth-4h-methods-full": {
+        "distinct": 234,
+        "duplicates": 196,
+        "kinds": {
+          "CANDIDATE": 31,
+          "FACT": 280,
+          "HISTORY_CALCULATION": 1,
+          "METHOD": 87,
+          "STRUCTURAL_ROOM": 31
+        },
+        "observation_bytes": 1057953,
+        "observations": 430,
+        "usable": 207
+      }
+    },
+    "request_bytes": 1117542
+  },
+  "scripted_request": {
+    "questions": {
+      "beamx-1h-f2": {
+        "distinct": 0,
+        "duplicates": 0,
+        "kinds": {},
+        "observation_bytes": 2,
+        "observations": 0,
+        "usable": 0
+      },
+      "cc-4h-barflow": {
+        "distinct": 0,
+        "duplicates": 0,
+        "kinds": {},
+        "observation_bytes": 2,
+        "observations": 0,
+        "usable": 0
+      },
+      "eth-4h-methods-full": {
+        "distinct": 234,
+        "duplicates": 196,
+        "kinds": {
+          "CANDIDATE": 31,
+          "FACT": 280,
+          "HISTORY_CALCULATION": 1,
+          "METHOD": 87,
+          "STRUCTURAL_ROOM": 31
+        },
+        "observation_bytes": 1057953,
+        "observations": 430,
+        "usable": 207
+      }
+    },
+    "request_bytes": 1115969
+  }
+}

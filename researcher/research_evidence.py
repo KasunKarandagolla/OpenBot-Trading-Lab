@@ -20,6 +20,32 @@ from .screening import RequestBudget, closed_cutoff, failure_diagnostic, partiti
 
 BROAD_FIELDS = ('close', 'width16', 'quiet_percentile', 'progress16',
                 'prior_high16', 'prior_low16', 'tr_fraction', 'body_fraction')
+POINT_METHODS = ('M25', 'M26', 'M27', 'M29')
+EXECUTED_FLOW_METHODS = ('M21', 'M22')
+
+
+def investigation_correction(reason, question):
+    operation = question.get('operation') if isinstance(question, dict) else None
+    if reason == 'RESEARCH_POINT_SCOPE_REQUIRED':
+        return (f'SPECIALIST_POINT takes no start or end and requires one of {", ".join(POINT_METHODS)}. '
+                'Use RELATIVE_STRENGTH with an aligned closed window for historical benchmark comparison.')
+    if operation == 'SPECIALIST_EVIDENCE' and reason in (
+            'RESEARCH_METHOD_UNSUPPORTED', 'QUALIFIED_SPECIALIST_INPUT_UNAVAILABLE'):
+        return (f'For an aligned closed window, use SPECIALIST_EVIDENCE with {EXECUTED_FLOW_METHODS[0]} '
+                f'for executed trade flow or {EXECUTED_FLOW_METHODS[1]} for footprint, subject to qualified '
+                'source coverage. Other methods need an exact qualified retained observation. '
+                'Use BAR_FLOW without a method for candle taker aggregates, or SPECIALIST_POINT '
+                'without dates for current positioning or depth.')
+    if reason == 'RESEARCH_QUESTION_WINDOW':
+        return 'Provide closed, timeframe-aligned start and end within the supported 300-bar window.'
+    if reason == 'RESEARCH_METHOD_UNSUPPORTED':
+        return 'Use METHODS with M01 for swings, F2 for boundaries, or omit method for a comprehensive answer.'
+    if reason in ('FORMULA_SCOPE_REQUIRED', 'FORMULA_CURRENT_CUTOFF_REQUIRED'):
+        return 'Use the requested timeframe’s latest closed cutoff. Omit method, start and normally end.'
+    if reason == 'FORMULA_ARGUMENTS_REQUIRED':
+        return ('FORMULA_EVALUATE takes expression, units and minimum_bars. '
+                'FORMULA_SCREEN takes rules with formula, operator and threshold.')
+    return None
 
 
 def _number(value, units):
@@ -726,7 +752,7 @@ class ResearchEvidence:
         from .engine_capabilities import FAMILY_PATHS, METHOD_PATHS
         point = operation == 'SPECIALIST_POINT'
         if point:
-            require(method in ('M25','M26','M27','M29') and not {'start','end'} & raw.keys(),
+            require(method in POINT_METHODS and not {'start','end'} & raw.keys(),
                     'RESEARCH_POINT_SCOPE_REQUIRED')
             start = end = None
         elif formula:
@@ -1093,7 +1119,7 @@ class ResearchEvidence:
         if matches:
             return list(dict.fromkeys(matches))
         from .specialists import ORDERFLOW_TIMEFRAMES, footprint, trade_delta
-        require(method in ('M21','M22') and remaining() > 0,
+        require(method in EXECUTED_FLOW_METHODS and remaining() > 0,
                 'QUALIFIED_SPECIALIST_INPUT_UNAVAILABLE')
         if (method == 'M22' and 'orderflow_read' in self.live_scope and self.report['mode'] == 'LIVE'
                 and tf in ORDERFLOW_TIMEFRAMES

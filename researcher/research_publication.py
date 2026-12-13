@@ -4,6 +4,7 @@ from html import escape
 import re
 
 from .contracts import ContractError, digest, encode, utc
+from .research_loop import measurement_text
 
 
 OUTCOMES = {
@@ -22,7 +23,8 @@ def seal(report):
     clean = sanitize(report)
     cited = dict.fromkeys(
         i for entry in [*clean.get('market_context', ()), *clean.get('findings', ()),
-                        *clean.get('assessments', {}).values(), clean.get('external_context', {})]
+                        *clean.get('assessments', {}).values(),
+                        *clean.get('question_dispositions', {}).values(), clean.get('external_context', {})]
         for i in entry.get('evidence_ids', ()))
     clean['evidence_labels'] = {i:f'E{n}' for n, i in enumerate(cited, 1)}
     clean['revision'] = digest(encode(clean, compact=True).encode())
@@ -44,15 +46,10 @@ def render(report):
     lines = ['# Market research', '', f"**{OUTCOMES[state][1]}**", '',
              f"Evidence as of {report['as_of']}. Mode {report.get('mode', 'UNKNOWN')}.",
              f"Revision `{report['revision']}`.", '']
-    if type(report.get('research_duration_seconds')) in (float,int):
-        lines.extend([f"Runner time through report preparation was {report['research_duration_seconds']:.1f} seconds.",
-                      'Owner delivery time depends on a verified host receipt.', ''])
     if report.get('failure'):
         lines.extend([f"Run status detail `{report['failure']}`.", ''])
     scope_complete = scope.get('acquisition_complete')
-    if scope_complete is True:
-        lines.extend(['Quantitative acquisition completed for the verified scope.', ''])
-    elif scope_complete is None and state == 'FAILED':
+    if scope_complete is None and state == 'FAILED':
         lines.extend(['The report could not establish the final quantitative acquisition scope.', ''])
     if any(row.get('processing_status') == 'PARTIALLY_PROCESSED' for row in report.get('requests', ())):
         lines.extend(['The evidence document identifies the submission that was only partially processed.', ''])
@@ -130,13 +127,14 @@ def render(report):
         time_note = f"Includes dated closed evidence at {', '.join(dated)}. " if dated else ''
         lines.append(f"- {tf.upper()} assessment. {time_note}{assessment['interpretation']} "
                      f"[{refs(assessment['evidence_ids'])}]")
-    active, dated, rejected = [], [], []
+    active, dated, rejected, unresolved = [], [], [], []
     for finding in report['findings']:
-        group = (rejected if finding['status'] in ('REJECTED','UNKNOWN') else
+        group = (rejected if finding['status'] == 'REJECTED' else
+                 unresolved if finding['status'] == 'UNKNOWN' else
                  dated if finding['freshness'] != 'CURRENT' else active)
         group.append(finding)
     for title, group in (('Current opportunities', active), ('Dated and expired cases', dated),
-                         ('Rejected or unresolved hypotheses', rejected)):
+                         ('Rejected hypotheses', rejected), ('Unresolved hypotheses', unresolved)):
         if not group:
             continue
         lines.extend(['', f'## {title}', ''])
@@ -154,31 +152,49 @@ def render(report):
             scenario = finding['scenario']
             if scenario['status'] == 'CONDITIONAL_SCENARIO':
                 basis = scenario['basis']
-                lines.append(f"**Conditional magnitude.** {scenario['low']}–{scenario['high']} "
-                             f"{scenario['units']}. {scenario['assumptions']} [{refs([basis['evidence_id']])}]")
+                low = measurement_text(scenario['low'], '')
+                high = measurement_text(scenario['high'], scenario['units'])
+                lines.append(f"**Conditional magnitude.** {low}–{high}. {scenario['assumptions']}")
+                scale = measurement_text(basis['value'], basis['units'])
+                first = measurement_text(scenario['low_multiple'], '×')
+                last = measurement_text(scenario['high_multiple'], '×')
+                cutoff = f" through {basis['cutoff']}" if basis['cutoff'] else ''
+                lines.append(f"**Historical scale.** {basis['symbol']} {basis['timeframe'].upper()} "
+                             f"{basis['field'].replace('_', ' ')} {scale}{cutoff}. "
+                             f"Scenario scale {first}–{last}. [{refs([basis['evidence_id']])}]")
                 if scenario.get('rationale'):
                     lines.append(f"**Estimation basis.** {scenario['rationale']}")
                 if scenario['horizon_bars']:
-                    lines.append(f"**Scenario horizon.** {scenario['horizon_bars']} "
-                                 f"{finding['timeframe'].upper()} bars after the trigger.")
+                    lines.append(f"**Reassessment.** After {scenario['horizon_bars']} "
+                                 f"closed {finding['timeframe'].upper()} bars from the trigger.")
                 else:
-                    lines.append('**Timing.** Unknown.')
-            else:
-                lines.append('**Expected magnitude and timing.** Unknown.')
+                    lines.append('**Reassessment horizon.** Unestablished.')
+            elif group is active:
+                lines.append('**Conditional magnitude and timing.** Unestablished.')
             room = finding['room']
             if room['status'] in ('ROOM_OBSERVED', 'ROOM_EXHAUSTED'):
                 percent = (f" ({Decimal(str(room['room_bps'])) / 100:.2f}%)" if 'room_bps' in room else '')
                 cutoff = f" at {room['price_cutoff']}" if 'price_cutoff' in room else ''
-                lines.append(f"**Remaining structural room.** {room['gross_room']} {room['units']}{percent} "
-                             f"to the first opposing obstacle. "
-                             f"Price scope `{room['price_scope']}`{cutoff} "
+                distance = measurement_text(room['gross_room'], room['units'])
+                level = measurement_text(room['level'], room['units']) if 'level' in room else 'unavailable'
+                price_scope = ('evaluated close' if room['price_scope'] == 'LATEST_CLOSED_CUTOFF'
+                               else 'point price')
+                prefix = 'First opposing obstacle exhausted. ' if room['status'] == 'ROOM_EXHAUSTED' else ''
+                lines.append(f"**Remaining structural room.** {prefix}{distance}{percent} "
+                             f"from the {price_scope}{cutoff} to the first opposing obstacle at {level} "
                              f"[{refs([finding['room_evidence_id']])}].")
-            else:
+            elif group is active:
                 lines.append('**Remaining structural room.** Unknown.')
+            inline = {tuple(pair) for pair in finding.get('inline_fact_ids', ())}
             for fact in finding['facts']:
-                lines.append(f"- {fact['field']} {fact['value']} {fact['units']} · "
+                if (fact['evidence_id'], fact['field']) in inline:
+                    continue
+                value = measurement_text(fact['value'], fact['units'])
+                lines.append(f"- {fact['field'].replace('_', ' ')} {value} · "
                              f"{fact['symbol']} {fact['timeframe'].upper()} · "
                              f"{fact.get('temporal_use', 'CURRENT').lower()} [{refs([fact['evidence_id']])}].")
+            if inline:
+                lines.append(f"**Measurements cited above.** [{refs(sorted({i for i, _ in inline}))}]")
             if finding['support']:
                 lines.append(f"**Supporting evidence.** [{refs(finding['support'])}]")
             if finding['contradiction']:
@@ -189,14 +205,21 @@ def render(report):
                           if state == 'COMPLETE_EMPTY' else 'No current opportunity was finalized.'), ''])
     lines.extend(['', '## Open questions and evidence', ''])
     dispositions = report.get('question_dispositions', {})
+    unresolved_labels = {gap.partition(':')[2] for gap in report.get('completion_gaps', ())
+                         if gap.startswith('UNRESOLVED_QUESTION:')}
     for q in report.get('questions', []):
         disposition = dispositions.get(q['question_id'])
         if disposition:
-            lines.append(f"- {q['question']} {disposition['reason']} [{refs(disposition['evidence_ids'])}]")
+            outcome = {'ANSWERED_INCONCLUSIVE':'Inconclusive', 'RESOLVED_BY_ALTERNATE':'Alternative evidence',
+                       'WITHDRAWN_NOT_DECISION_CHANGING':'Withdrawn'}[disposition['resolution']]
+            lines.append(f"- {outcome}. {q['question']} {disposition['reason']} [{refs(disposition['evidence_ids'])}]")
         elif q['status'] != 'ANSWERED':
             lines.append(f"- {q['question']} Unanswered. `{q.get('reason','UNKNOWN')}`.")
+        elif q['question_id'] in unresolved_labels:
+            lines.append(f"- {q['question']} The answer still needs interpretation.")
     for gap in report.get('completion_gaps', []):
-        lines.append(f"- `{gap}`.")
+        if not gap.startswith('UNRESOLVED_QUESTION:'):
+            lines.append(f"- `{gap}`.")
     if report.get('finalization_reason'):
         lines.append(f"- Researcher's reason for stopping. {report['finalization_reason']}")
     faults = scope.get('source_faults', ())
@@ -206,7 +229,7 @@ def render(report):
                          f"Verified history covers the frozen cutoff at {fault['recovered_cutoff']}.")
     if any(fault.get('resolution') != 'EXACT_FROZEN_HISTORY_AVAILABLE' for fault in faults):
         lines.append('The evidence document records remaining source and coverage gaps.')
-    lines.extend(['', 'Evidence labels resolve to exact observations in the JSON document for this revision.', ''])
+    lines.extend(['', 'Evidence labels resolve to exact observations in the sealed JSON report.', ''])
     return '\n'.join(lines).encode()
 
 

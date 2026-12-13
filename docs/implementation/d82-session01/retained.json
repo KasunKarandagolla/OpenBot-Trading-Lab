@@ -1,0 +1,321 @@
+{
+  "archive_sha256": "5949eedb088d757ee73a3ceedd937bf89dd1a77abdbbfb250cc928454f254efe",
+  "archived_observations": {
+    "btc_ladder": "MIXED",
+    "candidate_id": "a5684a77c432972512b793a605d09bda64eefa572a7e5710566a5888d97e514b",
+    "cc_limitation": "Candle-reported taker buy minus sell volume. The aggregates do not establish executed price bins, trade sequence or absorption.",
+    "cc_numbers": {
+      "aggressor_delta_base": {
+        "units": "BASE",
+        "value": "8528240"
+      },
+      "aggressor_delta_quote": {
+        "units": "USDT",
+        "value": "610970.5980000"
+      }
+    },
+    "gross_room": "25.39",
+    "obstacle": "1517.70",
+    "original_rejections": [
+      {
+        "action": "INVESTIGATE",
+        "reason": "RESEARCH_METHOD_UNSUPPORTED"
+      },
+      {
+        "action": "FINDING",
+        "id": "eth-4h-continuation",
+        "reason": "RESEARCH_NUMERIC_CURRENT_SCOPE"
+      },
+      {
+        "action": "FINDING",
+        "id": "beamx-quiet-preparation",
+        "reason": "RESEARCH_NUMERIC_COMPARISON_SCOPE"
+      },
+      {
+        "action": "FINDING",
+        "id": "eth-4h-continuation",
+        "reason": "RESEARCH_ROOM_BINDING"
+      }
+    ],
+    "price": "1492.31",
+    "room_bps": "170.1389121563214077504003860",
+    "room_id": "599f6106d72b92744bf8cb8d0ee125c34aebaef35baf9861d503683a76648e6e"
+  },
+  "checked_exact_inspection": {
+    "records": 2,
+    "room_dependencies": 270
+  },
+  "commit": "f9d72f46fe210ce96be97f43a513212fa3fce80a",
+  "job_id": "20261213T100718Z-a7a38af9a1484803aaefe80f3d97d21e",
+  "retained_presentation": {
+    "archived": {
+      "questions": {
+        "beamx-1h-f2": {
+          "distinct": 0,
+          "duplicates": 0,
+          "kinds": {},
+          "observation_bytes": 2,
+          "observations": 0,
+          "usable": 0
+        },
+        "cc-4h-barflow": {
+          "distinct": 0,
+          "duplicates": 0,
+          "kinds": {},
+          "observation_bytes": 2,
+          "observations": 0,
+          "usable": 0
+        },
+        "eth-4h-methods-full": {
+          "distinct": 234,
+          "duplicates": 196,
+          "kinds": {
+            "CANDIDATE": 31,
+            "FACT": 280,
+            "HISTORY_CALCULATION": 1,
+            "METHOD": 87,
+            "STRUCTURAL_ROOM": 31
+          },
+          "observation_bytes": 1057953,
+          "observations": 430,
+          "usable": 207
+        }
+      },
+      "request_bytes": 1117542
+    },
+    "archived_stored_bytes": 1117543,
+    "local_peak_traced_python_bytes": 6549610,
+    "local_seconds_with_tracemalloc": 1.061936,
+    "matched_envelope": {
+      "questions": {
+        "beamx-1h-f2": {
+          "distinct": 22,
+          "duplicates": 0,
+          "kinds": {
+            "HISTORY_CALCULATION": 1,
+            "METHOD": 21
+          },
+          "observation_bytes": 26544,
+          "observations": 22,
+          "usable": 22
+        },
+        "cc-4h-barflow": {
+          "distinct": 1,
+          "duplicates": 0,
+          "kinds": {
+            "HISTORY_CALCULATION": 1
+          },
+          "observation_bytes": 732,
+          "observations": 1,
+          "usable": 1
+        },
+        "eth-4h-methods-full": {
+          "distinct": 239,
+          "duplicates": 0,
+          "kinds": {
+            "CANDIDATE": 32,
+            "FACT": 87,
+            "HISTORY_CALCULATION": 1,
+            "METHOD": 87,
+            "STRUCTURAL_ROOM": 32
+          },
+          "observation_bytes": 278006,
+          "observations": 239,
+          "usable": 212
+        }
+      },
+      "request_bytes": 341925
+    },
+    "scripted_request": {
+      "questions": {
+        "beamx-1h-f2": {
+          "distinct": 22,
+          "duplicates": 0,
+          "kinds": {
+            "HISTORY_CALCULATION": 1,
+            "METHOD": 21
+          },
+          "observation_bytes": 26544,
+          "observations": 22,
+          "usable": 22
+        },
+        "cc-4h-barflow": {
+          "distinct": 1,
+          "duplicates": 0,
+          "kinds": {
+            "HISTORY_CALCULATION": 1
+          },
+          "observation_bytes": 732,
+          "observations": 1,
+          "usable": 1
+        },
+        "eth-4h-methods-full": {
+          "distinct": 239,
+          "duplicates": 0,
+          "kinds": {
+            "CANDIDATE": 32,
+            "FACT": 87,
+            "HISTORY_CALCULATION": 1,
+            "METHOD": 87,
+            "STRUCTURAL_ROOM": 32
+          },
+          "observation_bytes": 278006,
+          "observations": 239,
+          "usable": 212
+        }
+      },
+      "request_bytes": 340352
+    }
+  },
+  "scripted_checks": {
+    "btc_inconclusive": {
+      "evidence_ids": [
+        "1efe4f2051c9264a4c869ff99cc409726a09a4c1e779e7870ea8c42df76a1c71"
+      ],
+      "question_id": "btc-4h-m01",
+      "reason": "The confirmed pivot ladder was mixed and leaves direction unresolved.",
+      "resolution": "ANSWERED_INCONCLUSIVE"
+    },
+    "cc_alternative_original_identity": "706fe4aeeb3a75eb2c9831d8c784c8793f6b1f0d822cd66d6241ea687ba6d3a0",
+    "numerical_replays": {
+      "agt-1h-breakout": {
+        "original_rejection": "RESEARCH_UNBOUND_NUMERIC_PROSE",
+        "revised_measured_fields": [
+          {
+            "available_at": "2026-12-13T10:13:36.886931+00:00",
+            "cutoff": "2026-12-13T10:00:00+00:00",
+            "evidence_id": "49db4c3d2fc7e9aba8192f75f0beaa23d9a12a1f75431cab1d459b7d9285c865",
+            "field": "close",
+            "qualification": "QUALIFIED",
+            "symbol": "AGTUSDT",
+            "temporal_use": "CURRENT",
+            "timeframe": "1h",
+            "units": "USDT_PER_BASE",
+            "value": "0.0323800"
+          },
+          {
+            "available_at": "2026-12-13T10:13:36.886931+00:00",
+            "cutoff": "2026-12-13T10:00:00+00:00",
+            "evidence_id": "49db4c3d2fc7e9aba8192f75f0beaa23d9a12a1f75431cab1d459b7d9285c865",
+            "field": "prior_high16",
+            "qualification": "QUALIFIED",
+            "symbol": "AGTUSDT",
+            "temporal_use": "CURRENT",
+            "timeframe": "1h",
+            "units": "USDT_PER_BASE",
+            "value": "0.0293000"
+          },
+          {
+            "available_at": "2026-12-13T10:13:36.886931+00:00",
+            "cutoff": "2026-12-13T10:00:00+00:00",
+            "evidence_id": "49db4c3d2fc7e9aba8192f75f0beaa23d9a12a1f75431cab1d459b7d9285c865",
+            "field": "quote_rvol32",
+            "qualification": "QUALIFIED",
+            "symbol": "AGTUSDT",
+            "temporal_use": "CURRENT",
+            "timeframe": "1h",
+            "units": "QUOTE_VOLUME_RATIO",
+            "value": "10.67793044767003435877020052"
+          }
+        ]
+      },
+      "beamx-quiet-preparation": {
+        "original_rejection": "RESEARCH_NUMERIC_COMPARISON_SCOPE",
+        "revised_measured_fields": [
+          {
+            "available_at": "2026-12-13T10:12:20.107098+00:00",
+            "cutoff": "2026-12-13T08:00:00+00:00",
+            "evidence_id": "13b58f86699bf3f7a6c223c387e6cab8130ed2a87cd2b5f0cb840bd9ee7a6d59",
+            "field": "close",
+            "qualification": "QUALIFIED",
+            "symbol": "BEAMXUSDT",
+            "temporal_use": "CURRENT",
+            "timeframe": "4h",
+            "units": "USDT_PER_BASE",
+            "value": "0.0035980"
+          },
+          {
+            "available_at": "2026-12-13T10:12:20.107098+00:00",
+            "cutoff": "2026-12-13T08:00:00+00:00",
+            "evidence_id": "13b58f86699bf3f7a6c223c387e6cab8130ed2a87cd2b5f0cb840bd9ee7a6d59",
+            "field": "quiet_percentile",
+            "qualification": "QUALIFIED",
+            "symbol": "BEAMXUSDT",
+            "temporal_use": "CURRENT",
+            "timeframe": "4h",
+            "units": "PERCENTILE_FRACTION",
+            "value": "0.0"
+          },
+          {
+            "available_at": "2026-12-13T10:12:20.107098+00:00",
+            "cutoff": "2026-12-13T08:00:00+00:00",
+            "evidence_id": "13b58f86699bf3f7a6c223c387e6cab8130ed2a87cd2b5f0cb840bd9ee7a6d59",
+            "field": "quote_rvol32",
+            "qualification": "QUALIFIED",
+            "symbol": "BEAMXUSDT",
+            "temporal_use": "CURRENT",
+            "timeframe": "4h",
+            "units": "QUOTE_VOLUME_RATIO",
+            "value": "0.6504899251924090472680751272"
+          }
+        ]
+      }
+    },
+    "report_excerpt": "# Market research\n\n**Partial research coverage or interpretation**\n\nEvidence as of 2026-12-13T10:32:42.968857+00:00. Mode RETAINED_REPLAY.\nRevision `6c0e080abfa81e39d9af0f172c5334a9bb63dde3521505b43a2c4dc852eaf19c`.\n\n## Executive market assessment\n\nNo source-linked market assessment was submitted.\n\n## Dated and expired cases\n\n### ETHUSDT \u00b7 4H\n\nConditional \u00b7 Developing \u00b7 Bullish. Confirmed higher lows support a conditional continuation. The evaluated close was 1492.31 USDT per base unit (ETHUSDT 4H close). The first obstacle leaves a narrow distance for the initial move.\n\n**Trigger.** Hold above the latest confirmed higher-low pivot on later qualified closes and extend beyond nearby range highs with rising participation.\n**Invalidation.** Close below the latest confirmed higher-low pivot, or rejection at the first opposing obstacle on rising participation.\n**Rival.** Benchmark-wide relief bounce inside compression; ETH lagging BTC on the higher timeframe over sixteen bars argues leadership is local and fragile.\n**Uncertainty.** Room is measured only to the first opposing obstacle of the bound trial candidate. Acceptance economics and the comparable ladder remain unknown; trial candidate evidence does not validate predictive effectiveness.\n**Last interpreted.** 2026-12-13T10:30:28.264357+00:00. Current applicability is unknown.\n**Conditional magnitude.** 42.191\u2013105.4775 USDT per base unit. A close through the first obstacle and a defended retest would reopen continuation.\n**Historical scale.** ETHUSDT 4H range 421.91 USDT per base unit through 2026-12-13T08:00:00+00:00. Scenario scale 0.1\u00d7\u20130.25\u00d7. [E7]\n**Estimation basis.** A small slice of the wider recent price excursion allows for compression. The upper bound needs acceptance beyond the first obstacle.\n**Reassessment.** After 3 closed 4H bars from the trigger.\n**Remaining structural room.** 25.39 USDT per base unit (1.70%) from the evaluated close at 2026-12-13T08:00:00+00:00 to the first opposing obstacle at 1517.7 USDT per base unit [E8].\n**Measurements cited above.** [E6]\n**Supporting evidence.** [E1, E2, E3, E4]\n**Contradicting evidence.** [E5]\n\n\nNo current opportunity was finalized.\n\n\n",
+    "report_findings_exact_sha256": "5d8639751fefa8f102a087bece1c08f84adcc2ca5ade0aa16d7d73bd80716fad",
+    "report_revision": "6c0e080abfa81e39d9af0f172c5334a9bb63dde3521505b43a2c4dc852eaf19c",
+    "report_sha256": "cf26faf9af9cf3a9aaba78c7e2d9af5f26830f6c05deeed4068fb262c04d988e",
+    "room_rejections": {
+      "missing_obstacle": "RESEARCH_ROOM_BINDING",
+      "other_candidate": "RESEARCH_ROOM_BINDING",
+      "stale_price": "RESEARCH_ROOM_BINDING",
+      "unseen_candidate": "RESEARCH_ROOM_BINDING",
+      "unseen_room": "RESEARCH_ROOM_BINDING",
+      "wrong_direction": "RESEARCH_ROOM_BINDING",
+      "wrong_reference": "RESEARCH_ROOM_BINDING",
+      "wrong_timeframe": "RESEARCH_ROOM_BINDING"
+    },
+    "scenario": {
+      "assumptions": "A close through the first obstacle and a defended retest would reopen continuation.",
+      "basis": {
+        "available_at": "2026-12-13T10:07:32.635436+00:00",
+        "cutoff": "2026-12-13T08:00:00+00:00",
+        "evidence_id": "861cc738f418c0549c901fc39e3257cdf81d161de35e093062dc140d14e49f38",
+        "field": "range",
+        "qualification": "QUALIFIED",
+        "symbol": "ETHUSDT",
+        "temporal_use": "HISTORICAL",
+        "timeframe": "4h",
+        "units": "USDT_PER_BASE",
+        "value": "421.91"
+      },
+      "high": "105.4775",
+      "high_multiple": "0.25",
+      "horizon_bars": 3,
+      "low": "42.1910",
+      "low_multiple": "0.10",
+      "method": "HISTORICAL_RANGE_SCENARIO",
+      "rationale": "A small slice of the wider recent price excursion allows for compression. The upper bound needs acceptance beyond the first obstacle.",
+      "status": "CONDITIONAL_SCENARIO",
+      "timeframe": "4h",
+      "units": "USDT_PER_BASE"
+    },
+    "scripted_finding_freshness_at_retained_terminal": "DATED_CONTEXT",
+    "specialist_error": "RESEARCH_METHOD_UNSUPPORTED",
+    "specialist_retry": "For an aligned closed window, use SPECIALIST_EVIDENCE with M21 for executed trade flow or M22 for footprint, subject to qualified source coverage. Other methods need an exact qualified retained observation. Use BAR_FLOW without a method for candle taker aggregates, or SPECIALIST_POINT without dates for current positioning or depth."
+  },
+  "simple_price_volume_relative_baseline": {
+    "cutoff": "2026-12-13T08:00:00+00:00",
+    "values": {
+      "BTCUSDT": {
+        "quote_volume_to_previous_32_median": "0.9258989341170244261739517408",
+        "return_over_16": "0.029641188950669303509343994"
+      },
+      "ETHUSDT": {
+        "quote_volume_to_previous_32_median": "0.9201694599563150038532131667",
+        "return_in_excess_of_BTC": "-0.005111125377092843582666434",
+        "return_over_16": "0.024530063573576459926677560"
+      }
+    }
+  }
+}
