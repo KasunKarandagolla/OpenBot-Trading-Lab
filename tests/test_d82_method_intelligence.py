@@ -132,14 +132,14 @@ class SharedMethodIntelligence(unittest.TestCase):
         self.assertEqual((reversal['stage'],rebreak['stage']),('INVALIDATED','CONFIRMED'))
         self.assertEqual((reversal['direction'],rebreak['direction']),(-1,1))
 
-        from researcher.method_engine import evaluate_methods
+        from researcher.engine_capabilities import analyze_selected
         at=history[-1].end
         member=replace(instrument(frozen.native_symbol),captured_at_utc=at)
         facts={b.id:Fact(b.id,member,'SELECTED_CLOSED_BAR',{'close':b.close},'USDT_PER_BASE',
             b.timeframe,b.end,b.end,b.end,b.end,'TEST_BARS','TEST_HASH',
             'EXACT_REPORTED',True,'QUALIFIED','SYNTHETIC',86400) for b in history}
-        methods=evaluate_methods(history,TICK,cutoff=at,as_of=at,references=(frozen,),families=result.values())
-        cards,references,_=formation_cards({'families':result.values(),'methods':methods},member,facts,
+        bundle=analyze_selected(history,TICK,cutoff=at,as_of=at,references=(frozen,))
+        cards,references,_=formation_cards({**bundle,'families':result.values()},member,facts,
             cutoff=at,as_of=at,mode='SYNTHETIC')
         report={'shortlist':[{'card_id':c.id,'room':{}} for c in cards],
             'mode':'SYNTHETIC','completed_at_utc':at}

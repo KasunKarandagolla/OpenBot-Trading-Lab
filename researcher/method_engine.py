@@ -359,6 +359,17 @@ def analyze_specialist_envelope(method,envelope,*,as_of):
         k:v for k,v in asdict(envelope).items() if k!='payload'}}
 
 
+def swing_ladder_method(bars, tick, *, as_of, swings=None, breaks=None):
+    if len(bars) < 5:
+        return result('M01', status='INSUFFICIENT_HISTORY', reason='FIVE_CLOSED_BARS_REQUIRED')
+    if swings is None:
+        swings = confirmed_swings(bars)
+    if breaks is None:
+        breaks = swing_breaks(bars, tick, as_of=as_of)
+    return result('M01', {'swings': swings, 'ladder': swing_ladder(swings),
+        'comparable_ladder': breaks['comparable_ladder'], 'comparable_pivot_ids': breaks['comparable_pivot_ids']})
+
+
 def evaluate_methods(bars,tick,*,cutoff,as_of,benchmark=None,references=(),families=None,inputs=None):
     bars=closed_prefix(bars,cutoff=cutoff,as_of=as_of);inputs=inputs or {}
     results={f'M{i:02d}':result(f'M{i:02d}') for i in range(1,32)}
@@ -371,9 +382,7 @@ def evaluate_methods(bars,tick,*,cutoff,as_of,benchmark=None,references=(),famil
     gaps=gap_lifecycle(bars,tick,as_of=as_of)
     ob=order_blocks(bars,tick,as_of=as_of,breaks=breaks) if len(bars)>=15 else []
     zones=[*refs,*(g['reference'] for g in gaps),*(o['reference'] for o in ob)]
-    if len(bars)>=5:results['M01']=result('M01',{'swings':swings,'ladder':swing_ladder(swings),
-        'comparable_ladder':breaks['comparable_ladder'],'comparable_pivot_ids':breaks['comparable_pivot_ids']})
-    else:results['M01']=result('M01',status='INSUFFICIENT_HISTORY',reason='FIVE_CLOSED_BARS_REQUIRED')
+    results['M01']=swing_ladder_method(bars,tick,as_of=as_of,swings=swings,breaks=breaks)
     # MSS requires an opposing significant break + same-side prior sweep + displacement.
     mss=[]
     for e in breaks['events']:
@@ -415,8 +424,11 @@ def evaluate_methods(bars,tick,*,cutoff,as_of,benchmark=None,references=(),famil
         results['M11']=result('M11',ote(**params))
     elif len(swings)>=2:
         end=swings[-1];starts=[s for s in swings[:-1] if s['kind']!=end['kind'] and s['index']<end['index']]
-        if starts:results['M11']=result('M11',ote(start=starts[-1],end=end,price=bars[-1].close,
-            known_at=end['known_at'],at=as_of,zones=zones,zone_states=zone_states))
+        if starts:
+            results['M11']=result('M11',ote(start=starts[-1],end=end,price=bars[-1].close,
+                known_at=end['known_at'],at=as_of,zones=zones,zone_states=zone_states))
+            results['M11']['evaluation_clock_scope'] = [
+                r.id for r in zones if utc(r.available_at)<=utc(as_of)<=utc(r.valid_until)]
     if 'M12' in inputs:
         try:
             supplied = inputs['M12']

@@ -6,7 +6,7 @@ from decimal import Decimal, DecimalException
 
 from .contracts import ContractError, digest, encode, utc
 from . import external_context
-from .research import fact_id
+from .research import EvidenceConflict, TERMINAL_RESEARCH_CODES, fact_id, same_evidence_value
 from .screening import closed_cutoff, failure_diagnostic
 
 REQUEST = 'openbot.research-interaction.request.v1'
@@ -100,7 +100,8 @@ class EvidenceIndex:
 
     def add(self, kind, symbol, timeframe, cutoff, payload, *, evidence_id=None,
             numbers=None, dependencies=(), nominated=False, valid_until=None,
-            qualification=None, available_at=None, point_route=None, evaluation=False):
+            qualification=None, available_at=None, point_route=None, evaluation=False,
+            producer='EvidenceIndex.add'):
         dependencies = sorted(set(dependencies))
         identity = (kind, symbol, timeframe, cutoff, payload)
         if evaluation:
@@ -111,11 +112,16 @@ class EvidenceIndex:
                 'depends_on': dependencies, 'nominated': nominated,
                 'valid_until': valid_until, 'qualification': qualification or ('QUALIFIED' if numbers else 'DESCRIPTIVE'),
                 'available_at': available_at, 'point_route': point_route}
-        previous = self.items.setdefault(evidence_id, item)
-        if evaluation:
-            # A rerun of the same calculation keeps its first known availability.
-            item['available_at'] = previous['available_at']
-        require(previous == item, 'RESEARCH_EVIDENCE_ID_COLLISION')
+        previous = self.items.get(evidence_id)
+        if previous is None:
+            self.items[evidence_id] = item
+        else:
+            if evaluation:
+                # New read times alone do not create new analytical evidence.
+                item['available_at'] = previous['available_at']
+            if not same_evidence_value(previous, item):
+                raise EvidenceConflict(evidence_id, kind, symbol, timeframe, cutoff,
+                                       previous, item, producer=producer)
         return evidence_id
 
     def inspect(self, question, capacity):
@@ -805,7 +811,7 @@ def run_research(*, run_id, index, members, coverage, context, clock, remaining,
                     feedback.append({'question':{**{k:v for k,v in answer.items() if k!='evidence_ids'}, **view,
                                                  'evidence_ids':view['presented_ids']}})
                 except ContractError as error:
-                    if operation == 'investigation_presentation' or str(error) == 'RESEARCH_EVIDENCE_ID_COLLISION':
+                    if operation == 'investigation_presentation' or str(error) in TERMINAL_RESEARCH_CODES:
                         raise
                     errors.append({'action': 'INVESTIGATE', 'reason': str(error)})
                 investigation = None

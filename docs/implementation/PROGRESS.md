@@ -4116,3 +4116,29 @@ replay used archived inputs and scripted researcher replies.
 - Release skill 8.7.0 improves operation selection and the interpretation of
   answers. Effective model identity, owner receipt and prospective live
   behavior require separate evidence. Trading remained disabled throughout.
+
+
+## 2026-12-13 · D82 investigation evidence identity
+
+- Start at the approved 8.7.0 commit `675c9e573189dd99061394f93de681c172046b8c`.
+  The retained 54-bar M01 and 30-bar F2 sequence reproduced the original
+  collision on the baseline. The stored and attempted records shared the same
+  family/reference identity but differed in their response hash. The working
+  fact had already been overwritten when the index rejected it.
+- Scope method and formation identities to the evaluated bars, applicable
+  reducer inputs and versions, supporting source evidence, and qualification.
+  Retain frozen structural IDs, original evidence and first availability.
+  Compare canonical content when reading an archived representation.
+- Stage new investigation facts and index entries until registration succeeds.
+  Conflicts within the staged writes remain visible on the affected answer.
+  Shared-state integrity errors, cancellation and deadlines still stop the run.
+- Named M01 and F2 investigations returned the same retained analytical values
+  with fewer calculations and evidence writes. The unfiltered retained windows
+  independently verified distinct formation facts and unchanged prior facts.
+  A separate scripted continuation reached compact reconciliation and verified
+  atomic local publication. Its missing provider responses are synthetic.
+- The retained POWR compact request remains 9,890 bytes. Configuration
+  validation remained VALID. The historical archive assertions stay in place.
+  Skill 8.7.0, revision 23, requires no analytical instruction changes.
+  Implementation and verification were offline. Live acceptance, serving-model
+  attestation and owner delivery remain separate gates.

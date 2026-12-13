@@ -874,6 +874,9 @@ def failure_diagnostic(error, category, phase, **operation):
         elif re.fullmatch(r'(?:RESEARCH|RUNNER|FILE|EXTERNAL_CONTEXT)_[A-Z0-9_]{1,88}', str(error)):
             # Ordinary runner and research contract reasons are symbolic.
             diagnostic['contract_code'] = str(error)
+    from .research import EvidenceConflict
+    if isinstance(error, EvidenceConflict):
+        diagnostic['conflict'] = error.diagnostic
     project = Path(__file__).resolve().parent
     frame = error.__traceback__
     while frame is not None:

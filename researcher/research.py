@@ -1,5 +1,6 @@
 """Typed Session 4 research evidence. No execution or provider write surface."""
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
+import re
 from decimal import Decimal
 from .contracts import ContractError, Instrument, Fidelity, number, utc, digest, encode
 
@@ -58,7 +59,75 @@ class Fact:
                  and self.fidelity in {'EXACT_REPORTED','SYNCHRONIZED_REMOTE_RECONSTRUCTION'}))
 
 
+TERMINAL_RESEARCH_CODES = frozenset({
+    'RESEARCH_EVIDENCE_ID_COLLISION', 'IMMUTABLE_REFERENCE_DRIFT',
+    'RUN_ABSOLUTE_RUNTIME_LIMIT', 'RUNNER_CANCELLATION_REQUESTED',
+})
+
+
 def fact_id(*parts): return digest(encode(parts).encode())
+
+
+def same_evidence_value(previous, incoming):
+    """Match typed values and their canonical archived JSON representation."""
+    return previous == incoming or encode(previous, compact=True) == encode(incoming, compact=True)
+
+
+class EvidenceConflict(ContractError):
+    """An immutable evidence ID was reused with incompatible content."""
+
+    def __init__(self, evidence_id, kind, symbol, timeframe, cutoff, previous, incoming, *, producer):
+        super().__init__('RESEARCH_EVIDENCE_ID_COLLISION')
+        self.diagnostic = {
+            'evidence_id': (evidence_id if re.fullmatch(r'[a-f0-9]{64}', evidence_id)
+                            else fact_id(evidence_id)),
+            'evidence_type': kind, 'symbol': symbol, 'timeframe': timeframe,
+            'cutoff': cutoff, 'identity_producer': producer,
+            'existing_sha256': fact_id(previous), 'incoming_sha256': fact_id(incoming),
+            'differing_fields': self._changed(previous, incoming),
+        }
+        for side, record in (('existing', previous), ('incoming', incoming)):
+            payload = record.get('payload', record)
+            inputs = {key: payload[key] for key in
+                      ('evaluation_inputs_sha256', 'source_response_sha256', 'response_hash')
+                      if isinstance(payload.get(key), str) and re.fullmatch(r'[a-f0-9]{64}', payload[key])}
+            if 'depends_on' in record:
+                inputs['dependencies_sha256'] = fact_id(record['depends_on'])
+            if inputs:
+                self.diagnostic[side + '_inputs'] = inputs
+
+    @staticmethod
+    def _changed(previous, incoming):
+        changed = []
+        for key in sorted(previous.keys() | incoming.keys()):
+            if key in previous and key in incoming and same_evidence_value(previous[key], incoming[key]):
+                continue
+            if key == 'payload' and isinstance(previous.get(key), dict) and isinstance(incoming.get(key), dict):
+                changed.extend('payload.' + k for k in EvidenceConflict._changed(previous[key], incoming[key]))
+            else:
+                changed.append(key if key in _DIAGNOSTIC_FIELDS else 'other')
+        return list(dict.fromkeys(changed))
+
+
+_DIAGNOSTIC_FIELDS = {field.name for field in fields(Fact)} | {
+    'kind', 'symbol', 'cutoff', 'payload', 'numbers', 'depends_on', 'nominated', 'valid_until',
+    'point_route', 'method', 'status', 'result', 'reference_id', 'formula_version',
+    'evaluation_inputs_sha256', 'evaluation_window', 'source_response_sha256', 'claim_scope',
+    'open', 'high', 'low', 'close', 'open_ms', 'end', 'source_hash', 'base_volume', 'quote_volume',
+    'buy_base', 'buy_quote', 'trades', 'volume_units', 'atr', 'tick', 'lo', 'hi', 'source_ids',
+    'dependency_ids', 'available_at', 'direction', 'occurred_from', 'occurred_to', 'evidence',
+    'availability_basis', 'formation', 'event_ids', 'candidate_id', 'room_bps', 'gross_room',
+}
+
+
+def register_fact(facts, fact, *, producer):
+    previous = facts.get(fact.id)
+    if previous is None:
+        facts[fact.id] = fact
+    elif previous != fact:
+        raise EvidenceConflict(fact.id, 'FACT', fact.instrument.native_symbol, fact.timeframe,
+                               fact.window_end, vars(previous), vars(fact), producer=producer)
+    return fact.id
 
 
 def cited(ids, facts, *, as_of, native_symbol=None, qualified=False):

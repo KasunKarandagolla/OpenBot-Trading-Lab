@@ -478,9 +478,10 @@ def shock_family(bars,tick,*,liquidation=None,latest=False,as_of=None):
 
 
 def evaluate_families(bars,tick,*,cutoff,as_of,benchmark=None,references=(),profiles=(),event_anchor=None,liquidation=None,
-                      current_episodes=False):
+                      current_episodes=False, selection=None):
     bars=closed_prefix(bars,cutoff=cutoff,as_of=as_of)
-    if not bars:return [hypothesis('F'+str(i)) for i in range(1,10)]
+    wanted = {selection} if selection else {'F'+str(i) for i in range(1,10)}
+    if not bars:return [hypothesis(f) for f in sorted(wanted)]
     tick=D(tick)
     if benchmark is not None:
         benchmark=closed_prefix(benchmark,cutoff=cutoff,as_of=as_of)
@@ -489,21 +490,32 @@ def evaluate_families(bars,tick,*,cutoff,as_of,benchmark=None,references=(),prof
     refs=tuple(r for r in references if utc(r.known_at)<=utc(cutoff) and utc(r.available_at)<=utc(as_of))
     if any(r.native_symbol!=bars[0].native_symbol or r.timeframe!=bars[0].timeframe for r in refs):
         raise ContractError('REFERENCE_BAR_IDENTITY')
-    balance=balance_references(bars,tick)
-    if current_episodes:
+    balance=balance_references(bars,tick) if wanted & {'F6','F7'} else ()
+    if current_episodes and wanted & {'F6','F7'}:
         for end in range(len(bars)-4,max(31,len(bars)-33),-4):
             found=balance_references(bars,tick,baseline_end=end)
             if found:balance=found;break
-    result=[continuation(bars,tick,latest=current_episodes),compression_family(bars,tick,refs,latest=current_episodes),
-            value_reversion(bars,tick,balance,latest=current_episodes,**(event_anchor or {})),relative_family(bars,benchmark,refs,latest=current_episodes),
-            shock_family(bars,tick,liquidation=liquidation,latest=current_episodes,as_of=as_of)]
-    for profile in profiles:
+    result=[]
+    if 'F1' in wanted:
+        result.append(continuation(bars,tick,latest=current_episodes))
+    if 'F3' in wanted:
+        result.append(compression_family(bars,tick,refs,latest=current_episodes))
+    if 'F7' in wanted:
+        result.append(value_reversion(bars,tick,balance,latest=current_episodes,**(event_anchor or {})))
+    if 'F8' in wanted:
+        result.append(relative_family(bars,benchmark,refs,latest=current_episodes))
+    if 'F9' in wanted:
+        result.append(shock_family(bars,tick,liquidation=liquidation,latest=current_episodes,as_of=as_of))
+    for profile in profiles if 'F6' in wanted else ():
         try:
             if utc(profile['window_end'])>utc(cutoff):raise ContractError('PROFILE_WINDOW_AFTER_CUTOFF')
             result.extend(profile_rotation(profile,bars,tick,as_of=as_of))
         except ContractError as error:
             result.append(hypothesis('F6',state='SOURCE_UNKNOWN',details={'profile_reason':str(error)}))
     for candidates,group in ((refs,('F2','F4','F5')),(balance,('F6',))):
+        group = tuple(f for f in group if f in wanted)
+        if not group:
+            continue
         if not candidates:
             result.extend(hypothesis(f,state='SOURCE_UNKNOWN',
                 details={'reason':'PREKNOWN_MEANINGFUL_REFERENCE_REQUIRED'}) for f in group)

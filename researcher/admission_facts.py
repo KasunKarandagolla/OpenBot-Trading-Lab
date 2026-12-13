@@ -2,7 +2,7 @@
 from decimal import Decimal as D
 import time
 from .contracts import utc,number,digest,encode
-from .research import Fact,fact_id
+from .research import Fact,fact_id,register_fact
 from .observations import WIDTHS
 from .economic_sources import book_cost
 
@@ -16,9 +16,9 @@ def attach(card,facts,references,bars,instrument,source,depth,assumptions,*,as_o
         received_at=max((available,received),key=utc)
         fid=fact_id(instrument.native_symbol,card.mode,measurement,value,units,card.timeframe,
             end,available,received_at,provider,source_hash,age)
-        if fid not in facts:
-            facts[fid]=Fact(fid,instrument,measurement,value,units,card.timeframe,end,available,available,
-                received_at,provider,source_hash,'EXACT_REPORTED',True,'QUALIFIED',card.mode,age)
+        register_fact(facts,Fact(fid,instrument,measurement,value,units,card.timeframe,end,available,available,
+            received_at,provider,source_hash,'EXACT_REPORTED',True,'QUALIFIED',card.mode,age),
+            producer='admission_facts.attach')
         ids.append(fid)
     add('DECISION_PRICE',(ref.lo+ref.hi)/2,'USDT_PER_BASE',end=ref.known_at,available=ref.available_at,
         provider='FROZEN_REFERENCE_LEDGER:'+ref.id,source_hash=digest(encode(ref).encode()))

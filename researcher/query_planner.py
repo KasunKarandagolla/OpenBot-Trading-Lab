@@ -5,7 +5,7 @@ empty. No agent tool entitlement is treated as a runtime Python capability.
 """
 from dataclasses import dataclass
 from .contracts import ContractError, encode, utc
-from .research import Fact, fact_id
+from .research import Fact, fact_id, TERMINAL_RESEARCH_CODES
 from .transport import ProviderError
 
 OPERATIONS=frozenset({'market_candles','formula_evaluate','screener_run',
@@ -249,6 +249,8 @@ class QueryPlanner:
                 reason = 'SOURCE_IO_FAILURE'
             except ContractError as error:
                 code = error.args[0] if len(error.args) == 1 else None
+                if isinstance(code, str) and code in TERMINAL_RESEARCH_CODES:
+                    raise
                 reason = (code if code in ('OFFLINE_SOURCE_UNAVAILABLE', 'INSUFFICIENT_HISTORY',
                                            'SELECTED_RECONSTRUCTION_UNAVAILABLE')
                           else 'SOURCE_OR_VALIDATION_FAILURE')

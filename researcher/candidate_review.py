@@ -7,7 +7,7 @@ from dataclasses import dataclass, asdict, replace
 from decimal import Decimal as D
 from functools import lru_cache,cached_property
 from .contracts import ContractError, utc, number
-from .research import cited, fact_id
+from .research import cited, fact_id, register_fact
 from .structures import Reference, reference_summary
 
 
@@ -179,7 +179,7 @@ def formation_cards(bundle, instrument, facts, *, cutoff, as_of, mode,
             # Reducers must use the same immutable numbers and chronology as
             # the card. An unmatched prior seed remains archived evidence.
             continue
-        if not set(r.source_ids)<=facts.keys():continue
+        if not all(i in facts for i in r.source_ids):continue
         refs.append(r)
         # Family states are independent. An invalidated rival cannot invalidate
         # a surviving primary. Keep every event and its original chronology.
@@ -198,20 +198,24 @@ def formation_cards(bundle, instrument, facts, *, cutoff, as_of, mode,
                 against=tuple(e['id'] for e in other['timeline'] if e['stage']=='INVALIDATED') if other else ()
                 hys.append(Hypothesis(f,direction,other['verdict'] if other else 'UNKNOWN',support,against,
                     DISCRIMINATORS.get(f,'Can the NULL/no-economic-opportunity explanation survive current room and source checks?')))
-            # A primary can coexist with multiple family interpretations. Each
-            # hypothesis has its own identity inside the shared reference graph.
-            fid=fact_id(rid,fam,cutoff,'FORMATION_6B')
+            # The reference stays frozen. Its evaluation depends on the
+            # analyzed window, reducer inputs and independently scoped qualification.
             availability=max([r.available_at,*(e['available_at'] for e in ordered),cutoff],key=utc)
             qualified=fam in qualified_families
-            facts[fid]=Fact(fid,instrument,'CAUSAL_SEQUENCE',True,'BOOLEAN',r.timeframe,cutoff,
-                availability,availability,availability,'SELECTED_FORMATION_6B',
-                fact_id(sorted({facts[i].response_hash for i in r.source_ids if i in facts}),h),
-                'SYNCHRONIZED_REMOTE_RECONSTRUCTION',True,'QUALIFIED' if qualified else 'TRIAL',mode,7200)
-            details_id=fact_id(rid,fam,cutoff,'FAMILY_OBSERVATIONS',h['details'])
-            facts[details_id]=Fact(details_id,instrument,'FAMILY_OBSERVATIONS',h['details'],'STRUCTURAL_OBSERVATIONS',
-                r.timeframe,cutoff,cutoff,availability,availability,'SELECTED_FORMATION_6B',
-                facts[fid].response_hash,'SYNCHRONIZED_REMOTE_RECONSTRUCTION',True,
-                'QUALIFIED' if qualified else 'TRIAL',mode,7200)
+            source_hashes=tuple(sorted({facts[i].response_hash for i in r.source_ids}))
+            identity=(rid,fam,cutoff,bundle['evaluation_inputs_sha256'],h['formula_version'],
+                      source_hashes,mode,qualified)
+            fid=fact_id('FORMATION_6B_V2',*identity)
+            response_hash=fact_id(source_hashes,h)
+            register_fact(facts,Fact(fid,instrument,'CAUSAL_SEQUENCE',True,'BOOLEAN',r.timeframe,cutoff,
+                availability,availability,availability,'SELECTED_FORMATION_6B',response_hash,
+                'SYNCHRONIZED_REMOTE_RECONSTRUCTION',True,'QUALIFIED' if qualified else 'TRIAL',mode,7200),
+                producer='formation_cards')
+            details_id=fact_id('FAMILY_OBSERVATIONS_V2',*identity)
+            register_fact(facts,Fact(details_id,instrument,'FAMILY_OBSERVATIONS',h['details'],'STRUCTURAL_OBSERVATIONS',
+                r.timeframe,cutoff,cutoff,availability,availability,'SELECTED_FORMATION_6B',response_hash,
+                'SYNCHRONIZED_REMOTE_RECONSTRUCTION',True,'QUALIFIED' if qualified else 'TRIAL',mode,7200),
+                producer='formation_cards')
             mids=tuple(dict.fromkeys((*FAMILY_METHODS[fam],*initiator_methods)))
             formation={'version':'interpretation-d82.1','families':fams,
                 'primary':fam,'methods':{m:{'status':methods[m]['status'],'reason':methods[m]['reason'],
