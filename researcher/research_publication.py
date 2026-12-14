@@ -183,13 +183,14 @@ def render(report):
                 lines.append('**Conditional magnitude.** Unestablished.')
             horizon = finding.get('reassess_after_bars') or scenario.get('horizon_bars')
             if horizon:
-                lines.append(f"**Reassessment.** After {horizon} closed {finding['timeframe'].upper()} bars from the trigger.")
+                unit = 'bar' if horizon == 1 else 'bars'
+                lines.append(f"**Reassessment.** After {horizon} closed {finding['timeframe'].upper()} {unit} from the trigger.")
             elif group is active:
                 lines.append('**Reassessment horizon.** Unestablished.')
             room_shown = False
             for room, evidence_id in ((finding['room'],finding['room_evidence_id']),
                                       (finding.get('higher_room'),finding.get('higher_room_evidence_id'))):
-                if not current or not room or room['status'] not in ('ROOM_OBSERVED','ROOM_EXHAUSTED'):
+                if not current or not room or room['status'] not in ('ROOM_OBSERVED','ROOM_AT_OBSTACLE','ROOM_EXHAUSTED'):
                     continue
                 room_shown = True
                 percent = (f" ({Decimal(str(room['room_bps'])) / 100:.2f}%)" if 'room_bps' in room else '')
@@ -197,7 +198,8 @@ def render(report):
                 distance = measurement_text(room['gross_room'], room['units'])
                 level = measurement_text(room['level'], room['units']) if 'level' in room else 'unavailable'
                 price_scope = 'evaluated close' if room['price_scope']=='LATEST_CLOSED_CUTOFF' else 'point price'
-                prefix = 'First opposing obstacle exhausted. ' if room['status']=='ROOM_EXHAUSTED' else ''
+                prefix = {'ROOM_EXHAUSTED':'First opposing obstacle exhausted. ',
+                          'ROOM_AT_OBSTACLE':'Price has reached the near edge. '}.get(room['status'],'')
                 lane = room.get('obstacle_timeframe')
                 label = f'{lane.upper()} structural obstacle' if lane else 'Remaining structural room'
                 lines.append(f"**{label}.** {prefix}{distance}{percent} from the {price_scope}{cutoff} "

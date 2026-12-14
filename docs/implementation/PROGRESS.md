@@ -4185,3 +4185,19 @@ replay used archived inputs and scripted researcher replies.
 - The [review package](d82-session02a/README.md) includes the decision register,
   verification commands and results, requirement reconciliation, handoff and
   rollback. No live market, model, execution or deployment action was performed.
+
+## 2026-12-14 ? D82 Session 02B corrective amendment
+
+The amendment starts at the published Session 02B review commit
+`c81e0e9cd27f0e5f4dd446f19a7a74cf47d73130`. The existing broker now
+uses direction-aware obstacle lifecycles, derives references from applicable
+cached closed histories, and rechecks both local and higher room before
+publication. Refresh preserves the original evidence and uses each obstacle's
+prior cutoff. F3 and M30 have separate revised versions.
+
+Both ordinary file-worker scenarios passed with the full universe, a
+mature-versus-early comparison, an unclassified inquiry, and the smaller
+dual-scope specialist refresh. The exact private paths were recovered.
+The baseline passed two private controls and the corrective implementation
+passed all three. The [review package](d82-session02b/README.md) records
+criteria, measurements, read-only boundaries and owner-host acceptance.

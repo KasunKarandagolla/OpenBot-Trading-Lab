@@ -2,7 +2,7 @@
 name: openbot-market-research
 description: Conduct independent, read-only market research on one owner request and deliver its evidence-linked report.
 metadata:
-  version: "8.9.0"
+  version: "8.9.1"
 ---
 
 ## One authorized job
@@ -171,10 +171,13 @@ Use the fields you need:
   corresponding candidate from the room when both have been shown. Choose the
   room with the relevant reference, direction and first compatible obstacle.
   Use higher_room_evidence_id for a separate verified higher-lane obstacle on
-  the same candidate. Include prospective_view when it explains how much of
-  the development remains or what would change its priority. Use the optional
-  reassess_after_bars when the trigger has a meaningful review interval even
-  if magnitude is unknown.
+  the same candidate. When refresh returns updated room, use the refreshed
+  candidate binding for both lanes and read the original obstacle recheck.
+  Reaching an edge, consuming a zone and invalidating the original reference
+  describe different observations. Include prospective_view when it explains
+  how much of the development remains or what would change its priority.
+  Use reassess_after_bars when the trigger has a meaningful review interval
+  even if magnitude is unknown.
 - In finding prose or an assessment's interpretation use
   `{number:DISPLAYED_REF.field}` to select a verified measurement. The runner
   supplies the value, units, symbol and timeframe. Assessments also cite the

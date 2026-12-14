@@ -308,6 +308,31 @@ def outside_close(ref, bar):
     return ref.direction * (bar.close - level) > ref.buffer
 
 
+ROOM_ZONES = frozenset({'FVG_CANDIDATE', 'IFVG_CANDIDATE', 'ORDER_BLOCK_CANDIDATE',
+                         'SUPPLY_DEMAND_CANDIDATE', 'BREAKER_CANDIDATE'})
+
+
+def obstacle_state(ref, bars, direction, *, as_of):
+    if utc(ref.valid_until) < utc(as_of):
+        return 'EXPIRED'
+    if utc(ref.available_at) > utc(as_of):
+        return 'UNAVAILABLE'
+    if ref.kind in ROOM_ZONES:
+        # Zone direction describes the defending side. A visit alone consumes nothing.
+        lifecycle = zone_lifecycle(ref, bars, as_of=as_of)
+        if lifecycle['accepted_breach']:
+            return 'INVALIDATED'
+        return 'CONSUMED' if lifecycle['cumulative_range_overlap'] == 1 else 'ACTIVE'
+    if ref.kind in {'TRUE_POC', 'TRUE_HVN_LVN', 'TRUE_VA_EDGE'}:
+        return 'ACTIVE'
+    far_edge = ref.hi if direction == 1 else ref.lo
+    known = int(utc(ref.known_at).timestamp() * 1000)
+    if any(bar.open_ms >= known and direction * (bar.close - far_edge) > ref.buffer
+           for bar in bars if utc(bar.end) <= utc(as_of) and utc(bar.received_at) <= utc(as_of)):
+        return 'CONSUMED'
+    return 'ACTIVE'
+
+
 def swing_breaks(bars,tick,*,as_of,swings=None,atr=None):
     bars=visible_bars(bars,as_of)
     scale=(wilder_atr(bars) if len(bars)>=15 else ()) if atr is None else atr
@@ -404,6 +429,19 @@ def zone_lifecycle(ref,bars,*,as_of):
         'visits':visits,'mitigation_fraction_bar_overlap':fraction,'cumulative_range_overlap':cumulative,
         'accepted_breach':breach is not None,
         'breaker_candidate':flipped,'intrabar_execution':None}
+
+
+def flipped_zone_reference(ref, lifecycle, bars):
+    """Freeze a distinct reference only once the opposite retest is observed."""
+    if not lifecycle['role_flip_active']:
+        return None
+    flip = next(e for e in lifecycle['events'] if e['kind'] in
+                ('IFVG_OPPOSITE_SIDE_RETEST', 'BREAKER_OPPOSITE_SIDE_RETEST'))
+    known = flip['known_at']
+    history = tuple(bar.id for bar in bars if utc(bar.end) <= utc(known))
+    return replace(ref, kind=lifecycle['status'], direction=-ref.direction, known_at=known,
+        available_at=flip['available_at'], source_ids=tuple(dict.fromkeys((*ref.source_ids, flip['source_ids'][0]))),
+        dependency_ids=history, origin=stable_id(ref.id, flip['id']))
 
 
 def gap_lifecycle(bars,tick,*,as_of):

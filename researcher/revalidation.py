@@ -342,6 +342,23 @@ def changed_research_dependencies(finding, evidence, as_of):
         snapshot = historical or row['kind'] == 'BROAD_DISTRIBUTION'
         anchors = (set(row['payload'].get('historical_dependencies', ()))
                    if row['kind'] == 'HISTORY_CALCULATION' and
-                   row['payload'].get('calculation') == 'CUTOFF_REFRESH' else set())
+                   row['payload'].get('calculation') == 'CUTOFF_REFRESH'
+                   or row['kind'] == 'CANDIDATE' and row['payload'].get('assessment') == 'ROOM_ONLY'
+                   else set())
         pending.extend((i, snapshot or i in anchors) for i in row['depends_on'] if i in evidence)
+
+    # A material expired quote can change room while the last closed bar stays the same.
+    quote_symbols = {symbol for symbol, tf, route in affected if tf == 'CURRENT' and route == 'BOOK'}
+    if quote_symbols:
+        for eid in finding['evidence_ids']:
+            row = evidence.get(eid)
+            if (eid in dated or not row or row['kind'] != 'STRUCTURAL_ROOM'
+                    or row['qualification'] != 'QUALIFIED' or row['symbol'] not in quote_symbols):
+                continue
+            cutoff = closed_cutoff(as_of, row['timeframe'])
+            scope = (row['symbol'], row['timeframe'], cutoff)
+            item = affected.setdefault(scope, {'symbol':scope[0], 'timeframe':scope[1],
+                                               'required_cutoff':cutoff, 'dependencies':[]})
+            item['dependencies'].append({'id':eid, 'prior_cutoff':row['cutoff'],
+                                         'reason':'ROOM_POINT_EXPIRED', 'missing_evidence_ids':[]})
     return affected

@@ -8,7 +8,7 @@ calculations and selective native complement. `ResearchEvidence` indexes source
 scopes and brokers targeted questions. `run_research` keeps the interactive
 assessment and revision under one configured Researcher. `research_publication`
 renders evidence-bound conclusions and the worker seals the resulting bytes.
-Skill 8.9.0 describes the new comparison, room and reassessment fields.
+Review skill 8.9.1 describes the new comparison, room and reassessment fields.
 
 The repository configuration retains existing source and provider selection.
 The ordinary path requires the owner-authorized host, its current configured
@@ -40,13 +40,22 @@ review branch's authorization.
    discovery effectiveness and economic results remain distinct acceptance gates.
 
 Decisions remaining with the owner include live authorization, serving provider
-and model, any change to source entitlement, and acceptance or remediation of
-the private regression evidence. Predictive performance needs a separate frozen
+and model, any change to source entitlement, and independent acceptance of the private replay results. Predictive performance needs a separate frozen
 outcome corpus and evaluation charter.
 
 ## Rollback
 
-For local review, create a detached checkout at
+For an isolated view of the original Session 02B behavior from a clean clone:
+
+```bash
+git fetch origin codex/d82-session02b
+git worktree add --detach ../d82-session02b-original c81e0e9cd27f0e5f4dd446f19a7a74cf47d73130
+```
+
+For an authorized rollback on the review branch, revert the corrective commit
+whose parent is that SHA, then push a fast-forward and verify its new CI run.
+The original Session 02B review, historical artifacts and earlier branches remain
+available in Git history. To inspect earlier releases, use a detached checkout at
 `732a0d9bb89659c31cc778d277af5c954cfa1e19` for the submitted Session 02A behavior
 or `ce7919fca713b78d61301609264958cce346d957` for accepted Session 01. Keep the
 review branch, both ancestors, receipts and reports available for audit. If the

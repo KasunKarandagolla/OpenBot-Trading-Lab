@@ -15,6 +15,7 @@ from .structures import Reference, stable_id, event, is_opposing_initiative, out
 from .measurements import residual_series, residual_persistence, value_extension
 
 VERSION = 'families-d82.2'
+COMPRESSION_VERSION = 'families-d82.3'
 DISCOVERY_VERSION = 'd82-discovery.2'
 QUIET_WARMUP_BARS = 159
 # Use the existing 16-bar comparison scale for the post-baseline chronology.
@@ -52,13 +53,25 @@ def reference(bars, index, *, kind, lo, hi, direction, tick, origin, defining=()
             )
 
 
+def family_formula_version(family):
+    return COMPRESSION_VERSION if family == 'F3' else VERSION
+
+
+def qualified_families(sources, symbol, tf, cutoff, *, as_of):
+    query = (symbol, tf, cutoff)
+    baseline = sources.qualified(*query, as_of=as_of, formula_version=VERSION) - {'F3'}
+    compression = sources.qualified(*query, as_of=as_of, formula_version=COMPRESSION_VERSION) & {'F3'}
+    return baseline | compression
+
+
 def hypothesis(family, ref=None, *, state='INSUFFICIENT_HISTORY', direction=0, timeline=(), details=None):
     latest=timeline[-1] if timeline else None
     stage=latest['stage'] if latest else 'UNKNOWN'
     expired = latest is not None and latest['kind'] == 'EXPIRED'
     if expired:
         state = 'STALE'
-    return {'id':stable_id(VERSION,family,ref.id if ref else None),
+    version = family_formula_version(family)
+    return {'id':stable_id(version,family,ref.id if ref else None),
         'family':family,'reference_id':ref.id if ref else None,'direction':direction,
         'stage':stage,'status':state,'known_at':latest['known_at'] if latest else None,
         'available_at':latest['available_at'] if latest else None,
@@ -67,7 +80,7 @@ def hypothesis(family, ref=None, *, state='INSUFFICIENT_HISTORY', direction=0, t
         'details':details or {},'evidence_cluster':'VALUE_LOCATION' if family=='F7' else 'PRICE_PATH',
         'unknowns':['FIRST_OPPOSING_ROOM','CURRENT_ECONOMICS','FUTURE_OUTCOME'],
         'production_enabled':False,'source_supported':False,'whole_universe_coverage':False,
-        'scope':'SELECTED_RECONSTRUCTION_NOT_PROSPECTIVE_NOMINATION','formula_version':VERSION}
+        'scope':'SELECTED_RECONSTRUCTION_NOT_PROSPECTIVE_NOMINATION','formula_version':version}
 
 
 def transition(timeline, ref, bar, kind, stage, *, available_by=None):

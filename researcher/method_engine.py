@@ -22,6 +22,7 @@ from .specialists import (true_profile, profile_nodes, first_profile_revisit,
 VERSION='method-engine-d82.1'
 TRANSITION_METHODS=frozenset({'M05','M16','M20','M29','M30'})
 TRANSITION_VERSION='method-engine-d82.2'
+COMPRESSION_TRANSITION_VERSION='method-engine-d82.3'
 DEPENDENCIES={
     'M14':'PRIMARY_SOURCE_TIMING_DEFINITION_AND_CRYPTO_APPLICABILITY',
     'M15':'KEEPSY_PRIMARY_SOURCE_EXACT_OPERATIONAL_RULES',
@@ -47,7 +48,8 @@ def result(method, value=None, *, status=None, reason=None):
         'implemented_code':method!='M15','source_supported':False,
         'method_formation_verified':False,'whole_universe_coverage':False,
         'empirically_useful':False,'production_enabled':False,
-        'version':TRANSITION_VERSION if method in TRANSITION_METHODS else VERSION}
+        'version':(COMPRESSION_TRANSITION_VERSION if method == 'M30' else
+                   TRANSITION_VERSION if method in TRANSITION_METHODS else VERSION)}
 
 
 def order_blocks(bars,tick,*,as_of,breaks=None):

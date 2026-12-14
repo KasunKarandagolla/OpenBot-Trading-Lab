@@ -206,14 +206,16 @@ def synthetic_6b():
                 'receipt':{'received_at_utc':at,'response_sha256':digest(encode(series).encode())}}
             samples[n,tf]=(series,source)
     api=ReplayAPI(at=at,mode='SYNTHETIC',instruments=instruments,samples=samples,inventory_hash='SYNTHETIC_6B')
-    from .family_engine import VERSION as family_version
+    from .family_engine import COMPRESSION_VERSION, VERSION as family_version
     certificate={'mode':'SYNTHETIC','venue':'BINANCE_USDM','authorized_read_only':True,'rights_verified':True,
         'formula_version':family_version,
         'oracle_receipt_hash':'SYNTHETIC_OFFLINE_CONTROL_6B','source_id':'SYNTHETIC_6B',
         'exact_contracts':['CONTROLUSDT'],'timeframes':['1h','15m'],'families':[f'F{i}' for i in range(1,10)],
         'methods':[],'packs':[],'formation_causality_verified':True,
         'valid_from':iso_seconds(end-86400),'valid_until':iso_seconds(end+86400)}
-    sources=ResearchSources(mode='SYNTHETIC',certificates=[certificate],screen_source=SyntheticScreen(api))
+    certificates = [{**certificate, 'families': [f for f in certificate['families'] if f != 'F3']},
+                    {**certificate, 'formula_version': COMPRESSION_VERSION, 'families': ['F3']}]
+    sources=ResearchSources(mode='SYNTHETIC',certificates=certificates,screen_source=SyntheticScreen(api))
     provenance={'classification':'SYNTHETIC_TEST','network_requests':0,
         'source_qualification':'CONTROLLED_OFFLINE_ONLY; DOES_NOT_ENABLE_REAL_PROVIDER'}
     sources.provenance=provenance

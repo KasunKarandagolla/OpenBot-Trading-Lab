@@ -246,8 +246,10 @@ def _one(card, facts, measurement, as_of, units, *, qualified=True):
     return rows[0] if rows else None
 
 
-def first_opposing_obstacle(card,references,origin,direction,*,observed_at=None,obstacle_timeframes=None):
+def first_opposing_obstacle(card,references,origin,direction,*,observed_at=None,obstacle_timeframes=None,
+                            include_entered=False):
     """Find the nearest compatible opposing reference known in the chosen window."""
+    from .structures import ROOM_ZONES
     choices=[]
     for r in references:
         if r.id==card.reference.id:continue
@@ -256,8 +258,7 @@ def first_opposing_obstacle(card,references,origin,direction,*,observed_at=None,
             else {'SWING_LOW','RANGE_BOTTOM','DAILY_LOW','WEEKLY_LOW','EQL_POOL_INFERRED'})
         profile_edge=r.kind=='TRUE_VA_EDGE' and r.direction==direction
         profile_node=r.kind in {'TRUE_POC','TRUE_HVN_LVN'}
-        if r.kind not in opposing_kinds and not (r.kind in {'FVG_CANDIDATE','IFVG_CANDIDATE',
-                'ORDER_BLOCK_CANDIDATE','SUPPLY_DEMAND_CANDIDATE'}
+        if r.kind not in opposing_kinds and not (r.kind in ROOM_ZONES
                 and r.direction==-direction) and not profile_edge and not profile_node:continue
         if observed_at is None:
             if (utc(r.known_at)>utc(card.window_start) or utc(r.available_at)>utc(card.window_start)
@@ -266,9 +267,11 @@ def first_opposing_obstacle(card,references,origin,direction,*,observed_at=None,
               or not utc(r.available_at) <= utc(observed_at) <= utc(r.valid_until)):
             continue
         edge=r.lo if direction==1 else r.hi
-        if direction*(edge-origin)>0:
-            choices.append((direction*(edge-origin),r.id,edge,r))
-    return min(choices,key=lambda x:(x[0],x[1])) if choices else None
+        distance = direction * (edge - origin)
+        far_edge = r.hi if direction == 1 else r.lo
+        if distance > 0 or include_entered and direction * (far_edge - origin) >= 0:
+            choices.append((max(D(0), distance), r.id, edge, r))
+    return min(choices, key=lambda x: (x[0], direction * (x[2] - origin), x[1])) if choices else None
 
 
 def research_room(card, facts, references, *, as_of):
@@ -386,7 +389,7 @@ def _sequence(card):
         path=paths[family]
         timeline=h['timeline']
         eligible=h['stage'] not in {'INVALIDATED','LATE','UNKNOWN'} and h['direction']!=0
-        if h.get('formula_version')=='families-d82.2':
+        if h.get('formula_version') in ('families-d82.2', 'families-d82.3'):
             if family=='F2':
                 path=('BUFFERED_OUTSIDE_CLOSE','LATER_OUTSIDE_ACCEPTANCE')
                 latest_break=max((i for i,e in enumerate(timeline) if e['kind']==path[0]),default=0)

@@ -17,6 +17,26 @@ Earlier packet limits and fixed shortlist rules apply to their compatibility pat
 | A02-04, F8 | Raw relative log returns, lagged adjusted residuals, fit context and block change remain visible without the named F8 predicate. A zero-variance fit leaves the raw matched return accessible. Relative behaviour can start an inquiry without a structural gate. | Same-sign persistence, tick resolution and fitted block magnitude are descriptive. Peer inference still requires dated membership and comparable coverage. |
 | A02-05, verification | Resource and transport measures use separate denominators. Run-local compatible histories preserve the original response while narrower questions retain exact evaluated slices. The accepted retained comparator was replayed and the private legacy checks were attempted. | The exact private replay obligations and their outcomes are in [verification](verification.md). The available archive cannot support market-wide recall or serving-model claims. |
 
+## Corrective amendment context
+
+The clean local worktree and fetched review branch agreed at
+`c81e0e9cd27f0e5f4dd446f19a7a74cf47d73130`. The finalized analytical
+consultation and owner corrective instruction govern the current ordinary
+path. The original external-first blueprint, AI-core decision, Design 1+
+amendment, M32/M33 shadow specification and December 5 selective acquisition
+amendment preserve read-only authority, causal timing, provider identity and
+qualification. Older fixed shortlist and child-task rules apply to their own
+compatibility paths. Both independent reviews and the original assignment
+supply the finding and acceptance ledgers.
+
+| Component | Reuse or change |
+| --- | --- |
+| File runner, model selection, file receipts and report seal | Reuse the existing owner-keyed workflow and research loop. |
+| Reference, selected analysis and evidence broker | Reuse the swing, balance, zone and source history paths. Correct obstacle lifecycle and targeted publication rechecks in place. |
+| Source acquisition and capability gates | Reuse exact history caching, provider receipts, budget and allowlists. Scope formula changes to affected identities. |
+| M32/M33 and legacy replay | Preserve shadows, audit records and historical formula identities. |
+| Verification and activation | Scripted offline model and qualified fixture envelopes exercise software contracts. Authentic provider entitlement, native model judgement, elapsed live timing and deployment remain owner-host gates. |
+
 ## Mechanics evaluated
 
 | Objective | Decision and reason |

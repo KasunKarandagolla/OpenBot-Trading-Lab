@@ -54,3 +54,17 @@ leaves F7 fallback and its limitations visible.
 The [synthetic report](synthetic-report.md) and [verification record](verification.md)
 show the evidence available for these examples. Serving-model judgement, actual
 market coverage, production timing and predictive accuracy remain open.
+
+## Corrective examples
+
+| Observation | Previous interpretation | Corrected interpretation |
+| --- | --- | --- |
+| Current close 100, bearish supply 104?106 | An outside-close test used the defending direction and dropped the supply zone while price was still below it. | The bullish case sees the near edge at 104. The equivalent bearish case sees the bullish demand near edge at 96. |
+| A close reaches the near edge or enters the zone | A zero distance could be treated as exhaustion. | The current reading says price reached the obstacle. Closed-bar overlap may later consume the zone geometry. Two buffered closes through the far edge invalidate the original zone in the existing lifecycle. |
+| Qualified 1H swing at 110 and 4H swing at 104, evaluated 1H close 100 | A compatible 4H window needed a reference already in the broker. | The broker derives missing references on demand and binds 10 and 4 USDT per base to the same candidate at their respective cutoffs. |
+| Evaluation rolls to a local close of 102 after the prior 4H supply was traversed | The direct recheck omitted higher-timeframe room. | The original 4H reference and its consumption remain visible. The case can bind new local room of 8 USDT per base. Any new higher reference has its own identity. |
+| The underlying candle is unchanged and a material book quote moves from 100 to 103 | A closed-cutoff room could remain attached to the old point. | The same-cutoff recheck acquires the qualified point and measures 1 USDT per base to the same higher obstacle at 104. |
+
+These distances measure selected fixture geometry. The price rows, reference
+dependencies, exact cutoffs and refreshed candidate bindings are asserted in
+the focused broker checks and the ordinary file-worker fixture.

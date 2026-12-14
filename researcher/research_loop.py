@@ -3,6 +3,7 @@ import re
 from collections import Counter
 from dataclasses import asdict, is_dataclass
 from decimal import Decimal, DecimalException
+from inspect import Parameter, signature as callable_signature
 
 from .contracts import ContractError, digest, encode, utc
 from .observations import WIDTHS
@@ -243,7 +244,8 @@ class EvidenceIndex:
             if row['kind']=='CANDIDATE':
                 payload = {k:payload[k] for k in (
                     'primary_family','method_ids','reference_id','qualification','window_start','event_ids',
-                    'trigger_to_investigate','invalidating_evidence','hypotheses') if k in payload}
+                    'trigger_to_investigate','invalidating_evidence','hypotheses','assessment','prior_candidate_id')
+                           if k in payload}
                 hypotheses = (asdict(row) if is_dataclass(row) else row
                               for row in payload.get('hypotheses', ()))
                 payload['hypotheses'] = [
@@ -467,7 +469,7 @@ def bind_room(room_id, candidate, direction, method, scope, as_of, visible, evid
             and room['family'] == card['payload']['primary_family']
             and room['direction'] == direction and direction in ('BULLISH','BEARISH')
             and (method is None or method in (*room['methods'], room['family']))
-            and room['status'] in ('ROOM_OBSERVED','ROOM_EXHAUSTED')
+            and room['status'] in ('ROOM_OBSERVED','ROOM_AT_OBSTACLE','ROOM_EXHAUSTED')
             and room['price_scope'] in ('CURRENT_POINT','LATEST_CLOSED_CUTOFF')
             and obstacle_id in deps and obstacle and obstacle['kind'] == 'REFERENCE'
             and obstacle['symbol'] == scope[0] and obstacle_id != room['reference_id']
@@ -477,12 +479,14 @@ def bind_room(room_id, candidate, direction, method, scope, as_of, visible, evid
             and utc(record['cutoff']) == utc(closed_cutoff(as_of, scope[1])),
             'RESEARCH_ROOM_BINDING')
     from .revalidation import changed_research_dependencies
-    if room.get('obstacle_scope')=='HIGHER_TIMEFRAME':
+    if room.get('obstacle_scope') == 'HIGHER_TIMEFRAME' or room.get('obstacle_history_id'):
         lane = obstacle['timeframe']
-        require(lane in WIDTHS and WIDTHS[lane]>WIDTHS[scope[1]]
-                and room['obstacle_timeframe']==lane
+        compatible = (WIDTHS[lane] > WIDTHS[scope[1]] if room.get('obstacle_scope') == 'HIGHER_TIMEFRAME'
+                      else lane == scope[1]) if lane in WIDTHS else False
+        require(compatible and room['obstacle_timeframe']==lane
                 and utc(room['obstacle_cutoff'])==utc(closed_cutoff(record['cutoff'],lane))
-                and any((basis:=evidence.get(i)) and basis['kind']=='HISTORY'
+                and any((not room.get('obstacle_history_id') or i == room['obstacle_history_id'])
+                    and (basis:=evidence.get(i)) and basis['kind']=='HISTORY'
                     and basis['qualification']=='QUALIFIED' and basis['symbol']==scope[0]
                     and basis['timeframe']==lane and utc(basis['cutoff'])==utc(room['obstacle_cutoff'])
                     and set(obstacle['depends_on']) <= set(basis['depends_on']) for i in deps),
@@ -569,7 +573,8 @@ def validate_finding(raw, visible, members, as_of, *, evidence=None, resolve=Non
     if room_id is not None:
         candidate, room = bind_room(room_id, candidate, raw['direction'], raw['method'],
                                     (symbol, tf), as_of, visible, evidence)
-        require(not ({candidate, room_id} & (set(historical) | set(contradiction))),
+        require(room.get('obstacle_scope') != 'HIGHER_TIMEFRAME'
+                and not ({candidate, room_id} & (set(historical) | set(contradiction))),
                 'RESEARCH_ROOM_BINDING')
         if candidate not in support:
             support.append(candidate)
@@ -642,6 +647,11 @@ def _context_freshness(note, changed):
     return ('SNAPSHOT_CONTEXT' if set(note['evidence_ids']) <= set(note.get('historical', ())) else 'CURRENT')
 
 
+def frozen_replay_refresh(results):
+    return bool(results) and all(r.get('scope') == 'NO_LATER_FROZEN_OBSERVATIONS'
+                                 and r.get('status') == 'UNANSWERED' for r in results)
+
+
 def run_research(*, run_id, index, members, coverage, context, clock, remaining, exchange,
                  investigate, refresh, checkpoint=None, reserve=PUBLICATION_RESERVE_SECONDS,
                  rolling_context=None, publish_overview=None, progress=None):
@@ -664,6 +674,11 @@ def run_research(*, run_id, index, members, coverage, context, clock, remaining,
     presented_answers = {}
     inspected_answers = set()
     references = EvidenceReferences(run_id) if publish_overview is not None else None
+    # The archived replay adapter predates explicit per-record refresh dependencies.
+    refresh_accepts_dependencies = refresh is not None and any(
+        parameter.kind == Parameter.VAR_KEYWORD or
+        parameter.name == 'dependencies' and parameter.kind != Parameter.POSITIONAL_ONLY
+        for parameter in callable_signature(refresh).parameters.values())
 
     def bind(row):
         return references.bind(row) if references else row
@@ -1082,7 +1097,7 @@ def run_research(*, run_id, index, members, coverage, context, clock, remaining,
                 if progress:
                     progress(operation)
                 now = clock()
-                refresh_views = []
+                refresh_views, refresh_results = [], []
                 for finding in [*findings.values(), *market_context]:
                     changed = changed_research_dependencies(finding, index.items, now)
                     finding['freshness'] = (_current_freshness(changed) if 'id' in finding else
@@ -1093,20 +1108,22 @@ def run_research(*, run_id, index, members, coverage, context, clock, remaining,
                     for scope in sorted(changed):
                         deps = [{**d, 'direct': d['id'] in finding['evidence_ids']}
                                 for d in changed[scope]['dependencies']]
-                        refresh_key = (scope, tuple(sorted((d['id'], d['direct']) for d in deps)))
+                        refresh_key = (scope, tuple(sorted((d['id'], d['direct'], d['reason']) for d in deps)))
                         if refresh_key not in refreshed:
                             if scope[0] not in members:
                                 result = {'status': 'UNANSWERED', 'reason': 'CURRENT_MARKET_SCOPE_UNAVAILABLE'}
                             elif refresh is None or usable_time() <= 0:
                                 result = {'status': 'UNANSWERED', 'reason': 'CURRENT_REFRESH_UNAVAILABLE'}
                             else:
-                                result = refresh(scope, index, remaining=usable_time, dependencies=deps)
+                                options = {'dependencies': deps} if refresh_accepts_dependencies else {}
+                                result = refresh(scope, index, remaining=usable_time, **options)
                             refreshed[refresh_key] = result
                             if result.get('status') == 'ANSWERED':
                                 revise = True
                                 requested.update(result.get('evidence_ids', ()))
                                 refresh_views.append((result, scope))
                         results.append(refreshed[refresh_key])
+                    refresh_results.extend(results)
                     record = {'finding_id': finding.get('id'), 'changed_dependencies': list(changed.values()),
                               'refresh': results}
                     signature = fact_id(record)
@@ -1126,7 +1143,7 @@ def run_research(*, run_id, index, members, coverage, context, clock, remaining,
                     scope_view = result.get('scope')
                     if not isinstance(scope_view, dict):
                         scope_view = {'symbol': symbol, 'timeframe': timeframe}
-                    view = index.answer_view({**result, 'scope': scope_view}, now,
+                    view = index.answer_view({**result, 'scope': scope_view}, clock(),
                                              capacity // len(refresh_views), references=references)
                     prepared.update(view['presented_ids'])
                     feedback.append({'refresh': view})
@@ -1148,8 +1165,9 @@ def run_research(*, run_id, index, members, coverage, context, clock, remaining,
                         and any(index.items[i]['qualification'] == 'QUALIFIED'
                                 for row in market_context for i in row['evidence_ids'])):
                     state = 'COMPLETE' if active else 'COMPLETE_EMPTY'
-                elif references and usable_time() > 0 and not finalization_reason and (
-                        outstanding or unassessed or stale or stale_context or obligations and not market_context):
+                elif (references and usable_time() > 0 and not finalization_reason
+                      and not frozen_replay_refresh(refresh_results) and (
+                        outstanding or unassessed or stale or stale_context or obligations and not market_context)):
                     unknown = sorted(f['id'] for f in findings.values() if f['status'] == 'UNKNOWN')
                     signature = fact_id(outstanding, unassessed, stale, stale_context, unknown, bool(market_context))
                     if signature not in finalization_seen:
@@ -1252,10 +1270,17 @@ def date_remaining_findings(report, as_of):
     # A later wall-clock sample cannot go behind observations the run has
     # already received or make a previously dated dependency fresh again.
     as_of = max(as_of, report['as_of'], key=utc)
+    frozen_replays = set()
+    for record in report.get('reconciliation', ()):
+        if frozen_replay_refresh(record.get('refresh', ())):
+            frozen_replays.add(record['finding_id'])
     for finding in report['findings']:
         changed = changed_research_dependencies(finding, report['evidence'], as_of)
         finding['freshness'] = _current_freshness(changed)
-        if changed and finding['status'] in ('SUPPORTED', 'CONDITIONAL'):
+        # Frozen replay retains dated findings in its own observation scope.
+        # Live findings still require current evidence wherever refresh was needed.
+        if (changed and (finding['id'] not in frozen_replays or finding['freshness'] != 'DATED_CONTEXT')
+                and finding['status'] in ('SUPPORTED', 'CONDITIONAL')):
             _record_completion_gap(report, 'CURRENT_FINDING_UNVERIFIED:' + finding['id'])
     for context in report.get('market_context', ()):
         changed = changed_research_dependencies(context, report['evidence'], as_of)

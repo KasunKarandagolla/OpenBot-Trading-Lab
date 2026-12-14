@@ -54,7 +54,13 @@ experimental dispositions in the final consultation apply through W1–W6.
 | F29 | Implement bounded synthetic and matched-retained comparative runs using the existing verifier. Representative discovery recall, labeled future outcomes and comparative calibration remain open. |
 | F30–F31 | Preserve receipts, report seal, file exchange, original provider/model identity selection and the absolute runtime. Private archived fidelity and live host acceptance remain separate. |
 
-## Acceptance criteria ledger
+## Corrective acceptance criteria
+
+The [individual corrective ledger](closure.md#original-acceptance-criteria)
+records all 47 criteria, all 15 behavioral scenarios and the independent
+findings. The grouped dispositions below record the original submission.
+
+## Original submission acceptance criteria ledger
 
 | Assignment criteria | Disposition and verification boundary |
 | --- | --- |

@@ -1460,7 +1460,7 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                             elif old_ref.dependency_ids and old_ref.id not in {r.id for r in all_swings}:
                                 all_swings.append(old_ref)
                         from .engine_capabilities import analyze_selected,qualified_route_a
-                        from .family_engine import VERSION as family_version
+                        from .family_engine import qualified_families
                         # Resolve frozen scale before any reducer uses the reference.
                         all_swings=[ledger.freeze_reference(r) for r in all_swings]
                         analytical_refs=[r for r in all_swings if r.id not in terminal_ids and utc(r.valid_until)>=utc(as_of)]
@@ -1532,7 +1532,7 @@ def scan_market_research(*,api=None,client=None,config=None,ledger_path=None,clo
                         new_cards,new_refs,new_bundles=formation_cards(
                             report['selected_research'][-1]['analytical_engine'],members[n],facts,
                             cutoff=cutoffs[tf],as_of=as_of,mode=mode,
-                            qualified_families=sources.qualified(n,tf,cutoffs[tf],as_of=as_of,formula_version=family_version),
+                            qualified_families=qualified_families(sources,n,tf,cutoffs[tf],as_of=as_of),
                             origins=tuple(union.get((n,tf),{}).get('routes',())) or ('C_SELECTED_FORMATION',),
                             initiator_methods=tuple([union[n,tf]['specialist_source']['specialist_method']]) if
                                 (n,tf) in union and 'specialist_source' in union[n,tf] else (),

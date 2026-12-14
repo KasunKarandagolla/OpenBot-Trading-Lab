@@ -52,7 +52,7 @@ def retained_windows(path):
     return windows,tick,report['as_of'],nominations
 
 
-def synthetic_windows(population):
+def synthetic_windows(population, history_bars=159):
     windows={}
     ticks={}
     end=1793145600
@@ -61,15 +61,16 @@ def synthetic_windows(population):
             name=('BTCUSDT' if instrument==0 else 'ETHUSDT' if instrument==1 else f'FIXTURE{instrument}USDT')
             ticks[name]=D('.01')
             bars=[]
-            for i in range(159):
+            for i in range(history_bars):
                 span=D(3 if i<128 else 1)
                 drift=instrument%5-2
                 close=D(100)+D(((i+instrument)%12)-6)/2+D(i*drift)/100
-                if (instrument%11==0 and i>=152) or (instrument%13==0 and 147<=i<=151):
+                if ((instrument%11==0 and i>=history_bars-7)
+                        or (instrument%13==0 and history_bars-12<=i<=history_bars-8)):
                     close+=D(9 if instrument%2==0 else -9)
                 quote=close*D(10+i%7)
                 available=iso_seconds(end)
-                bars.append(Bar(name,tf,(end-(159-i)*width)*1000,close,close+span,close-span,close,
+                bars.append(Bar(name,tf,(end-(history_bars-i)*width)*1000,close,close+span,close-span,close,
                     D(10+i%7),quote,D(5),close*5,40,'SYNTHETIC_BENCHMARK',available))
             windows[name,tf]=(bars,iso_seconds(end))
     return windows,ticks,iso_seconds(end),set()
@@ -134,11 +135,12 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--archive',type=Path)
     parser.add_argument('--population',type=int,default=520)
+    parser.add_argument('--history-bars',type=int,choices=(159,175),default=159)
     parser.add_argument('--variant',choices=('basic','baseline','corrected-selected','transition'),required=True)
     args=parser.parse_args()
     if args.variant=='baseline' and not args.archive:
         parser.error('B1 uses the original retained windows')
-    inputs=retained_windows(args.archive) if args.archive else synthetic_windows(args.population)
+    inputs=retained_windows(args.archive) if args.archive else synthetic_windows(args.population,args.history_bars)
     results=evaluate(*inputs,variant=args.variant)
     print(json.dumps({'data':'retained' if args.archive else 'synthetic','variant':args.variant,**results},
                      indent=2,sort_keys=True))

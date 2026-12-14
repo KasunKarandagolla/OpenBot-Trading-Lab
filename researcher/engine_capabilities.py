@@ -130,16 +130,16 @@ def analyze_selected(bars,tick,*,cutoff,as_of,benchmark=None,references=(),input
 
 def qualified_route_a(bundle,capability,*,native_symbol,timeframe,cutoff):
     """Exact source-qualified adapter. Offline results cannot nominate via A."""
-    from .family_engine import VERSION
+    from .family_engine import COMPRESSION_VERSION, VERSION
     if not capability or capability.get('production_enabled') is not True:return []
     if (capability.get('qualification')!='QUALIFIED' or capability.get('venue')!='BINANCE_USDM'
             or native_symbol not in capability.get('exact_contracts',())
             or timeframe not in capability.get('timeframes',()) or cutoff!=capability.get('cutoff')
-            or capability.get('formula_version')!=VERSION
+            or capability.get('formula_version') not in (VERSION, COMPRESSION_VERSION)
             or not capability.get('source_oracle_receipt_hash')):
         raise ContractError('UNQUALIFIED_ANALYTICAL_ROUTE_A')
     return [{'route':'REMOTE_STRUCTURE','family':h['family'],'reference_id':h['reference_id'],
         'native_symbol':native_symbol,'stage':h['stage'],'evidence_ids':[e['id'] for e in h['timeline']],
         'source_oracle_receipt_hash':capability['source_oracle_receipt_hash']}
-        for h in bundle['families'] if h['family'] in capability.get('families',())
+        for h in bundle['families'] if h['family'] in capability.get('families',()) and h['formula_version']==capability['formula_version']
         and h['stage'] in {'EARLY','DEVELOPING','APPROACHING_DECISION','CONFIRMED'} and h['reference_id']]

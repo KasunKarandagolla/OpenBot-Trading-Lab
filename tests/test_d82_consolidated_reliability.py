@@ -308,7 +308,11 @@ class PublicationReliability(unittest.TestCase):
             for tf in WIDTHS:
                 bars, origin = base.samples['ETHUSDT',tf]
                 # The broad reducers need the last closed bars and their baseline.
-                tail = [replace(bar,native_symbol=name) for bar in bars[-160:]]
+                tail = [replace(bar,native_symbol=name) for bar in bars[-175:]]
+                if n == 0 and tf == '1h':
+                    bar = tail[-1]
+                    tail[-1] = replace(bar, base_volume=bar.base_volume*10, quote_volume=bar.quote_volume*10,
+                                       buy_base=bar.buy_base*10, buy_quote=bar.buy_quote*10)
                 sha = digest(f'{name}:{tf}:offline'.encode())
                 samples[name,tf] = (tail,{**origin,'native_symbol':name,
                     'source_response_sha256':sha,'receipt':origin['receipt'] | {'response_sha256':sha}})
@@ -318,13 +322,16 @@ class PublicationReliability(unittest.TestCase):
         started, release = Event(), Event()
         now = [at]
         original_klines = api.klines
+        history_sizes = []
 
         def klines(*args, **kwargs):
             if not started.is_set():
                 started.set()
                 if not release.wait(10):
                     raise RuntimeError('controlled acquisition did not resume')
-            return original_klines(*args, **kwargs)
+            result = original_klines(*args, **kwargs)
+            history_sizes.append((kwargs['bars'],len(result[0])))
+            return result
 
         api.klines = klines
         def rate_limited():
@@ -373,6 +380,9 @@ class PublicationReliability(unittest.TestCase):
                         self.assertTrue(overview['acquisition_complete'],overview['lanes'])
                         selected = next(row for row in rows if row['symbol']=='BTCUSDT' and row['timeframe']=='1h')
                         benchmark = selected['evidence_ref']
+                        unusual = next(row for row in rows if row['symbol']=='FIXTURE0000USDT'
+                                       and row['timeframe']=='1h')
+                        self.assertGreater(float(unusual['quote_rvol32']),5)
                         end = closed_cutoff(at,'1h')
                         start = (utc(end)-timedelta(hours=180)).isoformat()
                         assessments = [{'scope':tf,'evidence_ids':[lane['distribution_ref']], 'interpretation':'Fixture observations show a broad balance.'}
@@ -382,13 +392,19 @@ class PublicationReliability(unittest.TestCase):
                         event = (utc(at)-timedelta(hours=90)).isoformat()
                         extras={'scope':'Sample exchange', 'units':'Announcements', 'estimate_status':'Reported',
                                 'asset_relevance':'Fixture contract sector'}
+                        inquiries = [question('competing-methods',end,start,operation='METHODS',symbol='CONTROLUSDT'),
+                            question('participation-outlier',end,(utc(end)-timedelta(hours=8)).isoformat(),
+                                     operation='BAR_FLOW',symbol=unusual['symbol'],
+                                     question='Did reported aggressor activity accompany the unusual quote participation?')]
                         payload = {'assessments':assessments, 'findings':[finding(benchmark)],
-                            'investigate':[{k:v for k,v in question('competing-methods',end,start,operation='METHODS',
-                                                                  symbol='CONTROLUSDT').items() if k!='id'}],
+                            'investigate':[{k:v for k,v in q.items() if k!='id'} for q in inquiries],
                             'external_context':contribution(source(event_at=event,published_at=event,
                                                                    retrieved_at=at,**extras))}
                     else:
-                        answer=next(r['question'] for r in packet['feedback'] if 'question' in r)
+                        answer, flow = [r['question'] for r in packet['feedback'] if 'question' in r]
+                        self.assertEqual(flow['status'],'ANSWERED')
+                        flow_ref = next(row['ref'] for row in flow['observations']
+                                        if row['kind']=='HISTORY_CALCULATION' and row['qualification']=='QUALIFIED')
                         self.assertEqual(answer['status'],'ANSWERED')
                         methods=[row for row in answer['observations'] if row['kind']=='METHOD']
                         self.assertGreater(len(methods),1)
@@ -399,15 +415,20 @@ class PublicationReliability(unittest.TestCase):
                         window=next(row for row in answer['observations'] if
                                     row['kind']=='HISTORY_CALCULATION' and row['qualification']=='QUALIFIED')
                         payload={'findings':[finding(window['ref'],id='control-rotation',symbol='CONTROLUSDT',
-                            priority=2,direction='TWO_SIDED',maturity='DEVELOPING',
-                            structure='Both sides remain plausible while price stays within the measured window.',
-                            prospective_view='A new rejection at an edge would make rotation worth revisiting. Acceptance beyond an edge would favor a different interpretation.',
+                            priority=2,direction='TWO_SIDED',maturity='MATURE',
+                            structure='An earlier expansion already retraced into the measured window.',
+                            prospective_view='The earlier benchmark setup has a clearer new test. Revisit this mature move only if an edge holds after a fresh rejection.',
                             trigger='A confirmed rejection at either boundary.',
                             rival='A sustained move beyond the range could mark repricing.',
                             reassess_after_bars=2,
                             scenario={'method':'HISTORICAL_RANGE_SCENARIO','basis':{'evidence_id':window['ref'],'field':'range'},
                                 'low_multiple':'0.1','high_multiple':'0.2','horizon_bars':None,
-                                'assumptions':'An illustrative part of the observed range if the rejection holds.'})],
+                                'assumptions':'An illustrative part of the observed range if the rejection holds.'}),
+                            finding(flow_ref, id='participation-outlier', symbol=unusual['symbol'],
+                                direction='UNKNOWN', maturity='UNKNOWN', status='UNKNOWN', priority=3,
+                                structure='Quote participation expanded without establishing a directional formation.',
+                                rival='Two-sided trade could explain the volume without resolving price direction.',
+                                uncertainty='Closed bar aggressor totals cannot establish the intrabar sequence.')],
                                  'context':[{'text':'The benchmark remained in balance at its current cutoff.',
                                              'evidence_ids':[benchmark]},
                                             {'text':'The shortest lane is a dated distribution.',
@@ -416,7 +437,10 @@ class PublicationReliability(unittest.TestCase):
                                  'dispositions':[{'question_id':answer['question_id'],'resolution':'RESOLVED_BY_ALTERNATE',
                                      'reason':'The qualified history bounds price rotation while the formation alternatives remain conditional.',
                                      'evidence_ids':[next(row['ref'] for row in answer['observations'] if
-                                         row['kind']=='HISTORY_CALCULATION' and row['qualification']=='QUALIFIED')]}],
+                                         row['kind']=='HISTORY_CALCULATION' and row['qualification']=='QUALIFIED')]},
+                                     {'question_id':flow['question_id'],'resolution':'ANSWERED_INCONCLUSIVE',
+                                      'reason':'The bar aggregate leaves the intrabar response unclassified.',
+                                      'evidence_ids':[flow_ref]}],
                                  'finalize':True}
                     self.assertEqual(runner.submit_file(self.job,stage,payload=payload)['status'],'ACCEPTED')
                     seen.add(stage)
@@ -448,16 +472,189 @@ class PublicationReliability(unittest.TestCase):
         control = next(f for f in report['findings'] if f['id']=='control-rotation')
         self.assertEqual(control['scenario']['status'],'CONDITIONAL_SCENARIO')
         self.assertEqual(control['reassess_after_bars'],2)
+        self.assertEqual([f['maturity'] for f in report['findings'][:2]],['EARLY','MATURE'])
+        self.assertEqual(report['findings'][-1]['id'],'participation-outlier')
+        self.assertEqual(report['findings'][-1]['status'],'UNKNOWN')
         if output := os.environ.get('D82_SESSION02B_EXAMPLE'):
             Path(output).write_bytes((self.folder/'report.md').read_bytes())
         packets = list(self.folder.glob('review/*/request.json'))
         context_files = list(self.folder.glob('review/*/evidence.txt'))
+        requested_bars = sum(requested for requested, _ in history_sizes)
+        returned_bars = sum(returned for _, returned in history_sizes)
         print(f'D82 full offline workflow {time.monotonic()-start_wall:.3f}s, {len(rows)} comparison rows, '
-              f'{api.sample_calls} fixture history reads, {(self.folder/"report.json").stat().st_size} evidence bytes, '
+              f'{api.sample_calls} fixture history reads, {requested_bars} requested and {returned_bars} returned bars, '
+              f'{(self.folder/"report.json").stat().st_size} evidence bytes, '
               f'{sum(p.stat().st_size for p in packets)} request bytes, '
               f'{sum(p.stat().st_size for p in context_files)} evidence packet bytes, '
               f'{Path(result[0]["overview_path"]).stat().st_size} overview bytes, '
               f'{(self.folder/"observations.csv").stat().st_size} comparison bytes')
+
+    def test_dual_room_revalidation_through_file_worker(self):
+        from dataclasses import replace
+        from decimal import Decimal as D
+        from threading import Thread
+        from test_session6a import bars as candles
+
+        api, client, sources, at, _ = synthetic_6b()
+        name, tf = 'CONTROLUSDT', '1h'
+        end = closed_cutoff(at, tf)
+        later = (utc(closed_cutoff(at, '4h')) + timedelta(hours=4, minutes=1)).isoformat()
+        now = [at]
+        future = {}
+        for lane, (high, close) in {'1h':(118,108), '4h':(114,116)}.items():
+            points, source = api.samples[name, lane]
+            points = list(points)
+            points[-24] = replace(points[-24], high=D(high))
+            sha = digest(f'{name}:{lane}:corrective'.encode())
+            api.samples[name,lane] = (points, {**source, 'source_response_sha256':sha,
+                'receipt':source['receipt'] | {'response_sha256':sha}})
+            new_end = closed_cutoff(later, lane)
+            extra = int((utc(new_end)-utc(points[-1].end)).total_seconds())//WIDTHS[lane]
+            appended = candles([(close,close+1,close-1,close)]*extra, name=name, tf=lane,
+                               start=points[-1].end_ms//1000)
+            sha = digest(f'{name}:{lane}:rolled'.encode())
+            future[name,lane] = ([*points,*appended], {**source, 'cutoff':new_end,
+                'source_response_sha256':sha, 'receipt':{'response_sha256':sha,'received_at_utc':later}})
+
+        def unavailable(*_):
+            raise ProviderError('HTTP_429')
+
+        def unsupported_formula(*_):
+            raise ProviderError('MCP_TOOL_ERROR')
+
+        sources.screen_source.screen = unavailable
+        client.connect = unavailable
+        client.explore = unsupported_formula
+        state = self.state('STARTING')
+        state['runtime']['absolute_runtime_seconds'] = 3600
+        runner._write(self.folder/'state.json',state)
+        runner._write(self.folder/'process.json',runner._process_record(os.getppid()))
+
+        def scan(**kwargs):
+            return scan_market_research(**(kwargs | {'api':api,'client':client,'sources':sources,
+                'mode':'SYNTHETIC','clock':lambda:now[0],'live_specialists':None}))
+
+        status, seen = [], set()
+        alternate_questions = []
+        refresh_observations = []
+        started = time.monotonic()
+        with patch('researcher.discovery.scan_market_research',side_effect=scan):
+            thread = Thread(target=lambda:status.append(runner.run_file_job(self.job)),daemon=True)
+            thread.start()
+            while thread.is_alive() and time.monotonic()-started<65:
+                state = runner._read(self.folder/'state.json')
+                stage = state.get('ai_stage')
+                if state['state']!='FILE_REVIEW_READY' or stage in seen:
+                    time.sleep(.02)
+                    continue
+                active = runner.file_status(self.job)
+                packet = json.loads(Path(active['evidence_path']).read_bytes())
+                if len(seen) == 0:
+                    overview = json.loads(Path(active['overview_path']).read_bytes())
+                    self.assertTrue(overview['acquisition_complete'], overview['source_faults'])
+                    dated = overview['lanes'][tf]['distribution_ref']
+                    assessment = [{'scope':lane,'evidence_ids':[row['distribution_ref']],
+                                   'interpretation':'Each interval has its own closed observation window.'}
+                                  for lane,row in overview['lanes'].items()]
+                    assessment.append({'scope':'universe', 'evidence_ids':[dated],
+                                       'interpretation':'Visible cases differ by structural stage.'})
+                    start = (utc(end)-timedelta(hours=180)).isoformat()
+                    inquiries = [question('dual',end,start,operation='METHODS',symbol=name),
+                        question('formula',end,start,operation='FORMULA_EVALUATE',symbol=name,
+                                 formula={'expression':'unsupported(close)','units':'USDT_PER_BASE','minimum_bars':1}),
+                        question('footprint',end,start,operation='SPECIALIST_EVIDENCE',symbol=name,method='M22'),
+                        question('depth',end,start,operation='SPECIALIST_POINT',symbol=name,method='M25')]
+                    payload = {'assessments':assessment,'investigate':[
+                        {k:v for k,v in inquiry.items() if k not in ('id','start','end')
+                         or k in ('start','end') and inquiry['operation'] in ('METHODS','SPECIALIST_EVIDENCE')}
+                        for inquiry in inquiries]}
+                elif len(seen) == 1:
+                    answers = [row['question'] for row in packet['feedback'] if 'question' in row]
+                    answer, formula, footprint, depth = answers
+                    self.assertEqual(formula['reason'],'MCP_TOOL_ERROR')
+                    self.assertEqual(footprint['status'],'UNANSWERED')
+                    self.assertEqual(depth['status'],'ANSWERED')
+                    depth_question = depth['question_id']
+                    alternate_questions.extend((formula['question_id'],footprint['question_id']))
+                    observations = answer['observations']
+                    higher = next(r for r in observations if r['kind']=='STRUCTURAL_ROOM'
+                                  and r['observations'].get('obstacle_scope')=='HIGHER_TIMEFRAME'
+                                  and r['observations']['direction']=='BULLISH')
+                    local = next(r for r in observations if r['kind']=='STRUCTURAL_ROOM'
+                                 and r['observations'].get('obstacle_scope')=='LOCAL'
+                                 and r['observations']['candidate_ref']==higher['observations']['candidate_ref'])
+                    scale = next(r for r in observations if r['kind']=='HISTORY_CALCULATION'
+                                 and r['qualification']=='QUALIFIED')
+                    book = next(row['ref'] for row in depth['observations'] if row['qualification']=='QUALIFIED')
+                    initial = finding(scale['ref'],id='control-dual-room',symbol=name, direction='BULLISH',
+                        support=[scale['ref'],book],
+                        structure='Local price already reached the nearby structure while the higher barrier remains.',
+                        rival='The early response may stall inside the local formation.',
+                        room_evidence_id=local['ref'],higher_room_evidence_id=higher['ref'])
+                    followup = question('alternate',end,(utc(end)-timedelta(hours=8)).isoformat(),
+                                        operation='CLOSED_HISTORY',symbol=name)
+                    payload = {'findings':[initial],'investigate':[{k:v for k,v in followup.items() if k!='id'}],
+                               'dispositions':[{'question_id':answer['question_id'],'resolution':'ANSWERED_INCONCLUSIVE',
+                                   'reason':'The rooms establish separate barriers. Close chronology is still needed.',
+                                   'evidence_ids':[scale['ref']]}],
+                               'context':[{'text':'The initial lane overview gives dated context.',
+                                           'evidence_ids':[dated],'historical':[dated]}]}
+                elif len(seen) == 2:
+                    answer = next(row['question'] for row in packet['feedback'] if 'question' in row)
+                    alternate = next(row['ref'] for row in answer['observations']
+                                     if row['kind']=='HISTORY_CALCULATION' and row['qualification']=='QUALIFIED')
+                    api.samples.update(future)
+                    api.prices[name] = D(108)
+                    api.at = now[0] = later
+                    payload = {'finalize':True,'dispositions':[
+                        {'question_id':key,'resolution':'RESOLVED_BY_ALTERNATE',
+                         'reason':'Closed price tests the rotation premise. Executed-flow uncertainty remains.',
+                         'evidence_ids':[alternate]} for key in alternate_questions] + [
+                        {'question_id':answer['question_id'],'resolution':'ANSWERED_INCONCLUSIVE',
+                         'reason':'Close chronology cannot distinguish aggressor participation from repricing.',
+                         'evidence_ids':[alternate]}]}
+                else:
+                    refresh_observations.extend(obs for row in packet['feedback'] if 'refresh' in row
+                                                for obs in row['refresh']['observations'])
+                    summary = next(r for r in refresh_observations if r['kind']=='HISTORY_CALCULATION'
+                                   and r['observations'].get('room_rechecks'))
+                    updated = [r for r in refresh_observations if r['kind']=='STRUCTURAL_ROOM']
+                    replacement = next((r for r in updated
+                        if r['observations'].get('obstacle_scope')=='LOCAL'),None)
+                    refreshed_depth = next(row['ref'] for row in refresh_observations
+                        if row['observations'].get('measurement')=='DISPLAYED_DEPTH')
+                    payload = {'findings':[finding(summary['ref'],id='control-dual-room',symbol=name,
+                        support=[summary['ref'],refreshed_depth], direction='BULLISH', structure='The local close advanced while the original higher obstacle was crossed.',
+                        rival='The advance may be mature until price establishes a new defended structure.',
+                        prospective_view='Reassess after the next completed local candle.',
+                        reassess_after_bars=1,room_evidence_id=replacement['ref'] if replacement else None)],
+                        'dispositions':[{'question_id':depth_question,'resolution':'RESOLVED_BY_ALTERNATE',
+                            'reason':'The new displayed book replaces the earlier point for current friction.',
+                            'evidence_ids':[refreshed_depth]}],
+                        'finalize':True,'finalization_reason':'The revised case uses the refreshed structural evidence.'}
+                accepted = runner.submit_file(self.job,stage,payload=payload)
+                self.assertEqual(accepted['status'],'ACCEPTED',accepted)
+                seen.add(stage)
+                self.assertLessEqual(len(seen),4,packet.get('feedback'))
+            thread.join(2)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(len(seen),4,status)
+        self.assertEqual(status[0]['publication_status'],'LOCALLY_VERIFIED',status)
+        report = json.loads((self.folder/'report.json').read_bytes())
+        self.assertEqual(report['state'],'COMPLETE',(report['completion_gaps'],report['rejections']))
+        self.assertFalse(report['rejections'])
+        self.assertTrue(any(check['status']=='CONSUMED'
+                            for row in refresh_observations for check in row['observations'].get('room_rechecks',())))
+        self.assertEqual(report['findings'][0]['freshness'],'CURRENT')
+        self.assertEqual(len(report['questions']),5)
+        self.assertEqual({row['resolution'] for row in report['question_dispositions'].values()},
+                         {'ANSWERED_INCONCLUSIVE','RESOLVED_BY_ALTERNATE'})
+        self.assertIs(report['trade_authorization'],False)
+        if target := os.environ.get('D82_SESSION02B_DUAL_EXAMPLE'):
+            Path(target).write_bytes((self.folder/'report.md').read_bytes())
+        print(f'D82 dual room worker {time.monotonic()-started:.3f}s, {api.sample_calls} fixture history reads, '
+              f'{(self.folder/"report.json").stat().st_size} evidence bytes, '
+              f'{sum(p.stat().st_size for p in self.folder.glob("review/*/evidence.txt"))} evidence packet bytes')
 
     @unittest.skipUnless(os.environ.get('D82_RETAINED_LATEST'),'needs retained incident files')
     def test_latest_incident_original_bindings_and_equivalent_methods(self):

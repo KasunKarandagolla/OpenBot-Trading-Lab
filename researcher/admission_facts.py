@@ -22,7 +22,7 @@ def attach(card,facts,references,bars,instrument,source,depth,assumptions,*,as_o
         ids.append(fid)
     add('DECISION_PRICE',(ref.lo+ref.hi)/2,'USDT_PER_BASE',end=ref.known_at,available=ref.available_at,
         provider='FROZEN_REFERENCE_LEDGER:'+ref.id,source_hash=digest(encode(ref).encode()))
-    from .structures import swing_significance
+    from .structures import obstacle_state, swing_significance
     from .candidate_review import first_opposing_obstacle
     # Preserve the supported cutoff price independently of any quote.
     cutoff_price=bars[-1]
@@ -41,11 +41,13 @@ def attach(card,facts,references,bars,instrument,source,depth,assumptions,*,as_o
     origin=(ref.lo+ref.hi)/2
     choice=first_opposing_obstacle(card,references,origin,direction) if direction else None
     if choice and utc(ref.available_at)<=utc(card.window_start):
-        _,rid,edge,_=choice
-        relevant=[b for b in bars if b.open_ms>=int(utc(card.window_start).timestamp()*1000)]
-        if relevant:
-            add('OBSTACLE_LIFECYCLE',{'reference_id':rid,'after':card.window_start,
-                'consumed':any(b.high>=edge if direction==1 else b.low<=edge for b in relevant)},'REFERENCE_STATE')
+        _, rid, _, obstacle = choice
+        if (obstacle.timeframe == card.timeframe
+                and set((*obstacle.source_ids, *obstacle.dependency_ids)) <= {b.id for b in bars}):
+            state = obstacle_state(obstacle, bars, direction, as_of=as_of)
+            add('OBSTACLE_LIFECYCLE', {'reference_id': rid, 'after': card.window_start,
+                'lifecycle_state': state, 'consumed': state in ('CONSUMED', 'INVALIDATED')},
+                'REFERENCE_STATE')
     # Horizon and declared scenarios are independently sourceable. A depth gap
     # must not erase unrelated answers or become an undifferentiated UNKNOWN.
     for measurement,value,units in (
@@ -89,7 +91,7 @@ def refresh_cached(export,api,pulse,members,assumptions,*,clock,sources,refresh=
     """
     from dataclasses import replace,asdict
     from .handoff import decode_export
-    from .family_engine import VERSION as family_version
+    from .family_engine import family_formula_version
     from .economic_sources import depth_snapshot
     from .candidate_review import remaining_room
     from .contracts import ContractError
@@ -97,7 +99,7 @@ def refresh_cached(export,api,pulse,members,assumptions,*,clock,sources,refresh=
     cards=[];facts={};references={};faults=[];depths={};consumed=[]
     for card,own,refs in decode_export(export):
         n=card.native_symbol;inst=members[n]
-        if card.formation and card.primary_family not in sources.qualified(n,card.timeframe,card.cutoff,as_of=clock(),formula_version=family_version):
+        if card.formation and card.primary_family not in sources.qualified(n,card.timeframe,card.cutoff,as_of=clock(),formula_version=family_formula_version(card.primary_family)):
             card=replace(card,qualification='TRIAL')
         ids=list(card.evidence_ids)
         def add(measurement,value,units,end,received,provider,source_hash,age=30):

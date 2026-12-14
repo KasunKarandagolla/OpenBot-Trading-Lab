@@ -394,6 +394,7 @@ class ResearchEvidence:
                              if batch['kind'] in ('book', 'premium') for row in batch['observations']}
         self.history_answers = {}
         self.history_faults = {}
+        self.room_references = {}
         self.broad_records = {}
         self.invalidated_references = set(invalidated)
         self.answers = {}
@@ -481,7 +482,7 @@ class ResearchEvidence:
 
     def _catalogue_transitions(self, remaining):
         from time import monotonic
-        from .family_engine import DISCOVERY_VERSION, VERSION, discovery_transitions
+        from .family_engine import COMPRESSION_VERSION, DISCOVERY_VERSION, VERSION, discovery_transitions
         from .research_loop import PUBLICATION_RESERVE_SECONDS, DELIVERY_RESERVE_SECONDS
 
         started = monotonic()
@@ -546,7 +547,8 @@ class ResearchEvidence:
                                    dependencies=dependencies,available_at=available)
             record = self.index.add('DISCOVERY',symbol,tf,cutoff,
                 {**snapshot,'window_start':iso_seconds(bars[0].open_ms//1000),'version':VERSION,
-                 'discovery_version':DISCOVERY_VERSION,'evaluated_at':as_of,'inputs_available_at':available,
+                 'discovery_version':DISCOVERY_VERSION,'formula_versions':{'F3':COMPRESSION_VERSION},
+                 'evaluated_at':as_of,'inputs_available_at':available,
                  'scope':'CLOSED_HISTORY_RECONSTRUCTION','formation_qualification':'TRIAL',
                  'nominated':(symbol,tf) in self.nominations}, dependencies=(scope,), qualification='TRIAL',
                 nominated=(symbol,tf) in self.nominations,available_at=as_of)
@@ -946,7 +948,18 @@ class ResearchEvidence:
                              qualification='QUALIFIED' if card.qualification == 'QUALIFIED' else 'TRIAL',
                              valid_until=card.reference.valid_until, nominated=True, producer='_card/candidate')
         room = remaining_room(card, self.facts, self.references, as_of=as_of)
-        if ref not in self.invalidated_references and room.get('reason') in (
+        price = self._room_price(card, as_of)
+        side = next(h.direction for h in card.hypotheses if h.family == card.primary_family)
+        current_case = not any(h.family == card.primary_family and h.verdict == 'CONTRADICTED'
+                               for h in card.hypotheses)
+        local = self._structural_room(card, cid, side, as_of, price, scope='LOCAL') if current_case else None
+        higher = self._structural_room(card, cid, side, as_of, price, scope='HIGHER_TIMEFRAME') if current_case else None
+        if local:
+            return [cid, local, *([higher] if higher else []), *own]
+        if history and price:
+            room = {'status': 'ROOM_UNKNOWN', 'reason': 'NO_COMPATIBLE_ACTIVE_LOCAL_OBSTACLE',
+                    'evidence_ids': [price], 'obstacle_scope': 'LOCAL'}
+        elif ref not in self.invalidated_references and room.get('reason') in (
                 'DECISION_PRICE_NOT_PREKNOWN', 'FRESH_PRICE_OR_FROZEN_DECISION_PRICE_UNAVAILABLE'):
             room = research_room(card, self.facts,
                                  [r for r in self.references if r.id not in self.invalidated_references],
@@ -960,70 +973,138 @@ class ResearchEvidence:
                        'room_fraction': _number(room['room_bps'] / 10000, 'FRACTION')}
         else:
             numbers = {}
-        side = next(h.direction for h in card.hypotheses if h.family == card.primary_family)
         rid = self.index.add('STRUCTURAL_ROOM', card.native_symbol, card.timeframe, card.cutoff,
                              {'candidate_id': cid, 'reference_id': ref, 'direction': side,
                               'family': card.primary_family, 'methods': card.method_ids, **room}, numbers=numbers,
                              qualification='QUALIFIED' if numbers else 'UNAVAILABLE', available_at=as_of,
                              dependencies=(cid, *room_deps), valid_until=card.reference.valid_until, evaluation=True)
-        higher = self._higher_structural_room(card,cid,side,as_of)
         return [cid, rid, *([higher] if higher else []), *[i for i in own if i in self.index.items]]
 
-    def _higher_structural_room(self, card, candidate_id, side, as_of):
-        from .candidate_review import first_opposing_obstacle
-        from .structures import outside_close
+    def _room_price(self, card, as_of):
+        from .candidate_review import _one
 
-        direction = {'BULLISH':1,'BEARISH':-1}.get(side)
+        fact = (_one(card, self.facts, 'RESEARCH_PRICE', as_of, 'USDT_PER_BASE')
+                or _one(card, self.facts, 'STRUCTURAL_CUTOFF_PRICE', as_of, 'USDT_PER_BASE'))
+        return self._fact(fact) if fact else None
+
+    def _higher_structural_room(self, card, candidate_id, side, as_of):
+        return self._structural_room(card, candidate_id, side, as_of, self._room_price(card, as_of),
+                                     scope='HIGHER_TIMEFRAME')
+
+    def _room_window(self, name, lane, cutoff, as_of):
+        from .family_engine import closed_prefix
+
+        candidates = [self.histories.get((name, lane)), self.acquired_histories.get((name, lane))]
+        candidates.extend(value for key, value in self.history_answers.items() if key[:2] == (name, lane))
+        compatible = []
+        for window in candidates:
+            if not window:
+                continue
+            bars, source = window
+            if (not bars or (bars[0].native_symbol, bars[0].timeframe) != (name, lane)
+                    or utc(source['receipt']['received_at_utc']) > utc(as_of)
+                    or not utc(bars[0].end) <= utc(cutoff) <= utc(bars[-1].end)):
+                continue
+            prefix = closed_prefix(bars, cutoff=cutoff, as_of=as_of)
+            if prefix:
+                compatible.append((prefix, source))
+        return max(compatible, key=lambda window: len(window[0]), default=None)
+
+    def _room_obstacles(self, name, lane, bars, source):
+        from .family_engine import balance_references
+        from .method_engine import order_blocks
+        from .structures import flipped_zone_reference, gap_lifecycle, swing_breaks
+
+        key = (name, lane, bars[0].id, bars[-1].id, source['source_response_sha256'])
+        if key not in self.room_references:
+            tick = self.members[name].tick_size
+            received = source['receipt']['received_at_utc']
+            breaks = swing_breaks(bars, tick, as_of=received)
+            gaps = gap_lifecycle(bars, tick, as_of=received)
+            blocks = order_blocks(bars, tick, as_of=received, breaks=breaks)
+            flips = (flipped_zone_reference(row['reference'], row.get('lifecycle', row), bars)
+                     for row in (*gaps, *blocks))
+            self.room_references[key] = (
+                *breaks['references'], *balance_references(bars, tick),
+                *(row['reference'] for row in (*gaps, *blocks)), *(ref for ref in flips if ref),
+            )
+        return self.room_references[key]
+
+    def _structural_room(self, card, candidate_id, side, as_of, price_id, *, scope):
+        from .candidate_review import first_opposing_obstacle
+        from .structures import Reference, obstacle_state
+
+        direction = {'BULLISH': 1, 'BEARISH': -1}.get(side)
         name, tf = card.native_symbol, card.timeframe
-        price = next((self.facts[i] for i in card.evidence_ids if i in self.facts
-            and self.facts[i].measurement=='STRUCTURAL_CUTOFF_PRICE'
-            and utc(self.facts[i].window_end)==utc(card.cutoff)
-            and self.facts[i].usable(as_of=as_of,native_symbol=name,qualified=True)),None)
-        if not direction or not price or price.timeframe!=tf or tf=='4h':
+        if not direction or not price_id or card.reference.id in self.invalidated_references:
             return None
-        close = number(price.value,positive=True)
-        lanes = {lane for lane in WIDTHS if WIDTHS[lane]>WIDTHS[tf]}
+        price = self.index.items[price_id]
+        point = price['timeframe'] == 'CURRENT'
+        field = 'RESEARCH_PRICE' if point else 'STRUCTURAL_CUTOFF_PRICE'
+        measurement = price['numbers'].get(field)
+        if not measurement or price['symbol'] != name or (not point and
+                (price['timeframe'] != tf or utc(price['cutoff']) != utc(card.cutoff))):
+            return None
+        close = number(measurement['value'], positive=True)
+        lanes = tuple(lane for lane in WIDTHS
+                      if (WIDTHS[lane] > WIDTHS[tf] if scope == 'HIGHER_TIMEFRAME' else lane == tf))
         windows = {}
+        eligible = {}
         for lane in lanes:
-            cutoff = closed_cutoff(card.cutoff,lane)
-            candidates = [self.histories.get((name,lane)),self.acquired_histories.get((name,lane))]
-            candidates.extend(value for key,value in self.history_answers.items() if key[:2]==(name,lane))
-            compatible = [window for window in candidates if window
-                and utc(window[0][-1].end)==utc(cutoff)
-                and utc(window[1]['receipt']['received_at_utc'])<=utc(as_of)]
-            if compatible:
-                bars, source = max(compatible,key=lambda window:len(window[0]))
-                windows[lane] = bars, source, {bar.id for bar in bars}
-        eligible = []
-        for ref in self.references:
-            if ref.native_symbol!=name or ref.timeframe not in windows or ref.id in self.invalidated_references:
+            window = self._room_window(name, lane, closed_cutoff(card.cutoff, lane), as_of)
+            if not window:
                 continue
-            bars, _, bar_ids = windows[ref.timeframe]
-            if (not ref.dependency_ids or not set((*ref.source_ids,*ref.dependency_ids)) <= bar_ids
-                    or utc(ref.known_at)>utc(bars[-1].end)):
-                continue
-            if not any(outside_close(ref,bar) for bar in bars if utc(ref.known_at)<utc(bar.end)):
-                eligible.append(ref)
-        obstacle = first_opposing_obstacle(card,eligible,close,direction,
-            observed_at=as_of,obstacle_timeframes=lanes)
-        if obstacle is None:
+            bars, source = window
+            windows[lane] = window
+            available = {bar.id for bar in bars}
+            frozen = {r.id: r for r in self.references if (r.native_symbol, r.timeframe) == (name, lane)}
+            for ref in self._room_obstacles(name, lane, bars, source):
+                previous = self.index.items.get(ref.id)
+                if previous and previous['kind'] == 'REFERENCE':
+                    ref = Reference(**previous['payload'])
+                frozen.setdefault(ref.id, ref)
+            for ref in frozen.values():
+                if (ref.id in self.invalidated_references or ref.id == card.reference.id
+                        or not ref.dependency_ids or not set((*ref.source_ids, *ref.dependency_ids)) <= available
+                        or utc(ref.known_at) > utc(bars[-1].end)):
+                    continue
+                if obstacle_state(ref, bars, direction, as_of=as_of) == 'ACTIVE':
+                    eligible[ref.id] = ref
+
+        selected = first_opposing_obstacle(card, eligible.values(), close, direction,
+            observed_at=as_of, obstacle_timeframes=lanes, include_entered=True)
+        if selected is None:
             return None
-        gross, rid, edge, ref = obstacle
-        bars, source, _ = windows[ref.timeframe]
-        history = self._history(name,ref.timeframe,bars,source)
+        gross, rid, edge, ref = selected
+        bars, source = windows[ref.timeframe]
+        history = self._history(name, ref.timeframe, bars, source)
         self._reference(ref)
-        price_id = self._fact(price)
+        context = []
+        if scope == 'HIGHER_TIMEFRAME':
+            other = first_opposing_obstacle(card,
+                [r for r in eligible.values() if r.timeframe != ref.timeframe],
+                close, direction, observed_at=as_of, obstacle_timeframes=lanes, include_entered=True)
+            if other:
+                context_ref = other[3]
+                context_history = self._history(name, context_ref.timeframe, *windows[context_ref.timeframe])
+                context = [{'reference_id': self._reference(context_ref), 'history_id': context_history,
+                            'timeframe': context_ref.timeframe, 'level': other[2]}]
         numbers = {'gross_room':_number(gross,'USDT_PER_BASE'),'room_fraction':_number(gross/close,'FRACTION')}
         payload = {'candidate_id':candidate_id,'reference_id':card.reference.id,'family':card.primary_family,
-            'direction':side,'methods':card.method_ids,'status':'ROOM_OBSERVED','first_obstacle_id':rid,
-            'obstacle_scope':'HIGHER_TIMEFRAME','obstacle_timeframe':ref.timeframe,'obstacle_cutoff':bars[-1].end,
-            'obstacle_known_at':ref.known_at,'obstacle_available_at':ref.available_at,'level':edge,
-            'gross_room':gross,'room_bps':gross/close*10000,'units':'USDT_PER_BASE',
-            'reference_price':close,'price_cutoff':price.window_end,'price_evidence_id':price_id,
-            'price_scope':'LATEST_CLOSED_CUTOFF'}
+            'direction':side,'methods':card.method_ids,'status':'ROOM_OBSERVED' if gross else 'ROOM_AT_OBSTACLE',
+            'first_obstacle_id':rid,'obstacle_scope':scope,'obstacle_timeframe':ref.timeframe,
+            'obstacle_cutoff':bars[-1].end,'obstacle_known_at':ref.known_at,'obstacle_available_at':ref.available_at,
+            'level':edge,'gross_room':gross,'room_bps':gross/close*10000,'units':'USDT_PER_BASE',
+            'reference_price':close,'price_cutoff':price['cutoff'],'price_evidence_id':price_id,
+            'price_scope':'CURRENT_POINT' if point else 'LATEST_CLOSED_CUTOFF',
+            'obstacle_history_id':history,'additional_obstacles':context}
+        dependencies = (candidate_id, rid, price_id, history,
+                        *(i for row in context for i in (row['reference_id'], row['history_id'])))
+        valid_until = min((stamp for stamp in (ref.valid_until, card.reference.valid_until, price['valid_until'])
+                           if stamp), key=utc)
         return self.index.add('STRUCTURAL_ROOM',name,tf,card.cutoff,payload,numbers=numbers,
-            dependencies=(candidate_id,rid,price_id,history),qualification='QUALIFIED',
-            available_at=as_of,valid_until=ref.valid_until,evaluation=True,producer='_card/higher_room')
+            dependencies=dependencies,qualification='QUALIFIED',available_at=as_of,
+            valid_until=valid_until,evaluation=True,producer='_card/structural_room')
 
     def _cached_history(self, symbol, tf, start, end):
         key = (symbol, tf, start, end)
@@ -1414,7 +1495,7 @@ class ResearchEvidence:
 
     def _point(self, n, tf, method, remaining, *, force=False):
         require(remaining() > 0, 'RESEARCH_SOURCE_TIME_BUDGET')
-        key = (n, tf, method)
+        key = (n, 'CURRENT' if method == 'BOOK' else tf, method)
         cached = self.point_answers.get(key)
         as_of = self.clock()
         if cached and not force and all(utc(self.index.items[i]['valid_until']) >= utc(as_of) for i in cached):
@@ -1613,7 +1694,7 @@ class ResearchEvidence:
     def _analyze(self, n, tf, cutoff, bars, source, *, selection=None, history=None):
         from .admission_facts import attach
         from .candidate_review import boundary_card, formation_cards
-        from .family_engine import VERSION
+        from .family_engine import qualified_families
         from .structures import boundary_events, swing_references
 
         now = self.clock()
@@ -1660,7 +1741,7 @@ class ResearchEvidence:
             self._fact(self.facts[b.id])
         new_cards, new_refs, _ = formation_cards(bundle, member, self.facts, cutoff=cutoff,
             as_of=now, mode=self.report['mode'],
-            qualified_families=self.sources.qualified(n, tf, cutoff, as_of=now, formula_version=VERSION),
+            qualified_families=qualified_families(self.sources, n, tf, cutoff, as_of=now),
             origins=('AI_RESEARCH_INQUIRY',), freeze=lambda r: ref_by_id.get(r.id, frozen.get(r.id, r)))
         self.references = tuple({r.id:r for r in (*refs, *new_refs, *self.references)}.values())
         # Only a legacy boundary card uses the legacy boundary reducer. Formal
@@ -1701,13 +1782,116 @@ class ResearchEvidence:
             ids.extend(self._card(card, now, history=history))
         return ids
 
+    def _refresh_rooms(self, rows, bars, source, history, remaining, *, point_rooms):
+        from types import SimpleNamespace
+        from .structures import Reference, obstacle_state
+
+        rows = {row['id']: row for row in rows}
+        initial = {row['payload']['candidate_id'] for row in rows.values()}
+        point_candidates = {rows[i]['payload']['candidate_id'] for i in point_rooms if i in rows}
+        for row in self.index.items.values():
+            if (row['kind'] == 'STRUCTURAL_ROOM' and row['qualification'] == 'QUALIFIED'
+                    and row['payload']['candidate_id'] in initial):
+                rows[row['id']] = row
+        seen = {}
+        rechecks = []
+        output = []
+        cutoff = bars[-1].end
+        name, tf = bars[-1].native_symbol, bars[-1].timeframe
+        for row in rows.values():
+            room = row['payload']
+            prior_candidate = room['candidate_id']
+            candidate = self.index.items[prior_candidate]
+            original = self.index.items[candidate['payload']['reference_id']]
+            obstacle = self.index.items.get(room.get('first_obstacle_id'))
+            if not obstacle:
+                continue
+            ref = Reference(**original['payload'])
+            target = Reference(**obstacle['payload'])
+            lane = target.timeframe
+            end = closed_cutoff(cutoff, lane)
+            prior_end = room.get('obstacle_cutoff') or row['cutoff']
+            old_history = self.index.items.get(room.get('obstacle_history_id'))
+            window = self._room_window(name, lane, end, self.clock())
+            if old_history and (not window or window[0][0].open_ms > old_history['payload']['window_start_ms']):
+                start_ms = max(old_history['payload']['window_start_ms'],
+                               int(utc(end).timestamp() * 1000) - 300 * WIDTHS[lane] * 1000)
+                try:
+                    window = self._load(name, lane, iso_seconds(start_ms // 1000), end, remaining)
+                except (ContractError, OSError) as error:
+                    if str(error) in TERMINAL_RESEARCH_CODES:
+                        raise
+            direction = 1 if room['direction'] == 'BULLISH' else -1
+            checked = self.clock()
+            check = {'prior_room_id': row['id'], 'obstacle_id': target.id,
+                     'obstacle_timeframe': lane, 'prior_obstacle_cutoff': prior_end,
+                     'obstacle_cutoff': end, 'status': 'UNAVAILABLE'}
+            if target.id in self.invalidated_references:
+                check['status'] = 'INVALIDATED'
+            elif utc(target.valid_until) < utc(checked):
+                check['status'] = 'EXPIRED'
+            elif window:
+                own, receipt = window
+                if set((*target.source_ids, *target.dependency_ids)) <= {b.id for b in own}:
+                    state = obstacle_state(target, own, direction, as_of=checked)
+                    check.update(status=state, history_id=self._history(name, lane, own, receipt),
+                                 closed_observations_since_prior=sum(utc(b.end) > utc(prior_end) for b in own))
+            rechecks.append(check)
+
+            if prior_candidate not in seen:
+                newest = [b for b in bars if utc(b.end) >= utc(candidate['cutoff'])]
+                edge = ref.lo if direction == 1 else ref.hi
+                if (ref.id in self.invalidated_references or utc(ref.valid_until) < utc(checked)
+                        or any(all(direction * (b.close - edge) < -ref.buffer for b in pair)
+                               for pair in zip(newest, newest[1:]))):
+                    seen[prior_candidate] = None
+                else:
+                    seen[prior_candidate] = self.index.add('CANDIDATE', name, tf, cutoff,
+                        {**candidate['payload'], 'prior_candidate_id': prior_candidate,
+                         'historical_dependencies': [prior_candidate], 'assessment': 'ROOM_ONLY'},
+                        dependencies=(prior_candidate, ref.id, history), qualification='TRIAL',
+                        available_at=checked, valid_until=ref.valid_until, evaluation=True)
+            cid = seen[prior_candidate]
+            if cid is None:
+                check['candidate_status'] = 'INVALIDATED_OR_EXPIRED'
+                continue
+            card = SimpleNamespace(native_symbol=name, timeframe=tf, cutoff=cutoff, reference=ref,
+                primary_family=room['family'], method_ids=room['methods'])
+            if room['price_scope'] == 'CURRENT_POINT' or prior_candidate in point_candidates:
+                try:
+                    points = self._point(name, tf, 'BOOK', remaining)
+                    price_id = next((i for i in points if 'RESEARCH_PRICE' in self.index.items[i]['numbers']), None)
+                except (ContractError, OSError) as error:
+                    if str(error) in TERMINAL_RESEARCH_CODES:
+                        raise
+                    price_id = None
+            else:
+                close = bars[-1]
+                stamp = source['receipt']['received_at_utc']
+                sha = source['source_response_sha256']
+                fact = Fact(fact_id('ROOM_REFRESH_CLOSE', close.id, sha, stamp), self.members[name],
+                    'STRUCTURAL_CUTOFF_PRICE', close.close, 'USDT_PER_BASE', tf, cutoff, cutoff,
+                    stamp, stamp, 'OFFICIAL_BINANCE_SELECTED', sha, 'EXACT_REPORTED', True, 'QUALIFIED',
+                    self.report['mode'], 300 * WIDTHS[tf])
+                price_id = self._fact(fact)
+            current = self._structural_room(card, cid, room['direction'], self.clock(), price_id,
+                scope=room.get('obstacle_scope', 'LOCAL'))
+            check['current_room_id'] = current
+            if current:
+                output.extend((cid, current))
+        return rechecks, list(dict.fromkeys(output))
+
     def refresh(self, scope, index, *, remaining, dependencies=()):
         n, tf, cutoff = scope
         if tf == 'CURRENT' and n in self.members and n not in self.quarantined:
             method, _, interval = cutoff.partition(':')
             if method in ('BOOK','M25','M26','M27','M29'):
                 try:
-                    ids = self._point(n, interval or '1h', method, remaining, force=True)
+                    interval = interval or '1h'
+                    prior_ids = {d['id'] for d in dependencies}
+                    cached = self.point_answers.get((n, 'CURRENT' if method == 'BOOK' else interval, method), ())
+                    ids = self._point(n, interval, method, remaining,
+                                      force=not cached or bool(prior_ids.intersection(cached)))
                     return {'status':'ANSWERED','evidence_ids':ids,'scope':'REFRESHED_POINT'}
                 except (ContractError, OSError) as error:
                     if str(error) in TERMINAL_RESEARCH_CODES:
@@ -1776,47 +1960,44 @@ class ResearchEvidence:
                               closes_below=sum(b.close < level for b in after),
                               closes_at=sum(b.close == level for b in after))
             changes.append(change)
-        ref_ids = {r['payload'].get('reference_id') for r in usable
-                   if r['kind'] in ('CANDIDATE', 'STRUCTURAL_ROOM', 'METHOD')}
-        ref_ids.update(r['payload'].get('result', {}).get('reference_id') for r in usable if r['kind'] == 'METHOD')
-        ref_ids.update(r['payload'].get('first_obstacle_id') for r in usable if r['kind']=='STRUCTURAL_ROOM')
+        reference_cutoffs = {}
+        for row in usable:
+            payload = row['payload']
+            if row['kind'] in ('CANDIDATE', 'STRUCTURAL_ROOM', 'METHOD'):
+                for rid in (payload.get('reference_id'), payload.get('result', {}).get('reference_id')):
+                    if rid and row['cutoff']:
+                        reference_cutoffs.setdefault(rid, set()).add(row['cutoff'])
+            if row['kind'] == 'STRUCTURAL_ROOM' and payload.get('first_obstacle_id'):
+                reference_cutoffs.setdefault(payload['first_obstacle_id'], set()).add(
+                    payload.get('obstacle_cutoff') or row['cutoff'])
         boundaries = []
-        for rid in sorted(ref_ids - {None}):
+        for rid, cutoffs in sorted(reference_cutoffs.items()):
             ref = index.items.get(rid)
             if not ref or ref['kind'] != 'REFERENCE' or ref['qualification'] == 'INVALIDATED':
                 continue
             if (ref['symbol'], ref['timeframe']) != (n, tf) or utc(ref['available_at']) > utc(self.clock()):
                 continue
             low, high = (number(ref['payload'][key]) for key in ('lo', 'hi'))
-            after = [b for b in bars if utc(b.end) > max(earliest, utc(ref['payload']['known_at']))]
+            reference_cutoff = max(cutoffs, key=utc)
+            after = [b for b in bars if utc(b.end) > max(utc(reference_cutoff), utc(ref['payload']['known_at']))]
             above = sum(b.close > high for b in after)
             below = sum(b.close < low for b in after)
             direction = ref['payload']['direction']
             edge = high if direction==1 else low
             buffer = max(2*number(ref['payload']['tick']), Decimal('.15')*number(ref['payload']['atr']))
             signed_closes = [direction*(b.close-edge) for b in after]
-            boundaries.append({'evidence_id':rid,'low':low,'high':high,
+            boundaries.append({'evidence_id':rid,'low':low,'high':high,'prior_cutoff':reference_cutoff,
                 'closes_above':above,'closes_below':below,'closes_inside':len(after)-above-below,
                 'buffered_break_after_prior_cutoff':any(value>buffer for value in signed_closes),
                 'reclaimed_after_buffered_break':any(value < -buffer for value in signed_closes[
                     next((i+1 for i,value in enumerate(signed_closes) if value>buffer),len(signed_closes)):]),
                 'latest_signed_close_distance':direction*(bars[-1].close-edge),
                 'reference_expired':utc(ref['valid_until'])<utc(self.clock())})
-        rooms = []
-        for row in usable:
-            room = row['payload']
-            if row['kind']!='STRUCTURAL_ROOM' or room.get('obstacle_scope')=='HIGHER_TIMEFRAME':
-                continue
-            check = next((check for check in boundaries if check['evidence_id']==room.get('first_obstacle_id')),None)
-            if not check or check['reference_expired'] or room['status'] not in ('ROOM_OBSERVED','ROOM_EXHAUSTED'):
-                continue
-            side = 1 if room['direction']=='BULLISH' else -1
-            gross = max(Decimal(0),side*(number(room['level'])-bars[-1].close))
-            consumed = check['buffered_break_after_prior_cutoff'] or room['status']=='ROOM_EXHAUSTED'
-            rooms.append({'prior_room_id':row['id'],'obstacle_id':check['evidence_id'],
-                'status':'ROOM_EXHAUSTED' if consumed or not gross else 'ROOM_OBSERVED',
-                'consumed_or_previously_exhausted':consumed,'distance_usdt_per_base':gross,
-                'distance_fraction_of_close':gross/bars[-1].close})
+        rooms, updated_rooms = self._refresh_rooms(
+            [row for row in usable if row['kind'] == 'STRUCTURAL_ROOM'
+             and (row['symbol'], row['timeframe']) == (n, tf) and row['payload'].get('first_obstacle_id')],
+            bars, source, history, remaining,
+            point_rooms={d['id'] for d in dependencies if d.get('reason') == 'ROOM_POINT_EXPIRED'})
         compact_checks = []
         for row in usable:
             if row['kind']!='DISCOVERY' or (row['symbol'],row['timeframe'])!=(n,tf):
@@ -1835,6 +2016,8 @@ class ResearchEvidence:
                         'closes_below':sum(bar.close<low for bar in after),
                         'updated_closed_bars':len(after),'reference_expired':utc(reference['valid_until'])<utc(self.clock())})
         anchors = [r['evidence_id'] for r in (*changes, *boundaries)] + [r['discovery_id'] for r in compact_checks]
+        anchors.extend(row['prior_room_id'] for row in rooms)
+        checked_histories = [row['history_id'] for row in rooms if 'history_id' in row]
         result = index.add('HISTORY_CALCULATION', n, tf, cutoff,
             {'calculation': 'CUTOFF_REFRESH', 'prior_cutoffs': sorted({d.isoformat() for d in prior}),
              'history_id': history, 'prior_comparisons': changes, 'reference_checks': boundaries, 'bars': len(bars),
@@ -1842,6 +2025,6 @@ class ResearchEvidence:
              'historical_dependencies': anchors, 'window_start': start,
              'limitation': 'Closed price and requested local measurements. Reassess the original hypothesis. '
                            'Method, formula and specialist claims require their own evidence if still material.'},
-            numbers=numbers, dependencies=(history, *anchors), qualification='QUALIFIED',
+            numbers=numbers, dependencies=(history, *anchors, *checked_histories), qualification='QUALIFIED',
             available_at=source['receipt']['received_at_utc'], evaluation=True)
-        return {'status': 'ANSWERED', 'scope': scope_view, 'evidence_ids': [result]}
+        return {'status': 'ANSWERED', 'scope': scope_view, 'evidence_ids': [result, *updated_rooms]}
