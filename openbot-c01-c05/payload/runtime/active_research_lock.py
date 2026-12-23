@@ -116,13 +116,26 @@ def _pid_alive(pid: int | None) -> bool | None:
 
 def _atomic_write_json(path: Path, payload: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(f'{path.suffix}.tmp.{uuid.uuid4().hex[:8]}')
-    with open(tmp, 'w', encoding='utf-8') as fh:
-        json.dump(payload, fh, indent=2, ensure_ascii=False)
-        fh.write('\n')
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp, path)
+    tmp = path.with_name(f'.{uuid.uuid4().hex[:12]}.tmp')
+    try:
+        with open(tmp, 'x', encoding='utf-8', newline='\n') as fh:
+            json.dump(payload, fh, indent=2, ensure_ascii=False)
+            fh.write('\n')
+            fh.flush()
+            os.fsync(fh.fileno())
+        last_err = None
+        for attempt in range(5):
+            try:
+                os.replace(tmp, path)
+                last_err = None
+                break
+            except PermissionError as exc:
+                last_err = exc
+                time.sleep(0.05 * (attempt + 1))
+        if last_err is not None:
+            raise last_err
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def _read_json_strict(path: Path, label: str) -> tuple[dict | None, str | None]:
@@ -218,6 +231,10 @@ def _evaluate_reclaimability(
             return False, 'active'
 
     if heartbeat_expired:
+        if holder_host == current_host and ctrl_pid is None:
+            pids = [p for p in (meta.get('invoker_pid'), meta.get('renewed_by_pid')) if type(p) is int and p > 0]
+            if pids and all(_pid_alive(p) is False for p in pids):
+                return True, 'heartbeat_stale_and_holder_pid_dead'
         return False, 'heartbeat_stale_requires_owner_override_or_dead_pid'
     return False, 'active'
 
@@ -499,6 +516,7 @@ def renew_lease(
             require_active=True,
         )
         current['heartbeat_ms'] = now
+        current['renewed_by_pid'] = os.getpid()
         if phase is not None:
             current['phase'] = phase
         if state is not None:
@@ -570,5 +588,49 @@ def release_lease(
             'fencing_generation': current.get('fencing_generation'),
         }
 
+
+
+def reconcile_published_lease(
+    state_dir: str | Path,
+    *,
+    registry_path: str | Path | None = None,
+    run_id: str | None = None,
+    current_ms: int | None = None,
+) -> dict:
+    """Idempotently release a stuck c04_running lease when authoritative state proves publication committed."""
+    lease_path, fencing_path, mutex_path = _paths(state_dir)
+    reg = Path(registry_path).resolve() if registry_path else (Path(state_dir).resolve() / 'intelligence_state.json')
+    now = _now_ms() if current_ms is None else current_ms
+    with _file_lock(mutex_path, timeout_s=15.0):
+        current, _, corrupt_reason = _validate_authority_files(
+            lease_path, fencing_path, allow_corrupt_override=False
+        )
+        if corrupt_reason or not current or current.get('state') not in ACTIVE_LEASE_STATES:
+            return {'reconciled': False, 'reason': 'already_unlocked'}
+        if current.get('phase') != 'c04_running':
+            return {'reconciled': False, 'reason': f"phase_not_c04_running:{current.get('phase')}"}
+        if run_id is not None and current.get('run_id') != run_id:
+            return {'reconciled': False, 'reason': 'run_id_mismatch'}
+        if not reg.is_file() or reg.is_symlink():
+            return {'reconciled': False, 'reason': 'authoritative_state_absent'}
+        try:
+            state_obj = json.loads(reg.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            return {'reconciled': False, 'reason': 'authoritative_state_unreadable'}
+        last_pub = ((state_obj.get('c04_intelligence') or {}).get('last_c04_publication') or {})
+        if last_pub.get('source_run_id') != current.get('run_id'):
+            return {'reconciled': False, 'reason': 'run_not_committed_in_authoritative_state'}
+        current['state'] = 'released_c04_published'
+        current['released_ms'] = now
+        current['release_reason'] = 'reconciled_from_committed_authoritative_state'
+        current['released_by_override'] = False
+        _atomic_write_json(lease_path, current)
+        return {
+            'reconciled': True,
+            'released': True,
+            'terminal_state': 'released_c04_published',
+            'run_id': current.get('run_id'),
+            'fencing_generation': current.get('fencing_generation'),
+        }
 
 inspect_lock = inspect_lease

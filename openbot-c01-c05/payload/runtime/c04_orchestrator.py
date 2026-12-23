@@ -556,13 +556,25 @@ def publish_c04_bundle(
     _write_json_atomic(bdir / 'publication_receipt.json', result)
     if cfg.get('lease_token') is not None and type(cfg.get('fencing_generation')) is int:
         from active_research_lock import release_lease
-        release_lease(
-            Path(cfg['registry_path']).resolve().parent,
-            lease_token=cfg['lease_token'],
-            fencing_generation=cfg['fencing_generation'],
-            run_id=cfg.get('run_id'),
-            reason='c04_published',
-        )
+        _last_exc = None
+        for _attempt in range(3):
+            try:
+                release_lease(
+                    Path(cfg['registry_path']).resolve().parent,
+                    lease_token=cfg['lease_token'],
+                    fencing_generation=cfg['fencing_generation'],
+                    run_id=cfg.get('run_id'),
+                    reason='c04_published',
+                    terminal_state='released_c04_published',
+                )
+                _last_exc = None
+                break
+            except OSError as exc:
+                _last_exc = exc
+                if _attempt < 2:
+                    time.sleep(0.05 * (_attempt + 1))
+        if _last_exc is not None:
+            raise _last_exc
     return result
 
 
@@ -591,7 +603,27 @@ def reconcile_publication_receipt(c04_config_path, *, bundle_dir=None, release_d
     bdir = Path(bundle_dir).resolve() if bundle_dir else (Path(cfg['output_dir']).resolve() / 'c04_offline_bundle')
     rp = bdir / 'publication_receipt.json'
     if rp.is_file():
-        return {'status': 'already_present', 'receipt': _read_json_nosym(rp)}
+        existing_rec = _read_json_nosym(rp)
+        lease_reconciled = None
+        if (
+            existing_rec.get('published') is True
+            and (not cfg.get('run_id') or existing_rec.get('source_run_id') == cfg.get('run_id'))
+            and cfg.get('lease_token') is not None
+            and type(cfg.get('fencing_generation')) is int
+        ):
+            from active_research_lock import release_lease
+            try:
+                lease_reconciled = release_lease(
+                    Path(cfg['registry_path']).resolve().parent,
+                    lease_token=cfg['lease_token'],
+                    fencing_generation=cfg['fencing_generation'],
+                    run_id=cfg.get('run_id'),
+                    reason='c04_published_existing_receipt_reconciled',
+                    terminal_state='released_c04_published',
+                )
+            except Exception as exc:
+                lease_reconciled = {'released': False, 'reason': str(exc)}
+        return {'status': 'already_present', 'receipt': existing_rec, 'lease_reconciliation': lease_reconciled}
     brec = _read_json_nosym(bdir / 'bundle_receipt.json')
     if brec.get('status') != 'offline_draft_only' or brec.get('production_routable') is not False:
         raise ValueError('unexpected bundle_receipt status')
@@ -661,6 +693,60 @@ def reconcile_publication_receipt(c04_config_path, *, bundle_dir=None, release_d
             lease_reconciled = {'released': False, 'reason': str(exc)}
     return {'status': 'recovered', 'receipt': reconstructed, 'lease_reconciliation': lease_reconciled}
 
+
+
+def recover_interrupted_c04(
+    c04_config_path,
+    *,
+    bundle_dir=None,
+    release_dir=None,
+    allow_abort_uncommitted=False,
+):
+    """Idempotently recover an interrupted C04 session without breaking fencing or concurrency."""
+    cfg = _read_json_nosym(c04_config_path)
+    bdir = Path(bundle_dir).resolve() if bundle_dir else (Path(cfg['output_dir']).resolve() / 'c04_offline_bundle')
+    rp = bdir / 'publication_receipt.json'
+    state_dir = Path(cfg['registry_path']).resolve().parent
+
+    # Path A: Receipt exists or sealed bundle was already committed -> reconcile receipt + release lease
+    if rp.is_file() or (bdir / 'bundle_receipt.json').is_file():
+        rec = reconcile_publication_receipt(c04_config_path, bundle_dir=bdir, release_dir=release_dir)
+        if rec.get('status') in ('already_present', 'recovered'):
+            return rec
+
+    # Path B: Authoritative state committed even if bundle_dir wasn't present -> reconcile published lease
+    from active_research_lock import inspect_lease, reconcile_published_lease, release_lease
+    pub_rec = reconcile_published_lease(
+        state_dir,
+        registry_path=cfg['registry_path'],
+        run_id=cfg.get('run_id'),
+    )
+    if pub_rec.get('reconciled'):
+        return {'status': 'reconciled_from_state', 'lease_reconciliation': pub_rec}
+
+    # Path C: Uncommitted interrupted c04_running lease
+    info = inspect_lease(state_dir)
+    holder = info.get('holder') or {}
+    if not info.get('locked'):
+        return {'status': 'already_unlocked', 'lease': info}
+    if (
+        holder.get('run_id') != cfg.get('run_id')
+        or holder.get('lease_token') != cfg.get('lease_token')
+        or holder.get('fencing_generation') != cfg.get('fencing_generation')
+    ):
+        return {'status': 'fenced_other_holder', 'lease': info}
+    if not allow_abort_uncommitted:
+        return {'status': 'uncommitted_c04_running', 'lease': info}
+
+    rel = release_lease(
+        state_dir,
+        lease_token=cfg['lease_token'],
+        fencing_generation=cfg['fencing_generation'],
+        run_id=cfg.get('run_id'),
+        reason='interrupted_c04_not_committed',
+        terminal_state='failed_confirmed',
+    )
+    return {'status': 'aborted_uncommitted', 'lease_reconciliation': rel}
 
 def close_offline_lease(c04_config_path, *, owner_authorized=False, release_dir=None):
     if owner_authorized is not True:raise ValueError('explicit owner authorization required')
