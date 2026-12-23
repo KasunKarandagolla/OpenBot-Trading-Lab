@@ -69,13 +69,16 @@ def _read_json_nosym(path):
 def _write_json_atomic(path, obj):
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_name(f'.{p.name}.{uuid.uuid4().hex[:8]}.tmp')
     raw = json.dumps(obj, indent=2, ensure_ascii=False, allow_nan=False) + '\n'
-    with tmp.open('w', encoding='utf-8', newline='\n') as f:
-        f.write(raw)
-        f.flush()
-        os.fsync(f.fileno())
-    tmp.replace(p)
+    tmp = p.with_name(f'.{uuid.uuid4().hex}.tmp')
+    try:
+        with tmp.open('x', encoding='utf-8', newline='\n') as f:
+            f.write(raw)
+            f.flush()
+            os.fsync(f.fileno())
+        tmp.replace(p)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def prepare_c04_session(
