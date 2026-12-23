@@ -1,0 +1,62 @@
+{
+  "schema": "openbot-research-settings-v1",
+  "runs_dir": "GENERATED_AT_INSTALL",
+  "state_dir": "GENERATED_AT_INSTALL_STATE",
+  "public_network_authorized": false,
+  "use_market_cache_v2": true,
+  "run_max_attempts": 2500,
+  "routine_max_attempts": 800,
+  "cold_sync_max_attempts": 2500,
+  "routine_sync_max_attempts": 800,
+  "weight_cap": 1200,
+  "top_n": 50,
+  "workers": 4,
+  "basis_enabled": false,
+  "basis_routine_breadth": false,
+  "basis_qualified_tools": [
+    "catalog_describe",
+    "catalog_search",
+    "daytrade_opportunity_scan",
+    "formula_evaluate",
+    "hyperliquid_whale_read",
+    "indicator_compute",
+    "market_candles",
+    "market_derivatives",
+    "market_dominance",
+    "market_relationships",
+    "orderbook_read",
+    "orderflow_read",
+    "screener_run"
+  ],
+  "depths": {
+    "4h": 210,
+    "1h": 240,
+    "15m": 288
+  },
+  "retention_depths": {
+    "1d": 210,
+    "4h": 260,
+    "1h": 300,
+    "15m": 384
+  },
+  "analytical_depths": {
+    "1d": 180,
+    "4h": 210,
+    "1h": 240,
+    "15m": 288
+  },
+  "reuse_prior_histories": true,
+  "worker_qualification_file": null,
+  "enable_visual_worker": true,
+  "c01_max_default_charts": 3,
+  "basis_policy": {
+    "key_alias": "BASIS_API_KEY",
+    "vault_files": {},
+    "daily_http_limit": 10000,
+    "prior_usage_today": 0,
+    "prior_usage_utc_day": null,
+    "workers": 2,
+    "profile_workers": 1,
+    "operation_timeout_s": 120
+  }
+}

@@ -1,0 +1,47 @@
+"""Exact top-level argument contracts, shared by CLI discovery and dispatch.
+Nested analytical objects are described in C04_DRAFT_CONTRACT.md.
+"""
+from copy import deepcopy
+S={'type':'string'}; N={'type':'number'}; I={'type':'integer'}; O={'type':'object'}; A={'type':'array'}; B={'type':'boolean'}; NN={'type':['number','null']}
+def spec(required=None, optional=None):
+    props={k:deepcopy(v) for k,v in {**(required or {}),**(optional or {})}.items()}
+    return {'type':'object','properties':props,'required':list(required or {}),'additionalProperties':False}
+H={'handle_id':S}; P={'symbol':S,'fields':{'type':'array','items':S},'full':B}
+WINDOW={'symbol':S,'lane':{'type':'string','enum':['15m','1h','4h','1d']},'bars':I}
+G={'direction':{'enum':['long','short']},'entry_low':N,'entry_high':N,'invalidation':N}
+SCHEMAS={
+ 'capabilities':spec(),'context':spec(),'candidate':spec({'opportunity_id':S}), 'report':spec({'name':S}),
+ 'evidence_status':spec(H),'artifact':spec(H,P),'artifact_unqualified':spec(H,P),
+ 'geometry':spec({**G,'references':{'type':'array','items':{'type':'object','required':['id','level'],'properties':{'id':S,'level':N},'additionalProperties':True}}}), 'carry':spec({'direction':G['direction'],'rate_pct':N,'cadence_hours':N,'settlements':I}),
+ 'friction':spec({'direction':G['direction'],'slippage':O},{'fee_rt_bps':NN,'carry_cost_pct':NN,'extra_spread_bps':NN,'slippage_includes_spread':{'type':['boolean','null']}}),
+ 'adjusted':spec({**G,'destination':N,'favorable_cost_pct':NN,'adverse_cost_pct':NN}),
+ 'bps_to_pct':spec({'bps':N}),'pct_to_bps':spec({'pct':N}), 'count_claim':spec({'claim':O,'measurement':O}),
+ 'watermark':spec({'symbol':S,'boundary_symbol':S,'boundary_level':N,'boundary_lane':S,'boundary_observed_ms':I,'local_price':N,'local_lane':S,'local_close_ms':I,'decision_ms':I}),
+ 'frozen_measures':spec(WINDOW),'frozen_microstructure':spec({'symbol':S,'lane':WINDOW['lane']},{'bars':I}),'frozen_bars':spec(WINDOW),'frozen_chart':spec(WINDOW,{'include_oi':B,'include_approx_overlays':B}),
+ 'handoff_freshness':spec({},{'lane':S,'advisory_budget_ms':I}),
+ 'frozen_measures_batch':spec({'requests':{'type':'array','items':spec(WINDOW),'minItems':1,'maxItems':32}}),
+ 'build_c1_packet':spec({'chart_records':A},{'mask_tickers':{'type':['object','null'],'additionalProperties':S},'extra_neutral_legend':{'type':['array','null'],'items':S}}),
+ 'record_c2_adjudication':spec({'topic':S,'c1_observation':S,'numerical_checks':A,'verdict':S,'handles':A},{'notes':{'type':['string','null']}}),
+ 'validate_draft':spec({'draft':O},{'full_receipt':B}),
+}
+
+def normalize(method,args):
+    a=dict(args)
+    if method in ('artifact','artifact_unqualified','evidence_status'):
+        if 'handle' in a:
+            if 'handle_id' in a and a['handle_id']!=a['handle']:raise ValueError('conflicting handle and handle_id')
+            a['handle_id']=a.pop('handle')
+    return a
+
+
+def schema_for(method):
+    out=deepcopy(SCHEMAS[method])
+    for k,v in out['properties'].items():
+        if k.endswith('_pct') or k=='pct':out['properties'][k]={**v,'description':'Percentage points: 0.12 means 0.12%, equivalent to 12 bps.'}
+        elif k.endswith('_bps') or k=='bps':out['properties'][k]={**v,'description':'Basis points: 12 means 0.12%.'}
+    if method in ('artifact','artifact_unqualified','evidence_status'):
+        out['properties']['handle_id']={**out['properties']['handle_id'],'description':'Original 32-hex evidence handle. Legacy handle accepted as alias; do not supply conflicting values.'}
+    if method in ('artifact','artifact_unqualified'):
+        out['properties']['fields']={**out['properties']['fields'],'description':'Exact original paths, or paths relative to each matching symbol object. Original array indices retained.'}
+        out['properties']['full']={**out['properties']['full'],'description':'Explicit opt-in to complete source; omit for compact view.'}
+    return out

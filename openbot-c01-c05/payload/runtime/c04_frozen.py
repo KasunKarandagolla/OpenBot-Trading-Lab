@@ -1,0 +1,113 @@
+"""Read-only adapter to accepted evidence_snapshot.sqlite + existing chart/math.
+Never accesses mutable market cache, network, or writes to frozen run artifacts.
+The owner supplies a trusted manifest/root; an optional pinned SHA is recommended.
+"""
+import json
+import sqlite3
+import re
+from pathlib import Path
+from c04_context import read_json,sha256,_file
+from market_cache import SNAPSHOT_SCHEMA_VERSION,MANIFEST_SCHEMA_VERSION
+import comp01_core as core
+import c03_math as cm
+from analytical_microstructure import anchored_session_vwap, approximate_volume_profile, candle_taker_delta_proxy
+
+
+class FrozenSnapshot:
+    def __init__(self, run_dir, *, expected_run_id, expected_cutoff_ms, expected_sha256=None):
+        self.root=Path(run_dir).resolve()
+        m=read_json(_file(self.root,'run_manifest.json'))
+        if m.get('schema')!=MANIFEST_SCHEMA_VERSION or m.get('run_id')!=expected_run_id or m.get('cutoff_ms')!=expected_cutoff_ms:
+            raise ValueError('snapshot manifest identity mismatch')
+        info=m['evidence_snapshot']
+        if info.get('file')!='evidence_snapshot.sqlite':raise ValueError('unexpected snapshot path')
+        self.path=_file(self.root,'evidence_snapshot.sqlite');self.digest=sha256(self.path)
+        if self.digest!=info['sha256'] or expected_sha256 is not None and self.digest!=expected_sha256:raise ValueError('snapshot digest mismatch')
+        if self.path.stat().st_size!=info['size_bytes']:raise ValueError('snapshot size mismatch')
+        # immutable avoids journals/writes; legitimate frozen file only. Refuse sidecars.
+        if any(Path(str(self.path)+s).exists() for s in ('-wal','-shm','-journal')):raise ValueError('snapshot not sealed')
+        self.db=sqlite3.connect(self.path.as_uri()+'?mode=ro&immutable=1',uri=True)
+        self.run_id=expected_run_id;self.cutoff=expected_cutoff_ms
+        try:
+            self.db.execute('PRAGMA query_only=ON')
+            meta=dict(self.db.execute('SELECT key,value FROM snapshot_meta'))
+            if meta.get('schema')!=SNAPSHOT_SCHEMA_VERSION or meta.get('run_id')!=self.run_id or meta.get('cutoff_ms')!=str(self.cutoff):raise ValueError('snapshot metadata mismatch')
+            count,future=self.db.execute('SELECT count(*),coalesce(sum(close_time_ms>?),0) FROM klines',(self.cutoff,)).fetchone()
+            if future or count!=info['kline_rows']:raise ValueError('snapshot row count/future bar mismatch')
+        except BaseException:self.db.close();raise
+    def close(self):self.db.close()
+    def __enter__(self):return self
+    def __exit__(self,*args):self.close()
+    def bars(self,symbol,lane,limit=96,*,max_limit=240):
+        if not isinstance(symbol,str) or not re.fullmatch(r'[A-Z0-9]{2,30}',symbol) or lane not in ('1d','4h','1h','15m') or type(limit) is not int or not 1<=limit<=int(max_limit):raise ValueError('invalid symbol/lane/window')
+        rows=self.db.execute('SELECT open_time_ms,close_time_ms,o,h,l,c,v,qv,tb,tq,trade_count FROM klines WHERE symbol=? AND lane=? AND close_time_ms<=? ORDER BY open_time_ms DESC LIMIT ?',(symbol,lane,self.cutoff,limit)).fetchall()
+        result=[dict(zip(('t','ct','o','h','l','c','v','qv','tb','tq','tc'),r)) for r in reversed(rows)]
+        if not result:raise ValueError('closed history unavailable')
+        if core._window_error(result,expected_step=core.IV_MS[lane]):raise ValueError('invalid/noncontiguous closed window')
+        return result
+    def bars_between(self,symbol,lane,after_ms,through_ms):
+        """Closed bars with after_ms < close_time_ms <= through_ms from this sealed snapshot (host reassessment evidence)."""
+        if not isinstance(symbol,str) or not re.fullmatch(r'[A-Z0-9]{2,30}',symbol) or lane not in ('1d','4h','1h','15m') or type(after_ms) is not int or type(through_ms) is not int or not (0<=after_ms<through_ms<=self.cutoff):raise ValueError('invalid reassessment window')
+        rows=self.db.execute('SELECT open_time_ms,close_time_ms,o,h,l,c,v,qv,tb,tq,trade_count FROM klines WHERE symbol=? AND lane=? AND close_time_ms>? AND close_time_ms<=? ORDER BY open_time_ms ASC',(symbol,lane,after_ms,through_ms)).fetchall()
+        result=[dict(zip(('t','ct','o','h','l','c','v','qv','tb','tq','tc'),r)) for r in rows]
+        if result and core._window_error(result,expected_step=core.IV_MS[lane]):raise ValueError('noncontiguous reassessment window in frozen snapshot')
+        return result
+    def measures(self,symbol,lane,limit=96):
+        rows=self.bars(symbol,lane,limit)
+        return {'run_id':self.run_id,'cutoff_ms':self.cutoff,'snapshot_sha256':self.digest,'symbol':symbol,'lane':lane,'bars':len(rows),'last_close_ms':rows[-1]['ct'],'last_close':rows[-1]['c'],
+                'wilder_atr':cm.wilder_atr(rows,14,self.cutoff),'signed_efficiency':cm.signed_efficiency(rows,16,self.cutoff),'strict_swings':cm.strict_swings_causal(rows,3,self.cutoff),
+                'note':'Measured on requested frozen window; not full C03 metric parity or selection.'}
+    def _oi_series(self,symbol,lane):
+        if lane not in ('1h','4h'): return None,None
+        row=self.db.execute("SELECT payload_json FROM kv_evidence WHERE kind='positioning' AND key=?",(f'oihist_{symbol}_{lane}',)).fetchone()
+        if not row: return None,None
+        obj=json.loads(row[0]); items=obj.get('data') if isinstance(obj,dict) else None
+        if not isinstance(items,list) or not items: return None,None
+        series=[{'ts':int(it['timestamp']),'qty':float(it['sumOpenInterest'])} for it in items if isinstance(it,dict) and type(it.get('timestamp')) is int and it['timestamp']<=self.cutoff and it.get('sumOpenInterest') is not None]
+        if len(series)<2: return None,None
+        unit=symbol[:-4] if symbol.endswith('USDT') else 'contracts'
+        return series,unit
+
+    def microstructure(self,symbol,lane,limit=None,*,vp_bins=24,delta_window=32):
+        default_limits={'15m':672,'1h':168,'4h':42,'1d':30}
+        eff_limit=default_limits.get(lane,168) if limit is None else int(limit)
+        rows=self.bars(symbol,lane,eff_limit,max_limit=672)
+        return {
+            'run_id':self.run_id,'cutoff_ms':self.cutoff,'snapshot_sha256':self.digest,
+            'symbol':symbol,'lane':lane,'bars':len(rows),'last_close_ms':rows[-1]['ct'],
+            'anchored_vwap_daily':anchored_session_vwap(rows,anchor_kind='daily_utc',cutoff_ms=self.cutoff),
+            'anchored_vwap_weekly':anchored_session_vwap(rows,anchor_kind='weekly_utc',cutoff_ms=self.cutoff),
+            'approx_volume_profile':approximate_volume_profile(rows,bins=vp_bins,cutoff_ms=self.cutoff),
+            'taker_delta_proxy':candle_taker_delta_proxy(rows,window_bars=delta_window,cutoff_ms=self.cutoff),
+        }
+
+    def chart(self,symbol,lane,output,limit=96,*,include_oi=True,include_approx_overlays=True):
+        from chart_renderer import render_market_chart
+        rows=self.bars(symbol,lane,limit)
+        if len(rows)<10:raise ValueError('at least ten closed bars required for chart')
+        p=Path(output).absolute()
+        if p.suffix.lower()!='.png' or p.exists() or p.is_symlink() or self.root==p.resolve() or self.root in p.resolve().parents:raise ValueError('chart output must be new PNG outside frozen run')
+        p.parent.mkdir(parents=True,exist_ok=True)
+        oi_series,oi_unit=self._oi_series(symbol,lane) if include_oi else (None,None)
+        approx_overlays=None
+        if include_approx_overlays:
+            anchor_limits={'15m':672,'1h':168,'4h':42,'1d':30}
+            try:
+                anchor_rows=self.bars(symbol,lane,max(limit,anchor_limits.get(lane,168)),max_limit=672)
+            except ValueError:
+                anchor_rows=rows
+            d_vw=anchored_session_vwap(anchor_rows,anchor_kind='daily_utc',cutoff_ms=self.cutoff)
+            w_vw=anchored_session_vwap(anchor_rows,anchor_kind='weekly_utc',cutoff_ms=self.cutoff)
+            vp_a=approximate_volume_profile(rows,bins=24,cutoff_ms=self.cutoff)
+            approx_overlays={
+                'd_vwap':d_vw.get('vwap') if d_vw.get('status')=='ok' else None,
+                'w_vwap':w_vw.get('vwap') if w_vw.get('status')=='ok' else None,
+                'approx_poc':vp_a.get('poc') if vp_a.get('status')=='bar_approximated' else None,
+                'approx_vah':vp_a.get('vah') if vp_a.get('status')=='bar_approximated' else None,
+                'approx_val':vp_a.get('val') if vp_a.get('status')=='bar_approximated' else None,
+            }
+        result=render_market_chart(rows,p,symbol=symbol,timeframe=lane,cutoff_ms=self.cutoff,oi_series=oi_series,oi_unit=oi_unit,approx_overlays=approx_overlays)
+        lims=['Bar-approximated VP/VWAP overlays are derived from closed OHLCV bars, not tick-reconciled orderflow.','PNG creation is not proof of model image access.']
+        if include_oi and oi_series is None: lims.insert(0,'OI history unavailable in frozen snapshot for this symbol/lane.')
+        result.update(snapshot_sha256=self.digest,source_run_id=self.run_id,source_last_close_ms=rows[-1]['ct'],limitations=lims)
+        return result

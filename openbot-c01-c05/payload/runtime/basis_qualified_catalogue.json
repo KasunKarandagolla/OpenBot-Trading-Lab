@@ -1,0 +1,1033 @@
+{
+  "catalog_search": {
+    "type": "object",
+    "properties": {
+      "kind": {
+        "type": "string",
+        "description": "One of indicator, formula, strategy, variable, drawing, workflow, chartType."
+      },
+      "query": {
+        "type": "string",
+        "description": "Free text; matches name, description and category."
+      },
+      "limit": {
+        "type": "number",
+        "description": "Default 25, max 100."
+      }
+    }
+  },
+  "catalog_describe": {
+    "type": "object",
+    "properties": {
+      "kind": {
+        "type": "string",
+        "description": "indicator, formula, strategy or drawing. Optional."
+      },
+      "id": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "id"
+    ]
+  },
+  "market_candles": {
+    "type": "object",
+    "properties": {
+      "symbol": {
+        "type": "string",
+        "description": "Default: the chart."
+      },
+      "timeframe": {
+        "type": "string",
+        "description": "e.g. 15m, 1h, 4h, 1d."
+      },
+      "market": {
+        "type": "string",
+        "enum": [
+          "spot",
+          "futures"
+        ],
+        "description": "Default: the chart."
+      },
+      "exchange": {
+        "type": "string",
+        "enum": [
+          "binance",
+          "bybit",
+          "okx",
+          "hyperliquid"
+        ]
+      },
+      "bars": {
+        "type": "number",
+        "description": "Default 1000, max 50000."
+      },
+      "withDerivatives": {
+        "type": "boolean",
+        "description": "Also load funding, open interest and positioning for this contract."
+      }
+    }
+  },
+  "market_relationships": {
+    "type": "object",
+    "properties": {
+      "symbols": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "description": "2 to 10 markets, e.g. ETHUSDT, SOLUSDT. Benchmark is added if omitted."
+      },
+      "benchmark": {
+        "type": "string",
+        "description": "Default BTCUSDT."
+      },
+      "timeframe": {
+        "type": "string",
+        "description": "Default chart timeframe."
+      },
+      "bars": {
+        "type": "number",
+        "description": "Default 1500, max 10000 per market."
+      },
+      "rollingWindow": {
+        "type": "number",
+        "description": "Latest return observations. Default 90."
+      },
+      "exchange": {
+        "type": "string",
+        "enum": [
+          "binance",
+          "bybit",
+          "okx",
+          "hyperliquid"
+        ]
+      },
+      "market": {
+        "type": "string",
+        "enum": [
+          "spot",
+          "futures"
+        ]
+      }
+    },
+    "required": [
+      "symbols"
+    ]
+  },
+  "market_dominance": {
+    "type": "object",
+    "properties": {}
+  },
+  "market_derivatives": {
+    "type": "object",
+    "properties": {
+      "ref": {
+        "type": "string",
+        "description": "Optional existing data handle."
+      },
+      "symbol": {
+        "type": "string",
+        "description": "Default chart symbol; perpetual funding is read on futures even when the chart is spot."
+      },
+      "market": {
+        "type": "string",
+        "enum": [
+          "spot",
+          "futures"
+        ],
+        "description": "Default: the chart."
+      },
+      "exchange": {
+        "type": "string",
+        "enum": [
+          "binance",
+          "bybit",
+          "okx",
+          "hyperliquid"
+        ]
+      },
+      "timeframe": {
+        "type": "string",
+        "description": "Aggregation for OI/positioning; not the funding settlement interval."
+      },
+      "notionalQuote": {
+        "type": "number",
+        "description": "Optional hypothetical position value in quote units to estimate one funding payment."
+      },
+      "side": {
+        "type": "string",
+        "enum": [
+          "long",
+          "short"
+        ],
+        "description": "For payment estimate; default long."
+      }
+    }
+  },
+  "hyperliquid_whale_read": {
+    "type": "object",
+    "properties": {
+      "symbol": {
+        "type": "string",
+        "description": "Focus symbol; defaults to the charted symbol."
+      },
+      "topSymbols": {
+        "type": "number",
+        "description": "Market-consensus rows to return. Default 10, max 15."
+      },
+      "minimumDayVolumeUsd": {
+        "type": "number",
+        "description": "24h Hyperliquid notional-volume floor. Default $5,000,000."
+      },
+      "includeRecentFlow": {
+        "type": "boolean",
+        "description": "Also inspect recent focus-symbol fills for at most four leading contributors."
+      },
+      "flowHours": {
+        "type": "number",
+        "description": "Recent-flow window. Default 24h, range 1-168h."
+      },
+      "maxFlowWallets": {
+        "type": "number",
+        "description": "Wallets sampled for fills. Default/max 4."
+      }
+    }
+  },
+  "indicator_compute": {
+    "type": "object",
+    "properties": {
+      "studyId": {
+        "type": "string",
+        "description": "From catalog_search."
+      },
+      "symbol": {
+        "type": "string",
+        "description": "Default: the chart."
+      },
+      "timeframe": {
+        "type": "string",
+        "description": "e.g. 1h, 4h. Default: the chart."
+      },
+      "market": {
+        "type": "string",
+        "enum": [
+          "spot",
+          "futures"
+        ],
+        "description": "Default: the chart."
+      },
+      "exchange": {
+        "type": "string",
+        "enum": [
+          "binance",
+          "bybit",
+          "okx",
+          "hyperliquid"
+        ]
+      },
+      "ref": {
+        "type": "string",
+        "description": "Reuse a handle from market_candles instead of loading."
+      },
+      "params": {
+        "type": "object",
+        "description": "Defaults are used for anything omitted."
+      },
+      "plot": {
+        "type": "string",
+        "description": "One output only. Usually omit: the others give the reading meaning."
+      },
+      "reduce": {
+        "type": "string",
+        "enum": [
+          "last",
+          "summary",
+          "tail",
+          "crossings"
+        ]
+      },
+      "includeForming": {
+        "type": "boolean"
+      },
+      "dataMode": {
+        "type": "string",
+        "enum": [
+          "latest",
+          "snapshot"
+        ],
+        "description": "Latest refreshes old handles. Snapshot preserves historical data, never live evidence."
+      }
+    },
+    "required": [
+      "studyId"
+    ]
+  },
+  "formula_evaluate": {
+    "type": "object",
+    "properties": {
+      "expression": {
+        "type": "string"
+      },
+      "symbol": {
+        "type": "string",
+        "description": "Default: the chart."
+      },
+      "timeframe": {
+        "type": "string",
+        "description": "e.g. 1h, 4h. Default: the chart."
+      },
+      "market": {
+        "type": "string",
+        "enum": [
+          "spot",
+          "futures"
+        ],
+        "description": "Default: the chart."
+      },
+      "exchange": {
+        "type": "string",
+        "enum": [
+          "binance",
+          "bybit",
+          "okx",
+          "hyperliquid"
+        ]
+      },
+      "ref": {
+        "type": "string",
+        "description": "Reuse a handle from market_candles instead of loading."
+      },
+      "parameters": {
+        "type": "object"
+      },
+      "reduce": {
+        "type": "string",
+        "enum": [
+          "last",
+          "summary",
+          "tail",
+          "crossings"
+        ]
+      },
+      "includeForming": {
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "expression"
+    ]
+  },
+  "screener_run": {
+    "type": "object",
+    "properties": {
+      "name": {
+        "type": "string"
+      },
+      "exchange": {
+        "type": "string",
+        "enum": [
+          "binance",
+          "bybit",
+          "okx",
+          "hyperliquid"
+        ],
+        "description": "Defaults to the chart."
+      },
+      "market": {
+        "type": "string",
+        "enum": [
+          "spot",
+          "futures"
+        ],
+        "description": "Defaults to the chart. Perpetuals are futures."
+      },
+      "logic": {
+        "type": "string",
+        "enum": [
+          "all",
+          "any"
+        ],
+        "description": "Default all."
+      },
+      "rules": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "left": {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "field",
+                    "indicator",
+                    "formula",
+                    "strategy"
+                  ]
+                },
+                "field": {
+                  "type": "string",
+                  "enum": [
+                    "open",
+                    "high",
+                    "low",
+                    "close",
+                    "volume",
+                    "quoteVolume",
+                    "trades",
+                    "change1",
+                    "change3",
+                    "change5",
+                    "rangePercent"
+                  ]
+                },
+                "studyId": {
+                  "type": "string",
+                  "description": "Indicator id, e.g. rsi or ema."
+                },
+                "plotKey": {
+                  "type": "string",
+                  "description": "Optional; defaults to the first indicator output."
+                },
+                "params": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": [
+                      "number",
+                      "string",
+                      "boolean"
+                    ]
+                  }
+                },
+                "expression": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "parameters": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "number"
+                  }
+                },
+                "strategyId": {
+                  "type": "string"
+                }
+              },
+              "description": "e.g. {\"kind\":\"field\",\"field\":\"change5\"}, {\"kind\":\"indicator\",\"studyId\":\"rsi\",\"plotKey\":\"rsi\"}, or {\"kind\":\"formula\",\"name\":\"atrPct\",\"expression\":\"atr(14)/close*100\"}"
+            },
+            "operator": {
+              "type": "string",
+              "enum": [
+                "above",
+                "atOrAbove",
+                "below",
+                "atOrBelow",
+                "equal",
+                "notEqual",
+                "crossesAbove",
+                "crossesBelow",
+                "rising",
+                "falling"
+              ]
+            },
+            "right": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "kind": {
+                      "type": "string",
+                      "enum": [
+                        "constant",
+                        "operand"
+                      ]
+                    },
+                    "value": {
+                      "type": "number"
+                    },
+                    "operand": {
+                      "type": "object",
+                      "properties": {
+                        "kind": {
+                          "type": "string",
+                          "enum": [
+                            "field",
+                            "indicator",
+                            "formula",
+                            "strategy"
+                          ]
+                        },
+                        "field": {
+                          "type": "string"
+                        },
+                        "studyId": {
+                          "type": "string"
+                        },
+                        "plotKey": {
+                          "type": "string"
+                        },
+                        "params": {
+                          "type": "object"
+                        },
+                        "expression": {
+                          "type": "string"
+                        },
+                        "strategyId": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              ],
+              "description": "Use a number for a threshold: RSI >50 is {left:{kind:\"indicator\",studyId:\"rsi\"},operator:\"above\",right:50}. To compare with an indicator use {kind:\"operand\",operand:{kind:\"indicator\",studyId:\"ema\",params:{period:20}}}."
+            }
+          },
+          "required": [
+            "left",
+            "operator",
+            "right"
+          ]
+        }
+      },
+      "timeframe": {
+        "type": "string",
+        "description": "Defaults to the chart."
+      },
+      "universeSize": {
+        "type": "number",
+        "enum": [
+          20,
+          50,
+          100,
+          200
+        ],
+        "description": "Default 50."
+      },
+      "lookback": {
+        "type": "number",
+        "enum": [
+          300,
+          500,
+          1000,
+          1500
+        ],
+        "description": "Bars. Default 300."
+      },
+      "quote": {
+        "type": "string",
+        "enum": [
+          "USDT",
+          "USDC",
+          "FDUSD",
+          "BTC",
+          "ETH",
+          "ALL"
+        ],
+        "description": "Default USDC on Hyperliquid, USDT elsewhere."
+      },
+      "manualSymbols": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "description": "Optional symbols forced into the universe before current-volume ranking."
+      },
+      "limit": {
+        "type": "number",
+        "description": "Matches to return. Default 25, max 60."
+      },
+      "sortBy": {
+        "type": "string",
+        "enum": [
+          "change24h",
+          "volume24h"
+        ],
+        "description": "Order the matches before the limit, e.g. change24h for top movers. Default: universe order (volume)."
+      },
+      "order": {
+        "type": "string",
+        "enum": [
+          "desc",
+          "asc"
+        ],
+        "description": "With sortBy. Default desc; asc for the biggest losers."
+      }
+    },
+    "required": [
+      "rules"
+    ]
+  },
+  "daytrade_opportunity_scan": {
+    "type": "object",
+    "properties": {
+      "name": {
+        "type": "string"
+      },
+      "style": {
+        "type": "string",
+        "enum": [
+          "scalp",
+          "daytrade"
+        ],
+        "description": "scalp defaults to 5m; daytrade to 15m. Explicit timeframe overrides this."
+      },
+      "exchange": {
+        "type": "string",
+        "enum": [
+          "binance",
+          "bybit",
+          "okx",
+          "hyperliquid"
+        ],
+        "description": "Defaults to the chart."
+      },
+      "market": {
+        "type": "string",
+        "enum": [
+          "spot",
+          "futures"
+        ],
+        "description": "Defaults to the chart. Perpetuals are futures."
+      },
+      "longRules": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "left": {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "field",
+                    "indicator",
+                    "formula",
+                    "strategy"
+                  ]
+                },
+                "field": {
+                  "type": "string",
+                  "enum": [
+                    "open",
+                    "high",
+                    "low",
+                    "close",
+                    "volume",
+                    "quoteVolume",
+                    "trades",
+                    "change1",
+                    "change3",
+                    "change5",
+                    "rangePercent"
+                  ]
+                },
+                "studyId": {
+                  "type": "string",
+                  "description": "Indicator id, e.g. rsi or ema."
+                },
+                "plotKey": {
+                  "type": "string",
+                  "description": "Optional; defaults to the first indicator output."
+                },
+                "params": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": [
+                      "number",
+                      "string",
+                      "boolean"
+                    ]
+                  }
+                },
+                "expression": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "parameters": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "number"
+                  }
+                },
+                "strategyId": {
+                  "type": "string"
+                }
+              },
+              "description": "e.g. {\"kind\":\"field\",\"field\":\"change5\"}, {\"kind\":\"indicator\",\"studyId\":\"rsi\",\"plotKey\":\"rsi\"}, or {\"kind\":\"formula\",\"name\":\"atrPct\",\"expression\":\"atr(14)/close*100\"}"
+            },
+            "operator": {
+              "type": "string",
+              "enum": [
+                "above",
+                "atOrAbove",
+                "below",
+                "atOrBelow",
+                "equal",
+                "notEqual",
+                "crossesAbove",
+                "crossesBelow",
+                "rising",
+                "falling"
+              ]
+            },
+            "right": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "kind": {
+                      "type": "string",
+                      "enum": [
+                        "constant",
+                        "operand"
+                      ]
+                    },
+                    "value": {
+                      "type": "number"
+                    },
+                    "operand": {
+                      "type": "object",
+                      "properties": {
+                        "kind": {
+                          "type": "string",
+                          "enum": [
+                            "field",
+                            "indicator",
+                            "formula",
+                            "strategy"
+                          ]
+                        },
+                        "field": {
+                          "type": "string"
+                        },
+                        "studyId": {
+                          "type": "string"
+                        },
+                        "plotKey": {
+                          "type": "string"
+                        },
+                        "params": {
+                          "type": "object"
+                        },
+                        "expression": {
+                          "type": "string"
+                        },
+                        "strategyId": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              ],
+              "description": "Use a number for a threshold: RSI >50 is {left:{kind:\"indicator\",studyId:\"rsi\"},operator:\"above\",right:50}. To compare with an indicator use {kind:\"operand\",operand:{kind:\"indicator\",studyId:\"ema\",params:{period:20}}}."
+            }
+          },
+          "required": [
+            "left",
+            "operator",
+            "right"
+          ]
+        }
+      },
+      "shortRules": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "left": {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "field",
+                    "indicator",
+                    "formula",
+                    "strategy"
+                  ]
+                },
+                "field": {
+                  "type": "string",
+                  "enum": [
+                    "open",
+                    "high",
+                    "low",
+                    "close",
+                    "volume",
+                    "quoteVolume",
+                    "trades",
+                    "change1",
+                    "change3",
+                    "change5",
+                    "rangePercent"
+                  ]
+                },
+                "studyId": {
+                  "type": "string",
+                  "description": "Indicator id, e.g. rsi or ema."
+                },
+                "plotKey": {
+                  "type": "string",
+                  "description": "Optional; defaults to the first indicator output."
+                },
+                "params": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": [
+                      "number",
+                      "string",
+                      "boolean"
+                    ]
+                  }
+                },
+                "expression": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "parameters": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "number"
+                  }
+                },
+                "strategyId": {
+                  "type": "string"
+                }
+              },
+              "description": "e.g. {\"kind\":\"field\",\"field\":\"change5\"}, {\"kind\":\"indicator\",\"studyId\":\"rsi\",\"plotKey\":\"rsi\"}, or {\"kind\":\"formula\",\"name\":\"atrPct\",\"expression\":\"atr(14)/close*100\"}"
+            },
+            "operator": {
+              "type": "string",
+              "enum": [
+                "above",
+                "atOrAbove",
+                "below",
+                "atOrBelow",
+                "equal",
+                "notEqual",
+                "crossesAbove",
+                "crossesBelow",
+                "rising",
+                "falling"
+              ]
+            },
+            "right": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "kind": {
+                      "type": "string",
+                      "enum": [
+                        "constant",
+                        "operand"
+                      ]
+                    },
+                    "value": {
+                      "type": "number"
+                    },
+                    "operand": {
+                      "type": "object",
+                      "properties": {
+                        "kind": {
+                          "type": "string",
+                          "enum": [
+                            "field",
+                            "indicator",
+                            "formula",
+                            "strategy"
+                          ]
+                        },
+                        "field": {
+                          "type": "string"
+                        },
+                        "studyId": {
+                          "type": "string"
+                        },
+                        "plotKey": {
+                          "type": "string"
+                        },
+                        "params": {
+                          "type": "object"
+                        },
+                        "expression": {
+                          "type": "string"
+                        },
+                        "strategyId": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              ],
+              "description": "Use a number for a threshold: RSI >50 is {left:{kind:\"indicator\",studyId:\"rsi\"},operator:\"above\",right:50}. To compare with an indicator use {kind:\"operand\",operand:{kind:\"indicator\",studyId:\"ema\",params:{period:20}}}."
+            }
+          },
+          "required": [
+            "left",
+            "operator",
+            "right"
+          ]
+        }
+      },
+      "timeframe": {
+        "type": "string",
+        "description": "Default 5m for scalp, otherwise 15m; does not inherit the open chart."
+      },
+      "universeSize": {
+        "type": "number",
+        "enum": [
+          20,
+          50,
+          100,
+          200
+        ],
+        "description": "Default 100."
+      },
+      "lookback": {
+        "type": "number",
+        "enum": [
+          300,
+          500,
+          1000,
+          1500
+        ],
+        "description": "Default 300."
+      },
+      "quote": {
+        "type": "string",
+        "enum": [
+          "USDT",
+          "USDC",
+          "FDUSD",
+          "BTC",
+          "ETH",
+          "ALL"
+        ]
+      },
+      "manualSymbols": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "description": "Optional symbols forced into the universe before current-volume ranking."
+      },
+      "limitPerSide": {
+        "type": "number",
+        "description": "Candidates returned per direction. Default 10, max 25."
+      }
+    }
+  },
+  "orderflow_read": {
+    "type": "object",
+    "properties": {
+      "symbol": {
+        "type": "string",
+        "description": "Default: the chart."
+      },
+      "market": {
+        "type": "string",
+        "enum": [
+          "spot",
+          "futures"
+        ],
+        "description": "Default: the chart."
+      },
+      "exchange": {
+        "type": "string",
+        "enum": [
+          "binance",
+          "bybit",
+          "okx",
+          "hyperliquid"
+        ]
+      },
+      "minutes": {
+        "type": "number",
+        "description": "Default 3 for a responsive recent read, max 60. Explicit windows are preserved."
+      },
+      "endTime": {
+        "type": "number",
+        "description": "Window end, default now."
+      },
+      "candleTime": {
+        "type": "number",
+        "description": "A bar open time, s or ms: reads that whole candle."
+      },
+      "timeframe": {
+        "type": "string",
+        "description": "With candleTime. Defaults to the chart timeframe."
+      },
+      "levels": {
+        "type": "number",
+        "description": "Price rows. Default 12, max 40."
+      },
+      "bucketSize": {
+        "type": "number",
+        "description": "Price bucket width. Omit unless matching a footprint on screen."
+      },
+      "includeSignals": {
+        "type": "boolean",
+        "description": "Absorption and stacked imbalance. Default true."
+      }
+    }
+  },
+  "orderbook_read": {
+    "type": "object",
+    "properties": {
+      "symbol": {
+        "type": "string",
+        "description": "Default: chart symbol."
+      },
+      "market": {
+        "type": "string",
+        "enum": [
+          "spot",
+          "futures"
+        ],
+        "description": "Default: the chart."
+      },
+      "exchange": {
+        "type": "string",
+        "enum": [
+          "binance",
+          "bybit",
+          "okx",
+          "hyperliquid"
+        ]
+      },
+      "levels": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 20,
+        "description": "Returned largest levels per side. Default 8."
+      },
+      "notionalQuote": {
+        "type": "number",
+        "description": "Optional hypothetical order size in quote currency for depth-based VWAP/slippage. Excludes fees and funding."
+      }
+    }
+  }
+}

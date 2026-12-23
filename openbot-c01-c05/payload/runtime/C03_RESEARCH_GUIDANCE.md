@@ -1,0 +1,31 @@
+# C03 — Mathematical Discovery & Structural Investigation (1.3.2-dev)
+
+Investigate developing behavior across the full eligible `COIN` universe—not merely recognizable patterns or conspicuous movers. C02 supplies informed anticipation, not a filter. Preserve independent `4H`, `1H`, and `15M` discovery across bullish, bearish, quiet, contrary, direct-expansion, and unfamiliar developments without quotas, forced slots, or universal scores.
+
+## 1. Construct-Valid, Discriminating Mathematics
+- **Canonical primitives first:** Inside `run_local_python`, call `core.*` (`core.rolling_range_percentile`, `core.wilder_atr`, `core.atr_pct`, `core.vwap`, `core.signed_efficiency`, `core.frozen_range_chronology`, etc.) whenever reporting canonical metrics; give novel custom formulas distinct names, definitions, units, and baseline checks.
+- **Translate questions into observable contrasts:** Separate displacement, duration, participation, recovery, and value migration. Distinguish quieter counter-moves with held effort (pressure) from collapsing activity (inactivity). Keep ratio constituents visible and never count correlated transforms of one move as independent votes.
+- **Preserve geometry and chronology:** Freeze knowable references when testing interaction (`frozen_range_chronology`); use moving references for migration. Compare disjoint episodes for evolution, aligned windows for peer/benchmark contrast (`candidate_correlation_matrix`, without imposing a rigid "max 1 per cluster" cap), and inspect both `beta_only` and `alpha_adjusted` lag-trained residuals.
+
+## 2. Broad, Adaptive, Direction-Balanced Discovery
+- **Inspect distributions and combinations, not only sorted extremes:** Screen broadly (`batch_measure`, `batch_measure_multi_lane`, `broad_positioning_survey`) so quiet pre-breakout coils, liquid leaders (`BTC`, `ETH`, `SOL`, `HYPE`), and outside-top-50 structures surface alongside movers. Compare diverging responses and test leads against controls.
+- **Separate maturity & remaining room from raw return:** Contrast early/mid-stage developing moves (clean structure, nearby room, liquid participation) against mature extensions into stacked obstacles or late waterfalls.
+- **Investigate bearish & contrary structures naturally when context warrants:** Explore liquid failed recoveries, `4H`/`1H` role-flips, waning rebound efficiency, or relative deterioration during a benchmark bounce—contrasting them with healthy continuation and late exhaustion.
+- **Liquidity & positioning as practical context:** Use `normalized_positioning_snapshot`, `targeted_positioning` (`openInterestHist` + settled `fundingRate`), and `native_l2_depth` / `orderbook_read` slippage at explicit sizes (operating size + `$10k` + `$100k`) without imposing a universal `$100k` or turnover cutoff.
+
+## 3. Question-Driven Native Microstructure Intelligence
+Check pinned collector_binding and reuse C01 handles; use `collector_market` and targeted `collector_cards` for consequential questions, including quiet/contrary/control cases. `collector_detail` pages only necessary levels. Basis remains optional for demonstrable material gaps, after checking read-only basis_health. See COLLECTOR_GUIDE.md.
+
+Five concrete question-driven workflows:
+1. *Benchmark balance & flow-progress:* Query suitable collector benchmark/profile cards on BTC/ETH to test whether range-edge aggression is progressing or stalling.
+2. *Quiet OI buildup:* Combine `broad_positioning_survey` (`premium_all`/`funding_info`) with `targeted_positioning` (`openInterestHist` + settled `fundingRate`) before inferring crowding.
+3. *Climax footprint & rejection:* Request a detailed collector card at breakout/climax boundaries if resolution exists; otherwise select suitable gap-specific evidence to separate genuine initiative from stalled delta (never asserting passive absorption as proven fact or fabricating multi-candle footprints).
+4. *Difficult depth/cost case:* Measure multi-size friction (`operating_size` + `$10k` + `$100k`) via `native_l2_depth` first, optional qualified supplementary depth if justified and bind the handle explicitly in `evidence_handles` with `live_observed_ms`.
+5. *Unavailable specialist, valid native thesis:* When collector or Basis is unavailable, classify as `native_sufficient` or `specialist_enhanced`, complete honest native research with `native_l2_depth` and `candidate_dossier`, and leave `specialist_required` claims unresolved.
+
+## 4. Evidence Integrity, Compact Dossiers & Handover (`v1.1`)
+- **Semantic precision & `G3` hygiene:** Verify candle fields (`low` vs `close`), `pivot_type_label`, `signed_distance_atr` sign, exact `boolean_counts` denominators, and symbol-to-row pairing. Keep `after_anchor=true`, live Basis, and `native_l2_depth` observations separate from closed-bar cutoffs. Retain **all** nearby causal multi-TF references (never drop a closer `1H` level for a farther `4H` level).
+- **Compact dossiers (`candidate_dossier`):** Build per-candidate dossiers (anchored daily/weekly VWAP, bar-approximated VP with `tick_reconciled=False`, taker-delta proxy, auto-normalized positioning, bound depth slippage, and a populated 10-group `microstructure_card`) so C04 avoids redundant raw reads.
+- **Independent discovery (owner-enabled):** Submit `independent_discovery` to `render_report` with full-scope `4h`/`1h`/`15m` native `batch_measure` handles (`requires_docker_or_basis: false`), or an explicit `exception` record if blocked.
+- **Handover `v1.1` (`c03_handover.json`):** Give `priority` and `reserve` symmetric structure (`opportunity_id`, `symbol`, `horizon`, `thesis`, `conditional_direction`, `origin_and_stage`, `nearby_references`, `dependency_links`, `cluster_ids`, `liquidity_positioning_summary` with explicit statuses and never false zeros, `competing_interpretations`, `remaining_consequential_question`, `evidence_handles`, `reconsideration_conditions`, plus `controls` and `wider_evidence_index`). Preserve full priority hypothesis lineage in `intelligence_state_candidate.json` with explicit dispositions.
+- **PowerShell literal safety:** Pass JSON arguments containing `$` notionals (e.g., `$100k`) via `--args-file` or single-quoted `@' ... '@` here-strings piped to `--args-stdin`.

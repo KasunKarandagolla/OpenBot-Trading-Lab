@@ -1,0 +1,840 @@
+"""C03 public-only acquisition extension (V1.1.2). No network unless owner enables it.
+Supports separate Binance USD-M FAPI, Funding 5m, Futures Data, and Spot rate domains,
+plus optional disk-persisted SharedLedger for cross-process run budget/rate accounting.
+"""
+import concurrent.futures
+from collections import deque
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+import threading
+import time
+import uuid
+
+import comp01_core as core
+import comp01_acquire as acquire
+
+BINANCE_SPOT_BASE = 'https://api.binance.com'
+
+ENDPOINT_DOMAIN = {
+    '/fapi/v1/time': 'binance_fapi_weight',
+    '/fapi/v1/exchangeInfo': 'binance_fapi_weight',
+    '/fapi/v1/klines': 'binance_fapi_weight',
+    '/fapi/v1/ticker/24hr': 'binance_fapi_weight',
+    '/fapi/v1/premiumIndex': 'binance_fapi_weight',
+    '/fapi/v1/openInterest': 'binance_fapi_weight',
+    '/fapi/v1/depth': 'binance_fapi_weight',
+    '/fapi/v1/fundingInfo': 'binance_fapi_funding_5m',
+    '/fapi/v1/fundingRate': 'binance_fapi_funding_5m',
+    '/futures/data/openInterestHist': 'binance_futures_data',
+    '/futures/data/takerlongshortRatio': 'binance_futures_data',
+    '/futures/data/globalLongShortAccountRatio': 'binance_futures_data',
+    '/futures/data/topLongShortPositionRatio': 'binance_futures_data',
+    '/api/v3/time': 'binance_spot_weight',
+    '/api/v3/ticker/24hr': 'binance_spot_weight',
+    '/api/v3/klines': 'binance_spot_weight',
+}
+PUBLIC_PATHS = set(ENDPOINT_DOMAIN)
+
+DEFAULT_DOMAIN_WINDOWS = {
+    'binance_fapi_weight': 60,
+    'binance_fapi_funding_5m': 300,
+    'binance_futures_data': 300,
+    'binance_spot_weight': 60,
+}
+DEFAULT_DOMAIN_CAPS = {
+    'binance_fapi_weight': 1200,
+    'binance_fapi_funding_5m': 350,
+    'binance_futures_data': 600,
+    'binance_spot_weight': 2000,
+    'basis_mcp': 15,
+    'web_search': 15,
+}
+
+
+def valid_symbol(s):
+    return isinstance(s, str) and s.isalnum() and s.endswith('USDT') and len(s) <= 64
+
+
+def request_weight(path, params):
+    if path not in PUBLIC_PATHS:
+        raise ValueError('public endpoint not allowed')
+    if path == '/fapi/v1/klines':
+        n = params.get('limit', 500)
+        core._integer(n, 'limit')
+        if n > 1500:
+            raise ValueError('kline limit')
+        return 1 if n < 100 else 2 if n < 500 else 5 if n <= 1000 else 10
+    if path == '/fapi/v1/exchangeInfo':
+        return 40
+    if path == '/fapi/v1/ticker/24hr':
+        return 1 if 'symbol' in params else 40
+    if path == '/fapi/v1/premiumIndex':
+        return 1 if 'symbol' in params else 10
+    if path == '/fapi/v1/depth':
+        n = params.get('limit', 500)
+        core._integer(n, 'limit')
+        if n not in (5, 10, 20, 50, 100, 500, 1000):
+            raise ValueError('unsupported depth limit')
+        return 2 if n <= 50 else 5 if n == 100 else 10 if n == 500 else 20
+    if path == '/api/v3/ticker/24hr':
+        return 2 if 'symbol' in params else 80
+    if path == '/api/v3/klines':
+        n = params.get('limit', 500)
+        core._integer(n, 'limit')
+        if n > 1000:
+            raise ValueError('spot kline limit')
+        return 2
+    return 1
+
+
+@contextmanager
+def _file_lock(lock_path, timeout_s=15.0):
+    lock_path = Path(lock_path)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + timeout_s
+    fh = open(lock_path, 'a+b')
+    locked = False
+    try:
+        while True:
+            try:
+                if os.name == 'nt':
+                    import msvcrt
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f'ledger lock timeout: {lock_path}')
+                time.sleep(0.01)
+        yield
+    finally:
+        if locked:
+            try:
+                if os.name == 'nt':
+                    import msvcrt
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+        fh.close()
+
+
+class SharedLedger:
+    """Atomic, cross-process persistent ledger for run-level request/weight/denial accounting.
+
+    Does not observe unrelated external IP traffic; accounts only for this run's owned calls.
+    """
+
+    def __init__(self, path, run_id=None, max_attempts=None, caps=None, clock=time.time):
+        self.path = Path(path).resolve()
+        self.lock_path = self.path.with_name(self.path.name + '.lock')
+        self.clock = clock
+        self._thread_lock = threading.Lock()
+        self._init_or_load(run_id, max_attempts, caps)
+
+    def _empty_state(self, run_id, max_attempts, caps):
+        now_ms = int(self.clock() * 1000)
+        eff_caps = {**DEFAULT_DOMAIN_CAPS, **(caps or {})}
+        domains = {}
+        for dom, cap in eff_caps.items():
+            domains[dom] = {
+                'window_s': DEFAULT_DOMAIN_WINDOWS.get(dom, 0),
+                'cap': cap,
+                'events': [],
+                'inflight': {},
+                'last_observed_weight': None,
+                'last_observed_minute': None,
+                'attempts': 0,
+                'retries': 0,
+                'denials': 0,
+                'total_weight': 0,
+                'by_path': {},
+            }
+        return {
+            'schema': 'c03-acquisition-ledger-v1',
+            'run_id': run_id or 'unspecified',
+            'created_ms': now_ms,
+            'updated_ms': now_ms,
+            'max_attempts': max_attempts,
+            'total_attempts': 0,
+            'stopped': False,
+            'stop_reason': None,
+            'note': 'run-owned accounting across processes; does not observe unrelated IP traffic',
+            'domains': domains,
+            'basis_accounting': {
+                'http_attempts': 0,
+                'analytical_attempts': 0,
+                'overhead_attempts': 0,
+                'unclassified_attempts': 0,
+                'retries': 0,
+                'failures': 0,
+                'cancelled_after_dispatch': 0,
+                'cache_hits': 0,
+                'alias': None,
+                'by_label': {},
+                'attempts_by_id': {},
+            },
+        }
+
+    def _read_unlocked(self):
+        return json.loads(self.path.read_text(encoding='utf-8'))
+
+    def _write_unlocked(self, data):
+        data['updated_ms'] = int(self.clock() * 1000)
+        tmp = self.path.with_name(f'{self.path.name}.{os.getpid()}.{threading.get_ident()}.tmp')
+        tmp.write_text(json.dumps(data, ensure_ascii=False, allow_nan=False, indent=1) + '\n', encoding='utf-8')
+        os.replace(tmp, self.path)
+
+    def _init_or_load(self, run_id, max_attempts, caps):
+        with self._thread_lock, _file_lock(self.lock_path):
+            if not self.path.exists():
+                self._write_unlocked(self._empty_state(run_id, max_attempts, caps))
+                return
+            data = self._read_unlocked()
+            if data.get('schema') != 'c03-acquisition-ledger-v1':
+                raise ValueError('invalid acquisition ledger schema')
+            if run_id and data.get('run_id') not in ('unspecified', run_id):
+                raise ValueError('acquisition ledger run_id mismatch')
+            if run_id and data.get('run_id') == 'unspecified':
+                data['run_id'] = run_id
+            if max_attempts is not None:
+                data['max_attempts'] = min(data['max_attempts'], max_attempts) if data.get('max_attempts') is not None else max_attempts
+            for dom, cap in (caps or {}).items():
+                d = data['domains'].setdefault(dom, {
+                    'window_s': DEFAULT_DOMAIN_WINDOWS.get(dom, 0), 'cap': cap, 'events': [], 'inflight': {},
+                    'last_observed_weight': None, 'last_observed_minute': None,
+                    'attempts': 0, 'retries': 0, 'denials': 0, 'total_weight': 0, 'by_path': {},
+                })
+                if cap is not None:
+                    d['cap'] = min(d['cap'], cap) if d.get('cap') is not None else cap
+            self._write_unlocked(data)
+
+    def _prune_domain(self, d, now_s):
+        win = d.get('window_s') or 0
+        if win > 0:
+            d['events'] = [ev for ev in d['events'] if ev[0] > now_s - win]
+        # Expire orphaned inflight reservations older than 120s (e.g. crashed process).
+        d['inflight'] = {k: v for k, v in d['inflight'].items() if now_s - v['started_s'] <= 120}
+
+    def check_stopped(self):
+        with self._thread_lock, _file_lock(self.lock_path):
+            data = self._read_unlocked()
+            if data.get('stopped'):
+                raise core.ProviderDenied(data.get('stop_reason') or 'ledger stopped after denial')
+            if data.get('max_attempts') is not None and data['total_attempts'] >= data['max_attempts']:
+                raise core.BudgetExhausted('run-level attempt budget exhausted')
+
+    def reserve_attempt(self):
+        with self._thread_lock, _file_lock(self.lock_path):
+            data = self._read_unlocked()
+            if data.get('stopped'):
+                raise core.ProviderDenied(data.get('stop_reason') or 'ledger stopped after denial')
+            if data.get('max_attempts') is not None and data['total_attempts'] >= data['max_attempts']:
+                raise core.BudgetExhausted('run-level attempt budget exhausted')
+            data['total_attempts'] += 1
+            self._write_unlocked(data)
+
+    def try_reserve_domain(self, domain, weight, path, track_attempt=True):
+        now_s = float(self.clock())
+        minute = int(now_s // 60)
+        with self._thread_lock, _file_lock(self.lock_path):
+            data = self._read_unlocked()
+            if data.get('stopped'):
+                raise core.ProviderDenied(data.get('stop_reason') or 'ledger stopped after denial')
+            d = data['domains'][domain]
+            self._prune_domain(d, now_s)
+            cap = d['cap']
+            if cap is not None and weight > cap:
+                raise core.BudgetExhausted(f'single request exceeds {domain} cap ({weight} > {cap})')
+            inflight_w = sum(v['weight'] for v in d['inflight'].values())
+            rolling_w = sum(ev[1] for ev in d['events'])
+            # Minute-header observation applies only within the same UTC minute.
+            observed = d['last_observed_weight'] if (d.get('window_s') == 60 and d.get('last_observed_minute') == minute and d['last_observed_weight'] is not None) else 0
+            used = max(rolling_w + inflight_w, observed + inflight_w)
+            if cap is None or used + weight <= cap:
+                rid = uuid.uuid4().hex
+                d['inflight'][rid] = {'weight': weight, 'started_s': now_s, 'pid': os.getpid()}
+                d['events'].append([now_s, weight])
+                if track_attempt:
+                    d['attempts'] += 1
+                    d['by_path'][path] = d['by_path'].get(path, 0) + 1
+                d['total_weight'] += weight
+                self._write_unlocked(data)
+                return rid, None
+            win = d.get('window_s') or 60
+            if win == 60:
+                delay = max(0.05, min(1.0, 60.0 - (now_s % 60.0) + 0.1))
+            else:
+                delay = max(0.1, min(2.0, (d['events'][0][0] + win - now_s + 0.05) if d['events'] else 1.0))
+            self._write_unlocked(data)
+            return None, delay
+
+    def finish_domain(self, domain, rid, observed_weight=None, retried=False, denied=False, stop_reason=None):
+        now_s = float(self.clock())
+        minute = int(now_s // 60)
+        with self._thread_lock, _file_lock(self.lock_path):
+            data = self._read_unlocked()
+            d = data['domains'][domain]
+            self._prune_domain(d, now_s)
+            if rid:
+                d['inflight'].pop(rid, None)
+            if observed_weight is not None:
+                if d.get('last_observed_minute') == minute and d.get('last_observed_weight') is not None:
+                    d['last_observed_weight'] = max(d['last_observed_weight'], observed_weight)
+                else:
+                    d['last_observed_minute'] = minute
+                    d['last_observed_weight'] = observed_weight
+            if retried:
+                d['retries'] += 1
+            if denied:
+                d['denials'] += 1
+                data['stopped'] = True
+                data['stop_reason'] = stop_reason or f'{domain} denied'
+            self._write_unlocked(data)
+
+    def record_external(self, domain, tool_name, count=1, retried=False, denied=False, stop_reason=None):
+        """Reserve external attempt(s) BEFORE dispatch; record a route stop with count=0.
+        External failures stop that route across processes, not unrelated native evidence.
+        No new provider requests after a denial on that route in this run.
+        """
+        if type(count) is not int or count<0:raise ValueError('invalid external count')
+        with self._thread_lock, _file_lock(self.lock_path):
+            data = self._read_unlocked()
+            d = data['domains'][domain]
+            if count:
+                if data.get('stopped') or d.get('stopped'):
+                    raise core.ProviderDenied(d.get('stop_reason') or data.get('stop_reason') or 'route stopped')
+                if d.get('cap') is not None and d['attempts'] + count > d['cap']:
+                    raise core.BudgetExhausted(f'{domain} attempt cap exhausted')
+                if data.get('max_attempts') is not None and data['total_attempts'] + count > data['max_attempts']:
+                    raise core.BudgetExhausted('run-level attempt budget exhausted')
+                d['attempts'] += count
+                d['total_weight'] += count
+                d['by_path'][tool_name] = d['by_path'].get(tool_name, 0) + count
+                data['total_attempts'] += count
+            if retried:d['retries'] += 1
+            if denied:d['denials'] += 1
+            if stop_reason:
+                d['stopped']=True
+                d['stop_reason']=stop_reason
+            elif denied:
+                d['stopped']=True
+                d['stop_reason']=f'{domain} denied'
+            self._write_unlocked(data)
+
+    def _ensure_basis_accounting(self, data):
+        ba = data.get('basis_accounting')
+        if not isinstance(ba, dict):
+            ba = {
+                'http_attempts': 0,
+                'analytical_attempts': 0,
+                'overhead_attempts': 0,
+                'unclassified_attempts': 0,
+                'retries': 0,
+                'failures': 0,
+                'cancelled_after_dispatch': 0,
+                'cache_hits': 0,
+                'alias': None,
+                'by_label': {},
+                'attempts_by_id': {},
+            }
+            data['basis_accounting'] = ba
+        return ba
+
+    def record_basis_http(self, attempt_id, category, label, *, alias=None, is_retry=False, status='dispatched'):
+        """Idempotently attribute one actual authenticated Basis HTTP attempt to this run.
+
+        Does NOT couple authenticated Basis to native run_max_attempts or anonymous basis_mcp caps;
+        authoritative daily quota/cooldown remain enforced by BasisRoute's shared daily ledger.
+        """
+        if not isinstance(attempt_id, str) or not attempt_id.strip():
+            raise ValueError('attempt_id required')
+        cat = category if category in ('analytical', 'overhead') else 'unclassified'
+        with self._thread_lock, _file_lock(self.lock_path):
+            data = self._read_unlocked()
+            ba = self._ensure_basis_accounting(data)
+            seen = ba.setdefault('attempts_by_id', {})
+            if attempt_id in seen:
+                return False
+            seen[attempt_id] = {
+                'category': cat,
+                'label': str(label or 'unknown'),
+                'alias': alias,
+                'is_retry': bool(is_retry),
+                'status': str(status),
+                'ts_ms': int(self.clock() * 1000),
+            }
+            ba['http_attempts'] += 1
+            if cat == 'analytical':
+                ba['analytical_attempts'] += 1
+            elif cat == 'overhead':
+                ba['overhead_attempts'] += 1
+            else:
+                ba['unclassified_attempts'] += 1
+            if is_retry:
+                ba['retries'] += 1
+            if alias and not ba.get('alias'):
+                ba['alias'] = alias
+            lbl = str(label or 'unknown')
+            ba.setdefault('by_label', {})[lbl] = ba['by_label'].get(lbl, 0) + 1
+            self._write_unlocked(data)
+            return True
+
+    def finish_basis_http(self, attempt_id, outcome, *, error_label=None):
+        """Record final outcome for an already-attributed Basis HTTP attempt without double counting."""
+        if not attempt_id:
+            return
+        with self._thread_lock, _file_lock(self.lock_path):
+            data = self._read_unlocked()
+            ba = self._ensure_basis_accounting(data)
+            rec = (ba.get('attempts_by_id') or {}).get(attempt_id)
+            if rec is None:
+                return
+            prev_status = rec.get('status')
+            rec['status'] = str(outcome)
+            if error_label:
+                rec['error_label'] = str(error_label)[:120]
+            if prev_status == 'dispatched':
+                if outcome == 'cancelled_after_dispatch':
+                    ba['cancelled_after_dispatch'] = ba.get('cancelled_after_dispatch', 0) + 1
+                    ba['failures'] += 1
+                elif outcome != 'ok':
+                    ba['failures'] += 1
+            self._write_unlocked(data)
+
+    def record_basis_cache_hit(self, label='orderflow_read'):
+        """Track cache reuse separately; cache hits are NEVER HTTP attempts."""
+        with self._thread_lock, _file_lock(self.lock_path):
+            data = self._read_unlocked()
+            ba = self._ensure_basis_accounting(data)
+            ba['cache_hits'] = ba.get('cache_hits', 0) + 1
+            self._write_unlocked(data)
+
+    def summary(self):
+        with self._thread_lock, _file_lock(self.lock_path):
+            data = self._read_unlocked()
+            ba = data.get('basis_accounting') or {}
+            basis_summary = {
+                'http_attempts': int(ba.get('http_attempts', 0)),
+                'analytical_attempts': int(ba.get('analytical_attempts', 0)),
+                'overhead_attempts': int(ba.get('overhead_attempts', 0)),
+                'unclassified_attempts': int(ba.get('unclassified_attempts', 0)),
+                'retries': int(ba.get('retries', 0)),
+                'failures': int(ba.get('failures', 0)),
+                'cancelled_after_dispatch': int(ba.get('cancelled_after_dispatch', 0)),
+                'cache_hits': int(ba.get('cache_hits', 0)),
+                'alias': ba.get('alias'),
+                'by_label': dict(ba.get('by_label') or {}),
+            }
+            return {
+                'schema': data['schema'],
+                'run_id': data['run_id'],
+                'total_attempts': data['total_attempts'],
+                'max_attempts': data['max_attempts'],
+                'stopped': data['stopped'],
+                'stop_reason': data['stop_reason'],
+                'basis_accounting': basis_summary,
+                'domains': {
+                    k: {
+                        'cap': v['cap'],
+                        'window_s': v['window_s'],
+                        'attempts': v['attempts'],
+                        'retries': v['retries'],
+                        'denials': v['denials'],
+                        'stopped': bool(v.get('stopped')),
+                        'stop_reason': v.get('stop_reason'),
+                        'total_weight': v['total_weight'],
+                        'last_observed_weight': v['last_observed_weight'],
+                        'by_path': v['by_path'],
+                    }
+                    for k, v in data['domains'].items()
+                    if v['attempts'] > 0 or v['denials'] > 0
+                },
+            }
+
+
+class MinutePacer:
+    """Local UTC minute accounting plus rolling dispatched weight; optionally ledger-backed."""
+
+    def __init__(self, cap, wait_limit=65, clock=time.time, sleep=time.sleep, ledger=None, domain='binance_fapi_weight'):
+        core._integer(cap, 'cap')
+        self.cap = cap
+        self.wait_limit = wait_limit
+        self.clock = clock
+        self.sleep = sleep
+        self.ledger = ledger
+        self.domain = domain
+        self.lock = threading.Lock()
+        self.bucket = None
+        self.projected = 0
+        self.inflight = 0
+        self.sent = deque()
+
+    def _roll(self, now):
+        minute = int(now // 60)
+        if minute != self.bucket:
+            self.bucket = minute
+            self.projected = self.inflight
+        while self.sent and self.sent[0][0] <= now - 60:
+            self.sent.popleft()
+
+    def reserve(self, weight, path='', track_attempt=True):
+        if self.ledger is not None:
+            started = self.clock()
+            while True:
+                rid, delay = self.ledger.try_reserve_domain(self.domain, weight, path, track_attempt=track_attempt)
+                if rid is not None:
+                    return rid
+                if self.clock() - started + delay > self.wait_limit:
+                    raise core.BudgetExhausted('weight headroom wait exhausted')
+                self.sleep(delay)
+        if weight > self.cap:
+            raise core.BudgetExhausted('single request exceeds owner weight cap')
+        started = self.clock()
+        while True:
+            with self.lock:
+                now = self.clock()
+                self._roll(now)
+                if max(self.projected, sum(v for _, v in self.sent) + self.inflight) + weight <= self.cap:
+                    self.projected += weight
+                    self.inflight += weight
+                    self.sent.append((now, weight))
+                    return None
+                delay = max(0.05, min(1, 60 - now % 60 + 0.1))
+                if now - started + delay > self.wait_limit:
+                    raise core.BudgetExhausted('weight headroom wait exhausted')
+            self.sleep(delay)
+
+    def finish(self, weight, observed=None, rid=None, retried=False, denied=False, stop_reason=None):
+        if self.ledger is not None:
+            self.ledger.finish_domain(self.domain, rid, observed_weight=observed, retried=retried, denied=denied, stop_reason=stop_reason)
+            return
+        with self.lock:
+            self._roll(self.clock())
+            self.inflight -= weight
+            if observed is not None:
+                self.projected = max(self.projected, observed + self.inflight)
+
+
+class SlidingWindowPacer:
+    """Rolling-window pacer for 5-minute domains (fundingInfo/fundingRate, /futures/data/*)."""
+
+    def __init__(self, cap, window_s=300, wait_limit=65, clock=time.time, sleep=time.sleep, ledger=None, domain='binance_futures_data'):
+        core._integer(cap, 'cap')
+        self.cap = cap
+        self.window_s = window_s
+        self.wait_limit = wait_limit
+        self.clock = clock
+        self.sleep = sleep
+        self.ledger = ledger
+        self.domain = domain
+        self.lock = threading.Lock()
+        self.inflight = 0
+        self.sent = deque()
+
+    def reserve(self, count=1, path=''):
+        if self.ledger is not None:
+            started = self.clock()
+            while True:
+                rid, delay = self.ledger.try_reserve_domain(self.domain, count, path)
+                if rid is not None:
+                    return rid
+                if self.clock() - started + delay > self.wait_limit:
+                    raise core.BudgetExhausted(f'{self.domain} window headroom exhausted')
+                self.sleep(delay)
+        if count > self.cap:
+            raise core.BudgetExhausted(f'single request exceeds {self.domain} cap')
+        started = self.clock()
+        while True:
+            with self.lock:
+                now = self.clock()
+                while self.sent and self.sent[0][0] <= now - self.window_s:
+                    self.sent.popleft()
+                if sum(v for _, v in self.sent) + self.inflight + count <= self.cap:
+                    self.inflight += count
+                    self.sent.append((now, count))
+                    return None
+                delay = max(0.1, min(2.0, (self.sent[0][0] + self.window_s - now + 0.05) if self.sent else 1.0))
+                if now - started + delay > self.wait_limit:
+                    raise core.BudgetExhausted(f'{self.domain} window headroom exhausted')
+            self.sleep(delay)
+
+    def finish(self, count=1, observed=None, rid=None, retried=False, denied=False, stop_reason=None):
+        if self.ledger is not None:
+            self.ledger.finish_domain(self.domain, rid, observed_weight=None, retried=retried, denied=denied, stop_reason=stop_reason)
+            return
+        with self.lock:
+            self.inflight -= count
+
+
+class PooledPublicTransport:
+    """Per-thread requests.Session; domain-aware pacing; no credentials, proxies, redirects or raw URLs."""
+    weight_metadata_request_local = True
+
+    def __init__(self, weight_cap, timeout=20, wait_limit=65, ledger=None, domain_caps=None):
+        import requests
+        self.requests = requests
+        self.local = threading.local()
+        self.ledger = ledger
+        caps = {**DEFAULT_DOMAIN_CAPS, **(domain_caps or {}), 'binance_fapi_weight': weight_cap}
+        self.pacers = {
+            'binance_fapi_weight': MinutePacer(caps['binance_fapi_weight'], wait_limit, ledger=ledger, domain='binance_fapi_weight'),
+            'binance_fapi_funding_5m': SlidingWindowPacer(caps['binance_fapi_funding_5m'], 300, wait_limit, ledger=ledger, domain='binance_fapi_funding_5m'),
+            'binance_futures_data': SlidingWindowPacer(caps['binance_futures_data'], 300, wait_limit, ledger=ledger, domain='binance_futures_data'),
+            'binance_spot_weight': MinutePacer(caps['binance_spot_weight'], wait_limit, ledger=ledger, domain='binance_spot_weight'),
+        }
+        self.timeout = timeout
+        self.sessions = []
+        self.lock = threading.Lock()
+
+    @property
+    def last_used_weight_1m(self):
+        return getattr(self.local, 'weight', None)
+
+    def __call__(self, path, params):
+        self.local.weight = None
+        w = request_weight(path, params)
+        domain = ENDPOINT_DOMAIN[path]
+        if 'symbol' in params and not valid_symbol(params['symbol']):
+            raise ValueError('invalid symbol')
+        base = BINANCE_SPOT_BASE if domain == 'binance_spot_weight' else acquire.BINANCE_FAPI_BASE
+        pacer = self.pacers[domain]
+        unit = 1 if domain in ('binance_fapi_funding_5m', 'binance_futures_data') else w
+        rid = pacer.reserve(unit, path)
+        fapi_rid = None
+        denied = False
+        stop_reason = None
+        fapi_reserved = False
+        try:
+            if domain == 'binance_fapi_funding_5m':
+                fapi_rid = self.pacers['binance_fapi_weight'].reserve(1, path, track_attempt=False)
+                fapi_reserved = True
+            if not hasattr(self.local, 'session'):
+                s = self.requests.Session()
+                s.trust_env = False
+                self.local.session = s
+                with self.lock:
+                    self.sessions.append(s)
+            with self.local.session.get(base + path, params=params, timeout=(5, self.timeout), allow_redirects=False, stream=True) as r:
+                header = r.headers.get('X-MBX-USED-WEIGHT-1M', '')
+                if header.isdigit():
+                    self.local.weight = int(header)
+                if not 200 <= r.status_code < 300:
+                    if r.status_code in (401, 403, 418, 429, 451):
+                        denied = True
+                        stop_reason = f'HTTP {r.status_code} on {path}'
+                    raise core.HttpStatusError(r.status_code, 'public endpoint HTTP failure', headers=dict(r.headers))
+                if path == '/fapi/v1/klines' and self.local.weight is None:
+                    denied = True
+                    stop_reason = 'weight metadata unavailable on /fapi/v1/klines'
+                    raise core.ProviderDenied('weight metadata unavailable; stop and qualify transport')
+                raw = bytearray()
+                for chunk in r.iter_content(65536):
+                    raw.extend(chunk)
+                    if len(raw) > 12 * 1024 * 1024:
+                        raise ValueError('response size limit')
+                return json.loads(raw)
+        except self.requests.exceptions.RequestException as e:
+            raise OSError('public HTTPS transport failed') from e
+        finally:
+            obs = self.local.weight if domain in ('binance_fapi_weight', 'binance_spot_weight') else None
+            pacer.finish(unit, obs, rid=rid, denied=denied, stop_reason=stop_reason)
+            if fapi_reserved:
+                self.pacers['binance_fapi_weight'].finish(1, self.local.weight, rid=fapi_rid, denied=denied, stop_reason=stop_reason)
+
+    def close(self):
+        for s in self.sessions:
+            s.close()
+
+
+class C03BoundedClient(core.BoundedClient):
+    def __init__(self, transport, max_attempts=200, retry_backoff_s=0.0, max_used_weight_1m=None, ledger=None):
+        super().__init__(transport, max_attempts=max_attempts, retry_backoff_s=retry_backoff_s, max_used_weight_1m=max_used_weight_1m)
+        self.ledger = ledger
+
+    def _reserve_attempt(self, rec):
+        if not super()._reserve_attempt(rec):
+            return False
+        if self.ledger is not None:
+            try:
+                self.ledger.reserve_attempt()
+            except (core.BudgetExhausted, core.ProviderDenied):
+                # Local admission was counted but no transport was dispatched.
+                with self._lock:
+                    self.attempts -= 1
+                    rec['attempts'] -= 1
+                    self.stopped = True
+                raise
+        return True
+
+
+def public_client(max_attempts, weight_cap, ledger_path=None, run_id=None, run_max_attempts=None, domain_caps=None, **kw):
+    ledger = SharedLedger(ledger_path, run_id=run_id, max_attempts=run_max_attempts or max_attempts, caps={**(domain_caps or {}), 'binance_fapi_weight': weight_cap}) if ledger_path else None
+    transport = PooledPublicTransport(weight_cap, ledger=ledger, domain_caps=domain_caps, **kw)
+    return C03BoundedClient(transport, max_attempts=max_attempts, retry_backoff_s=0.5, ledger=ledger)
+
+
+def acquire_histories(client, symbols, lanes, cutoff_ms, history_dir, prior_history_dir=None, prior_cutoff_ms=None, depths=None, workers=4):
+    if not symbols or not all(valid_symbol(s) for s in symbols):
+        raise ValueError('explicit eligible USDT symbols required')
+    if any(l not in acquire.LANES for l in lanes):
+        raise ValueError('invalid lane')
+    return acquire.fetch_cohort_klines(
+        client, symbols, lanes, cutoff_ms, history_dir,
+        prior_history_dir=prior_history_dir, prior_cutoff_ms=prior_cutoff_ms,
+        cold_start_by_lane=depths, max_workers=workers, publish_partial_valid=True, reuse_unchanged=True,
+    )
+
+
+def acquire_spot_histories(client, symbols, lanes, cutoff_ms, spot_dir, depths=None, workers=2):
+    """Acquire closed-only Spot klines via /api/v3/klines using C01 closed-bar parsing/validation."""
+    if not symbols or not all(valid_symbol(s) for s in symbols):
+        raise ValueError('explicit USDT symbols required')
+    if any(l not in acquire.LANES for l in lanes):
+        raise ValueError('invalid lane')
+    core._integer(cutoff_ms, 'cutoff_ms', 0)
+    out = Path(spot_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    cold_defaults = depths or {'4h': 210, '1h': 240, '15m': 288}
+    tasks = [(s, l) for s in symbols for l in lanes]
+    results = {}
+    errors = []
+
+    def _run_one(sym, lane):
+        if client.stopped:
+            return None
+        step = acquire.LANES[lane]
+        req_bars = cold_defaults.get(lane, 168)
+        last = ((cutoff_ms + 1) // step - 1) * step
+        start = max(0, last - (req_bars - 1) * step)
+        raw_new = []
+        while start <= last:
+            count = min(500, (last - start) // step + 1)
+            end = start + count * step - 1
+            payload = client.get('/api/v3/klines', {'symbol': sym, 'interval': lane, 'startTime': start, 'endTime': end, 'limit': count}, tag=f'spot_klines_{sym}_{lane}')
+            if not isinstance(payload, list):
+                raise ValueError('spot kline response must be array')
+            parsed = core.parse_api_klines(payload)
+            if any(r['t'] < start or r['t'] > end or r['t'] % step or r['ct'] != r['t'] + step - 1 or core._row_error(r) for r in parsed):
+                raise ValueError('invalid spot kline response')
+            raw_new.extend(parsed)
+            start += count * step
+        merged, rep = core.merge_klines_closed([], raw_new, cutoff_ms=cutoff_ms)
+        cont = core.continuity_report(merged, lane)
+        expected_open = ((cutoff_ms + 1) // step - 1) * step
+        fresh = bool(merged) and merged[-1]['t'] == expected_open
+        if rep['status'] == 'ok':
+            if not merged or not fresh:
+                rep['status'] = 'incomplete'
+                rep['reason'] = 'missing expected latest closed spot bar'
+            elif not cont['present']:
+                rep['status'] = 'invalid'
+                rep['reason'] = 'discontinuous closed spot history'
+            elif len(merged) < req_bars:
+                rep['status'] = 'partial_valid'
+                rep['reason'] = 'fewer closed spot bars than requested'
+        if rep['status'] not in ('ok', 'partial_valid'):
+            return {**rep, 'continuity': cont, 'fresh_at_cutoff': fresh, 'published': False, 'written': 0}
+        save_rep = core.save_klines_csv(str(out / f'spot_klines_{sym}_{lane}.csv'), merged, cutoff_ms=cutoff_ms)
+        return {**rep, **save_rep, 'continuity': cont, 'fresh_at_cutoff': fresh, 'published': True}
+
+    w = max(1, min(int(workers), 4))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=w) as pool:
+        futs = {pool.submit(_run_one, s, l): (s, l) for s, l in tasks}
+        for fut in concurrent.futures.as_completed(futs):
+            s, l = futs[fut]
+            try:
+                res = fut.result()
+                if res is not None:
+                    results[(s, l)] = res
+            except (core.ProviderDenied, core.BudgetExhausted, core.HttpStatusError, OSError, ValueError) as exc:
+                errors.append({'symbol': s, 'lane': l, 'error': str(exc)})
+    unpublished = [{'symbol': s, 'lane': l, 'reason': (results.get((s, l)) or {}).get('status', 'not_completed')}
+                   for s, l in tasks if not (results.get((s, l)) or {}).get('published')]
+    return {'status': 'ok' if not unpublished and not errors else 'incomplete', 'results': results, 'errors': errors, 'unpublished': unpublished}
+
+
+POSITIONING_ENDPOINTS = {
+    'oi': ('/futures/data/openInterestHist', 'timestamp', 500, True),
+    'funding': ('/fapi/v1/fundingRate', 'fundingTime', 1000, False),
+    'global_account_ls': ('/futures/data/globalLongShortAccountRatio', 'timestamp', 500, True),
+    'top_pos_ls': ('/futures/data/topLongShortPositionRatio', 'timestamp', 500, True),
+    'taker_ls': ('/futures/data/takerlongshortRatio', 'timestamp', 500, True),
+    'oi_live': ('/fapi/v1/openInterest', 'time', None, False),
+}
+
+
+def positioning(client, symbol, kind, cutoff_ms, limit=100, period=None, start_ms=None):
+    """Explicit read-only positioning histories or live OI snapshot at cutoff."""
+    if not valid_symbol(symbol):
+        raise ValueError('invalid symbol')
+    core._integer(cutoff_ms, 'cutoff_ms', 0)
+    if kind not in POSITIONING_ENDPOINTS:
+        raise ValueError('unknown kind')
+    path, key, max_lim, needs_period = POSITIONING_ENDPOINTS[kind]
+    if kind == 'oi_live':
+        raw = client.get(path, {'symbol': symbol}, tag=f'{kind}_{symbol}')
+        if not isinstance(raw, dict) or raw.get('symbol', symbol) != symbol or type(raw.get('time')) is not int:
+            raise ValueError('invalid oi_live response')
+        return {
+            'kind': kind, 'symbol': symbol, 'source': 'Binance USD-M public REST', 'path': path,
+            'params': {'symbol': symbol}, 'retrieved_ms': int(time.time() * 1000), 'cutoff_ms': cutoff_ms,
+            'rows': [raw], 'received': 1, 'availability': 'instantaneous live OI snapshot; separate from closed anchor',
+        }
+    core._integer(limit, 'limit')
+    if limit > max_lim:
+        raise ValueError(f'{kind} limit > {max_lim}')
+    if needs_period:
+        if period not in ('5m', '15m', '30m', '1h', '2h', '4h', '6h', '12h', '1d'):
+            raise ValueError(f'{kind} requires valid period')
+    elif period is not None:
+        raise ValueError(f'{kind} does not take period')
+    params = {'symbol': symbol, 'limit': limit, 'endTime': cutoff_ms}
+    if needs_period:
+        params['period'] = period
+    if start_ms is not None:
+        core._integer(start_ms, 'start_ms', 0)
+        if start_ms > cutoff_ms:
+            raise ValueError('start after cutoff')
+        params['startTime'] = start_ms
+    raw = client.get(path, params, tag=f'{kind}_{symbol}')
+    if not isinstance(raw, list) or any(not isinstance(r, dict) or r.get('symbol', symbol) != symbol for r in raw):
+        raise ValueError('invalid history response')
+    rows = sorted([r for r in raw if int(r[key]) <= cutoff_ms and (start_ms is None or int(r[key]) >= start_ms)], key=lambda r: int(r[key]))
+    if len({int(r[key]) for r in rows}) != len(rows):
+        raise ValueError('duplicate observation times')
+    return {
+        'kind': kind, 'symbol': symbol, 'source': 'Binance USD-M public REST', 'path': path, 'params': params,
+        'retrieved_ms': int(time.time() * 1000), 'cutoff_ms': cutoff_ms, 'rows': rows, 'received': len(raw),
+        'availability': 'retrieved after/before cutoff as recorded; not proven historical as-of',
+    }
+
+
+def native_l2_depth_snapshot(client, symbol, *, limit=100, notionals_usd=(10000.0, 100000.0), operating_size_usd=None, cutoff_ms=None, clock=time.time):
+    """Fetch public Binance Futures L2 depth through existing bounded client/pacing and compute
+    qualified multi-tier slippage via c04_economics.compute_native_l2_slippage.
+    """
+    if not valid_symbol(symbol):
+        raise ValueError(f'invalid symbol: {symbol}')
+    if limit not in (5, 10, 20, 50, 100, 500, 1000):
+        raise ValueError(f'unsupported Binance depth limit: {limit}')
+    from c04_economics import compute_native_l2_slippage
+    book = client.get('/fapi/v1/depth', {'symbol': symbol, 'limit': limit}, tag='native_l2_depth')
+    obs_ms = int(clock() * 1000)
+    return compute_native_l2_slippage(
+        book,
+        symbol,
+        notionals_usd=notionals_usd,
+        operating_size_usd=operating_size_usd,
+        observed_ms=obs_ms,
+        cutoff_ms=cutoff_ms,
+    )

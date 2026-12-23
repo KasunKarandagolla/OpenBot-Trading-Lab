@@ -1,0 +1,85 @@
+"""Install immutable release files and generate a path-bound OpenBot skill. No network or OpenBot registry changes."""
+import argparse, hashlib, json, shutil, sys, tempfile
+from pathlib import Path
+
+VERSION='1.3.2-rc3'
+HERE=Path(__file__).resolve().parent
+
+def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
+def verify_bundle():
+    listed=set()
+    for line in (HERE/'SHA256SUMS.txt').read_text(encoding='utf-8').splitlines():
+        h,rel=line.split('  ',1);raw=HERE/rel;p=raw.resolve()
+        if rel in listed or HERE not in p.parents or raw.is_symlink() or not p.is_file() or sha(p)!=h:raise ValueError('Bundle mismatch: '+rel)
+        listed.add(rel)
+    actual={x.relative_to(HERE).as_posix() for x in HERE.rglob('*') if x.is_file() and '__pycache__' not in x.parts and x.suffix!='.pyc' and x.name!='SHA256SUMS.txt'}
+    # Historical checksum files in protected baseline are included in manifest.
+    actual.update(x.relative_to(HERE).as_posix() for x in HERE.rglob('SHA256SUMS.txt') if x!=HERE/'SHA256SUMS.txt')
+    if listed!=actual:raise ValueError('Unlisted or missing package files: '+str(sorted(actual^listed)[:10]))
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--root',required=True);p.add_argument('--authorize-public-network',action='store_true',help='For NEW settings only: authorize user-invoked bounded public read-only market research; no calls during install');p.add_argument('--previous-settings',help='Exact currently active settings path; required for upgrade of an existing owner root');a=p.parse_args()
+    if sys.version_info<(3,10):raise SystemExit('Python 3.10+ required')
+    verify_bundle()
+    root=Path(a.root).expanduser().resolve();release=root/'releases'/VERSION;settings=root/f'settings.{VERSION}.json'
+    prior_names=list(root.glob('settings*.json')) if root.exists() else []
+    if prior_names and not a.previous_settings and not settings.exists():
+        raise ValueError('Explicit --previous-settings required for existing owner root')
+    previous=None
+    if a.previous_settings:
+        old=Path(a.previous_settings).expanduser().resolve()
+        if not old.is_file():raise ValueError('Previous settings not found')
+        previous=json.loads(old.read_text(encoding='utf-8-sig'))
+        if previous.get('schema')!='openbot-research-settings-v1':raise ValueError('Previous settings schema mismatch')
+    root.mkdir(parents=True,exist_ok=True);release.parent.mkdir(exist_ok=True)
+    template=(HERE/'SKILL.template.md').read_text(encoding='utf-8')
+    skill=template.replace('@PYTHON@',Path(sys.executable).resolve().as_posix()).replace('@RELEASE@',release.as_posix()).replace('@SETTINGS@',settings.as_posix())
+    with tempfile.TemporaryDirectory(prefix='install-',dir=release.parent) as d:
+        st=Path(d)/'new';st.mkdir()
+        for part in ('runtime','c01','tools'):shutil.copytree(HERE/'payload'/part,st/part,ignore=shutil.ignore_patterns('__pycache__','*.pyc'))
+        shutil.copyfile(HERE/'payload'/'requirements.txt',st/'requirements.txt')
+        dest=st/'skills'/'openbot-integrated-market-research'/'SKILL.md';dest.parent.mkdir(parents=True);dest.write_text(skill,encoding='utf-8')
+        vis_src=HERE/'payload'/'skills'/'openbot-visual-structure-analyst'/'SKILL.md'
+        if vis_src.is_file():
+            vdest=st/'skills'/'openbot-visual-structure-analyst'/'SKILL.md';vdest.parent.mkdir(parents=True);shutil.copyfile(vis_src,vdest)
+        c04_tpl=HERE/'C04_SKILL.template.md'
+        c04_src=HERE/'payload'/'skills'/'openbot-opportunity-research'/'SKILL.md'
+        if c04_tpl.is_file():
+            c04_skill=c04_tpl.read_text(encoding='utf-8').replace('@PYTHON@',Path(sys.executable).resolve().as_posix()).replace('@RELEASE@',release.as_posix()).replace('@VERSION@',VERSION)
+            c04_dest=st/'skills'/'openbot-opportunity-research'/'SKILL.md';c04_dest.parent.mkdir(parents=True);c04_dest.write_text(c04_skill,encoding='utf-8')
+        elif c04_src.is_file():
+            c04_dest=st/'skills'/'openbot-opportunity-research'/'SKILL.md';c04_dest.parent.mkdir(parents=True);shutil.copyfile(c04_src,c04_dest)
+        for name in ('openbot-strategy-compilation',):
+            dst=st/'skills'/name/'SKILL.md';dst.parent.mkdir(parents=True)
+            src=(HERE/'payload'/'skills'/name/'SKILL.md').read_text(encoding='utf-8').replace('Use the same Market Researcher identity when WP2 binds the skill.','Use the Jackal identity for offline WP1 only; authoritative WP2 is not qualified.')
+            dst.write_text(src+'\nBound release: '+release.as_posix()+'\nPython: '+Path(sys.executable).resolve().as_posix()+'\nNo live monitoring or authorization.\n',encoding='utf-8')
+        dst=st/'skills'/'openbot-c01-c04-orchestration'/'SKILL.md';dst.parent.mkdir(parents=True)
+        dst.write_text((HERE/'ORCHESTRATION_SKILL.template.md').read_text(encoding='utf-8').replace('@PYTHON@',Path(sys.executable).resolve().as_posix()).replace('@RELEASE@',release.as_posix()).replace('@SETTINGS@',settings.as_posix()),encoding='utf-8')
+        paths={f.relative_to(st).as_posix():sha(f) for f in sorted(st.rglob('*')) if f.is_file()}
+        (st/'INSTALLED_MANIFEST.json').write_text(json.dumps({'version':VERSION,'files':paths},indent=2)+'\n',encoding='utf-8')
+        if release.exists():
+            current=json.loads((release/'INSTALLED_MANIFEST.json').read_text(encoding='utf-8'))
+            if current.get('version')!=VERSION or current.get('files')!=paths or any(not (release/k).is_file() or sha(release/k)!=v for k,v in paths.items()):raise ValueError('Existing release differs; preserve it and choose a new root. No overwrite.')
+        else:st.rename(release)
+    if not settings.exists():
+        s=json.loads((HERE/'settings.example.json').read_text(encoding='utf-8'))
+        if previous is not None:
+            # Preserve all prior owner settings, including unknown owner-specific keys.
+            s={**s,**previous}
+            s['state_dir']=previous.get('state_dir') or str(root/'state')
+        else:
+            s['runs_dir']=str(root/'runs');s['state_dir']=str(root/'state')
+        s['basis_private_root']=s.get('basis_private_root') or str(Path(s['runs_dir']).parent/'basis_private')
+        s['public_network_authorized']=a.authorize_public_network
+        s['c05_live_enabled']=False
+        # Authenticated specialist activation requires owner provisioning, not automatic migration of anonymous settings.
+        s['basis_enabled']=False;s['basis_routine_breadth']=False
+        s['c01_c02_v131_enabled']=True
+        with settings.open('x',encoding='utf-8') as f:json.dump(s,f,indent=2);f.write('\n')
+    else:
+        s=json.loads(settings.read_text(encoding='utf-8-sig'))
+        if s.get('schema')!='openbot-research-settings-v1':raise ValueError('Existing settings schema mismatch; left unchanged')
+    if s.get('c05_live_enabled') is not False:raise ValueError('C05 live must remain disabled')
+    if s.get('c01_c02_v131_enabled') is not True:raise ValueError('v1.3.1 settings require explicit c01_c02_v131_enabled=true; existing settings left unchanged')
+    print(json.dumps({'status':'files_installed_not_registered','version':VERSION,'release':str(release),'settings':str(settings),'skill':str(release/'skills'/'openbot-integrated-market-research'/'SKILL.md'),'c04_skill':str(release/'skills'/'openbot-opportunity-research'/'SKILL.md') if (release/'skills'/'openbot-opportunity-research'/'SKILL.md').is_file() else None,'python':sys.executable,'public_network_authorized':s.get('public_network_authorized'),'runs_dir':s.get('runs_dir'),'next':'Register the generated skill using native OpenBot, then qualify and verify according to JACKAL_SELF_INSTALL_PROMPT.md. No OpenBot registry changes or network calls made.'},indent=2))
+if __name__=='__main__':main()

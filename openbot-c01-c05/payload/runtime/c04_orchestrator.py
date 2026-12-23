@@ -1,0 +1,764 @@
+"""Owner-controlled C01-C03 -> C04 session handoff & publication bridge.
+
+Reuses the immutable 1.2.0-rc3 runtime without modifying release files or exposing
+state-write capabilities inside the model-facing C04 CLI (`c04_tool.py`).
+"""
+import argparse
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import time
+import uuid
+
+ORCHESTRATOR_VERSION = '1.3.2-rc3'
+DEFAULT_RELEASE_DIR = Path(__file__).resolve().parents[1]
+DEFAULT_C04_SKILL_NAME = 'openbot-opportunity-research'
+DEFAULT_C04_SKILL_ID = 'resolve-enabled-skill-by-name-on-current-agent'
+HANDOFF_SCHEMA = 'openbot-c04-session-handoff-v1'
+SAFE_ID_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}$')
+
+
+def _bind_release(release_dir=None):
+    rel = Path(release_dir or DEFAULT_RELEASE_DIR).resolve()
+    rt = rel / 'runtime'
+    if not rt.is_dir():
+        raise ValueError(f'missing release runtime directory: {rt}')
+    if str(rt) not in sys.path:
+        sys.path.insert(0, str(rt))
+    return rel
+
+
+def verify_release_manifest(release_dir=None):
+    """Verify every file listed in INSTALLED_MANIFEST.json against its SHA-256."""
+    rel = _bind_release(release_dir)
+    man_p = rel / 'INSTALLED_MANIFEST.json'
+    if not man_p.is_file() or man_p.is_symlink():
+        raise ValueError(f'missing or unsafe INSTALLED_MANIFEST.json in {rel}')
+    man = json.loads(man_p.read_text(encoding='utf-8'))
+    files = man.get('files') or {}
+    if not files:
+        raise ValueError('empty release manifest')
+    for rel_path, expected_sha in files.items():
+        fp = (rel / rel_path).resolve()
+        if rel not in fp.parents or fp.is_symlink() or not fp.is_file():
+            raise ValueError(f'missing or unsafe release file: {rel_path}')
+        actual = hashlib.sha256(fp.read_bytes()).hexdigest()
+        if actual != expected_sha:
+            raise ValueError(f'release file digest mismatch: {rel_path}')
+    return {
+        'version': man.get('version'),
+        'release_dir': str(rel),
+        'verified_files': len(files),
+        'c04_tool_cli': str(rel / 'runtime' / 'c04_tool.py'),
+        'c03_tool_cli': str(rel / 'runtime' / 'c03_tool.py'),
+        'research_session_cli': str(rel / 'runtime' / 'research_session.py'),
+    }
+
+
+def _read_json_nosym(path):
+    p = Path(path)
+    if p.is_symlink() or not p.is_file():
+        raise ValueError(f'missing or symlinked file: {p}')
+    return json.loads(p.read_bytes().decode('utf-8-sig'))
+
+
+def _write_json_atomic(path, obj):
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(f'.{p.name}.{uuid.uuid4().hex[:8]}.tmp')
+    raw = json.dumps(obj, indent=2, ensure_ascii=False, allow_nan=False) + '\n'
+    with tmp.open('w', encoding='utf-8', newline='\n') as f:
+        f.write(raw)
+        f.flush()
+        os.fsync(f.fileno())
+    tmp.replace(p)
+
+
+def prepare_c04_session(
+    *,
+    runs_dir,
+    state_dir,
+    run_id,
+    c04_root=None,
+    c04_run_id=None,
+    decision_ms=None,
+    direct_image_transport_verified=True,
+    authorized_handles=(),
+    handoff_notes=None,
+    release_dir=None,
+    c04_skill_name=DEFAULT_C04_SKILL_NAME,
+    c04_skill_id=DEFAULT_C04_SKILL_ID,
+):
+    """Prepare isolated owner-bound c04_config.json and compact C03->C04 handoff.
+
+    Strictly read-only on runs_dir/<run_id> and state_dir/intelligence_state.json.
+    """
+    rel_info = verify_release_manifest(release_dir)
+    import research_session as rs
+    import intelligence_state as ist
+    from c04_context import HANDLE, REPORTS, load_case, sha256
+    from c04_frozen import FrozenSnapshot
+
+    ist._validate_lineage_ids(run_id, 'owner/state.json')
+    if not SAFE_ID_RE.fullmatch(run_id):
+        raise ValueError(f'invalid C03 run_id: {run_id}')
+    runs_root = Path(runs_dir).resolve()
+    run_dir = (runs_root / run_id)
+    if run_dir.is_symlink() or run_dir.resolve().parent != runs_root or not run_dir.is_dir():
+        raise ValueError(f'unknown or unsafe run directory: {run_dir}')
+    run_dir = run_dir.resolve()
+
+    st = _read_json_nosym(run_dir / 'owner' / 'state.json')
+    if st.get('run_id') != run_id:
+        raise ValueError('run state identity mismatch')
+    if st.get('status') not in ('published', 'published_partial', 'published_degraded'):
+        raise ValueError(f"C03 run must be published before C04 handoff (status={st.get('status')!r})")
+
+    cutoff_ms = st.get('cutoff_ms')
+    if type(cutoff_ms) is not int or cutoff_ms < 0:
+        raise ValueError('invalid published cutoff_ms')
+
+    man_p = run_dir / 'run_manifest.json'
+    man = _read_json_nosym(man_p)
+    if man.get('run_id') != run_id or man.get('cutoff_ms') != cutoff_ms:
+        raise ValueError('run_manifest identity mismatch')
+    snap_info = man.get('evidence_snapshot') or {}
+    snap_sha = snap_info.get('sha256')
+    if not isinstance(snap_sha, str) or not re.fullmatch(r'[a-f0-9]{64}', snap_sha):
+        raise ValueError('run_manifest missing evidence_snapshot sha256')
+
+    with FrozenSnapshot(
+        run_dir,
+        expected_run_id=run_id,
+        expected_cutoff_ms=cutoff_ms,
+        expected_sha256=snap_sha,
+    ):
+        pass
+
+    norm_handover, handover_validation, handover_sha = load_case(
+        run_dir,
+        expected_run_id=run_id,
+        expected_cutoff_ms=cutoff_ms,
+    )
+
+    state_root = Path(state_dir).resolve()
+    state_path = state_root / 'intelligence_state.json'
+    state_obj = ist.load_intelligence_state(state_path)
+    if state_obj is None:
+        raise ValueError(f'missing authoritative intelligence_state.json at {state_path}')
+    ist.validate_intelligence_state(state_obj, runs_root=runs_root, require_disk_verification=True)
+    base_rev = state_obj['revision']
+
+    dec_ms = max(rs.now_ms(), cutoff_ms) if decision_ms is None else decision_ms
+    if type(dec_ms) is not int or dec_ms < cutoff_ms:
+        raise ValueError('decision_ms must be int >= cutoff_ms')
+
+    auth_list = list(dict.fromkeys(authorized_handles or ()))
+    for h in auth_list:
+        if not isinstance(h, str) or not HANDLE.fullmatch(h):
+            raise ValueError(f'invalid authorized handle: {h!r}')
+
+    if c04_run_id is None:
+        c04_run_id = 'c04-' + datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ') + '-' + uuid.uuid4().hex[:8]
+    elif not SAFE_ID_RE.fullmatch(c04_run_id):
+        raise ValueError(f'invalid c04_run_id: {c04_run_id!r}')
+
+    c04_base = Path(c04_root).resolve() if c04_root else (runs_root.parent / 'c04_runs').resolve()
+    c04_dir = (c04_base / c04_run_id).resolve()
+    if c04_dir.parent != c04_base:
+        raise ValueError('c04_dir escaped c04_root')
+    if c04_dir == run_dir or run_dir in c04_dir.parents or c04_dir in run_dir.parents:
+        raise ValueError('c04_dir must be strictly outside C03 case_root')
+    if c04_dir.exists():
+        raise FileExistsError(f'C04 run directory already exists: {c04_dir}')
+
+    chart_dir = c04_dir / 'charts'
+    output_dir = c04_dir / 'output'
+    chart_dir.mkdir(parents=True, exist_ok=False)
+    output_dir.mkdir(parents=True, exist_ok=False)
+
+    # Pin an immutable read-only copy of the analytical registry at base_state_revision
+    pinned_registry_path = c04_dir / 'pinned_registry.json'
+    _write_json_atomic(pinned_registry_path, state_obj)
+    pinned_registry_sha256 = sha256(pinned_registry_path)
+    session_start_ms = int(time.time() * 1000)
+    run_state_p = run_dir / 'owner' / 'state.json'
+    run_state_obj = _read_json_nosym(run_state_p) if run_state_p.is_file() else {}
+    lease_token = run_state_obj.get('lease_token')
+    fencing_gen = run_state_obj.get('fencing_generation')
+    if lease_token is not None and type(fencing_gen) is int:
+        from active_research_lock import renew_lease
+        renew_lease(
+            state_path.parent,
+            lease_token=lease_token,
+            fencing_generation=fencing_gen,
+            run_id=run_id,
+            phase='c04_running',
+        )
+
+    c04_config = {
+        'case_root': str(run_dir),
+        'run_id': run_id,
+        'cutoff_ms': cutoff_ms,
+        'handover_sha256': handover_sha,
+        'decision_ms': dec_ms,
+        'c04_session_start_ms': session_start_ms,
+        'base_state_revision': base_rev,
+        'registry_path': str(state_path),
+        'require_pinned_registry': True,
+        'pinned_registry_path': str(pinned_registry_path),
+        'pinned_registry_sha256': pinned_registry_sha256,
+        'runs_root': str(runs_root),
+        'snapshot_dir': str(run_dir),
+        'snapshot_sha256': snap_sha,
+        'chart_dir': str(chart_dir),
+        'output_dir': str(output_dir),
+        'authorized_handles': auth_list,
+        'direct_image_transport_verified': bool(direct_image_transport_verified),
+        'lease_token': lease_token,
+        'fencing_generation': fencing_gen,
+    }
+    config_path = c04_dir / 'c04_config.json'
+    _write_json_atomic(config_path, c04_config)
+
+    # Compact inherited intelligence summary (never copies upstream chat transcript).
+    candidates = []
+    unresolved = []
+    for tier in ('priority', 'reserve'):
+        for item in norm_handover.get(tier) or ():
+            q = item.get('remaining_consequential_question')
+            if isinstance(q, str) and q.strip() and q not in unresolved:
+                unresolved.append(q.strip())
+            candidates.append({
+                'opportunity_id': item.get('opportunity_id'),
+                'symbol': item.get('symbol'),
+                'horizon': item.get('horizon'),
+                'inherited_tier': tier,
+                'conditional_direction': item.get('conditional_direction'),
+                'thesis': item.get('thesis'),
+                'remaining_consequential_question': q,
+                'evidence_handles': list(item.get('evidence_handles') or ()),
+            })
+
+    bstate = state_obj.get('benchmark_state') or {}
+    hyps = [
+        {
+            'id': h.get('id'),
+            'symbol': h.get('symbol'),
+            'horizon': h.get('horizon'),
+            'state': h.get('state'),
+            'thesis': h.get('thesis'),
+        }
+        for h in (state_obj.get('hypotheses') or ())
+        if isinstance(h, dict)
+    ]
+    for h in hyps:
+        if h.get('state') in ('requires_revalidation', 'open', 'developing') and h.get('id'):
+            note = f"hypothesis {h['id']} ({h.get('symbol')} {h.get('horizon')}): {h.get('state')}"
+            if note not in unresolved:
+                unresolved.append(note)
+
+    reports_available = {}
+    rel_map = {
+        'MARKET_CONTEXT.md': run_dir / 'owner' / 'MARKET_CONTEXT.md',
+        'C02_OUTPUT.md': run_dir / 'owner' / 'C02_OUTPUT.md',
+        'C03_RESEARCH.md': run_dir / 'research' / 'c03_out' / 'C03_RESEARCH.md',
+    }
+    for rname in REPORTS:
+        rp = rel_map[rname]
+        reports_available[rname] = {'available': rp.is_file(), 'sha256': sha256(rp) if rp.is_file() else None}
+
+    if handoff_notes:
+        txt = str(handoff_notes).strip()
+        if len(txt) > 4000:
+            raise ValueError('handoff_notes exceeds 4000 chars')
+    else:
+        txt = None
+
+    # Transfer only explicitly declared, pinned and qualified candidate dossiers.
+    from c04_context import EvidenceReader
+    from c03_dossier import qualify_candidate_dossiers
+    reader=EvidenceReader(state_obj.get('evidence_registry',{}),runs_root,dec_ms)
+    candidate_dossiers=[]
+    for tier in ('priority','reserve'):
+        for item in norm_handover.get(tier) or []:
+            for h in item.get('dossier_handles') or []:
+                if not reader.inspect(h).get('eligible'):continue
+                single={tier:[dict(item,dossier_handles=[h])]}
+                candidate_dossiers.extend(qualify_candidate_dossiers(single,reader.artifact,expected_cutoff_ms=cutoff_ms))
+
+    handoff_obj = {
+        'schema': HANDOFF_SCHEMA,
+        'c04_run_id': c04_run_id,
+        'candidate_dossiers': candidate_dossiers,
+        'c04_config_path': str(config_path),
+        'c04_dir': str(c04_dir),
+        'chart_dir': str(chart_dir),
+        'output_dir': str(output_dir),
+        'source_run_id': run_id,
+        'source_status': st['status'],
+        'source_scope': norm_handover.get('scope'),
+        'source_cutoff_ms': cutoff_ms,
+        'decision_ms': dec_ms,
+        'base_state_revision': base_rev,
+        'handover_sha256': handover_sha,
+        'snapshot_sha256': snap_sha,
+        'release_version': rel_info['version'],
+        'release_dir': rel_info['release_dir'],
+        'c04_tool_cli': rel_info['c04_tool_cli'],
+        'python_executable': str(Path(sys.executable).resolve()),
+        'c04_skill_name': c04_skill_name,
+        'c04_skill_id': c04_skill_id,
+        'inherited_intelligence': {
+            'universe_denominators': norm_handover.get('universe_denominators'),
+            'upstream_validation': handover_validation,
+            'candidate_count': len(candidates),
+            'candidates': candidates,
+            'controls_count': len(norm_handover.get('controls') or ()),
+            'dependency_clusters_count': len(norm_handover.get('dependency_clusters') or ()),
+            'benchmark_claims': list(bstate.get('claims') or ())[:16],
+            'decision_boundaries': list(bstate.get('decision_boundaries') or ())[:16],
+            'active_hypotheses': hyps,
+            'unresolved_questions': unresolved,
+            'handoff_notes': txt,
+            'reports_available': reports_available,
+        },
+        'boundaries': {
+            'transcript_inherited': False,
+            'state_publication_enabled': False,
+            'production_routable': False,
+            'public_network_enabled': False,
+            'execution_authorized': False,
+        },
+    }
+    handoff_path = c04_dir / 'c04_handoff.json'
+    _write_json_atomic(handoff_path, handoff_obj)
+    return {
+        'schema': HANDOFF_SCHEMA,
+        'c04_run_id': c04_run_id,
+        'c04_dir': str(c04_dir),
+        'c04_config_path': str(config_path),
+        'c04_handoff_path': str(handoff_path),
+        'source_run_id': run_id,
+        'source_cutoff_ms': cutoff_ms,
+        'decision_ms': dec_ms,
+        'base_state_revision': base_rev,
+        'handover_sha256': handover_sha,
+        'snapshot_sha256': snap_sha,
+        'c04_tool_cli': rel_info['c04_tool_cli'],
+        'c04_skill_name': c04_skill_name,
+        'c04_skill_id': c04_skill_id,
+        'candidate_count': len(candidates),
+        'unresolved_question_count': len(unresolved),
+    }
+
+
+def render_c04_task_brief(handoff_path):
+    """Build a compact, transcript-free start_task brief for the fresh C04 session."""
+    h = _read_json_nosym(handoff_path)
+    if h.get('schema') != HANDOFF_SCHEMA:
+        raise ValueError(f"unsupported handoff schema: {h.get('schema')!r}")
+    ii = h['inherited_intelligence']
+    cand_lines = [
+        f"- {c['opportunity_id']} ({c['symbol']} {c['horizon']}, {c['inherited_tier']}, {c['conditional_direction']}): {c['remaining_consequential_question']}"
+        for c in (ii.get('candidates') or ())[:24]
+    ]
+    unres_lines = [f'- {q}' for q in (ii.get('unresolved_questions') or ())[:16]]
+    notes_block = f"\nHandoff notes: {ii['handoff_notes']}\n" if ii.get('handoff_notes') else ''
+    return (
+        f"Execute Component 04 (Opportunity Research) in this fresh analytical session using your installed "
+        f"`{h['c04_skill_name']}` skill (`{h['c04_skill_id']}`).\n"
+        f"Do NOT inherit or search the upstream C01-C03 conversation transcript; work strictly from the bound config, "
+        f"compact inherited intelligence below, and `c04_tool.py`.\n\n"
+        f"## Owner-Bound Configuration & Identifiers\n"
+        f"- Python: `{h['python_executable']}`\n"
+        f"- Bound CLI: `{h['c04_tool_cli']}`\n"
+        f"- Config (`--config`): `{h['c04_config_path']}`\n"
+        f"- Handoff JSON: `{h['c04_dir']}/c04_handoff.json`\n"
+        f"- c04_run_id: `{h['c04_run_id']}`\n"
+        f"- source_run_id: `{h['source_run_id']}` (cutoff_ms={h['source_cutoff_ms']})\n"
+        f"- decision_ms: `{h['decision_ms']}`\n"
+        f"- base_state_revision: `{h['base_state_revision']}`\n"
+        f"- output_dir: `{h['output_dir']}`\n"
+        f"- chart_dir: `{h['chart_dir']}`\n\n"
+        f"## Inherited Candidates ({ii['candidate_count']} priority+reserve; controls={ii['controls_count']}; clusters={ii['dependency_clusters_count']})\n"
+        + '\n'.join(cand_lines)
+        + '\n\n## Unresolved Questions\n'
+        + ('\n'.join(unres_lines) if unres_lines else '- None recorded')
+        + notes_block
+        + '\n## Boundaries & Deliverable\n'
+        + '- Read `c04_tool.py` `capabilities` and `context` first, retrieve reports/candidates/artifacts selectively, inspect rendered charts directly when warranted, validate with `validate_draft`, and stage immutable offline output via `write-bundle`.\n'
+        + '- Offline draft remains `production_routable: false`; do not attempt state publication, live network calls, or execution.\n'
+        + '- When attaching deliverables from `C:/Users/User/AppData/Local/OpenBotMarketResearch`, copy them into your workspace or the OpenBot shared directory first.\n'
+        + '- Return compact paths (`bundle_dir`, `bundle_receipt.json`, `validation_receipt.json`), preparation summary, and dated owner confirmation requests.'
+    )
+
+
+def publish_c04_bundle(
+    c04_config_path,
+    *,
+    bundle_dir=None,
+    expected_revision=None,
+    at_ms=None,
+    release_dir=None,
+    reassessment_bars_by_symbol=None,
+    reassessment_observations=None,
+    allow_invalidated_publication=False,
+):
+    """Owner-only atomic C04 publication from a validated immutable write-bundle output."""
+    verify_release_manifest(release_dir)
+    import intelligence_state as ist
+    from c04_context import sha256
+    from c04_frozen import FrozenSnapshot
+    from c04_workspace import C04Workspace
+
+    cfg_p = Path(c04_config_path).resolve()
+    cfg = _read_json_nosym(cfg_p)
+    if not cfg.get('registry_path') or not cfg.get('runs_root'):
+        raise ValueError('c04_config missing registry_path or runs_root')
+
+    bdir = Path(bundle_dir).resolve() if bundle_dir else (Path(cfg['output_dir']).resolve() / 'c04_offline_bundle')
+    if bdir.is_symlink() or not bdir.is_dir():
+        raise ValueError(f'missing or unsafe C04 bundle dir: {bdir}')
+    brec = _read_json_nosym(bdir / 'bundle_receipt.json')
+    if brec.get('status') != 'offline_draft_only' or brec.get('production_routable') is not False:
+        raise ValueError('unexpected bundle_receipt status')
+    files = brec.get('files') or {}
+    for req_name in ('c04_handover.draft.json', 'validation_receipt.json', 'C04_OPPORTUNITIES.draft.md'):
+        fp = (bdir / req_name).resolve()
+        if fp.parent != bdir or fp.is_symlink() or not fp.is_file() or sha256(fp) != files.get(req_name):
+            raise ValueError(f'bundle file missing or digest mismatch: {req_name}')
+
+    draft = _read_json_nosym(bdir / 'c04_handover.draft.json')
+    if draft.get('decision_ms') != int(cfg['decision_ms']):
+        raise ValueError('draft decision_ms differs from owner-bound c04_config')
+    exp_rev = draft.get('base_state_revision') if expected_revision is None else expected_revision
+    if expected_revision is not None and expected_revision > 0 and draft.get('base_state_revision') != expected_revision:
+        raise ValueError(f"draft base_state_revision ({draft.get('base_state_revision')}) != authoritative state revision ({expected_revision})")
+
+    reg = _read_json_nosym(cfg['registry_path'])
+    from c04_context import EvidenceReader
+    reader = EvidenceReader(reg.get('evidence_registry', reg), cfg['runs_root'], int(cfg['decision_ms']))
+    snap = None
+    if cfg.get('snapshot_dir'):
+        snap = FrozenSnapshot(
+            cfg['snapshot_dir'],
+            expected_run_id=cfg['run_id'],
+            expected_cutoff_ms=int(cfg['cutoff_ms']),
+            expected_sha256=cfg.get('snapshot_sha256'),
+        )
+    published_ms = int(at_ms) if isinstance(at_ms, int) else int(time.time() * 1000)
+    reassessment_summary = None
+    if reassessment_bars_by_symbol or reassessment_observations:
+        from c03_dossier import evaluate_pre_publication_reassessment
+        reassessment_summary = []
+        bars_map = reassessment_bars_by_symbol or {}
+        obs_map = reassessment_observations or {}
+        breached = []
+        for opp in (draft.get('opportunities') or ()):
+            sym = opp.get('symbol')
+            for sc in (opp.get('scenarios') or ()):
+                inv = sc.get('invalidation') or {}
+                if not isinstance(inv, dict) or inv.get('level') is None:
+                    continue
+                ev = evaluate_pre_publication_reassessment(
+                    cutoff_ms=int(cfg['cutoff_ms']),
+                    decision_ms=int(cfg['decision_ms']),
+                    reassessment_ms=published_ms,
+                    lane=inv.get('lane') or '1h',
+                    direction=sc.get('direction'),
+                    invalidation_level=inv.get('level'),
+                    observation_type=inv.get('observation_type') or 'closed_bar',
+                    latest_observation=obs_map.get(sym),
+                    post_cutoff_bars=bars_map.get(sym),
+                )
+                rec_ev = {
+                    'opportunity_id': opp.get('opportunity_id'),
+                    'scenario_id': sc.get('scenario_id'),
+                    'symbol': sym,
+                    'reassessment_verdict': ev['reassessment_verdict'],
+                    'invalidation_breached': ev['invalidation_breached'],
+                    'breach_ms': ev['breach_ms'],
+                    'breach_price': ev['breach_price'],
+                    'bars_checked': ev['bars_checked'],
+                }
+                reassessment_summary.append(rec_ev)
+                if ev['invalidation_breached']:
+                    breached.append(f"{opp.get('opportunity_id')}/{sc.get('scenario_id')}({sym})")
+        if breached and not allow_invalidated_publication:
+            if snap is not None:
+                snap.close()
+            raise ValueError(
+                'pre-publication reassessment blocked commit: invalidation breached for '
+                + ', '.join(breached)
+            )
+
+    try:
+        ws = C04Workspace(
+            cfg['case_root'],
+            run_id=cfg['run_id'],
+            cutoff_ms=int(cfg['cutoff_ms']),
+            handover_sha256=cfg['handover_sha256'],
+            decision_ms=int(cfg['decision_ms']),
+            reader=reader,
+            snapshot=snap,
+            chart_dir=cfg.get('chart_dir'),
+            authorized_handles=cfg.get('authorized_handles') or (),
+            direct_image_transport_verified=bool(cfg.get('direct_image_transport_verified', False)),
+        )
+        pub_state, pub_receipt = ist.publish_c04_intelligence(
+            cfg['registry_path'],
+            draft,
+            ws.context,
+            runs_root=cfg['runs_root'],
+            expected_revision=exp_rev,
+            chart_dir=cfg.get('chart_dir'),
+            snapshot=snap,
+            authorized_handles=cfg.get('authorized_handles') or (),
+            at_ms=published_ms,
+            lease_token=cfg.get('lease_token'),
+            fencing_generation=cfg.get('fencing_generation'),
+            run_id=cfg.get('run_id'),
+        )
+    finally:
+        if snap is not None:
+            snap.close()
+
+    draft_completed_ms = brec.get('created_ms') or int((bdir / 'bundle_receipt.json').stat().st_mtime * 1000)
+    timing = {
+        'evidence_cutoff_ms': int(cfg['cutoff_ms']),
+        'c04_session_start_ms': cfg.get('c04_session_start_ms') or int(cfg['decision_ms']),
+        'draft_completed_ms': int(draft_completed_ms),
+        'published_ms': published_ms,
+        'operator_delivery_ms': None,
+    }
+
+    result = {
+        'published': True,
+        'published_ms': published_ms,
+        'pre_publication_reassessment': reassessment_summary,
+        'timing': timing,
+        'state_path': str(Path(cfg['registry_path']).resolve()),
+        'state_revision': pub_state['revision'],
+        'last_complete_cutoff_ms': (pub_state.get('timestamps') or {}).get('last_complete_cutoff_ms'),
+        'c04_run_id': draft['c04_run_id'],
+        'source_run_id': draft['source_run_id'],
+        'requested_preparation_count': pub_receipt['requested_preparation_count'],
+        'production_routable': False,
+    }
+    _write_json_atomic(bdir / 'publication_receipt.json', result)
+    if cfg.get('lease_token') is not None and type(cfg.get('fencing_generation')) is int:
+        from active_research_lock import release_lease
+        release_lease(
+            Path(cfg['registry_path']).resolve().parent,
+            lease_token=cfg['lease_token'],
+            fencing_generation=cfg['fencing_generation'],
+            run_id=cfg.get('run_id'),
+            reason='c04_published',
+        )
+    return result
+
+
+def stamp_operator_delivery(bundle_dir, *, delivered_ms=None, force=False):
+    """Record operator_delivery_ms on an existing publication_receipt.json without silent overwrite."""
+    bdir = Path(bundle_dir).resolve()
+    rp = bdir / 'publication_receipt.json'
+    rec = _read_json_nosym(rp)
+    timing = dict(rec.get('timing') or {})
+    if timing.get('operator_delivery_ms') is not None and not force:
+        raise ValueError(f"operator_delivery_ms already recorded ({timing['operator_delivery_ms']}); pass force=True to overwrite")
+    ts = int(time.time() * 1000) if delivered_ms is None else int(delivered_ms)
+    timing['operator_delivery_ms'] = ts
+    rec['timing'] = timing
+    _write_json_atomic(rp, rec)
+    return rec
+
+
+def reconcile_publication_receipt(c04_config_path, *, bundle_dir=None, release_dir=None):
+    """Recover publication_receipt.json against a genuine sealed c04_offline_bundle after interrupted publish."""
+    _bind_release(release_dir)
+    import intelligence_state as ist
+    from c04_context import sha256
+    from c04_state import canonical_digest
+    cfg = _read_json_nosym(c04_config_path)
+    bdir = Path(bundle_dir).resolve() if bundle_dir else (Path(cfg['output_dir']).resolve() / 'c04_offline_bundle')
+    rp = bdir / 'publication_receipt.json'
+    if rp.is_file():
+        return {'status': 'already_present', 'receipt': _read_json_nosym(rp)}
+    brec = _read_json_nosym(bdir / 'bundle_receipt.json')
+    if brec.get('status') != 'offline_draft_only' or brec.get('production_routable') is not False:
+        raise ValueError('unexpected bundle_receipt status')
+    files = brec.get('files')
+    if not isinstance(files, dict) or not isinstance(files.get('c04_handover.draft.json'), str) or not files['c04_handover.draft.json'].strip():
+        raise ValueError('bundle_receipt.json missing required c04_handover.draft.json digest')
+    for rel_name, expected_digest in files.items():
+        if not isinstance(rel_name, str) or not isinstance(expected_digest, str) or not expected_digest.strip():
+            raise ValueError(f'invalid bundle_receipt.json files entry: {rel_name!r}')
+        fp = (bdir / rel_name).resolve()
+        if bdir not in fp.parents or fp.is_symlink() or not fp.is_file():
+            raise ValueError(f'missing or unsafe bundle file in {bdir}: {rel_name}')
+        if sha256(fp) != expected_digest:
+            raise ValueError(f'bundle {rel_name} digest mismatch against bundle_receipt.json')
+    draft_path = (bdir / 'c04_handover.draft.json').resolve()
+    draft = _read_json_nosym(draft_path)
+    if cfg.get('run_id') and draft.get('source_run_id') != cfg.get('run_id'):
+        raise ValueError(f"source_run_id mismatch: draft={draft.get('source_run_id')!r} vs config={cfg.get('run_id')!r}")
+    state_obj = ist.load_intelligence_state(cfg['registry_path'])
+    if not isinstance(state_obj, dict):
+        return {'status': 'not_committed', 'reason': 'authoritative state missing'}
+    last_pub = ((state_obj.get('c04_intelligence') or {}).get('last_c04_publication') or {})
+    if last_pub.get('c04_run_id') != draft.get('c04_run_id'):
+        return {'status': 'not_committed', 'reason': 'c04_run_id not found as latest publication'}
+    if last_pub.get('source_run_id') is not None and last_pub.get('source_run_id') != draft.get('source_run_id'):
+        raise ValueError('committed source_run_id does not match draft source_run_id')
+    expected_draft_digest = canonical_digest(draft)
+    if last_pub.get('draft_sha256') != expected_draft_digest:
+        raise ValueError('committed draft_sha256 does not match sealed bundle draft')
+    if last_pub.get('state_revision') is not None and last_pub.get('state_revision') != state_obj.get('revision'):
+        raise ValueError('committed state_revision mismatch')
+    pub_ms = int(last_pub.get('published_ms') or (state_obj.get('timestamps') or {}).get('published_ms') or int(time.time() * 1000))
+    draft_completed_ms = brec.get('created_ms') or int((bdir / 'bundle_receipt.json').stat().st_mtime * 1000)
+    reconstructed = {
+        'published': True,
+        'recovered_receipt': True,
+        'published_ms': pub_ms,
+        'draft_sha256': expected_draft_digest,
+        'timing': {
+            'evidence_cutoff_ms': int(cfg['cutoff_ms']),
+            'c04_session_start_ms': cfg.get('c04_session_start_ms') or int(cfg['decision_ms']),
+            'draft_completed_ms': int(draft_completed_ms),
+            'published_ms': pub_ms,
+            'operator_delivery_ms': None,
+        },
+        'state_path': str(Path(cfg['registry_path']).resolve()),
+        'state_revision': state_obj['revision'],
+        'last_complete_cutoff_ms': (state_obj.get('timestamps') or {}).get('last_complete_cutoff_ms'),
+        'c04_run_id': draft['c04_run_id'],
+        'source_run_id': draft['source_run_id'],
+        'production_routable': False,
+    }
+    _write_json_atomic(rp, reconstructed)
+    lease_reconciled = None
+    if cfg.get('lease_token') is not None and type(cfg.get('fencing_generation')) is int:
+        from active_research_lock import release_lease
+        try:
+            lease_reconciled = release_lease(
+                Path(cfg['registry_path']).resolve().parent,
+                lease_token=cfg['lease_token'],
+                fencing_generation=cfg['fencing_generation'],
+                run_id=cfg.get('run_id'),
+                reason='c04_published_recovered_receipt',
+                terminal_state='released_c04_published',
+            )
+        except Exception as exc:
+            lease_reconciled = {'released': False, 'reason': str(exc)}
+    return {'status': 'recovered', 'receipt': reconstructed, 'lease_reconciliation': lease_reconciled}
+
+
+def close_offline_lease(c04_config_path, *, owner_authorized=False, release_dir=None):
+    if owner_authorized is not True:raise ValueError('explicit owner authorization required')
+    verify_release_manifest(release_dir)
+    cfg=_read_json_nosym(c04_config_path)
+    from c05_schema import FixtureBundle
+    bundle=FixtureBundle(Path(cfg['output_dir'])/'c04_offline_bundle')
+    if bundle.draft['source_run_id']!=cfg['run_id'] or bundle.draft['decision_ms']!=cfg['decision_ms']:
+        raise ValueError('offline bundle identity mismatch')
+    from active_research_lock import release_lease
+    if not cfg.get('lease_token') or type(cfg.get('fencing_generation')) is not int:
+        raise ValueError('missing fenced lease binding')
+    return release_lease(Path(cfg['registry_path']).parent,lease_token=cfg['lease_token'],
+        fencing_generation=cfg['fencing_generation'],run_id=cfg['run_id'],
+        reason='owner_closed_offline_c04_without_publication',terminal_state='released_c03_only')
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--release-dir', default=str(DEFAULT_RELEASE_DIR))
+    sub = p.add_subparsers(dest='cmd', required=True)
+
+    sp_ver = sub.add_parser('verify-release')
+    sp_close=sub.add_parser('close-offline-lease');sp_close.add_argument('--c04-config',required=True);sp_close.add_argument('--owner-authorized',action='store_true',required=True)
+
+    sp_prep = sub.add_parser('prepare-c04')
+    sp_prep.add_argument('--settings')
+    sp_prep.add_argument('--runs-dir')
+    sp_prep.add_argument('--state-dir')
+    sp_prep.add_argument('--run-id', required=True)
+    sp_prep.add_argument('--c04-root')
+    sp_prep.add_argument('--c04-run-id')
+    sp_prep.add_argument('--decision-ms', type=int)
+    sp_prep.add_argument('--handoff-notes')
+    sp_prep.add_argument('--c04-skill-id', default=DEFAULT_C04_SKILL_ID)
+    sp_prep.add_argument('--no-direct-image-transport', action='store_true')
+
+    sp_brief = sub.add_parser('render-c04-brief')
+    sp_brief.add_argument('--handoff', required=True)
+
+    sp_pub = sub.add_parser('publish-c04')
+    sp_pub.add_argument('--c04-config', required=True)
+    sp_pub.add_argument('--bundle-dir')
+    sp_pub.add_argument('--expected-revision', type=int)
+    sp_pub.add_argument('--at-ms', type=int)
+
+    sp_del = sub.add_parser('stamp-delivery')
+    sp_del.add_argument('--bundle-dir', required=True)
+    sp_del.add_argument('--delivered-ms', type=int)
+
+    sp_rec = sub.add_parser('reconcile-receipt')
+    sp_rec.add_argument('--c04-config', required=True)
+    sp_rec.add_argument('--bundle-dir')
+
+    a = p.parse_args(argv)
+    if a.cmd == 'verify-release':
+        out = verify_release_manifest(a.release_dir)
+    elif a.cmd == 'prepare-c04':
+        _bind_release(a.release_dir)
+        import research_session as rs
+        if a.settings:
+            s = rs.settings(a.settings)
+            runs_dir = a.runs_dir or s['runs_dir']
+            state_dir = a.state_dir or str(rs._state_dir(s))
+        else:
+            if not a.runs_dir or not a.state_dir:
+                p.error('--settings or both --runs-dir and --state-dir required')
+            runs_dir, state_dir = a.runs_dir, a.state_dir
+        out = prepare_c04_session(
+            runs_dir=runs_dir,
+            state_dir=state_dir,
+            run_id=a.run_id,
+            c04_root=a.c04_root,
+            c04_run_id=a.c04_run_id,
+            c04_skill_id=a.c04_skill_id,
+            decision_ms=a.decision_ms,
+            direct_image_transport_verified=not a.no_direct_image_transport,
+            handoff_notes=a.handoff_notes,
+            release_dir=a.release_dir,
+        )
+    elif a.cmd == 'render-c04-brief':
+        print(render_c04_task_brief(a.handoff))
+        return
+    elif a.cmd == 'publish-c04':
+        out = publish_c04_bundle(
+            a.c04_config,
+            bundle_dir=a.bundle_dir,
+            expected_revision=a.expected_revision,
+            at_ms=a.at_ms,
+            release_dir=a.release_dir,
+        )
+    elif a.cmd=='close-offline-lease':
+        out=close_offline_lease(a.c04_config,owner_authorized=a.owner_authorized,release_dir=a.release_dir)
+    elif a.cmd == 'stamp-delivery':
+        out = stamp_operator_delivery(a.bundle_dir, delivered_ms=a.delivered_ms)
+    elif a.cmd == 'reconcile-receipt':
+        out = reconcile_publication_receipt(a.c04_config, bundle_dir=a.bundle_dir, release_dir=a.release_dir)
+    else:
+        raise ValueError(f'unknown command: {a.cmd}')
+    print(json.dumps(out, indent=2, ensure_ascii=False, allow_nan=False))
+
+
+if __name__ == '__main__':
+    main()
