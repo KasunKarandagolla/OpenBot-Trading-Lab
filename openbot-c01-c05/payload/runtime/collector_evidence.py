@@ -17,7 +17,11 @@ TOOLS = frozenset(('collector_market', 'collector_cards'))
 CACHE_NAME = 'jackal_market_v3.sqlite3'
 
 def cache_path(state_dir):
-    return Path(state_dir).resolve() / CACHE_NAME
+    base = Path(state_dir).resolve()
+    v4p = base / V4_CACHE_NAME
+    if v4p.is_file():
+        return v4p
+    return base / CACHE_NAME
 
 def _stamp(path):
     if not path.is_file() or path.is_symlink():
@@ -63,7 +67,28 @@ def _receipt_digest(db):
     return h.hexdigest(),n
 
 def bind(path):
-    """Pin generation, manifests and receipt set; no copy of multi-GB cache."""
+    """Bind Collector V4 WAL database read-only (preferred) or legacy V3 archival cache."""
+    try:
+        import collector_v4 as _v4
+        if _v4.detect_db_schema(path) == 'v4':
+            reader = _v4.open_v4(path)
+            st = reader.status()
+            return dict(
+                status='v4_bound_readonly',
+                schema_version=st['schema_version'],
+                generation=st['generation'],
+                db_path=st['db_path'],
+                read_only=True,
+                manifests=st['manifests'],
+                receipt_count=st['receipt_count'],
+                unresolved_gaps=st['unresolved_gaps'],
+                quarantine_events=st['quarantine_events'],
+                disk=st['disk'],
+                bound_ms=st['checked_ms'],
+                production_routable=False,
+            )
+    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, RuntimeError):
+        return dict(status='unavailable', reason='invalid_or_unreadable_v4_collector_cache', production_routable=False)
     try:
         with _open(path) as (db,stamp):
             ms,mhash=_manifest(db);rh,n=_receipt_digest(db)
@@ -116,6 +141,22 @@ def query(path,binding,scope,lane,start,end,cutoff,*,detail=False,broad=False):
         raise ValueError('collector query bounds')
     def missing(reason):
         return [_unavailable(s,lane,start,end,reason) for s in scope]
+    if binding and binding.get('status') == 'v4_bound_readonly':
+        try:
+            import collector_v4 as _v4
+            v4_path = binding.get('db_path') or path
+            reader = _v4.open_v4(v4_path)
+            return reader.summarize_window(
+                scope=list(scope),
+                lane=lane,
+                start_ms=start,
+                end_ms=end,
+                cutoff_ms=cutoff,
+                detail=detail,
+                broad=broad,
+            )
+        except (OSError, ValueError, TypeError, KeyError, sqlite3.Error, RuntimeError):
+            return missing('v4_collector_query_failed_or_unavailable')
     if not binding or binding.get('status')!='pinned':
         return missing('collector_disabled_or_unavailable_at_run_start')
     try:
@@ -161,3 +202,39 @@ def query(path,binding,scope,lane,start,end,cutoff,*,detail=False,broad=False):
             return out
     except (OSError,ValueError,TypeError,KeyError,sqlite3.Error):
         return missing('collector_cache_changed_or_unavailable; do_not_resync_inside_run')
+
+
+# --- Collector V4 read-only integration (WAL-safe, lossless, gap-aware) ---
+V4_CACHE_NAME = 'collector_v4.sqlite3'
+
+def v4_cache_path(state_dir):
+    return Path(state_dir).resolve() / V4_CACHE_NAME
+
+def open_v4(path, **kwargs):
+    import collector_v4 as _v4
+    return _v4.open_v4(path, **kwargs)
+
+def detect_schema(path):
+    import collector_v4 as _v4
+    return _v4.detect_db_schema(path)
+
+def bind_auto(path, **kwargs):
+    """Bind a V4 WAL database read-only (preferred) or fall back to legacy V3 archival DB."""
+    import collector_v4 as _v4
+    schema = _v4.detect_db_schema(path)
+    if schema == 'v4':
+        reader = _v4.open_v4(path, **kwargs)
+        st = reader.status()
+        return {
+            'status': 'v4_bound_readonly',
+            'schema_version': st['schema_version'],
+            'generation': st['generation'],
+            'db_path': st['db_path'],
+            'read_only': True,
+            'production_routable': False,
+            'manifests': st['manifests'],
+            'unresolved_gaps': st['unresolved_gaps'],
+            'quarantine_events': st['quarantine_events'],
+            'disk': st['disk'],
+        }
+    return bind(path)
