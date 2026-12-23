@@ -468,7 +468,7 @@ class TestV132EvidenceIntelligence(unittest.TestCase):
 
             # Tool 1: basis_health
             bh = _call('basis_health', {})
-            self.assertEqual(bh['state'], 'unconfigured')
+            self.assertEqual(bh['state'], 'retired')
 
             # Tool 2: native_l2_depth (end-to-end through C03BoundedClient + request_weight)
             l2 = _call('native_l2_depth', {'symbol': 'ENAUSDT', 'limit': 100, 'operating_size_usd': 25000.0})
