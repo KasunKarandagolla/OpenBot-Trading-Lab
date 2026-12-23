@@ -183,10 +183,11 @@ class TestV132C01ToC05Integration(unittest.TestCase):
 
             # Health snapshot (read-only, zero probes) reflects exact remaining research vs total
             health = bridge.c05_basis_health(root, base_settings, now_s=fake_clock[0])
-            self.assertEqual(health["state"], "healthy")
+            self.assertEqual(health["state"], "retired")
+            self.assertFalse(health["active"])
             self.assertFalse(health["probe_executed"])
             self.assertEqual(health["remaining_research"], 0)
-            self.assertEqual(health["remaining_total"], 2)
+            self.assertEqual(health["remaining_total"], 0)
 
             # C05 bridge (caller_role='c05') draws from the protected reserve on the SAME daily.json
             c05_bridge = bridge.C05EvidenceBridge(
@@ -283,7 +284,7 @@ class TestV132C01ToC05Integration(unittest.TestCase):
             )
 
             health = c05_bridge.health()
-            self.assertEqual(health["state"], "credentials_unavailable")
+            self.assertEqual(health["state"], "retired")
 
             now_ms = 1797738900000
             book_metric = {
