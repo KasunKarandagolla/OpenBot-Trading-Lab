@@ -286,23 +286,18 @@ def _start_locked(s,*,run_id,scope=None,target_symbols=None,request_text='Perfor
                 extra_cfg.update(c02_digest_sanitized=str(c02_digest_sanitized_path),c02_digest_sanitized_sha256=digest(c02_digest_sanitized_path),c02_digest_sanitized_available_ms=now_ms())
         if s.get('collector_enabled') is True:
             from collector_evidence import bind,cache_path
-            cp=cache_path(_state_dir(s))
+            cp=Path(s['collector_cache_path']).resolve() if s.get('collector_cache_path') else cache_path(_state_dir(s))
             extra_cfg.update(collector_enabled=True,collector_cache_path=str(cp),collector_binding=bind(cp))
-        cfg=dict(run_id=run_id,manifest=str(man),acquisition_receipt=str(receipt),output_dir=str(out),intellectual_arm='enhanced',native_enabled=True,native_max_attempts=s['run_max_attempts'],native_weight_cap=s['weight_cap'],native_workers=s['workers'],acquisition_ledger=str(ledger),run_max_attempts=s['run_max_attempts'],domain_caps=caps,basis_enabled=s['basis_enabled'],basis_qualified_tools=s.get('basis_qualified_tools',[]),basis_policy=basis_policy(s),basis_private_root=str(s.get('basis_private_root') or root.parent/'basis_private'),**extra_cfg,**worker)
+        # Basis is permanently retired from active runtime dependencies regardless of legacy settings.
+        cfg=dict(run_id=run_id,manifest=str(man),acquisition_receipt=str(receipt),output_dir=str(out),intellectual_arm='enhanced',native_enabled=True,native_max_attempts=s['run_max_attempts'],native_weight_cap=s['weight_cap'],native_workers=s['workers'],acquisition_ledger=str(ledger),run_max_attempts=s['run_max_attempts'],domain_caps=caps,basis_enabled=False,basis_retired=True,basis_qualified_tools=[],basis_policy=None,basis_private_root=str(s.get('basis_private_root') or root.parent/'basis_private'),**extra_cfg,**worker)
         write_json(config_path(run,'c01'),cfg)
         r=Research(cfg)
         try:header=r.evidence_summary()
         finally:r.close()
         write_json(owner/'EVIDENCE_CAPABILITIES.json',header)
         update(run,status='c01_ready',cutoff_ms=rep['cutoff_ms'],acquisition_report_sha256=digest(ev/'acquisition_report.json'),acquisition_status=rep['klines_status'],sync_scope=rep.get('sync_scope'),suggested_analytical_scope=rep.get('suggested_analytical_scope'),universe_hash=rep.get('universe_hash'),prior_state_revision=prior_state_rev)
-        basis_health=None
-        if s.get('basis_policy'):
-            try:
-                import basis_specialist as _bs
-                basis_health=_bs.basis_health_snapshot(cfg['basis_private_root'],s['basis_policy'])
-                update(run,basis_health=basis_health)
-            except Exception:
-                basis_health=None
+        basis_health={'state':'retired','status':'retired','active':False,'probe_executed':False,'remaining_research':0,'remaining_total':0,'reason':'basis_permanently_excluded'}
+        update(run,basis_health=basis_health)
         return dict(run_id=run_id,run_dir=str(run),collector_binding=cfg.get('collector_binding',{'status':'disabled'}),basis_health=basis_health,cutoff_ms=rep['cutoff_ms'],cutoff_utc=rep['cutoff_utc'],config=str(config_path(run,'c01')),evidence_dir=str(ev),capability_header=str(owner/'EVIDENCE_CAPABILITIES.json'),preflight_report=str(owner/'preflight_attention.json') if (owner/'preflight_attention.json').is_file() else None,c01_digest_document='analysis/c01_digest.json' if not enabled and (ev/'analysis'/'c01_digest.json').is_file() else None,c01_v131_context_sha256=extra_cfg.get('c01_v131_context_sha256'),c01_c02_v131_enabled=enabled,c01_v131_context=str(c01_v131_path) if c01_v131_path else None,c02_digest_sanitized=str(c02_digest_sanitized_path) if c02_digest_sanitized_path else None,prior_c02_carryover=prior_c02,market_context_output=str(research/'MARKET_CONTEXT.md'),external_source_dir=str(research/'external'),previous_context=prior,coverage=header['histories'],sync_scope=rep.get('sync_scope'),suggested_analytical_scope=rep.get('suggested_analytical_scope'),native_enabled=header['native_enabled'],basis_enabled=header['basis_enabled'],novel_python_enabled=header['novel_python_enabled'],worker_status=worker['worker_status'])
     except BaseException as exc:
         update(run,status='acquisition_failed_or_interrupted',error=type(exc).__name__+': '+str(exc)[:400]);raise
