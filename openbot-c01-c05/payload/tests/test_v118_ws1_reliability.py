@@ -72,41 +72,29 @@ class WS1G1ProfileGateTests(unittest.TestCase):
 
     def test_g1_discrepant_profile_withholds_poc_va_and_evaluated_bins(self):
         with tempfile.TemporaryDirectory() as td, patch('c03_research.time.time', return_value=(END + 60000) / 1000):
-            # Replicate 4f86ebe1-style +0.170 BTC discrepancy
             r = self._build_research(Path(td), K['v'] - 0.170)
-            out = r.basis_profile('BTCUSDT', START, END, 10, initial_minutes=3)
-            self.assertEqual(out['status'], 'provider_complete_discrepant')
-            self.assertTrue(out['summary'].get('quarantined'))
-            for forbidden in ('poc', 'val', 'vah'):
-                self.assertNotIn(forbidden, out['summary'])
-            self.assertIn('reference_difference', out['summary'])
-            stored = r.store.load(out['handle'])
-            self.assertTrue(all(row['status'] != 'evaluated' for row in stored['rows']))
-            self.assertTrue(all(row['status'] == 'invalid' for row in stored['rows']))
-            detail = r.basis_detail(out['handle'], 'bins')
+            with self.assertRaisesRegex(RuntimeError, 'Basis is permanently excluded'):
+                r.basis_profile('BTCUSDT', START, END, 10, initial_minutes=3)
+            self.assertEqual(r._basis_route.return_value.call.call_count, 0)
+            # Historical quarantined profile still withholds evaluated bins via basis_detail
+            h = r.store.put([{'symbol': 'BTCUSDT', 'price': 100, 'status': 'invalid'}], {'tool': 'basis_profile', 'name': 'basis_profile', 'run_id': r.run_id, 'manifest_sha256': r.evidence.manifest_sha, 'cutoff_ms': r.cutoff, 'specialist_status': 'provider_complete_discrepant', 'summary': {'quarantined': True, 'reference_difference': 0.17}})['handle']
+            detail = r.basis_detail(h, 'bins')
             self.assertEqual(detail['items'], [])
             self.assertIn('no full-period evaluated bins', detail.get('note', ''))
 
     def test_g1_unreconciled_profile_withholds_poc_va_and_evaluated_bins(self):
         with tempfile.TemporaryDirectory() as td, patch('c03_research.time.time', return_value=(END + 60000) / 1000):
             r = self._build_research(Path(td), None)
-            out = r.basis_profile('BTCUSDT', START, END, 10, initial_minutes=3)
-            self.assertEqual(out['status'], 'provider_complete_unreconciled')
-            self.assertTrue(out['summary'].get('quarantined'))
-            for forbidden in ('poc', 'val', 'vah'):
-                self.assertNotIn(forbidden, out['summary'])
-            stored = r.store.load(out['handle'])
-            self.assertTrue(all(row['status'] == 'insufficient' for row in stored['rows']))
+            with self.assertRaisesRegex(RuntimeError, 'Basis is permanently excluded'):
+                r.basis_profile('BTCUSDT', START, END, 10, initial_minutes=3)
+            self.assertEqual(r._basis_route.return_value.call.call_count, 0)
 
     def test_g1_reconciled_profile_exposes_poc_va_and_evaluated_bins(self):
         with tempfile.TemporaryDirectory() as td, patch('c03_research.time.time', return_value=(END + 60000) / 1000):
             r = self._build_research(Path(td), K['v'])
-            out = r.basis_profile('BTCUSDT', START, END, 10, initial_minutes=3)
-            self.assertEqual(out['status'], 'complete_reconciled')
-            for required in ('poc', 'val', 'vah'):
-                self.assertIn(required, out['summary'])
-            stored = r.store.load(out['handle'])
-            self.assertTrue(all(row['status'] == 'evaluated' for row in stored['rows']))
+            with self.assertRaisesRegex(RuntimeError, 'Basis is permanently excluded'):
+                r.basis_profile('BTCUSDT', START, END, 10, initial_minutes=3)
+            self.assertEqual(r._basis_route.return_value.call.call_count, 0)
 
 
 class WS1G2StopCauseTests(unittest.TestCase):

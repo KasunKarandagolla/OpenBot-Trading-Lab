@@ -223,14 +223,11 @@ class B2CoverageAwareProfileTests(unittest.TestCase):
             route = Mock(); route.secret = 's'; route.call.side_effect = route_call
             r._basis_route = Mock(return_value=route)
             with patch('c03_research.time.time', return_value=(END + 600000) / 1000):
-                prof = r.basis_profile('BTCUSDT', START, END, 10, initial_minutes=3)
-                self.assertEqual(prof['status'], 'partial')
-                self.assertEqual(prof['summary']['complete_minutes'], 3)
-                self.assertNotIn('poc', prof['summary'])
-                # Lightweight call still succeeds immediately afterward
-                dom = r.basis_specialist('market_dominance', {})
-                self.assertEqual(dom['status'], 'evaluated')
-                self.assertEqual(dom['summary']['btcDominancePct'], 58.9)
+                with self.assertRaisesRegex(RuntimeError, 'Basis is permanently excluded'):
+                    r.basis_profile('BTCUSDT', START, END, 10, initial_minutes=3)
+                with self.assertRaisesRegex(RuntimeError, 'Basis is permanently excluded'):
+                    r.basis_specialist('market_dominance', {})
+                self.assertEqual(len(calls), 0)
 
     def test_basis_batch_serializes_orderflow_read_and_parallelizes_lightweight(self):
         with tempfile.TemporaryDirectory() as td:
@@ -243,13 +240,13 @@ class B2CoverageAwareProfileTests(unittest.TestCase):
             route = Mock(); route.secret = 's'
             route.call.side_effect = lambda name, args: SLICES[0] if name == 'orderflow_read' else {'isError': False, 'items': [{'symbol': args.get('symbol', 'MKT'), 'btcDominancePct': 58.0}]}
             r._basis_route = Mock(return_value=route)
-            out = r.basis_batch([
-                {'name': 'orderflow_read', 'arguments': {'symbol': 'BTCUSDT', 'market': 'futures', 'exchange': 'binance', 'minutes': 3, 'endTime': START + 180000}},
-                {'name': 'market_dominance', 'arguments': {}},
-                {'name': 'orderflow_read', 'arguments': {'symbol': 'BTCUSDT', 'market': 'futures', 'exchange': 'binance', 'minutes': 3, 'endTime': START + 360000}},
-            ])
-            self.assertEqual(len(out), 3)
-            self.assertEqual([x['name'] for x in out], ['orderflow_read', 'market_dominance', 'orderflow_read'])
+            with self.assertRaisesRegex(RuntimeError, 'Basis is permanently excluded'):
+                r.basis_batch([
+                    {'name': 'orderflow_read', 'arguments': {'symbol': 'BTCUSDT', 'market': 'futures', 'exchange': 'binance', 'minutes': 3, 'endTime': START + 180000}},
+                    {'name': 'market_dominance', 'arguments': {}},
+                    {'name': 'orderflow_read', 'arguments': {'symbol': 'BTCUSDT', 'market': 'futures', 'exchange': 'binance', 'minutes': 3, 'endTime': START + 360000}},
+                ])
+            self.assertEqual(route.call.call_count, 0)
 
 
 class B3B4ErgonomicsAndSemanticsTests(unittest.TestCase):
@@ -273,26 +270,29 @@ class B3B4ErgonomicsAndSemanticsTests(unittest.TestCase):
         route.call.side_effect = fake_call
         self.r._basis_route = Mock(return_value=route)
 
-        ob = self.r.basis_specialist('orderbook_read', {'symbol': 'BTCUSDT', 'market': 'futures', 'exchange': 'binance'})
-        self.assertEqual(self.r.basis_detail(ob['handle'], 'comparableBands')['items'], [{'bps': 10, 'bidPct': 63.68}])
-        self.assertEqual(self.r.basis_detail(ob['handle'], 'items.0.comparableBands')['items'], [{'bps': 10, 'bidPct': 63.68}])
+        with self.assertRaisesRegex(RuntimeError, 'Basis is permanently excluded'):
+            self.r.basis_specialist('orderbook_read', {'symbol': 'BTCUSDT', 'market': 'futures', 'exchange': 'binance'})
+        with self.assertRaisesRegex(RuntimeError, 'Basis is permanently excluded'):
+            self.r.basis_profile('BTCUSDT', START, END, 10, initial_minutes=3)
+        self.assertEqual(route.call.call_count, 0)
 
-        md = self.r.basis_specialist('market_derivatives', {'symbol': 'BTCUSDT', 'market': 'futures', 'exchange': 'binance'})
-        self.assertEqual(self.r.basis_detail(md['handle'], 'openInterestTrend')['items'], [{'t': 1, 'oi': 100}])
-        self.assertEqual(self.r.basis_detail(md['handle'], 'basisPercent')['value'], 0.05)
+        # Historical stored Basis artifacts remain readable via basis_detail
+        ob_h = self.r.store.put([{'symbol': 'BTCUSDT', 'status': 'evaluated', 'value': {'isError': False, 'items': [{'symbol': 'BTCUSDT', 'comparableBands': [{'bps': 10, 'bidPct': 63.68}], 'bestBid': 43494.3}]}}], {'tool': 'basis_specialist', 'name': 'orderbook_read', 'run_id': self.r.run_id, 'manifest_sha256': self.r.evidence.manifest_sha, 'cutoff_ms': self.r.cutoff, 'specialist_status': 'evaluated'})['handle']
+        self.assertEqual(self.r.basis_detail(ob_h, 'comparableBands')['items'], [{'bps': 10, 'bidPct': 63.68}])
+        self.assertEqual(self.r.basis_detail(ob_h, 'items.0.comparableBands')['items'], [{'bps': 10, 'bidPct': 63.68}])
 
-        with patch('c03_research.time.time', return_value=(END + 600000) / 1000):
-            # Build complete profile by mocking SLICES by endTime
-            route.call.side_effect = lambda name, args: SLICES[(args['endTime'] - START) // 180000 - 1]
-            self.r.get = Mock(return_value={'status': 'evaluated', 'rows': [dict(t=START, ct=END - 1, v=K['v'], tb=K['tb_base'])], 'sha256': 'ref'})
-            prof = self.r.basis_profile('BTCUSDT', START, END, 10, initial_minutes=3)
-            bins = self.r.basis_detail(prof['handle'], 'bins', limit=5)
-            self.assertEqual(len(bins['items']), 5)
-            wins = self.r.basis_detail(prof['handle'], 'windows')
-            self.assertEqual(len(wins['value']['complete_windows']), 5)
-            self.assertEqual(len(self.r.basis_detail(prof['handle'], 'provenance.handles')['items']), 5)
-            with self.assertRaisesRegex(ValueError, r'Unknown field.*valid fields include'):
-                self.r.basis_detail(prof['handle'], 'nonexistent_xyz')
+        md_h = self.r.store.put([{'symbol': 'BTCUSDT', 'status': 'evaluated', 'value': {'isError': False, 'items': [{'symbol': 'BTCUSDT', 'openInterestTrend': [{'t': 1, 'oi': 100}], 'basisPercent': 0.05}]}}], {'tool': 'basis_specialist', 'name': 'market_derivatives', 'run_id': self.r.run_id, 'manifest_sha256': self.r.evidence.manifest_sha, 'cutoff_ms': self.r.cutoff, 'specialist_status': 'evaluated'})['handle']
+        self.assertEqual(self.r.basis_detail(md_h, 'openInterestTrend')['items'], [{'t': 1, 'oi': 100}])
+        self.assertEqual(self.r.basis_detail(md_h, 'basisPercent')['value'], 0.05)
+
+        prof_h = self.r.store.put([{'symbol': 'BTCUSDT', 'price': i, 'status': 'evaluated'} for i in range(10)], {'tool': 'basis_profile', 'name': 'basis_profile', 'run_id': self.r.run_id, 'manifest_sha256': self.r.evidence.manifest_sha, 'cutoff_ms': self.r.cutoff, 'specialist_status': 'complete_reconciled', 'complete_windows': [1, 2, 3, 4, 5], 'failed_windows': [], 'handles': ['h1', 'h2', 'h3', 'h4', 'h5']})['handle']
+        bins = self.r.basis_detail(prof_h, 'bins', limit=5)
+        self.assertEqual(len(bins['items']), 5)
+        wins = self.r.basis_detail(prof_h, 'windows')
+        self.assertEqual(len(wins['value']['complete_windows']), 5)
+        self.assertEqual(len(self.r.basis_detail(prof_h, 'provenance.handles')['items']), 5)
+        with self.assertRaisesRegex(ValueError, r'Unknown field.*valid fields include'):
+            self.r.basis_detail(prof_h, 'nonexistent_xyz')
 
     def test_inspect_table_dict_prefix_list_sort_and_boolean_counts(self):
         rows = [
