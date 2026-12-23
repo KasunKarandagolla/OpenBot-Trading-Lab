@@ -195,6 +195,22 @@ class TestCollectorV4Adapter(unittest.TestCase):
         big_u128 = (1 << 100) + 123456789
         self.assertEqual(v4.decode_u64(big_u64.to_bytes(8, "big")), big_u64)
         self.assertEqual(v4.decode_u128(big_u128.to_bytes(16, "big")), big_u128)
+        # Rust sql_num.rs stores u128 values above i64::MAX as MINIMAL big-endian
+        # blobs (leading zero bytes stripped), so lengths 9..15 occur in live data.
+        def _rust_encode_u128(v):
+            be = v.to_bytes(16, "big")
+            first_nz = next((i for i, b in enumerate(be) if b != 0), 15)
+            return be[first_nz:]
+        for v in [(1 << 64) + 5, (1 << 72) + 9, (1 << 100) + 123456789, (1 << 119) + 7]:
+            enc = _rust_encode_u128(v)
+            self.assertTrue(9 <= len(enc) <= 15, len(enc))
+            self.assertEqual(v4.decode_u128(enc), v)
+        # Minimal-length u64 blobs (1..8 bytes) must also decode per sql_num.rs.
+        self.assertEqual(v4.decode_u64(((1 << 63) + 42).to_bytes(8, "big", signed=False).lstrip(b"\x00")), (1 << 63) + 42)
+        with self.assertRaises(v4.CollectorV4Error):
+            v4.decode_u128(b"")
+        with self.assertRaises(v4.CollectorV4Error):
+            v4.decode_u128(b"\x01" * 17)
         self.assertIsNone(v4.decode_opt_u64(None))
         levels = [(50000, 100, 200, 3), (50005, 500, 100, 7), (50100, 0, 999, 12)]
         blob = _encode_levels_compact(levels)

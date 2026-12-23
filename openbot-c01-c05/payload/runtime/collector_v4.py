@@ -5,7 +5,7 @@ Matches `collector-v4/crates/collector-plugin/src/db.rs`, `sql_num.rs`, and
 - Read-only SQLite URI (`?mode=ro`), `PRAGMA query_only=ON`, `PRAGMA busy_timeout=5000`.
 - Short-lived per-query connections closed in `finally` (zero WAL checkpoint starvation).
 - Exact lossless `u64` / `u128` decoding matching `sql_num.rs` (INTEGER for `<= i64::MAX`,
-  8-byte or 16-byte big-endian BLOB above `i64::MAX`).
+  minimal big-endian BLOB above `i64::MAX`: 1..=8 bytes for u64, 1..=16 bytes for u128).
 - Exact `decode_levels_compact` matching `codec.rs` (zlib stream, magic `0x4C`, version `1`,
   delta-ULEB128 strictly increasing `price_u`, `buy_u`, `sell_u`, `count`, 32 MiB cap,
   `MAX_RECORD_LEVELS = 200_000`).
@@ -89,7 +89,8 @@ def decode_u64(val: Any) -> int:
         return val
     if isinstance(val, (bytes, bytearray, memoryview)):
         raw = bytes(val)
-        if len(raw) != 8:
+        # Rust sql_num.rs decode_u64 accepts minimal big-endian blobs of 1..=8 bytes.
+        if not raw or len(raw) > 8:
             raise CollectorV4Error(f"invalid u64 blob length: {len(raw)}")
         return int.from_bytes(raw, "big", signed=False)
     raise CollectorV4Error(f"unexpected SQLite storage class for u64: {type(val).__name__}")
@@ -110,7 +111,9 @@ def decode_u128(val: Any) -> int:
         return val
     if isinstance(val, (bytes, bytearray, memoryview)):
         raw = bytes(val)
-        if len(raw) not in (8, 16):
+        # Rust sql_num.rs encode_u128 stores minimal big-endian blobs (1..=16 bytes)
+        # for values above i64::MAX; decode_u128 accepts any length 1..=16.
+        if not raw or len(raw) > 16:
             raise CollectorV4Error(f"invalid u128 blob length: {len(raw)}")
         return int.from_bytes(raw, "big", signed=False)
     raise CollectorV4Error(f"unexpected SQLite storage class for u128: {type(val).__name__}")
@@ -171,12 +174,11 @@ def decode_levels_compact(
         delta, pos = _read_uleb128(raw, pos)
         if delta > 0xFFFFFFFFFFFFFFFF:
             raise CollectorV4Error("price delta exceeds u64")
-        if idx == 0:
-            price_u = delta
-        else:
-            if delta == 0 or prev_price + delta > 0xFFFFFFFFFFFFFFFF:
-                raise CollectorV4Error("non-increasing or overflowing decoded price level")
-            price_u = prev_price + delta
+        # Rust codec.rs requires strictly increasing prices from prev=0, so the
+        # first delta must also be positive (a zero first price is invalid).
+        if delta == 0 or prev_price + delta > 0xFFFFFFFFFFFFFFFF:
+            raise CollectorV4Error("non-increasing or overflowing decoded price level")
+        price_u = prev_price + delta
         prev_price = price_u
         buy_u, pos = _read_uleb128(raw, pos)
         sell_u, pos = _read_uleb128(raw, pos)
