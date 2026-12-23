@@ -311,9 +311,9 @@ def run_c01_routine(
         for fn in ('universe_analysis.json', 'primary_btc_eth.json', 'broad_cohort_analysis.json', 'c01_digest.json'):
             _record_file(file_avail, sha_map, root, root / 'analysis' / fn, anal_avail_ms)
 
-        # 7. Optional Basis MCP check (never u200 by default)
-        basis_summary = {'enabled': bool(enable_basis), 'status': 'disabled_by_owner'}
-        if enable_basis:
+        # 7. Basis MCP permanently retired from active runtime dependencies
+        basis_summary = {'enabled': False, 'status': 'retired', 'reason': 'basis_permanently_excluded', 'probe_executed': False}
+        if False and enable_basis:
             from basis_accounted import AccountedBasis
             bclient = AccountedBasis(client.ledger,max_requests=basis_max_requests)
             basis_summary = {'enabled': True, 'status': 'ok', 'calls': []}

@@ -135,7 +135,8 @@ def dispatch(research,msg):
         requested=params.get('protocolVersion');version=requested if requested in ('2024-11-05','2025-03-26','2025-06-18') else '2025-03-26'
         return {'protocolVersion':version,'capabilities':{'tools':{}},'serverInfo':{'name':'openbot-c03','version':'1.3.2-rc3'}}
     if method=='ping':return {}
-    if method=='tools/list':return {'tools':[{'name':n,'description':d,'inputSchema':s} for n,(d,s) in TOOLS.items()]}
+    RETIRED_TOOLS=frozenset(('basis_specialist','basis_schema','basis_batch','basis_profile'))
+    if method=='tools/list':return {'tools':[{'name':n,'description':d,'inputSchema':s} for n,(d,s) in TOOLS.items() if n not in RETIRED_TOOLS]}
     if method=='tools/call':
         name=params.get('name');args=params.get('arguments',{})
         if name not in TOOLS:return {'isError':True,'errorCategory':'validation','content':[{'type':'text','text':'unknown tool'}]}

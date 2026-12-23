@@ -61,8 +61,17 @@ TERMINAL_REASONS = frozenset({
 
 
 def c05_basis_health(private_root: Any, settings: Optional[Dict[str, Any]] = None, *, now_s: Optional[float] = None) -> Dict[str, Any]:
-    """Read-only Basis route health snapshot (zero chargeable probes, no secrets)."""
-    return bs.basis_health_snapshot(private_root, settings=settings, now_s=now_s)
+    """Basis is permanently retired from active runtime dependencies (zero probes)."""
+    return {
+        "state": "retired",
+        "status": "retired",
+        "active": False,
+        "probe_executed": False,
+        "reason": "basis_permanently_excluded",
+        "remaining_research": 0,
+        "remaining_total": 0,
+        "checked_ms": int((now_s if now_s is not None else time.time()) * 1000),
+    }
 
 
 def c05_demand_identity_key(demand_dict: Dict[str, Any], *, ttl_bucket: Optional[int] = None) -> str:
