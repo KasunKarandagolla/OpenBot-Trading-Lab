@@ -190,9 +190,15 @@ class SharedLedger:
 
     def _write_unlocked(self, data):
         data['updated_ms'] = int(self.clock() * 1000)
-        tmp = self.path.with_name(f'{self.path.name}.{os.getpid()}.{threading.get_ident()}.tmp')
-        tmp.write_text(json.dumps(data, ensure_ascii=False, allow_nan=False, indent=1) + '\n', encoding='utf-8')
-        os.replace(tmp, self.path)
+        tmp = self.path.with_name(f'.{uuid.uuid4().hex[:12]}.tmp')
+        try:
+            with tmp.open('x', encoding='utf-8', newline='\n') as fh:
+                fh.write(json.dumps(data, ensure_ascii=False, allow_nan=False, indent=1) + '\n')
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, self.path)
+        finally:
+            tmp.unlink(missing_ok=True)
 
     def _init_or_load(self, run_id, max_attempts, caps):
         with self._thread_lock, _file_lock(self.lock_path):
