@@ -14,7 +14,8 @@ STATUS=('evaluated','insufficient','invalid','unavailable','not_evaluated')
 def digest(path):return hashlib.sha256(path.read_bytes()).hexdigest()
 def json_text(value):return json.dumps(value,ensure_ascii=False,allow_nan=False,indent=1)
 def write_json(path,value):
-    path=Path(path);tmp=path.with_name(path.name+'.'+uuid.uuid4().hex+'.tmp')
+    # Keep the temporary sibling independent of the potentially long destination name.
+    path=Path(path);tmp=path.with_name('.'+uuid.uuid4().hex+'.tmp')
     try:
         tmp.write_text(json_text(value)+'\n',encoding='utf-8');tmp.replace(path)
     finally:
