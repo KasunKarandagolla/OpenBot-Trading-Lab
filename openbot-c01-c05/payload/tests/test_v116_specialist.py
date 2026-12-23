@@ -103,31 +103,47 @@ class Integration(unittest.TestCase):
         clock=patch('c03_research.time.time',return_value=(END+3600000)/1000);clock.start();self.addCleanup(clock.stop)
         route=Mock();route.secret='fixture';route.call.side_effect=lambda name,args:SLICES[(args['endTime']-START)//180000-1];r._basis_route=Mock(return_value=route);self.route=route
     def test_profile_reconstruction_and_cache_reuse(self):
-        r=self.r;a=r.basis_profile('BTCUSDT',START,END,10,initial_minutes=3);self.assertEqual(a['status'],'complete_reconciled');self.assertEqual(a['summary']['total'],K['v']);self.assertEqual(self.route.call.call_count,5)
-        raw=r.store.load(a['handle']);self.assertEqual(len(raw['rows']),28);self.assertEqual(len(raw['provenance']['handles']),5)
-        r._basis_route=Mock(side_effect=RuntimeError('credential unavailable'))
-        c=r.basis_profile('BTCUSDT',START,END,10,initial_minutes=3);self.assertEqual(c['status'],'complete_reconciled');self.assertEqual(self.route.call.call_count,5)
-        audit=b.audit(r.store,r.run_id,r.cutoff,'fixture_sha',[{'scope':'run','family':'volume_profile','handles':[a['handle']]}],[a['handle']]);self.assertTrue(any(x['status']=='acquired_or_reused' for x in audit['responsibilities']));self.assertTrue(any(x['reused'] for x in audit['attempts']))
-        h=raw['provenance']['handles'][0];detail=r.basis_detail(h,'items.0.footprint',limit=2);self.assertEqual(len(detail['items']),2);self.assertEqual(detail['next_offset'],2)
+        r=self.r
+        with self.assertRaisesRegex(RuntimeError,'Basis is permanently excluded'):
+            r.basis_profile('BTCUSDT',START,END,10,initial_minutes=3)
+        self.assertEqual(self.route.call.call_count,0)
+        # Historical stored Basis artifacts remain auditable and inspectable via basis_detail
+        raw_h=r.store.put([{'symbol':'BTCUSDT','status':'evaluated','value':SLICES[0]}],{'tool':'basis_specialist','name':'orderflow_read','family':'footprint','run_id':r.run_id,'cutoff_ms':r.cutoff,'manifest_sha256':'fixture_sha','specialist_status':'evaluated','reused':False})['handle']
+        prof_h=r.store.put([{'symbol':'BTCUSDT','price':i,'status':'evaluated'} for i in range(28)],{'tool':'basis_profile','name':'basis_profile','family':'volume_profile','run_id':r.run_id,'cutoff_ms':r.cutoff,'manifest_sha256':'fixture_sha','specialist_status':'complete_reconciled','reused':True,'handles':[raw_h],'summary':{'total':K['v']}})['handle']
+        audit=b.audit(r.store,r.run_id,r.cutoff,'fixture_sha',[{'scope':'run','family':'volume_profile','handles':[prof_h]}],[prof_h])
+        self.assertTrue(any(x['status']=='acquired_or_reused' for x in audit['responsibilities']))
+        self.assertTrue(any(x['reused'] for x in audit['attempts']))
+        detail=r.basis_detail(raw_h,'items.0.footprint',limit=2);self.assertEqual(len(detail['items']),2);self.assertEqual(detail['next_offset'],2)
     def test_partial_no_full_metrics(self):
-        self.route.call.side_effect=RuntimeError('BASIS_ROUTE_STOPPED');out=self.r.basis_profile('BTCUSDT',START,END,10,initial_minutes=3);self.assertEqual(out['status'],'unavailable');self.assertNotIn('poc',out['summary']);self.assertLessEqual(self.route.call.call_count,2)
+        self.route.call.side_effect=RuntimeError('BASIS_ROUTE_STOPPED')
+        with self.assertRaisesRegex(RuntimeError,'Basis is permanently excluded'):
+            self.r.basis_profile('BTCUSDT',START,END,10,initial_minutes=3)
+        self.assertEqual(self.route.call.call_count,0)
     def test_discrepancy_not_reconciled(self):
         self.r.get=Mock(return_value={'status':'evaluated','rows':[dict(t=START,ct=END-1,v=K['v']+10,tb=K['tb_base'])],'sha256':'different'})
-        self.assertEqual(self.r.basis_profile('BTCUSDT',START,END,10,initial_minutes=3)['status'],'provider_complete_discrepant')
+        with self.assertRaisesRegex(RuntimeError,'Basis is permanently excluded'):
+            self.r.basis_profile('BTCUSDT',START,END,10,initial_minutes=3)
+        self.assertEqual(self.route.call.call_count,0)
     def test_unsubstantiated_report_review_flagged(self):
         a=b.audit(self.r.store,'fixture',END-1,'fixture_sha',[{'scope':'run','family':'footprint','handles':['bad']}],[])
         self.assertTrue(all(x['status']=='omitted_or_unsubstantiated' for x in a['responsibilities']))
 
     def test_unavailable_report_still_publishes(self):
         r=self.r; r.ledger=None;r.context=Mock(return_value={'inputs':{}})
-        r._basis_route=Mock(side_effect=RuntimeError('BASIS_CREDENTIAL_UNAVAILABLE'))
-        out=r.basis_specialist('orderflow_read',{'symbol':'BTCUSDT'})
-        self.assertEqual(out['status'],'unavailable')
-        report=r.render_report('Native evidence remains usable.',specialist_review=[{'scope':'run','family':'footprint','handles':[out['handle'],'invalid-handle']}])
-        self.assertEqual(report['status'],'written');ev=json.loads((r.root/'report_evidence.json').read_text());self.assertIn(out['handle'],ev['evidence_handles']);self.assertTrue(any(x['family']=='footprint' and x['status']=='attempted_unavailable' for x in ev['specialist_audit']['responsibilities']))
+        with self.assertRaisesRegex(RuntimeError,'Basis is permanently excluded'):
+            r.basis_specialist('orderflow_read',{'symbol':'BTCUSDT'})
+        self.assertEqual(self.route.call.call_count,0)
+        # Historical unavailable specialist handle still audits and publishes cleanly
+        h=r.store.put([{'symbol':'BTCUSDT','status':'unavailable','reason':'BASIS_RETIRED'}],{'tool':'basis_specialist','name':'orderflow_read','family':'footprint','run_id':r.run_id,'cutoff_ms':r.cutoff,'manifest_sha256':'fixture_sha','specialist_status':'unavailable','reused':False})['handle']
+        report=r.render_report('Native evidence remains usable.',specialist_review=[{'scope':'run','family':'footprint','handles':[h,'invalid-handle']}])
+        self.assertEqual(report['status'],'written');ev=json.loads((r.root/'report_evidence.json').read_text());self.assertIn(h,ev['evidence_handles']);self.assertTrue(any(x['family']=='footprint' and x['status']=='attempted_unavailable' for x in ev['specialist_audit']['responsibilities']))
         self.assertIn('Native evidence remains usable.',(r.root/'C03_RESEARCH.md').read_text())
     def test_worker_selected_profile_rows_only(self):
-        r=self.r;out=r.basis_profile('BTCUSDT',START,END,10,initial_minutes=3);h=out['handle'];r.evidence.scope.return_value=['BTCUSDT'];r.evidence.metadata={};r.runner=Mock();r.runner.available=True;r.runner.run.return_value={'BTCUSDT':{'status':'evaluated','delta':-387.579}}
+        r=self.r
+        with self.assertRaisesRegex(RuntimeError,'Basis is permanently excluded'):
+            r.basis_profile('BTCUSDT',START,END,10,initial_minutes=3)
+        h=r.store.put([{'symbol':'BTCUSDT','price':i,'status':'evaluated'} for i in range(28)],{'tool':'basis_profile','name':'basis_profile','family':'volume_profile','run_id':r.run_id,'cutoff_ms':r.cutoff,'manifest_sha256':'fixture_sha','specialist_status':'complete_reconciled','reused':False,'summary':{'total':K['v']}})['handle']
+        r.evidence.scope.return_value=['BTCUSDT'];r.evidence.metadata={};r.runner=Mock();r.runner.available=True;r.runner.run.return_value={'BTCUSDT':{'status':'evaluated','delta':-387.579}}
         result=r.run_local_python('result={}',symbols=['BTCUSDT'],lanes=['15m'],basis_handles=[h]);extra=r.runner.run.call_args.kwargs['extra'];self.assertEqual(len(extra['inputs']['BTCUSDT']['basis:'+h]['rows']),28)
         retained=r.store.load(result['handle']);self.assertNotIn('rows',retained['rows'][0]['inputs']['basis:'+h]);self.assertEqual(retained['provenance']['handles'],[h])
 

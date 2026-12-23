@@ -110,30 +110,23 @@ class EvidenceReceiptClosure(unittest.TestCase):
         r._basis_route=Mock(return_value=self.route)
     def test_mock_without_metadata_serializes_normal_response(self):
         self.route.call.return_value={'isError':False,'items':[{'btcDominancePct':58.1}]}
-        _,h,status,reused=self.r._basis_raw('market_dominance',{})
-        pv=self.r.store.load(h)['provenance']
-        self.assertEqual(status,'evaluated');self.assertFalse(reused);self.assertEqual(pv['retrieved_ms'],self.now)
-        json.dumps(pv,allow_nan=False)
+        with self.assertRaisesRegex(RuntimeError,'Basis is permanently excluded'):
+            self.r._basis_raw('market_dominance',{})
+        self.assertEqual(self.route.call.call_count,0)
     def test_mock_complete_historical_ladder_cache(self):
         end=self.now-60000;start=end-60000
-        def iso(ms):return datetime.fromtimestamp(ms/1000,timezone.utc).isoformat()
-        self.route.call.return_value={'isError':False,'items':[dict(evidenceType='executed_trades',symbol='BTCUSDT',market='futures',exchange='binance',units={'volume':'base asset'},dataAvailable=True,coverageComplete=True,capped=False,aggregateRows=10,requestedMinutes=1,**{'from':iso(start),'to':iso(end-1)},bucketSize=10,levelsTotal=1,levelsShown=1,footprint=[dict(price=100,buy=2,sell=1)],buyVolume=2,sellVolume=1)]}
         args=dict(symbol='BTCUSDT',endTime=end)
         window=('BTCUSDT','futures',start,end,10)
-        _,h,status,reused=self.r._basis_raw('orderflow_read',args,window)
-        self.assertEqual(status,'provider_complete_unreconciled');self.assertFalse(reused)
-        _,h,status,reused=self.r._basis_raw('orderflow_read',args,window)
-        self.assertTrue(reused);self.assertEqual(self.route.call.call_count,1)
-        self.assertEqual(self.r.store.load(h)['provenance']['retrieved_ms'],self.now)
+        with self.assertRaisesRegex(RuntimeError,'Basis is permanently excluded'):
+            self.r._basis_raw('orderflow_read',args,window)
+        self.assertEqual(self.route.call.call_count,0)
     def test_explicit_reused_stamp_never_restamped(self):
         self.route.call.return_value={'isError':False,'items':[{'btcDominancePct':58.1}]}
         self.route.last_response_reused=True
         self.route.last_response_retrieved_ms=self.now-123
-        _,h,status,reused=self.r._basis_raw('market_dominance',{})
-        self.assertTrue(reused);self.assertEqual(self.r.store.load(h)['provenance']['retrieved_ms'],self.now-123)
-        self.route.last_response_retrieved_ms=Mock()
-        value,_,status,reused=self.r._basis_raw('market_dominance',{})
-        self.assertEqual(status,'unavailable');self.assertFalse(reused);self.assertEqual(value['reason'],'BASIS_REUSED_RECEIPT_INVALID')
+        with self.assertRaisesRegex(RuntimeError,'Basis is permanently excluded'):
+            self.r._basis_raw('market_dominance',{})
+        self.assertEqual(self.route.call.call_count,0)
 
 
 class SQLiteClosure(unittest.TestCase):
