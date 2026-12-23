@@ -26,6 +26,8 @@ import inspect
 import json
 import math
 import os
+from pathlib import Path
+import uuid
 import statistics as st
 import threading
 import time
@@ -228,17 +230,24 @@ def save_klines_csv(path, rows, cutoff_ms=None):
     """Write kline rows to CSV. When cutoff_ms is supplied, writes CLOSED bars only."""
     to_write = closed_bars(rows, cutoff_ms) if cutoff_ms is not None else list(rows)
     forming_excluded = len(rows) - len(to_write)
-    tmp_path = f"{path}.tmp"
-    with open(tmp_path, "w", newline="", encoding="utf-8") as f:
-        w = csv.writer(f)
-        w.writerow(KLINE_CSV_HEADER)
-        for r in to_write:
-            w.writerow([
-                r["t"], r["o"], r["h"], r["l"], r["c"], r["v"],
-                r["ct"], r["qv"], r["tb"], "" if r.get("tq") is None else r["tq"],
-                "" if r.get("tc") is None else r["tc"],
-            ])
-    os.replace(tmp_path, path)
+    dst = Path(path)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = dst.with_name(f".{uuid.uuid4().hex[:12]}.tmp")
+    try:
+        with open(tmp_path, "x", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            w.writerow(KLINE_CSV_HEADER)
+            for r in to_write:
+                w.writerow([
+                    r["t"], r["o"], r["h"], r["l"], r["c"], r["v"],
+                    r["ct"], r["qv"], r["tb"], "" if r.get("tq") is None else r["tq"],
+                    "" if r.get("tc") is None else r["tc"],
+                ])
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, dst)
+    finally:
+        tmp_path.unlink(missing_ok=True)
     return {"written": len(to_write), "forming_excluded": forming_excluded}
 
 
