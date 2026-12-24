@@ -157,7 +157,20 @@ class P04TemporalIntegrityAndRecoveryTests(unittest.TestCase):
             self.assertEqual(br['eligibility'], 'collector_supporting_only')
             self.assertFalse(ws.dispatch('evidence_status', {'handle_id': br['handle']})['eligible'])
 
-            # Corrupt live_evidence_registry.json -> new workspace MUST recover all 3 immutable handles!
+            # 1. Corrupt recovery must NOT launder unknown-availability V4 profile card into authoritative!
+            prof_unknown = [{
+                'symbol': 'BTCUSDT', 'status': 'evaluated', 'quality': 'complete', 'lane': 'profile',
+                'observation_end_ms': cutoff + 900_000, 'availability_ms': None,
+                'availability_known': False, 'availability_basis': 'window_end_fallback_unverified',
+                'poc': 100.0,
+            }]
+            with mock.patch('collector_v4.CollectorV4Reader.summarize_window', return_value=prof_unknown):
+                pu = ws.dispatch('live_v4_cards', {'symbols': ['BTCUSDT'], 'lane': 'profile',
+                                                   'start_ms': cutoff, 'end_ms': cutoff + 900_000})
+            self.assertEqual(pu['eligibility'], 'collector_supporting_only')
+            self.assertFalse(ws.dispatch('evidence_status', {'handle_id': pu['handle']})['eligible'])
+
+            # Corrupt live_evidence_registry.json -> new workspace MUST recover all 4 immutable handles!
             reg_p = live_dir / 'live_evidence_registry.json'
             reg_p.write_text('{corrupt truncated json', encoding='utf-8')
             ws2 = cw.C04Workspace(
@@ -167,11 +180,12 @@ class P04TemporalIntegrityAndRecoveryTests(unittest.TestCase):
             )
             self.assertIsNotNone(ws2.live_registry_recovery)
             self.assertEqual(ws2.live_registry_recovery['status'], 'corrupt_rebuilt')
-            self.assertEqual(ws2.live_registry_recovery['recovered_handles'], 3)
+            self.assertEqual(ws2.live_registry_recovery['recovered_handles'], 4)
             self.assertIn(fu['handle'], ws2.live_registry)
             self.assertIn(br['handle'], ws2.live_registry)
-            # Recovered flow card & derived breadth must NOT become authoritative!
+            # Recovered flow card, derived breadth, AND unknown-availability profile must NOT become authoritative!
             self.assertEqual(ws2.live_registry[f['handle']]['eligibility'], 'collector_supporting_only')
+            self.assertEqual(ws2.live_registry[pu['handle']]['eligibility'], 'collector_supporting_only')
 
 
 class P04ClockAndHandoverTests(unittest.TestCase):
@@ -219,6 +233,24 @@ class P04ClockAndHandoverTests(unittest.TestCase):
             })
             with self.assertRaises(ValueError):
                 orch.consume_c05_handover(bad_ho, ledger_path=ledger)
+
+            # Failed consumer MUST leave handover unconsumed so retry succeeds!
+            retry_ho = root / 'retry_ho.json'
+            write_json(retry_ho, {
+                'schema': 'openbot-c05-wp2-handover-v1',
+                'bundle_id': 'c04b-retry-me',
+                'c04_run_id': 'c04-retry',
+                'state_revision': 8,
+                'opportunities': [],
+                'execution_authorized': False,
+            })
+            retry_ledger = root / 'retry_intake.json'
+            with self.assertRaises(RuntimeError):
+                orch.consume_c05_handover(retry_ho, ledger_path=retry_ledger,
+                                          c05_consumer=lambda _ho: {'status': 'failed', 'reason': 'transient'})
+            self.assertFalse(retry_ledger.is_file())
+            ok = orch.consume_c05_handover(retry_ho, ledger_path=retry_ledger, c05_consumer=lambda _ho: {'status': 'ok'})
+            self.assertEqual(ok['status'], 'consumed')
 
             # auto_publish_and_handoff delegates cleanly to publish_c04_bundle + inbox + idempotent consumer
             inbox = root / 'inbox'
@@ -273,7 +305,7 @@ class P04CompilerTests(unittest.TestCase):
                 _sample_prepare_plan(batch['bundle_id'], 'opp_1', 'ETHUSDT', dec, style='retest', horizon_hours=12, entry_hours=2),
                 {
                     'schema': comp.PLAN_V2_SCHEMA, 'bundle_id': batch['bundle_id'],
-                    'opportunity_id': 'opp_2', 'symbol': 'SOLUSDT', 'disposition': 'reject',
+                    'opportunity_id': 'opp_3', 'symbol': 'HYPEUSDT', 'disposition': 'reject',
                     'rationale': 'remaining opportunity degraded after live check',
                     'execution_authorized': False,
                 },
@@ -311,6 +343,54 @@ class P04CompilerTests(unittest.TestCase):
         bad_size = _sample_prepare_plan(ho['bundle_id'], 'o_x', 'BTCUSDT', dec)
         bad_size['sizing_and_costs']['reference_notional_usd'] = 999_999.0
         self.assertFalse(comp.validate_plan_v2(bad_size, bundle_id=ho['bundle_id'], decision_ms=dec)['valid'])
+
+    def test_compiler_binding_missing_dispositions_and_focused_repair(self):
+        dec = 1_800_000_000_000
+        batch = {
+            'schema': comp.BATCH_SCHEMA,
+            'batch_id': 'b1',
+            'bundle_id': 'c04b-bindtest',
+            'opportunities': [
+                {'opportunity_id': 'opp_a', 'symbol': 'BTCUSDT', 'direction': 'long',
+                 'scenarios': [{'scenario_id': 'opp_a_s1', 'direction': 'long'}]},
+                {'opportunity_id': 'opp_b', 'symbol': 'ETHUSDT', 'direction': 'short', 'scenarios': []},
+            ],
+            'shared_context': {'decision_ms': dec},
+            'compiler_config': comp.DEFAULT_CONFIG,
+            'execution_authorized': False,
+        }
+        # First proposal is missing PARTIAL_EXIT fraction; repair_fn fixes it. opp_b omitted -> missing_dispositions!
+        def broken_compiler(b):
+            p = _sample_prepare_plan(b['bundle_id'], 'opp_a', 'BTCUSDT', dec)
+            p['management_rules'][0].pop('fraction')
+            p['direction'] = 'long'
+            return [p]
+
+        def repair_fn(prop, errs, b):
+            if any('fraction' in e['path'] for e in errs):
+                prop['management_rules'][0]['fraction'] = 0.5
+            return prop
+
+        res = comp.compile_batch(batch, compiler_fn=broken_compiler, repair_fn=repair_fn,
+                                 eligible_handles={'a' * 32})
+        self.assertEqual(len(res['accepted_plans']), 1)
+        self.assertEqual(res['repaired_count'], 1)
+        self.assertEqual(res['accepted_plans'][0]['repair_attempts'], 1)
+        self.assertEqual(res['missing_dispositions'], ['opp_b'])
+        self.assertFalse(res['dispositions_complete'])
+
+        # Direction contradiction & ineligible handle MUST be rejected!
+        def bad_bind_compiler(b):
+            p = _sample_prepare_plan(b['bundle_id'], 'opp_a', 'BTCUSDT', dec)
+            p['direction'] = 'short'  # contradicts authoritative 'long'
+            return [p]
+
+        r2 = comp.compile_batch(batch, compiler_fn=bad_bind_compiler, eligible_handles={'b' * 32})
+        self.assertEqual(r2['accepted_plans'], [])
+        self.assertEqual(len(r2['rejected_plans']), 1)
+        paths = {e['path'] for e in r2['rejected_plans'][0]['errors']}
+        self.assertIn('direction', paths)
+        self.assertIn('live_evidence_handles', paths)
 
     def test_strategy_compilation_skill_modernized(self):
         skill = (RUNTIME.parent / 'skills' / 'openbot-strategy-compilation' / 'SKILL.md').read_text(encoding='utf-8')

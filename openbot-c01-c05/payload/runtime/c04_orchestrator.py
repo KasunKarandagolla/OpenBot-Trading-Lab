@@ -526,12 +526,29 @@ def publish_c04_bundle(
     reader = EvidenceReader(reg.get('evidence_registry', reg), cfg['runs_root'], int(cfg['decision_ms']))
     live_out = Path(cfg['live_output_dir']).resolve() if cfg.get('live_output_dir') else None
     live_auth = list(cfg.get('authorized_handles') or ())
+    live_reg = {}
     if live_out is not None and (live_out / 'live_evidence_registry.json').is_file():
-        live_reg = _read_json_nosym(live_out / 'live_evidence_registry.json')
-        for _lh, _le in (live_reg or {}).items():
-            reader.register_live(_lh, _le, live_out)
-            if _lh not in live_auth:
-                live_auth.append(_lh)
+        raw_live_reg = _read_json_nosym(live_out / 'live_evidence_registry.json')
+        for _lh, _le in (raw_live_reg or {}).items():
+            # Mirror SHA-verified immutable live artifact into runs_root so
+            # publish_c04_intelligence & validate_intelligence_state find it on disk.
+            src_art = (live_out / _le['archive_run_id'] / _le['source_path']).resolve()
+            if src_art.is_file() and sha256(src_art) == _le['sha256']:
+                dst_art = (Path(cfg['runs_root']).resolve() / _le['archive_run_id'] / _le['source_path']).resolve()
+                if Path(cfg['runs_root']).resolve() not in dst_art.parents:
+                    raise ValueError(f'live artifact mirror escaped runs_root: {_lh}')
+                if not dst_art.is_file() or sha256(dst_art) != _le['sha256']:
+                    dst_art.parent.mkdir(parents=True, exist_ok=True)
+                    tmp_art = dst_art.with_name(f'.{uuid.uuid4().hex[:12]}.tmp')
+                    try:
+                        tmp_art.write_bytes(src_art.read_bytes())
+                        tmp_art.replace(dst_art)
+                    finally:
+                        tmp_art.unlink(missing_ok=True)
+                reader.register_live(_lh, _le, live_out)
+                live_reg[_lh] = _le
+                if _lh not in live_auth:
+                    live_auth.append(_lh)
     snap = None
     if cfg.get('snapshot_dir'):
         snap = FrozenSnapshot(
@@ -596,8 +613,9 @@ def publish_c04_bundle(
             reader=reader,
             snapshot=snap,
             chart_dir=cfg.get('chart_dir'),
-            authorized_handles=cfg.get('authorized_handles') or (),
+            authorized_handles=live_auth,
             direct_image_transport_verified=bool(cfg.get('direct_image_transport_verified', False)),
+            live_output_dir=live_out,
         )
         pub_state, pub_receipt = ist.publish_c04_intelligence(
             cfg['registry_path'],
@@ -607,7 +625,8 @@ def publish_c04_bundle(
             expected_revision=exp_rev,
             chart_dir=cfg.get('chart_dir'),
             snapshot=snap,
-            authorized_handles=cfg.get('authorized_handles') or (),
+            authorized_handles=live_auth,
+            authorized_registry_entries=(live_reg or None),
             at_ms=published_ms,
             lease_token=cfg.get('lease_token'),
             fencing_generation=cfg.get('fencing_generation'),
@@ -720,6 +739,11 @@ def consume_c05_handover(handover_path, *, ledger_path, c05_consumer=None):
         if bid in state.get('consumed', {}):
             return {'status': 'duplicate_ignored', 'bundle_id': bid, 'previous': state['consumed'][bid], 'execution_authorized': False}
         consumer_result = c05_consumer(ho) if callable(c05_consumer) else None
+        if isinstance(consumer_result, dict) and (
+            consumer_result.get('ok') is False
+            or consumer_result.get('status') in ('failed', 'error')
+        ):
+            raise RuntimeError(f"c05_consumer failed; handover left unconsumed: {consumer_result!r}")
         rec = {
             'bundle_id': bid,
             'c04_run_id': ho.get('c04_run_id'),
@@ -1004,6 +1028,22 @@ def main(argv=None):
     sp_rec.add_argument('--c04-config', required=True)
     sp_rec.add_argument('--bundle-dir')
 
+    sp_adv = sub.add_parser('advance-clock')
+    sp_adv.add_argument('--c04-config', required=True)
+    sp_adv.add_argument('--new-decision-ms', type=int)
+
+    sp_auto = sub.add_parser('auto-publish')
+    sp_auto.add_argument('--c04-config', required=True)
+    sp_auto.add_argument('--bundle-dir')
+    sp_auto.add_argument('--expected-revision', type=int)
+    sp_auto.add_argument('--at-ms', type=int)
+    sp_auto.add_argument('--c05-inbox-dir')
+    sp_auto.add_argument('--c05-ledger')
+
+    sp_c5 = sub.add_parser('consume-c05')
+    sp_c5.add_argument('--handover', required=True)
+    sp_c5.add_argument('--ledger', required=True)
+
     a = p.parse_args(argv)
     if a.cmd == 'verify-release':
         out = verify_release_manifest(a.release_dir)
@@ -1047,6 +1087,20 @@ def main(argv=None):
         out = stamp_operator_delivery(a.bundle_dir, delivered_ms=a.delivered_ms)
     elif a.cmd == 'reconcile-receipt':
         out = reconcile_publication_receipt(a.c04_config, bundle_dir=a.bundle_dir, release_dir=a.release_dir)
+    elif a.cmd == 'advance-clock':
+        out = advance_live_decision_clock(a.c04_config, new_decision_ms=a.new_decision_ms)
+    elif a.cmd == 'auto-publish':
+        out = auto_publish_and_handoff(
+            a.c04_config,
+            bundle_dir=a.bundle_dir,
+            expected_revision=a.expected_revision,
+            at_ms=a.at_ms,
+            release_dir=a.release_dir,
+            c05_inbox_dir=a.c05_inbox_dir,
+            c05_ledger_path=a.c05_ledger,
+        )
+    elif a.cmd == 'consume-c05':
+        out = consume_c05_handover(a.handover, ledger_path=a.ledger)
     else:
         raise ValueError(f'unknown command: {a.cmd}')
     print(json.dumps(out, indent=2, ensure_ascii=False, allow_nan=False))

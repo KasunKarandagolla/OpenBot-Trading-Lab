@@ -197,7 +197,7 @@ def validate_plan_v2(
         if not isinstance(h, str) or not _HANDLE32.fullmatch(h):
             err(f'live_evidence_handles.{i}', 'must be 32-hex handle')
 
-    # Reject any code-execution escape hatches outright.
+    # Reject code-execution escape hatches outright.
     for forbidden_k in ('code', 'python_code', 'eval', 'exec', 'script', 'shell_cmd', 'sql'):
         if forbidden_k in plan:
             err(forbidden_k, 'arbitrary executable code is prohibited in V1/P04 plans')
@@ -341,6 +341,15 @@ def validate_plan_v2(
         for i, mr in enumerate(mgmt):
             if not isinstance(mr, dict) or mr.get('action') not in MANAGEMENT_ACTIONS:
                 err(f'management_rules.{i}', f'action must be one of {sorted(MANAGEMENT_ACTIONS)}')
+            else:
+                if not isinstance(mr.get('id'), str) or not mr['id'].strip():
+                    err(f'management_rules.{i}.id', 'nonempty rule id required')
+                if not isinstance(mr.get('trigger'), str) or not mr['trigger'].strip():
+                    err(f'management_rules.{i}.trigger', 'nonempty trigger specification required')
+                if mr['action'] in ('PARTIAL_EXIT', 'REDUCE'):
+                    fr = mr.get('fraction')
+                    if isinstance(fr, bool) or not isinstance(fr, (int, float)) or not (0 < fr <= 1):
+                        err(f'management_rules.{i}.fraction', 'PARTIAL_EXIT/REDUCE requires fraction in (0, 1]')
 
     return {
         'valid': not errors,
@@ -351,22 +360,60 @@ def validate_plan_v2(
     }
 
 
+def _binding_errors(prop: Dict[str, Any], opp_by_id: Dict[str, Dict[str, Any]], eligible_handles: Optional[set]) -> List[Dict[str, str]]:
+    """Bind a V2 proposal to its authoritative C04 opportunity/scenario, symbol, direction & evidence."""
+    errs: List[Dict[str, str]] = []
+    if not isinstance(prop, dict):
+        return [{'path': 'plan', 'message': 'must be dict'}]
+    oid = prop.get('opportunity_id')
+    opp = opp_by_id.get(oid)
+    if opp is None:
+        errs.append({'path': 'opportunity_id', 'message': f'unknown opportunity_id not in batch: {oid!r}'})
+        return errs
+    if prop.get('symbol') != opp.get('symbol'):
+        errs.append({'path': 'symbol', 'message': f"symbol {prop.get('symbol')!r} != authoritative {opp.get('symbol')!r}"})
+    sid = prop.get('scenario_id')
+    scenarios = opp.get('scenarios') or []
+    matched_sc = None
+    if sid is not None and scenarios:
+        matched_sc = next((s for s in scenarios if isinstance(s, dict) and s.get('scenario_id') == sid), None)
+        if matched_sc is None:
+            errs.append({'path': 'scenario_id', 'message': f'scenario_id {sid!r} not found under opportunity {oid!r}'})
+    expected_dir = (matched_sc or {}).get('direction') or opp.get('direction')
+    prop_dir = prop.get('direction')
+    if prop_dir is not None and expected_dir in ('long', 'short') and prop_dir != expected_dir:
+        errs.append({'path': 'direction', 'message': f'direction {prop_dir!r} contradicts authoritative {expected_dir!r}'})
+    if eligible_handles is not None:
+        for h in prop.get('live_evidence_handles') or ():
+            if h not in eligible_handles:
+                errs.append({'path': 'live_evidence_handles', 'message': f'handle {h!r} not in eligible handle allowlist'})
+    return errs
+
+
 def compile_batch(
     batch: Dict[str, Any],
     *,
     compiler_fn: Callable[[Dict[str, Any]], List[Dict[str, Any]]],
+    repair_fn: Optional[Callable[[Dict[str, Any], List[Dict[str, str]], Dict[str, Any]], Dict[str, Any]]] = None,
+    max_repairs: int = 2,
+    eligible_handles: Optional[Iterable[str]] = None,
     existing_plan_ids: Optional[Iterable[str]] = None,
 ) -> Dict[str, Any]:
     """Run an LLM compiler callback on one batch and validate each plan individually.
 
-    Preserves individualized reasoning per opportunity and prevents duplicate
-    plan emission on handover recovery via `existing_plan_ids`.
+    Binds proposals to authoritative batch opportunity/scenario identities,
+    checks exhaustive explicit dispositions across every opportunity, supports
+    bounded focused repair via `repair_fn` (never downgrading to a uniform
+    template), and prevents duplicate plan emission on handover recovery via
+    `existing_plan_ids`.
     """
     if batch.get('schema') != BATCH_SCHEMA or batch.get('execution_authorized') is not False:
         raise ValueError('invalid or unauthorized compilation batch')
     cfg = normalize_compiler_config(batch.get('compiler_config'))
     bundle_id = batch['bundle_id']
     decision_ms = int(batch['shared_context']['decision_ms'])
+    opp_by_id = {o['opportunity_id']: o for o in (batch.get('opportunities') or ()) if isinstance(o, dict) and o.get('opportunity_id')}
+    elig_set = set(eligible_handles) if eligible_handles is not None else None
     seen = set(existing_plan_ids or ())
     proposals = compiler_fn(copy.deepcopy(batch))
     if not isinstance(proposals, list):
@@ -374,22 +421,44 @@ def compile_batch(
     accepted = []
     rejected = []
     skipped_duplicates = []
+    repaired_count = 0
+    covered_opps = set()
     for prop in proposals:
-        res = validate_plan_v2(prop, bundle_id=bundle_id, decision_ms=decision_ms, config=cfg)
+        cur = copy.deepcopy(prop)
+        res = validate_plan_v2(cur, bundle_id=bundle_id, decision_ms=decision_ms, config=cfg)
+        b_errs = _binding_errors(cur, opp_by_id, elig_set)
+        all_errs = list(res['errors']) + b_errs
+        attempt = 0
+        while all_errs and callable(repair_fn) and attempt < max_repairs:
+            attempt += 1
+            cur = copy.deepcopy(repair_fn(cur, all_errs, copy.deepcopy(batch)))
+            res = validate_plan_v2(cur, bundle_id=bundle_id, decision_ms=decision_ms, config=cfg)
+            b_errs = _binding_errors(cur, opp_by_id, elig_set)
+            all_errs = list(res['errors']) + b_errs
         pid = res.get('plan_id')
         if pid in seen:
             skipped_duplicates.append(pid)
+            if isinstance(cur, dict) and cur.get('opportunity_id') in opp_by_id:
+                covered_opps.add(cur['opportunity_id'])
             continue
-        if res['valid']:
+        if not all_errs:
+            if attempt > 0:
+                repaired_count += 1
             seen.add(pid)
-            accepted.append({**copy.deepcopy(prop), 'plan_id': pid, 'execution_authorized': False})
+            if cur.get('opportunity_id') in opp_by_id:
+                covered_opps.add(cur['opportunity_id'])
+            accepted.append({**cur, 'plan_id': pid, 'repair_attempts': attempt, 'execution_authorized': False})
         else:
-            rejected.append({'plan_id': pid, 'opportunity_id': (prop or {}).get('opportunity_id'), 'errors': res['errors']})
+            rejected.append({'plan_id': pid, 'opportunity_id': (cur or {}).get('opportunity_id'), 'errors': all_errs, 'repair_attempts': attempt})
+    missing_dispositions = sorted(set(opp_by_id) - covered_opps)
     return {
         'batch_id': batch['batch_id'],
         'bundle_id': bundle_id,
         'accepted_plans': accepted,
         'rejected_plans': rejected,
         'skipped_duplicates': skipped_duplicates,
+        'missing_dispositions': missing_dispositions,
+        'dispositions_complete': not missing_dispositions,
+        'repaired_count': repaired_count,
         'execution_authorized': False,
     }

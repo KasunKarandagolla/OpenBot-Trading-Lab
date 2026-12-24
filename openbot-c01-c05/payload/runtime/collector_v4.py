@@ -628,8 +628,13 @@ class CollectorV4Reader:
         publish_ms = receipt_info["publish_ms"] if receipt_info else None
         ingest_ms = receipt_info["ingest_ms"] if receipt_info else (daily_info["built_ms"] if daily_info else None)
         ts_candidates = [t for t in (seal_ms, publish_ms, ingest_ms) if t is not None]
+        availability_known = bool(ts_candidates)
+        availability_basis = (
+            "receipt_timestamps" if receipt_info and any(t is not None for t in (receipt_info.get("seal_ms"), receipt_info.get("publish_ms"), receipt_info.get("ingest_ms")))
+            else ("daily_lineage_built_ms" if (daily_info and daily_info.get("built_ms") is not None) else "window_end_fallback_unverified")
+        )
         available_ms = max(ts_candidates) if ts_candidates else end_ms
-        retrieved_after_cutoff = bool(cutoff_ms is not None and available_ms > cutoff_ms)
+        retrieved_after_cutoff = bool(cutoff_ms is not None and availability_known and available_ms > cutoff_ms)
 
         out = {
             "lane": lane,
@@ -679,6 +684,8 @@ class CollectorV4Reader:
             "publish_ms": publish_ms,
             "ingest_ms": ingest_ms,
             "available_ms": available_ms,
+            "availability_known": availability_known,
+            "availability_basis": availability_basis,
             "retrieved_after_cutoff": retrieved_after_cutoff,
             "freshness_ms": max(0, now_ms - end_ms),
             "expected_parts": expected_parts,
@@ -1133,7 +1140,9 @@ class CollectorV4Reader:
                     r["receipt_sha256"] or (r["daily_lineage"]["source_digest"] if r["daily_lineage"] else None),
                 ])
 
+            avail_known_all = all(r.get("availability_known") is True for r in rows)
             avail_max = max(r["available_ms"] for r in rows)
+            avail_bases = sorted({str(r.get("availability_basis") or "unknown") for r in rows})
             freshness_min = min(r["freshness_ms"] for r in rows)
             first_recv_vals = [r["first_recv_ms"] for r in rows if r["first_recv_ms"] is not None]
             last_recv_vals = [r["last_recv_ms"] for r in rows if r["last_recv_ms"] is not None]
@@ -1172,11 +1181,13 @@ class CollectorV4Reader:
                 "gaps_in_window": len(sh_gaps),
                 "first_recv_ms": min(first_recv_vals) if first_recv_vals else None,
                 "last_recv_ms": max(last_recv_vals) if last_recv_vals else None,
-                "available_ms_max": avail_max,
+                "available_ms_max": avail_max if avail_known_all else None,
                 "retrieved_after_cutoff": retrieved_after,
                 "freshness_ms": freshness_min,
                 "observation_end_ms": end_ms,
-                "availability_ms": avail_max,
+                "availability_ms": avail_max if avail_known_all else None,
+                "availability_known": avail_known_all,
+                "availability_basis": (avail_bases[0] if len(avail_bases) == 1 else "mixed:" + ",".join(avail_bases)),
                 "coverage_intervals": [i for i in cov["intervals"] if i["shard"] in shards_seen],
                 "gaps": sh_gaps,
                 "shard_health": {str(s): cov["shard_health"][str(s)] for s in shards_seen if str(s) in cov["shard_health"]},

@@ -107,7 +107,24 @@ class C04Workspace:
                     rows=data.get('rows') or []
                     has_eval=any(isinstance(r,dict) and r.get('status') in ('evaluated','ok','complete','complete_reconciled','measured','observed','valid') for r in rows)
                     tool=prov.get('tool') or 'unknown'
-                    is_v4_supp=(tool=='collector_cards' and prov.get('lane') not in ('profile','daily'))
+                    _bad_q=frozenset(('unknown','partial','missing','stale','evicted','unavailable','quarantined','invalid'))
+                    if tool=='collector_cards':
+                        is_v4_auth=(
+                            prov.get('source_class')=='collector_v4_wal'
+                            and prov.get('lane') in ('profile','daily')
+                            and bool(rows)
+                            and all(
+                                isinstance(r,dict)
+                                and r.get('status')=='evaluated'
+                                and r.get('quality') not in _bad_q
+                                and r.get('availability_known') is True
+                                and type(r.get('availability_ms')) is int
+                                for r in rows
+                            )
+                        )
+                        is_v4_supp=not is_v4_auth
+                    else:
+                        is_v4_supp=False
                     elig=('post_decision_unavailable' if not in_window else ('collector_supporting_only' if is_v4_supp else 'eligible_authoritative'))
                     rebuilt[h]={
                         'archive_run_id':self.live_archive_run_id,
@@ -314,18 +331,25 @@ class C04Workspace:
             if not 1<=lim<=500:raise ValueError('limit must be 1..500')
             eff_as_of=self._eff_as_of(a.get('as_of_ms'))
             raw=_core.fetch_klines(self.native_client,sym,lane,end_time=eff_as_of,limit=lim) if hasattr(_core,'fetch_klines') else self.native_client.get('/fapi/v1/klines',{'symbol':sym,'interval':lane,'endTime':eff_as_of,'limit':lim},tag=f'c04_{sym}_{lane}')
+            bars_ret_ms=self._now_ms()
             parsed=[{'t':int(b[0]),'o':float(b[1]),'h':float(b[2]),'l':float(b[3]),'c':float(b[4]),'v':float(b[5]),'ct':int(b[6]),'qv':float(b[7]),'tb':float(b[9]),'tq':float(b[10])} for b in (raw or []) if isinstance(b,(list,tuple)) and len(b)>=11 and int(b[6])<=eff_as_of]
-            ticker=None
+            ticker=None;ticker_ret_ms=None;ticker_obs_ms=None
             if a.get('include_ticker',True):
                 try:
                     tk=self.native_client.get('/fapi/v1/ticker/price',{'symbol':sym},tag=f'c04_tk_{sym}')
+                    ticker_ret_ms=self._now_ms()
                     if isinstance(tk,dict) and 'price' in tk:
-                        ticker={'price':float(tk['price']),'time':tk.get('time')}
+                        ticker_obs_ms=tk.get('time') if type(tk.get('time')) is int else ticker_ret_ms
+                        ticker={'price':float(tk['price']),'time':tk.get('time'),'retrieved_ms':ticker_ret_ms}
                 except Exception:
                     ticker=None
-            obs_ms=max((b['ct'] for b in parsed),default=self._now_ms())
-            row={'symbol':sym,'lane':lane,'status':'evaluated' if parsed else 'unavailable','bars':parsed,'bar_count':len(parsed),'last_close_ms':parsed[-1]['ct'] if parsed else None,'last_close':parsed[-1]['c'] if parsed else None,'ticker':ticker}
-            obj,entry,tinfo=self._register_live_artifact([row],'live_price_and_bars',symbol=sym,lane=lane,observed_ms=obs_ms,extra_prov={'as_of_ms':eff_as_of})
+            bars_obs_ms=max((b['ct'] for b in parsed),default=None)
+            obs_candidates=[x for x in (bars_obs_ms,ticker_obs_ms) if type(x) is int]
+            ret_candidates=[x for x in (bars_ret_ms,ticker_ret_ms) if type(x) is int]
+            obs_ms=max(obs_candidates) if obs_candidates else bars_ret_ms
+            avail_ms=max(ret_candidates) if ret_candidates else bars_ret_ms
+            row={'symbol':sym,'lane':lane,'status':'evaluated' if parsed else 'unavailable','bars':parsed,'bar_count':len(parsed),'last_close_ms':parsed[-1]['ct'] if parsed else None,'last_close':parsed[-1]['c'] if parsed else None,'bars_retrieved_ms':bars_ret_ms,'ticker':ticker}
+            obj,entry,tinfo=self._register_live_artifact([row],'live_price_and_bars',symbol=sym,lane=lane,observed_ms=obs_ms,available_ms=avail_ms,extra_prov={'as_of_ms':eff_as_of,'bars_observed_ms':bars_obs_ms,'ticker_observed_ms':ticker_obs_ms,'bars_retrieved_ms':bars_ret_ms,'ticker_retrieved_ms':ticker_ret_ms})
             return {'handle':obj['handle'],'eligibility':entry['eligibility'],'coverage':obj['coverage'],'timing':tinfo,'row':row}
         if method=='live_positioning':
             if self.native_client is None:raise ValueError('live_native_enabled is false in this C04 workspace')
@@ -387,10 +411,11 @@ class C04Workspace:
             cards=CollectorV4Reader(self.collector_v4_path).summarize_window(scope=syms,lane=lane,start_ms=int(a['start_ms']),end_ms=int(a['end_ms']),cutoff_ms=eff_as_of,detail=bool(a.get('detail',False)))
             obs_ms=max((c.get('observation_end_ms') for c in cards if type(c.get('observation_end_ms')) is int),default=int(a['end_ms']))
             avails=[c.get('availability_ms') for c in cards if type(c.get('availability_ms')) is int]
-            avail_ms=max(avails) if avails else self._now_ms()
+            all_avail_known=bool(cards) and all(c.get('availability_known') is True and type(c.get('availability_ms')) is int for c in cards)
+            avail_ms=max(avails) if all_avail_known else self._now_ms()
             all_ok=bool(cards) and all(c.get('status')=='evaluated' and c.get('quality') not in ('partial','missing','unknown','stale','evicted','unavailable') for c in cards)
-            is_auth=(lane in ('profile','daily') and all_ok)
-            obj,entry,tinfo=self._register_live_artifact(cards,'collector_cards',lane=lane,observed_ms=obs_ms,available_ms=avail_ms,authoritative=is_auth,extra_prov={'start_ms':int(a['start_ms']),'end_ms':int(a['end_ms']),'as_of_ms':eff_as_of,'source_class':'collector_v4_wal'})
+            is_auth=(lane in ('profile','daily') and all_ok and all_avail_known)
+            obj,entry,tinfo=self._register_live_artifact(cards,'collector_cards',lane=lane,observed_ms=obs_ms,available_ms=avail_ms,authoritative=is_auth,extra_prov={'start_ms':int(a['start_ms']),'end_ms':int(a['end_ms']),'as_of_ms':eff_as_of,'source_class':'collector_v4_wal','availability_known':all_avail_known})
             preview=[{k:v for k,v in c.items() if k not in ('levels','cvd','proof','proof_first','proof_last')} for c in cards[:16]]
             return {'handle':obj['handle'],'eligibility':entry['eligibility'],'coverage':obj['coverage'],'timing':tinfo,'preview':preview}
         if method=='live_v4_primitives':

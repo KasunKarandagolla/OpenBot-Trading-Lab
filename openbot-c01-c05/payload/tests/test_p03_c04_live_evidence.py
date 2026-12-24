@@ -196,6 +196,7 @@ class C04LiveEvidenceTests(unittest.TestCase):
             prof_card = [{
                 'symbol': 'BTCUSDT', 'status': 'evaluated', 'quality': 'complete', 'lane': 'profile',
                 'observation_end_ms': DECISION - 900_000, 'availability_ms': DECISION - 600_000,
+                'availability_known': True, 'availability_basis': 'receipt_timestamps',
                 'poc': 100.0, 'levels': [{'price': 100.0, 'buy_u': 50, 'sell_u': 50},
                                           {'price': 101.0, 'buy_u': 5, 'sell_u': 5},
                                           {'price': 102.0, 'buy_u': 60, 'sell_u': 60}],

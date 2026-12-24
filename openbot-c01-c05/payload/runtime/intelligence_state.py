@@ -205,7 +205,14 @@ def _derive_source_status(data, reg_entry):
         if prov.get('source_class') == 'collector_v4_wal' and prov.get('lane') in ('profile', 'daily'):
             _rows = data.get('rows') if isinstance(data.get('rows'), list) else []
             _bad = frozenset(('unknown', 'partial', 'missing', 'stale', 'evicted', 'unavailable', 'quarantined', 'invalid'))
-            if _rows and all(isinstance(r, dict) and r.get('status') == 'evaluated' and r.get('quality') not in _bad for r in _rows):
+            if _rows and all(
+                isinstance(r, dict)
+                and r.get('status') == 'evaluated'
+                and r.get('quality') not in _bad
+                and r.get('availability_known') is True
+                and type(r.get('availability_ms')) is int
+                for r in _rows
+            ):
                 return 'evaluated', tool or 'collector_v4_cards', False
         return 'collector_supporting_only', tool or reg_entry.get('source_type'), False
     spec_status = prov.get('specialist_status')
