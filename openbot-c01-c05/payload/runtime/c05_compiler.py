@@ -35,6 +35,40 @@ ORDER_TYPES = frozenset(('limit', 'market', 'stop_limit', 'staged'))
 SENSITIVITIES = frozenset(('high_positive', 'moderate_positive', 'inverse', 'low_idiosyncratic'))
 MANAGEMENT_ACTIONS = frozenset(('HOLD', 'PARTIAL_EXIT', 'MOVE_PROTECTION', 'REDUCE', 'EXIT', 'REASSESS', 'TIME_STOP'))
 FALLBACK_OPEN_ACTIONS = frozenset(('hold_protective_stop', 'tighten_to_breakeven', 'reduce_position', 'exit_position'))
+FALLBACK_PRE_ENTRY_ACTIONS = frozenset(('cancel_on_invalidation_or_expiry', 'hold_tier1_only', 'cancel_pre_entry'))
+V2_EXTRA_CAPABILITIES = {
+    'v4.flow_delta_fraction': {'kind': 'v4', 'params': '', 'unit': 'fraction', 'enabled': True},
+    'v4.profile_poc': {'kind': 'v4', 'params': '', 'unit': 'price', 'enabled': True},
+    'v4.profile_vah': {'kind': 'v4', 'params': '', 'unit': 'price', 'enabled': True},
+    'v4.profile_val': {'kind': 'v4', 'params': '', 'unit': 'price', 'enabled': True},
+    'v4.lvn_proximity_bps': {'kind': 'v4', 'params': '', 'unit': 'bps', 'enabled': True},
+    'v4.delta_displacement': {'kind': 'v4', 'params': '', 'unit': 'ratio', 'enabled': True},
+    'v4.flow_breadth': {'kind': 'v4', 'params': '', 'unit': 'fraction', 'enabled': True},
+    'plan.remaining_r_ratio': {'kind': 'plan', 'params': '', 'unit': 'ratio', 'enabled': True},
+    'plan.distance_to_entry_bps': {'kind': 'plan', 'params': '', 'unit': 'bps', 'enabled': True},
+}
+
+
+def validate_v2_metric(m: Dict[str, Any], path: str) -> None:
+    """Validate a metric against WP1 CATALOG or Architecture D V4/plan extensions."""
+    if not isinstance(m, dict):
+        raise ws1.ContractError(path, 'invalid', 'metric must be dict')
+    cap = m.get('capability')
+    if cap in V2_EXTRA_CAPABILITIES:
+        ws1.obj(m, 'id capability symbol lane params max_age_ms required', path)
+        ws1.ident(m['id'], path)
+        ws1.symbol(m['symbol'], path)
+        spec = V2_EXTRA_CAPABILITIES[cap]
+        if spec['kind'] == 'v4':
+            if m['lane'] is not None and m['lane'] not in ('1m', '5m', '15m', '1d', 'flow', 'profile', 'benchmark', 'daily'):
+                raise ws1.ContractError(path + '.lane', 'invalid', f"unsupported V4 lane: {m['lane']!r}")
+        else:
+            ws1.need(m['lane'] is None, path + '.lane', 'plan metric lane must be null')
+        ws1.integer(m['max_age_ms'], path + '.max_age_ms', 1, 30 * 86400000)
+        ws1.boolean(m['required'], path + '.required')
+        ws1.need(isinstance(m['params'], dict), path + '.params', 'params must be dict')
+        return
+    ws1.validate_metric(m, path)
 DEFAULT_CONFIG = {
     'batch_size_min': 2,
     'batch_size_max': 4,
@@ -251,20 +285,32 @@ def validate_plan_v2(
         cd = wakes.get('adaptive_cooldown_ms')
         if cd is not None and (type(cd) is not int or cd < 0):
             err('wake_triggers.adaptive_cooldown_ms', 'nonnegative integer ms required')
+        mcb = wakes.get('material_change_bps')
+        if mcb is not None:
+            try:
+                _finite_nonneg(mcb, 'wake_triggers.material_change_bps')
+            except ValueError as exc:
+                err('wake_triggers.material_change_bps', str(exc))
     fb = plan.get('fallback_behavior')
     if not isinstance(fb, dict):
         err('fallback_behavior', 'required deterministic fallback object')
     else:
         if fb.get('open_position_protective_action') not in FALLBACK_OPEN_ACTIONS:
             err('fallback_behavior.open_position_protective_action', f'must be one of {sorted(FALLBACK_OPEN_ACTIONS)}')
+        if fb.get('open_position_protective_action') == 'reduce_position':
+            rf = fb.get('reduce_fraction', 0.5)
+            if isinstance(rf, bool) or not isinstance(rf, (int, float)) or not (0 < rf <= 1):
+                err('fallback_behavior.reduce_fraction', 'reduce_position requires reduce_fraction in (0, 1]')
+        if fb.get('pre_entry_action') is not None and fb.get('pre_entry_action') not in FALLBACK_PRE_ENTRY_ACTIONS:
+            err('fallback_behavior.pre_entry_action', f'must be one of {sorted(FALLBACK_PRE_ENTRY_ACTIONS)}')
         if not isinstance(fb.get('pre_entry_rule'), str) or not fb['pre_entry_rule'].strip():
             err('fallback_behavior.pre_entry_rule', 'nonempty deterministic rule text required')
 
-    # --- Structured metrics & expressions (reuse c05_schema AST validator!) ---
+    # --- Structured metrics & expressions (reuse c05_schema AST validator + V4 extensions!) ---
     metrics_map: Dict[str, Any] = {}
     for i, m in enumerate(plan.get('metrics') or ()):
         try:
-            ws1.validate_metric(m, f'metrics.{i}')
+            validate_v2_metric(m, f'metrics.{i}')
             metrics_map[m['id']] = m
         except ws1.ContractError as exc:
             err(exc.item['path'], exc.item['message'])
@@ -276,6 +322,11 @@ def validate_plan_v2(
                 ws1.expression(expr, metrics_map, expr_field, count)
             except ws1.ContractError as exc:
                 err(exc.item['path'], exc.item['message'])
+    if isinstance(wakes, dict) and wakes.get('trigger_expr') is not None:
+        try:
+            ws1.expression(wakes['trigger_expr'], metrics_map, 'wake_triggers.trigger_expr', count)
+        except ws1.ContractError as exc:
+            err(exc.item['path'], exc.item['message'])
 
     if disp == 'monitor_only':
         return {
@@ -334,6 +385,28 @@ def validate_plan_v2(
         if sz.get('verified_account_fees') is not None:
             err('sizing_and_costs.verified_account_fees', 'must remain null until real account fees are verified')
 
+    # Optional explicit stops_and_targets for deterministic remaining-R & shadow stop math.
+    sat = plan.get('stops_and_targets')
+    if sat is not None:
+        if not isinstance(sat, dict):
+            err('stops_and_targets', 'must be object')
+        else:
+            for lk in ('invalidation_level', 'stop_level'):
+                if sat.get(lk) is not None:
+                    try:
+                        _finite_pos(sat[lk], f'stops_and_targets.{lk}')
+                    except ValueError as exc:
+                        err(f'stops_and_targets.{lk}', str(exc))
+            if sat.get('target_levels') is not None:
+                if not isinstance(sat['target_levels'], list) or not sat['target_levels']:
+                    err('stops_and_targets.target_levels', 'must be non-empty list of positive prices')
+                else:
+                    for ti, tv in enumerate(sat['target_levels']):
+                        try:
+                            _finite_pos(tv, f'stops_and_targets.target_levels.{ti}')
+                        except ValueError as exc:
+                            err(f'stops_and_targets.target_levels.{ti}', str(exc))
+
     mgmt = plan.get('management_rules')
     if not isinstance(mgmt, list) or not mgmt:
         err('management_rules', 'nonempty list of individualized management rules required (REVIEW-only retired)')
@@ -344,12 +417,24 @@ def validate_plan_v2(
             else:
                 if not isinstance(mr.get('id'), str) or not mr['id'].strip():
                     err(f'management_rules.{i}.id', 'nonempty rule id required')
-                if not isinstance(mr.get('trigger'), str) or not mr['trigger'].strip():
-                    err(f'management_rules.{i}.trigger', 'nonempty trigger specification required')
+                has_when = mr.get('when') is not None
+                has_trig = isinstance(mr.get('trigger'), str) and bool(mr['trigger'].strip())
+                if not (has_when or has_trig):
+                    err(f'management_rules.{i}', 'requires executable `when` AST expression or `trigger` specification')
+                if has_when:
+                    try:
+                        ws1.expression(mr['when'], metrics_map, f'management_rules.{i}.when', count)
+                    except ws1.ContractError as exc:
+                        err(exc.item['path'], exc.item['message'])
                 if mr['action'] in ('PARTIAL_EXIT', 'REDUCE'):
                     fr = mr.get('fraction')
                     if isinstance(fr, bool) or not isinstance(fr, (int, float)) or not (0 < fr <= 1):
                         err(f'management_rules.{i}.fraction', 'PARTIAL_EXIT/REDUCE requires fraction in (0, 1]')
+                if mr['action'] == 'MOVE_PROTECTION' and mr.get('new_stop_level') is not None:
+                    try:
+                        _finite_pos(mr['new_stop_level'], f'management_rules.{i}.new_stop_level')
+                    except ValueError as exc:
+                        err(f'management_rules.{i}.new_stop_level', str(exc))
 
     return {
         'valid': not errors,
@@ -398,9 +483,12 @@ def compile_batch(
     max_repairs: int = 2,
     eligible_handles: Optional[Iterable[str]] = None,
     existing_plan_ids: Optional[Iterable[str]] = None,
+    c05_decision_ms: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Run an LLM compiler callback on one batch and validate each plan individually.
 
+    Uses actual C05 decision time (`c05_decision_ms`, must be >= inherited C04
+    decision_ms when supplied) rather than inheriting a stale C04 clock blindly.
     Binds proposals to authoritative batch opportunity/scenario identities,
     checks exhaustive explicit dispositions across every opportunity, supports
     bounded focused repair via `repair_fn` (never downgrading to a uniform
@@ -411,11 +499,19 @@ def compile_batch(
         raise ValueError('invalid or unauthorized compilation batch')
     cfg = normalize_compiler_config(batch.get('compiler_config'))
     bundle_id = batch['bundle_id']
-    decision_ms = int(batch['shared_context']['decision_ms'])
+    c04_dec_ms = int(batch['shared_context']['decision_ms'])
+    if c05_decision_ms is not None:
+        if type(c05_decision_ms) is not int or c05_decision_ms < c04_dec_ms:
+            raise ValueError('c05_decision_ms must be integer >= inherited C04 decision_ms')
+        decision_ms = c05_decision_ms
+    else:
+        decision_ms = c04_dec_ms
     opp_by_id = {o['opportunity_id']: o for o in (batch.get('opportunities') or ()) if isinstance(o, dict) and o.get('opportunity_id')}
     elig_set = set(eligible_handles) if eligible_handles is not None else None
     seen = set(existing_plan_ids or ())
-    proposals = compiler_fn(copy.deepcopy(batch))
+    batch_for_llm = copy.deepcopy(batch)
+    batch_for_llm['shared_context']['c05_decision_ms'] = decision_ms
+    proposals = compiler_fn(batch_for_llm)
     if not isinstance(proposals, list):
         raise ValueError('compiler_fn must return a list of plan objects')
     accepted = []

@@ -1,0 +1,903 @@
+"""Architecture D persistent SQLite WAL state store for C05 (P05).
+
+Non-negotiable correctness invariants enforced in code:
+- Hard structural lock: `execution_authorized=False` everywhere (real trading disabled).
+- Short-lived WAL connections (`PRAGMA busy_timeout=5000`, closed in `finally`).
+- Immutable terminal states: `INVALIDATED`, `EXPIRED_ENTRY`, `CANCELLED`,
+  `SUPERSEDED`, `SIM_CLOSED` can NEVER be resurrected.
+- Open-position continuity across thesis forks: superseding a plan that owns an
+  `OPEN` simulated position MUST explicitly transfer that position to a child
+  plan or close it atomically — never leaving an open position orphaned.
+- Cumulative exposure-lineage risk invariant:
+  `realized_losses + incurred_net_costs + remaining_modeled_downside <= owner_authorized_risk_usd`.
+  Realized gains do NOT silently replenish risk; involuntary breaches from
+  adverse simulated execution are recorded without clipping and NEVER block
+  protective reduction or exit.
+- Transactional handover intake: a handover `bundle_id` is marked `CONSUMED`
+  in the EXACT same SQLite transaction that persists its compiled plans.
+- Compare-and-swap (CAS) revision checks on plan, regime, and cluster revisions.
+- Atomic portfolio capacity reservations and global rolling 24h consultation
+  budget with dedicated `P0` reserve (15-20% default).
+"""
+from __future__ import annotations
+
+import copy
+import json
+import sqlite3
+import time
+import uuid
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Tuple
+
+DAY_MS = 86_400_000
+
+TERMINAL_STATES = frozenset((
+    'EXPIRED_ENTRY',
+    'INVALIDATED',
+    'CANCELLED',
+    'SUPERSEDED',
+    'SIM_CLOSED',
+))
+
+ACTIVE_PRE_ENTRY_STATES = frozenset((
+    'ARMED',
+    'CONDITION_SATISFIED',
+    'ENTRY_ELIGIBLE',
+    'SIM_ORDER_SUBMITTED',
+    'SUSPENDED',
+    'MONITOR_ONLY',
+))
+
+OPEN_POSITION_STATES = frozenset((
+    'SIM_PARTIAL_FILL',
+    'SIM_POSITION_OPEN',
+    'SIM_PARTIAL_EXIT',
+))
+
+ALL_PLAN_STATES = TERMINAL_STATES | ACTIVE_PRE_ENTRY_STATES | OPEN_POSITION_STATES
+
+PROFILE_TIERS = ('sentinel', 'developing', 'active', 'decision_critical')
+
+EPISTEMIC_CLASSES = frozenset((
+    'observed_live_shadow_decision',
+    'hypothetical_simulated_execution',
+    'retrospective_offline_reconstruction',
+))
+
+
+class C05StateError(ValueError):
+    """Raised on contract, revision, continuity, risk, or terminal-state violations."""
+
+
+class TerminalStateError(C05StateError):
+    """Raised when attempting to resurrect or mutate an immutable terminal plan."""
+
+
+class RevisionConflictError(C05StateError):
+    """Raised on compare-and-swap revision mismatch."""
+
+
+class RiskInvariantError(C05StateError):
+    """Raised when a discretionary revision breaches cumulative lineage or portfolio risk."""
+
+
+def _dumps(obj: Any) -> str:
+    return json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(',', ':'), allow_nan=False)
+
+
+def _now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+SCHEMA_SQL = """
+PRAGMA journal_mode=WAL;
+CREATE TABLE IF NOT EXISTS plans (
+    plan_id TEXT PRIMARY KEY,
+    bundle_id TEXT NOT NULL,
+    parent_plan_id TEXT,
+    exposure_lineage_id TEXT NOT NULL,
+    plan_revision INTEGER NOT NULL DEFAULT 1,
+    symbol TEXT NOT NULL,
+    direction TEXT,
+    cluster_id TEXT,
+    conflict_group TEXT,
+    state TEXT NOT NULL,
+    profile_tier TEXT NOT NULL DEFAULT 'sentinel',
+    thesis_change_reason TEXT,
+    owner_authorized_risk_usd REAL NOT NULL DEFAULT 0.0,
+    regime_revision_seen INTEGER NOT NULL DEFAULT 0,
+    cluster_revision_seen INTEGER NOT NULL DEFAULT 0,
+    plan_json TEXT NOT NULL,
+    dependency_json TEXT NOT NULL,
+    decision_ledger_json TEXT NOT NULL DEFAULT '[]',
+    created_ms INTEGER NOT NULL,
+    updated_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_plans_state ON plans(state);
+CREATE INDEX IF NOT EXISTS idx_plans_symbol ON plans(symbol);
+CREATE INDEX IF NOT EXISTS idx_plans_lineage ON plans(exposure_lineage_id);
+
+CREATE TABLE IF NOT EXISTS positions (
+    position_id TEXT PRIMARY KEY,
+    plan_id TEXT NOT NULL,
+    exposure_lineage_id TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    direction TEXT NOT NULL,
+    status TEXT NOT NULL,
+    entry_avg_price REAL NOT NULL,
+    qty_initial REAL NOT NULL,
+    qty_remaining REAL NOT NULL,
+    notional_usd REAL NOT NULL,
+    stop_level REAL,
+    owner_authorized_risk_usd REAL NOT NULL,
+    realized_pnl_usd REAL NOT NULL DEFAULT 0.0,
+    realized_loss_usd REAL NOT NULL DEFAULT 0.0,
+    incurred_fees_usd REAL NOT NULL DEFAULT 0.0,
+    incurred_funding_usd REAL NOT NULL DEFAULT 0.0,
+    last_funding_ms INTEGER,
+    involuntary_risk_breach INTEGER NOT NULL DEFAULT 0,
+    opened_ms INTEGER NOT NULL,
+    closed_ms INTEGER,
+    epistemic_class TEXT NOT NULL,
+    assumptions_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_positions_plan ON positions(plan_id);
+CREATE INDEX IF NOT EXISTS idx_positions_status ON positions(status);
+CREATE INDEX IF NOT EXISTS idx_positions_lineage ON positions(exposure_lineage_id);
+
+CREATE TABLE IF NOT EXISTS events (
+    event_id TEXT PRIMARY KEY,
+    plan_id TEXT,
+    position_id TEXT,
+    ts_ms INTEGER NOT NULL,
+    event_type TEXT NOT NULL,
+    epistemic_class TEXT NOT NULL,
+    payload_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_events_plan ON events(plan_id, ts_ms);
+
+CREATE TABLE IF NOT EXISTS portfolio_reservations (
+    reservation_id TEXT PRIMARY KEY,
+    plan_id TEXT NOT NULL,
+    exposure_lineage_id TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    cluster_id TEXT,
+    conflict_group TEXT,
+    reserved_risk_usd REAL NOT NULL,
+    status TEXT NOT NULL,
+    updated_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_res_status ON portfolio_reservations(status);
+
+CREATE TABLE IF NOT EXISTS consultation_budget (
+    budget_id TEXT PRIMARY KEY,
+    ts_ms INTEGER NOT NULL,
+    priority TEXT NOT NULL,
+    plan_id TEXT,
+    status TEXT NOT NULL,
+    est_tokens INTEGER NOT NULL,
+    actual_tokens INTEGER,
+    est_usd REAL NOT NULL,
+    actual_usd REAL,
+    stage TEXT NOT NULL,
+    model TEXT,
+    purpose TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_budget_ts ON consultation_budget(ts_ms, status);
+
+CREATE TABLE IF NOT EXISTS market_bulletins (
+    regime_revision INTEGER PRIMARY KEY AUTOINCREMENT,
+    detected_ms INTEGER NOT NULL,
+    published_ms INTEGER,
+    shock_summary TEXT NOT NULL,
+    bulletin_json TEXT
+);
+
+CREATE TABLE IF NOT EXISTS handover_intake (
+    bundle_id TEXT PRIMARY KEY,
+    c04_run_id TEXT NOT NULL,
+    state_revision INTEGER,
+    status TEXT NOT NULL,
+    consumed_ms INTEGER NOT NULL,
+    plan_ids_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS runtime_meta (
+    key TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL,
+    updated_ms INTEGER NOT NULL
+);
+"""
+
+
+def compute_remaining_downside_usd(
+    *,
+    direction: str,
+    entry_price: float,
+    qty_remaining: float,
+    stop_level: Optional[float],
+    est_exit_cost_bps: float = 0.0,
+) -> float:
+    """Modeled remaining downside USD on an open position including estimated exit costs."""
+    if qty_remaining <= 0 or entry_price <= 0:
+        return 0.0
+    if stop_level is None:
+        adverse_per_unit = entry_price
+    elif direction == 'long':
+        adverse_per_unit = max(0.0, entry_price - stop_level)
+    else:
+        adverse_per_unit = max(0.0, stop_level - entry_price)
+    raw_downside = adverse_per_unit * qty_remaining
+    exit_cost = (stop_level or entry_price) * qty_remaining * (max(0.0, est_exit_cost_bps) / 10_000.0)
+    return round(raw_downside + exit_cost, 6)
+
+
+def compute_cumulative_lineage_risk(
+    *,
+    realized_loss_usd: float,
+    incurred_net_costs_usd: float,
+    remaining_modeled_downside_usd: float,
+) -> float:
+    """Conservative cumulative risk for an exposure lineage.
+
+    Realized gains do NOT silently replenish the owner-authorized risk budget.
+    `incurred_net_costs_usd` = incurred_fees_usd + max(0, incurred_funding_usd)
+    (funding credits do not silently expand discretionary risk).
+    """
+    return round(
+        max(0.0, realized_loss_usd)
+        + max(0.0, incurred_net_costs_usd)
+        + max(0.0, remaining_modeled_downside_usd),
+        6,
+    )
+
+
+class C05StateStore:
+    """Short-lived WAL SQLite store for Architecture D plans, positions, budget, and intake."""
+
+    def __init__(self, path: Any):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(self.path), timeout=5.0)
+        try:
+            conn.execute('PRAGMA busy_timeout=5000;')
+            conn.executescript(SCHEMA_SQL)
+        finally:
+            conn.close()
+
+    @contextmanager
+    def _tx(self):
+        conn = sqlite3.connect(str(self.path), timeout=5.0, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute('PRAGMA busy_timeout=5000;')
+            conn.execute('BEGIN IMMEDIATE;')
+            yield conn
+            conn.execute('COMMIT;')
+        except BaseException:
+            try:
+                conn.execute('ROLLBACK;')
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            conn.close()
+
+    @contextmanager
+    def _ro(self):
+        conn = sqlite3.connect(str(self.path), timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute('PRAGMA busy_timeout=5000;')
+            yield conn
+        finally:
+            conn.close()
+
+    # --- Runtime metadata & revisions ---
+    def get_meta(self, key: str, default: Any = None) -> Any:
+        with self._ro() as conn:
+            row = conn.execute('SELECT value_json FROM runtime_meta WHERE key=?', (key,)).fetchone()
+            return json.loads(row['value_json']) if row else default
+
+    def set_meta(self, key: str, value: Any, *, ts_ms: Optional[int] = None) -> None:
+        now = _now_ms() if ts_ms is None else int(ts_ms)
+        with self._tx() as conn:
+            conn.execute(
+                'INSERT INTO runtime_meta(key,value_json,updated_ms) VALUES(?,?,?) '
+                'ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_ms=excluded.updated_ms',
+                (key, _dumps(value), now),
+            )
+
+    def current_regime_revision(self) -> int:
+        with self._ro() as conn:
+            row = conn.execute('SELECT COALESCE(MAX(regime_revision), 0) AS r FROM market_bulletins').fetchone()
+            return int(row['r'])
+
+    def current_cluster_revision(self, cluster_id: Optional[str]) -> int:
+        if not cluster_id:
+            return 0
+        revs = self.get_meta('cluster_revisions', {}) or {}
+        return int(revs.get(cluster_id, 0))
+
+    def bump_cluster_revision(self, cluster_id: str, *, ts_ms: Optional[int] = None) -> int:
+        now = _now_ms() if ts_ms is None else int(ts_ms)
+        with self._tx() as conn:
+            row = conn.execute('SELECT value_json FROM runtime_meta WHERE key=?', ('cluster_revisions',)).fetchone()
+            revs = json.loads(row['value_json']) if row else {}
+            nxt = int(revs.get(cluster_id, 0)) + 1
+            revs[cluster_id] = nxt
+            conn.execute(
+                'INSERT INTO runtime_meta(key,value_json,updated_ms) VALUES(?,?,?) '
+                'ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_ms=excluded.updated_ms',
+                ('cluster_revisions', _dumps(revs), now),
+            )
+            return nxt
+
+    # --- Transactional handover intake + plan persistence ---
+    def commit_handover_plans(
+        self,
+        *,
+        bundle_id: str,
+        c04_run_id: str,
+        state_revision: Optional[int],
+        plans: List[Dict[str, Any]],
+        ts_ms: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Atomically persist compiled plans AND mark `bundle_id` CONSUMED in one transaction.
+
+        Never acknowledges consumption without durable plan persistence.
+        Never terminates, overwrites, or blocks surviving plans/positions.
+        """
+        now = _now_ms() if ts_ms is None else int(ts_ms)
+        with self._tx() as conn:
+            existing = conn.execute('SELECT status, plan_ids_json FROM handover_intake WHERE bundle_id=?', (bundle_id,)).fetchone()
+            if existing is not None and existing['status'] == 'CONSUMED':
+                return {
+                    'status': 'duplicate_ignored',
+                    'bundle_id': bundle_id,
+                    'plan_ids': json.loads(existing['plan_ids_json']),
+                    'execution_authorized': False,
+                }
+            reg_rev = int(conn.execute('SELECT COALESCE(MAX(regime_revision), 0) FROM market_bulletins').fetchone()[0])
+            crev_row = conn.execute('SELECT value_json FROM runtime_meta WHERE key=?', ('cluster_revisions',)).fetchone()
+            crevs = json.loads(crev_row['value_json']) if crev_row else {}
+            persisted_ids: List[str] = []
+            for p in plans:
+                if p.get('execution_authorized') is not False:
+                    raise C05StateError('hard lock violation: execution_authorized must be false')
+                pid = p['plan_id']
+                disp = p.get('disposition', 'prepare')
+                if disp == 'reject':
+                    continue
+                init_state = 'ARMED' if disp == 'prepare' else ('MONITOR_ONLY' if disp == 'monitor_only' else 'SUSPENDED')
+                dup = conn.execute('SELECT plan_id FROM plans WHERE plan_id=?', (pid,)).fetchone()
+                if dup is not None:
+                    persisted_ids.append(pid)
+                    continue
+                cluster_id = (p.get('cluster_ids') or [None])[0] if isinstance(p.get('cluster_ids'), list) else p.get('cluster_id')
+                risk_usd = float((p.get('sizing_and_costs') or {}).get('max_dollar_risk_usd') or 0.0)
+                lineage_id = p.get('exposure_lineage_id') or pid
+                conn.execute(
+                    """
+                    INSERT INTO plans (
+                        plan_id, bundle_id, parent_plan_id, exposure_lineage_id, plan_revision,
+                        symbol, direction, cluster_id, conflict_group, state, profile_tier,
+                        thesis_change_reason, owner_authorized_risk_usd, regime_revision_seen,
+                        cluster_revision_seen, plan_json, dependency_json, decision_ledger_json,
+                        created_ms, updated_ms
+                    ) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, 'sentinel', NULL, ?, ?, ?, ?, ?, '[]', ?, ?)
+                    """,
+                    (
+                        pid, bundle_id, p.get('parent_plan_id'), lineage_id,
+                        p['symbol'], p.get('direction'), cluster_id, p.get('conflict_group'),
+                        init_state, risk_usd, reg_rev, int(crevs.get(cluster_id, 0) if cluster_id else 0),
+                        _dumps(p), _dumps(p.get('market_dependency_profile') or {}), now, now,
+                    ),
+                )
+                ev_id = f'intake:{bundle_id}:{pid}'
+                conn.execute(
+                    'INSERT OR IGNORE INTO events(event_id,plan_id,position_id,ts_ms,event_type,epistemic_class,payload_json) '
+                    'VALUES(?,?,NULL,?,?,?,?)',
+                    (ev_id, pid, now, 'PLAN_ARMED', 'observed_live_shadow_decision',
+                     _dumps({'bundle_id': bundle_id, 'state': init_state, 'disposition': disp})),
+                )
+                persisted_ids.append(pid)
+            conn.execute(
+                'INSERT INTO handover_intake(bundle_id,c04_run_id,state_revision,status,consumed_ms,plan_ids_json) '
+                'VALUES(?,?,?,?,?,?)',
+                (bundle_id, c04_run_id, state_revision, 'CONSUMED', now, _dumps(persisted_ids)),
+            )
+            return {
+                'status': 'consumed',
+                'bundle_id': bundle_id,
+                'plan_ids': persisted_ids,
+                'execution_authorized': False,
+            }
+
+    # --- Plan queries & CAS transitions ---
+    def _row_to_plan(self, row: sqlite3.Row) -> Dict[str, Any]:
+        return {
+            'plan_id': row['plan_id'],
+            'bundle_id': row['bundle_id'],
+            'parent_plan_id': row['parent_plan_id'],
+            'exposure_lineage_id': row['exposure_lineage_id'],
+            'plan_revision': row['plan_revision'],
+            'symbol': row['symbol'],
+            'direction': row['direction'],
+            'cluster_id': row['cluster_id'],
+            'conflict_group': row['conflict_group'],
+            'state': row['state'],
+            'profile_tier': row['profile_tier'],
+            'thesis_change_reason': row['thesis_change_reason'],
+            'owner_authorized_risk_usd': row['owner_authorized_risk_usd'],
+            'regime_revision_seen': row['regime_revision_seen'],
+            'cluster_revision_seen': row['cluster_revision_seen'],
+            'plan': json.loads(row['plan_json']),
+            'dependency': json.loads(row['dependency_json']),
+            'decision_ledger': json.loads(row['decision_ledger_json']),
+            'created_ms': row['created_ms'],
+            'updated_ms': row['updated_ms'],
+        }
+
+    def get_plan(self, plan_id: str) -> Optional[Dict[str, Any]]:
+        with self._ro() as conn:
+            row = conn.execute('SELECT * FROM plans WHERE plan_id=?', (plan_id,)).fetchone()
+            return self._row_to_plan(row) if row else None
+
+    def list_plans(self, *, states: Optional[Iterable[str]] = None) -> List[Dict[str, Any]]:
+        with self._ro() as conn:
+            if states:
+                st = list(states)
+                ph = ','.join('?' for _ in st)
+                rows = conn.execute(f'SELECT * FROM plans WHERE state IN ({ph}) ORDER BY created_ms, plan_id', st).fetchall()
+            else:
+                rows = conn.execute('SELECT * FROM plans ORDER BY created_ms, plan_id').fetchall()
+            return [self._row_to_plan(r) for r in rows]
+
+    def transition_plan(
+        self,
+        plan_id: str,
+        new_state: str,
+        *,
+        expected_revision: Optional[int] = None,
+        reason: str = '',
+        profile_tier: Optional[str] = None,
+        epistemic_class: str = 'observed_live_shadow_decision',
+        event_id: Optional[str] = None,
+        ts_ms: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        if new_state not in ALL_PLAN_STATES:
+            raise C05StateError(f'unknown plan state: {new_state!r}')
+        if epistemic_class not in EPISTEMIC_CLASSES:
+            raise C05StateError(f'unknown epistemic_class: {epistemic_class!r}')
+        now = _now_ms() if ts_ms is None else int(ts_ms)
+        with self._tx() as conn:
+            row = conn.execute('SELECT * FROM plans WHERE plan_id=?', (plan_id,)).fetchone()
+            if row is None:
+                raise C05StateError(f'unknown plan_id: {plan_id}')
+            cur_state = row['state']
+            if cur_state in TERMINAL_STATES:
+                raise TerminalStateError(f'immutable terminal state {cur_state} cannot transition to {new_state}')
+            if expected_revision is not None and row['plan_revision'] != expected_revision:
+                raise RevisionConflictError(f'plan_revision mismatch: expected {expected_revision}, got {row["plan_revision"]}')
+            # Prevent orphaning an open position when entering a terminal non-closed state!
+            if new_state in ('SUPERSEDED', 'CANCELLED', 'EXPIRED_ENTRY'):
+                open_pos = conn.execute(
+                    "SELECT position_id FROM positions WHERE plan_id=? AND status='OPEN'",
+                    (plan_id,),
+                ).fetchone()
+                if open_pos is not None:
+                    raise C05StateError(
+                        f'cannot transition plan {plan_id} with OPEN position {open_pos["position_id"]} to {new_state}; '
+                        'use fork_plan_with_position_continuity() or close the position first'
+                    )
+            new_rev = row['plan_revision'] + 1
+            tier = profile_tier if profile_tier in PROFILE_TIERS else row['profile_tier']
+            ledger = json.loads(row['decision_ledger_json'])
+            ledger.append({'ts_ms': now, 'from': cur_state, 'to': new_state, 'reason': reason, 'epistemic_class': epistemic_class})
+            conn.execute(
+                'UPDATE plans SET state=?, plan_revision=?, profile_tier=?, decision_ledger_json=?, updated_ms=? WHERE plan_id=?',
+                (new_state, new_rev, tier, _dumps(ledger[-64:]), now, plan_id),
+            )
+            if new_state in TERMINAL_STATES:
+                conn.execute(
+                    "UPDATE portfolio_reservations SET status='RELEASED', updated_ms=? WHERE plan_id=? AND status='ACTIVE'",
+                    (now, plan_id),
+                )
+            eid = event_id or f'tr:{plan_id}:{new_rev}:{new_state}'
+            conn.execute(
+                'INSERT OR IGNORE INTO events(event_id,plan_id,position_id,ts_ms,event_type,epistemic_class,payload_json) '
+                'VALUES(?,?,NULL,?,?,?,?)',
+                (eid, plan_id, now, f'STATE_{new_state}', epistemic_class,
+                 _dumps({'from': cur_state, 'to': new_state, 'reason': reason})),
+            )
+            updated = conn.execute('SELECT * FROM plans WHERE plan_id=?', (plan_id,)).fetchone()
+            return self._row_to_plan(updated)
+
+    def revise_plan_in_place(
+        self,
+        plan_id: str,
+        *,
+        expected_revision: int,
+        updates: Dict[str, Any],
+        reason: str,
+        is_protective: bool = False,
+        ts_ms: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """In-place revision incrementing plan_revision with CAS + cumulative lineage risk enforcement."""
+        now = _now_ms() if ts_ms is None else int(ts_ms)
+        with self._tx() as conn:
+            row = conn.execute('SELECT * FROM plans WHERE plan_id=?', (plan_id,)).fetchone()
+            if row is None:
+                raise C05StateError(f'unknown plan_id: {plan_id}')
+            if row['state'] in TERMINAL_STATES:
+                raise TerminalStateError(f'cannot revise terminal plan {plan_id} ({row["state"]})')
+            if row['plan_revision'] != expected_revision:
+                raise RevisionConflictError(f'expected rev {expected_revision}, actual {row["plan_revision"]}')
+            plan_obj = json.loads(row['plan_json'])
+            dep_obj = json.loads(row['dependency_json'])
+            for k, v in updates.items():
+                if k == 'execution_authorized' and v is not False:
+                    raise C05StateError('execution_authorized must remain false')
+                if k == 'market_dependency_profile' and isinstance(v, dict):
+                    dep_obj = copy.deepcopy(v)
+                    dep_obj['dependency_revision'] = int(dep_obj.get('dependency_revision', 1)) + 1
+                    plan_obj['market_dependency_profile'] = dep_obj
+                else:
+                    plan_obj[k] = copy.deepcopy(v)
+            # Enforce cumulative lineage risk invariant (never block protective reduction/exit!)
+            new_stop = (plan_obj.get('stops_and_targets') or {}).get('stop_level')
+            new_max_risk = float((plan_obj.get('sizing_and_costs') or {}).get('max_dollar_risk_usd') or row['owner_authorized_risk_usd'])
+            if not is_protective:
+                if new_max_risk > row['owner_authorized_risk_usd'] + 1e-6:
+                    raise RiskInvariantError(
+                        f'discretionary revision cannot raise authorized risk ({new_max_risk} > {row["owner_authorized_risk_usd"]})'
+                    )
+                open_pos = conn.execute(
+                    "SELECT * FROM positions WHERE plan_id=? AND status='OPEN'", (plan_id,)
+                ).fetchone()
+                if open_pos is not None and new_stop is not None:
+                    rem_down = compute_remaining_downside_usd(
+                        direction=open_pos['direction'],
+                        entry_price=open_pos['entry_avg_price'],
+                        qty_remaining=open_pos['qty_remaining'],
+                        stop_level=float(new_stop),
+                    )
+                    cum_risk = compute_cumulative_lineage_risk(
+                        realized_loss_usd=open_pos['realized_loss_usd'],
+                        incurred_net_costs_usd=open_pos['incurred_fees_usd'] + max(0.0, open_pos['incurred_funding_usd']),
+                        remaining_modeled_downside_usd=rem_down,
+                    )
+                    if cum_risk > open_pos['owner_authorized_risk_usd'] + 1e-6:
+                        raise RiskInvariantError(
+                            f'revised stop breaches cumulative lineage risk: {cum_risk} > {open_pos["owner_authorized_risk_usd"]}'
+                        )
+            new_rev = row['plan_revision'] + 1
+            ledger = json.loads(row['decision_ledger_json'])
+            ledger.append({'ts_ms': now, 'action': 'revise_plan', 'rev': new_rev, 'reason': reason})
+            conn.execute(
+                'UPDATE plans SET plan_revision=?, plan_json=?, dependency_json=?, decision_ledger_json=?, updated_ms=? WHERE plan_id=?',
+                (new_rev, _dumps(plan_obj), _dumps(dep_obj), _dumps(ledger[-64:]), now, plan_id),
+            )
+            if new_stop is not None:
+                conn.execute("UPDATE positions SET stop_level=? WHERE plan_id=? AND status='OPEN'", (float(new_stop), plan_id))
+            conn.execute(
+                'INSERT OR IGNORE INTO events(event_id,plan_id,position_id,ts_ms,event_type,epistemic_class,payload_json) '
+                'VALUES(?,?,NULL,?,?,?,?)',
+                (f'rev:{plan_id}:{new_rev}', plan_id, now, 'PLAN_REVISED', 'observed_live_shadow_decision',
+                 _dumps({'rev': new_rev, 'reason': reason, 'keys': sorted(updates.keys())})),
+            )
+            return self._row_to_plan(conn.execute('SELECT * FROM plans WHERE plan_id=?', (plan_id,)).fetchone())
+
+    def fork_plan_with_position_continuity(
+        self,
+        parent_plan_id: str,
+        *,
+        expected_revision: int,
+        new_plan: Dict[str, Any],
+        thesis_change_reason: str,
+        open_position_action: str = 'transfer',
+        ts_ms: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Fork a materially new thesis linked via parent_plan_id + exposure_lineage_id.
+
+        Preserves cumulative lineage risk (never resetting the budget on a fork)
+        and guarantees uninterrupted management of any open simulated position!
+        `open_position_action`: 'transfer' (moves OPEN position ownership to child)
+        or 'require_closed' (rejects fork if an open position still exists).
+        """
+        if not thesis_change_reason or not thesis_change_reason.strip():
+            raise C05StateError('thesis_change_reason required for fork_new_plan')
+        if new_plan.get('execution_authorized') is not False:
+            raise C05StateError('execution_authorized must remain false')
+        now = _now_ms() if ts_ms is None else int(ts_ms)
+        with self._tx() as conn:
+            parent = conn.execute('SELECT * FROM plans WHERE plan_id=?', (parent_plan_id,)).fetchone()
+            if parent is None:
+                raise C05StateError(f'unknown parent_plan_id: {parent_plan_id}')
+            if parent['state'] in TERMINAL_STATES:
+                raise TerminalStateError(f'cannot fork terminal plan {parent_plan_id} ({parent["state"]})')
+            if parent['plan_revision'] != expected_revision:
+                raise RevisionConflictError(f'expected rev {expected_revision}, got {parent["plan_revision"]}')
+            lineage_id = parent['exposure_lineage_id']
+            open_pos = conn.execute(
+                "SELECT * FROM positions WHERE plan_id=? AND status='OPEN'", (parent_plan_id,)
+            ).fetchone()
+            if open_pos is not None and open_position_action != 'transfer':
+                raise C05StateError('open simulated position must be explicitly transferred or closed before forking')
+            child_id = new_plan.get('plan_id') or f'c05fork-{uuid.uuid4().hex[:16]}'
+            child_risk = float((new_plan.get('sizing_and_costs') or {}).get('max_dollar_risk_usd') or parent['owner_authorized_risk_usd'])
+            # Do NOT reset or inflate cumulative risk budget on a fork!
+            if child_risk > parent['owner_authorized_risk_usd'] + 1e-6:
+                raise RiskInvariantError(
+                    f'fork cannot increase exposure-lineage authorized risk ({child_risk} > {parent["owner_authorized_risk_usd"]})'
+                )
+            child_state = 'SIM_POSITION_OPEN' if open_pos is not None else 'ARMED'
+            child_obj = copy.deepcopy(new_plan)
+            child_obj['plan_id'] = child_id
+            child_obj['parent_plan_id'] = parent_plan_id
+            child_obj['exposure_lineage_id'] = lineage_id
+            child_obj['thesis_change_reason'] = thesis_change_reason
+            child_obj['execution_authorized'] = False
+            conn.execute(
+                """
+                INSERT INTO plans (
+                    plan_id, bundle_id, parent_plan_id, exposure_lineage_id, plan_revision,
+                    symbol, direction, cluster_id, conflict_group, state, profile_tier,
+                    thesis_change_reason, owner_authorized_risk_usd, regime_revision_seen,
+                    cluster_revision_seen, plan_json, dependency_json, decision_ledger_json,
+                    created_ms, updated_ms
+                ) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    child_id, parent['bundle_id'], parent_plan_id, lineage_id,
+                    parent['symbol'], new_plan.get('direction', parent['direction']),
+                    parent['cluster_id'], parent['conflict_group'], child_state,
+                    'active' if open_pos is not None else 'sentinel',
+                    thesis_change_reason, parent['owner_authorized_risk_usd'],
+                    parent['regime_revision_seen'], parent['cluster_revision_seen'],
+                    _dumps(child_obj), _dumps(new_plan.get('market_dependency_profile') or json.loads(parent['dependency_json'])),
+                    _dumps([{'ts_ms': now, 'action': 'fork_created', 'parent': parent_plan_id, 'reason': thesis_change_reason}]),
+                    now, now,
+                ),
+            )
+            transferred_pos_id = None
+            if open_pos is not None:
+                transferred_pos_id = open_pos['position_id']
+                conn.execute('UPDATE positions SET plan_id=? WHERE position_id=?', (child_id, transferred_pos_id))
+                conn.execute(
+                    "UPDATE portfolio_reservations SET plan_id=?, updated_ms=? WHERE plan_id=? AND status='ACTIVE'",
+                    (child_id, now, parent_plan_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE portfolio_reservations SET status='RELEASED', updated_ms=? WHERE plan_id=? AND status='ACTIVE'",
+                    (now, parent_plan_id),
+                )
+            # Mark parent SUPERSEDED atomically (position already transferred!).
+            p_ledger = json.loads(parent['decision_ledger_json'])
+            p_ledger.append({'ts_ms': now, 'action': 'superseded_by_fork', 'child_plan_id': child_id, 'reason': thesis_change_reason})
+            conn.execute(
+                "UPDATE plans SET state='SUPERSEDED', plan_revision=?, thesis_change_reason=?, decision_ledger_json=?, updated_ms=? WHERE plan_id=?",
+                (parent['plan_revision'] + 1, thesis_change_reason, _dumps(p_ledger[-64:]), now, parent_plan_id),
+            )
+            conn.execute(
+                'INSERT OR IGNORE INTO events(event_id,plan_id,position_id,ts_ms,event_type,epistemic_class,payload_json) '
+                'VALUES(?,?,?,?,?,?,?)',
+                (f'fork:{parent_plan_id}:{child_id}', child_id, transferred_pos_id, now, 'PLAN_FORKED',
+                 'observed_live_shadow_decision',
+                 _dumps({'parent_plan_id': parent_plan_id, 'child_plan_id': child_id, 'transferred_position_id': transferred_pos_id, 'reason': thesis_change_reason})),
+            )
+            return {
+                'parent_plan_id': parent_plan_id,
+                'child_plan_id': child_id,
+                'exposure_lineage_id': lineage_id,
+                'transferred_position_id': transferred_pos_id,
+                'child_state': child_state,
+            }
+
+    # --- Positions & idempotent shadow event application ---
+    def get_open_position(self, plan_id: str) -> Optional[Dict[str, Any]]:
+        with self._ro() as conn:
+            row = conn.execute("SELECT * FROM positions WHERE plan_id=? AND status='OPEN'", (plan_id,)).fetchone()
+            return dict(row) if row else None
+
+    def list_positions(self, *, status: Optional[str] = None) -> List[Dict[str, Any]]:
+        with self._ro() as conn:
+            if status:
+                rows = conn.execute('SELECT * FROM positions WHERE status=? ORDER BY opened_ms', (status,)).fetchall()
+            else:
+                rows = conn.execute('SELECT * FROM positions ORDER BY opened_ms').fetchall()
+            return [dict(r) for r in rows]
+
+    def record_event_idempotent(
+        self,
+        event_id: str,
+        event_type: str,
+        *,
+        plan_id: Optional[str] = None,
+        position_id: Optional[str] = None,
+        epistemic_class: str = 'observed_live_shadow_decision',
+        payload: Optional[Dict[str, Any]] = None,
+        ts_ms: Optional[int] = None,
+    ) -> bool:
+        """Returns True if inserted (new), False if already applied (idempotent duplicate)."""
+        now = _now_ms() if ts_ms is None else int(ts_ms)
+        with self._tx() as conn:
+            cur = conn.execute(
+                'INSERT OR IGNORE INTO events(event_id,plan_id,position_id,ts_ms,event_type,epistemic_class,payload_json) '
+                'VALUES(?,?,?,?,?,?,?)',
+                (event_id, plan_id, position_id, now, event_type, epistemic_class, _dumps(payload or {})),
+            )
+            return cur.rowcount == 1
+
+    # --- Atomic portfolio capacity reservations ---
+    def reserve_portfolio_risk(
+        self,
+        *,
+        plan_id: str,
+        risk_usd: float,
+        max_portfolio_risk_usd: float,
+        max_cluster_risk_usd: Optional[float] = None,
+        ts_ms: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Atomically reserve portfolio & cluster risk and enforce conflict_group mutual exclusion."""
+        now = _now_ms() if ts_ms is None else int(ts_ms)
+        with self._tx() as conn:
+            plan = conn.execute('SELECT * FROM plans WHERE plan_id=?', (plan_id,)).fetchone()
+            if plan is None:
+                raise C05StateError(f'unknown plan_id: {plan_id}')
+            if plan['state'] in TERMINAL_STATES:
+                raise TerminalStateError(f'cannot reserve risk for terminal plan {plan_id}')
+            existing = conn.execute("SELECT * FROM portfolio_reservations WHERE plan_id=? AND status='ACTIVE'", (plan_id,)).fetchone()
+            if existing is not None:
+                return {'reserved': True, 'already_reserved': True, 'reserved_risk_usd': existing['reserved_risk_usd']}
+            # Mutually exclusive two-sided branch conflict check
+            if plan['conflict_group']:
+                conflict = conn.execute(
+                    "SELECT plan_id FROM portfolio_reservations WHERE conflict_group=? AND status='ACTIVE' AND plan_id!=?",
+                    (plan['conflict_group'], plan_id),
+                ).fetchone()
+                if conflict is not None:
+                    return {'reserved': False, 'reason': 'conflict_group_active', 'conflicting_plan_id': conflict['plan_id']}
+            tot_risk = float(conn.execute("SELECT COALESCE(SUM(reserved_risk_usd),0.0) FROM portfolio_reservations WHERE status='ACTIVE'").fetchone()[0])
+            if tot_risk + risk_usd > max_portfolio_risk_usd + 1e-6:
+                return {'reserved': False, 'reason': 'portfolio_risk_cap_exceeded', 'active_risk_usd': tot_risk, 'max_portfolio_risk_usd': max_portfolio_risk_usd}
+            if max_cluster_risk_usd is not None and plan['cluster_id']:
+                cl_risk = float(conn.execute(
+                    "SELECT COALESCE(SUM(reserved_risk_usd),0.0) FROM portfolio_reservations WHERE status='ACTIVE' AND cluster_id=?",
+                    (plan['cluster_id'],),
+                ).fetchone()[0])
+                if cl_risk + risk_usd > max_cluster_risk_usd + 1e-6:
+                    return {'reserved': False, 'reason': 'cluster_risk_cap_exceeded', 'cluster_id': plan['cluster_id'], 'active_cluster_risk_usd': cl_risk}
+            conn.execute(
+                """
+                INSERT INTO portfolio_reservations (
+                    reservation_id, plan_id, exposure_lineage_id, symbol, cluster_id,
+                    conflict_group, reserved_risk_usd, status, updated_ms
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?)
+                ON CONFLICT(reservation_id) DO UPDATE SET
+                    reserved_risk_usd=excluded.reserved_risk_usd, status='ACTIVE', updated_ms=excluded.updated_ms
+                """,
+                (plan_id, plan_id, plan['exposure_lineage_id'], plan['symbol'], plan['cluster_id'], plan['conflict_group'], risk_usd, now),
+            )
+            return {'reserved': True, 'already_reserved': False, 'reserved_risk_usd': risk_usd, 'total_active_risk_usd': round(tot_risk + risk_usd, 6)}
+
+    def release_portfolio_risk(self, plan_id: str, *, ts_ms: Optional[int] = None) -> None:
+        now = _now_ms() if ts_ms is None else int(ts_ms)
+        with self._tx() as conn:
+            conn.execute("UPDATE portfolio_reservations SET status='RELEASED', updated_ms=? WHERE plan_id=? AND status='ACTIVE'", (now, plan_id))
+
+    # --- Rolling 24h consultation budget with dedicated P0 reserve ---
+    def reserve_consultation_budget(
+        self,
+        *,
+        priority: str,
+        plan_id: Optional[str],
+        est_tokens: int,
+        est_usd: float,
+        max_tokens_24h: int,
+        max_usd_24h: float,
+        p0_reserve_fraction: float = 0.20,
+        stage: str = 'tier3',
+        model: Optional[str] = None,
+        purpose: str = 'consultation',
+        ts_ms: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Atomically reserve global rolling 24h consultation budget.
+
+        `P0` (critical open-position safety) can spend up to 100% of total budget
+        (including the dedicated `p0_reserve_fraction`). `P1`/`P2` are capped at
+        `(1 - p0_reserve_fraction)` so noisy pre-entry plans can NEVER starve P0!
+        """
+        if priority not in ('P0', 'P1', 'P2'):
+            raise C05StateError(f'invalid priority: {priority!r}')
+        now = _now_ms() if ts_ms is None else int(ts_ms)
+        since = now - DAY_MS
+        with self._tx() as conn:
+            row = conn.execute(
+                """
+                SELECT
+                    COALESCE(SUM(CASE WHEN status='RECONCILED' THEN COALESCE(actual_tokens, est_tokens) ELSE est_tokens END), 0) AS used_tok,
+                    COALESCE(SUM(CASE WHEN status='RECONCILED' THEN COALESCE(actual_usd, est_usd) ELSE est_usd END), 0.0) AS used_usd
+                FROM consultation_budget
+                WHERE ts_ms >= ? AND status IN ('RESERVED', 'RECONCILED')
+                """,
+                (since,),
+            ).fetchone()
+            used_tok = int(row['used_tok'])
+            used_usd = float(row['used_usd'])
+            allowed_tok = max_tokens_24h if priority == 'P0' else int(max_tokens_24h * (1.0 - p0_reserve_fraction))
+            allowed_usd = max_usd_24h if priority == 'P0' else (max_usd_24h * (1.0 - p0_reserve_fraction))
+            if used_tok + est_tokens > allowed_tok or used_usd + est_usd > allowed_usd + 1e-9:
+                total_exhausted = (used_tok + est_tokens > max_tokens_24h) or (used_usd + est_usd > max_usd_24h + 1e-9)
+                return {
+                    'approved': False,
+                    'reason': 'total_budget_exhausted' if total_exhausted else 'non_reserve_budget_exhausted',
+                    'priority': priority,
+                    'used_tokens_24h': used_tok,
+                    'used_usd_24h': round(used_usd, 6),
+                    'allowed_tokens': allowed_tok,
+                    'allowed_usd': round(allowed_usd, 6),
+                }
+            bid = f'cb-{uuid.uuid4().hex[:16]}'
+            conn.execute(
+                """
+                INSERT INTO consultation_budget (
+                    budget_id, ts_ms, priority, plan_id, status, est_tokens, actual_tokens,
+                    est_usd, actual_usd, stage, model, purpose
+                ) VALUES (?, ?, ?, ?, 'RESERVED', ?, NULL, ?, NULL, ?, ?, ?)
+                """,
+                (bid, now, priority, plan_id, int(est_tokens), float(est_usd), stage, model, purpose),
+            )
+            return {'approved': True, 'budget_id': bid, 'priority': priority, 'used_tokens_24h': used_tok + est_tokens, 'used_usd_24h': round(used_usd + est_usd, 6)}
+
+    def reconcile_consultation_budget(
+        self,
+        budget_id: str,
+        *,
+        actual_tokens: Optional[int] = None,
+        actual_usd: Optional[float] = None,
+        billed: bool = True,
+    ) -> None:
+        with self._tx() as conn:
+            if not billed:
+                conn.execute("UPDATE consultation_budget SET status='RELEASED', actual_tokens=0, actual_usd=0.0 WHERE budget_id=?", (budget_id,))
+            else:
+                conn.execute(
+                    "UPDATE consultation_budget SET status='RECONCILED', actual_tokens=COALESCE(?, est_tokens), actual_usd=COALESCE(?, est_usd) WHERE budget_id=?",
+                    (actual_tokens, actual_usd, budget_id),
+                )
+
+    # --- Tier 2 Market Shock Detection & Bulletins ---
+    def register_market_shock(self, shock_summary: str, *, detected_ms: Optional[int] = None) -> int:
+        """Register a material market development at DETECTION time (before shared LLM finishes)."""
+        now = _now_ms() if detected_ms is None else int(detected_ms)
+        with self._tx() as conn:
+            cur = conn.execute(
+                'INSERT INTO market_bulletins(detected_ms, published_ms, shock_summary, bulletin_json) VALUES(?, NULL, ?, NULL)',
+                (now, shock_summary),
+            )
+            return int(cur.lastrowid)
+
+    def publish_market_bulletin(self, regime_revision: int, bulletin: Dict[str, Any], *, published_ms: Optional[int] = None) -> None:
+        now = _now_ms() if published_ms is None else int(published_ms)
+        with self._tx() as conn:
+            conn.execute(
+                'UPDATE market_bulletins SET published_ms=?, bulletin_json=? WHERE regime_revision=?',
+                (now, _dumps(bulletin), int(regime_revision)),
+            )
+
+    def latest_bulletin(self) -> Optional[Dict[str, Any]]:
+        with self._ro() as conn:
+            row = conn.execute('SELECT * FROM market_bulletins ORDER BY regime_revision DESC LIMIT 1').fetchone()
+            if row is None:
+                return None
+            return {
+                'regime_revision': row['regime_revision'],
+                'detected_ms': row['detected_ms'],
+                'published_ms': row['published_ms'],
+                'shock_summary': row['shock_summary'],
+                'bulletin': json.loads(row['bulletin_json']) if row['bulletin_json'] else None,
+            }

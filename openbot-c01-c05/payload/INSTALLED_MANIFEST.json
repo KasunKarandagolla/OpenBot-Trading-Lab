@@ -266,8 +266,8 @@
       "bytes": 7832
     },
     "runtime/c05_compiler.py": {
-      "sha256": "a5adf8465d741b4ce58d5b6f1b9ee22b759883cfa9575595203914dcb5a7b074",
-      "bytes": 23654
+      "sha256": "f1800a4667dbfc3b12cc3e641758c74b52aef797d1bbc2c332554d70b51254ab",
+      "bytes": 29391
     },
     "runtime/c05_engine.py": {
       "sha256": "84c8c73bb8790395bb85882aa76b38c70384761a8ae63b83b38b54c53d76f669",
@@ -289,9 +289,21 @@
       "sha256": "1d87950a52aca2392c38db6c8acdf69c0608ffa481a84752d0fbf3133f64de6d",
       "bytes": 7239
     },
+    "runtime/c05_runtime.py": {
+      "sha256": "14830dc3dd911152d76ee8d95d642f4c4f6fe8cf26b403e0c2a993609db6e8eb",
+      "bytes": 58552
+    },
     "runtime/c05_schema.py": {
       "sha256": "0000d3ba7a5ecd17b723b2112099bb5cc6f031b2528a9c5cebed41494beddb2e",
       "bytes": 50163
+    },
+    "runtime/c05_shadow.py": {
+      "sha256": "8f5fcc24f2cf5eaa754cc75b5c5e8295c828591d014ffa96f7ace39b4d35302f",
+      "bytes": 30418
+    },
+    "runtime/c05_state_store.py": {
+      "sha256": "f3a367fc916c46d7656d9cf5be645893fbf06238ad4adaac75972aaec438e286",
+      "bytes": 43598
     },
     "runtime/c05_store.py": {
       "sha256": "68343a7c56a449c97e9974e11fce7769ce7bef98ea61e3461b2aa2c86e87c2a3",
@@ -448,6 +460,10 @@
     "tests/test_p04_orchestration_and_compiler.py": {
       "sha256": "9f24dd44101e967193fbf52aa24ce9b1d889104673b0976dc338cf7b82464c5c",
       "bytes": 21166
+    },
+    "tests/test_p05_adaptive_runtime.py": {
+      "sha256": "ccff2003f9c6f1600dd64a875307d3361e9d805b317c0d7e5c64e1cbb8f38c9e",
+      "bytes": 27925
     },
     "tests/test_v11.py": {
       "sha256": "f8d22c3297daa92b10da3a4046e04cecdee0e59a480477f37f7bfd2856c160f4",
