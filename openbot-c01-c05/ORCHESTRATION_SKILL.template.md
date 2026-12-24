@@ -21,12 +21,16 @@ Preserve the same Market Researcher identity across Session 1 (C01–C03) and fr
    `"@PYTHON@" "@RELEASE@/runtime/c04_orchestrator.py" auto-publish --c04-config <actual> --c05-inbox-dir <c05_inbox_dir>`
    This atomically publishes authoritative intelligence state (`execution_authorized=false`), releases the research lease cleanly, and writes the idempotent `c05_wp2_handover.json` into `<c05_inbox_dir>` without disturbing surviving C05 plans or open simulated positions.
 
-## 2. C05 Strategy Compilation & Tier 2 / Tier 3 Host Consultation Bridge
-When the continuous C05 worker (`c05_worker.py run --db <c05_db> ...`) enqueues pending `host_requests` (`c05_compile`, `tier2_shock`, `tier3_consult`):
+## 2. Single-Agent (Jackal) Shared C05 Thread & Host Consultation Bridge
+Jackal is the single intelligence agent across C01–C05 using three logical threads (never one thread per trade or consultation):
+- **Thread 1:** C01–C03 market research.
+- **Thread 2:** Fresh same-agent C04 opportunity research (no upstream transcript).
+- **Thread 3:** **One shared persistent C05 thread** handling all initial strategy compilation (`c05_compile`), Tier 2 shared market reasoning (`tier2_shock`), and Tier 3 individualized consultation/management (`tier3_consult`). Track rotation via `c05_worker.py thread-status` / `set-thread --rotate-reason context_limit`; SQLite and the evidence hub remain authoritative, not chat history.
+
+When the continuous C05 worker (`c05_worker.py run --db <c05_db> ...`) enqueues pending `host_requests`:
 1. Recover interrupted claims: `c05_worker.py requeue-stale-claims --db <c05_db> --lease-timeout-s 300`.
-2. Poll pending requests: `c05_worker.py poll-requests --db <c05_db> --status pending`.
-3. Claim a request atomically: `c05_worker.py claim-request --db <c05_db> --request-id <id> --claimant <agent_id>` (record returned `claim_epoch`).
+2. Check shared thread state (`c05_worker.py thread-status --db <c05_db>`) and poll pending requests (`c05_worker.py poll-requests --db <c05_db> --status pending`).
+3. Claim a request atomically: `c05_worker.py claim-request --db <c05_db> --request-id <id> --claimant jackal-c05-shared` (record returned `claim_epoch`). Related requests may be reasoned together while preserving independent per-plan decisions, revisions, and risk.
 4. Render the compact JSON-only prompt: `c05_worker.py host-prompt --db <c05_db> --request-id <id>`.
-5. Invoke a fresh OpenBot host reasoning session (`start_task`, `send_message`, or signed webhook routine) with that prompt. While waiting, Tier 1 continues continuous deterministic monitoring and protective management without blocking.
-6. Persist the returned JSON response and commit it through `c05_worker.py submit-response --db <c05_db> --request-id <id> --response-file <path> --claimant <agent_id> --claim-epoch <epoch> [--model <model>]`. Code validates contracts, 6-field staleness, `claim_epoch` fencing, cumulative exposure-lineage risk, and CAS revisions before committing, and records `usage_source="unavailable_from_openbot_host"` whenever host billing metadata is unavailable.
-7. If a `tier2_shock` commit returns `enqueued_tier3` items, claim and process those follow-up `tier3_consult` requests immediately.
+5. Commit the JSON response via `c05_worker.py submit-response --db <c05_db> --request-id <id> --response-file <path> --claimant jackal-c05-shared --claim-epoch <epoch> [--model <model>]`. Code validates contracts, 6-field staleness, `claim_epoch` fencing, cumulative exposure-lineage risk, and CAS revisions, and increments `shared_c05_thread.turn_count`.
+6. If a `tier2_shock` commit returns `enqueued_tier3` items, claim and process those follow-up `tier3_consult` requests immediately in the same shared thread.

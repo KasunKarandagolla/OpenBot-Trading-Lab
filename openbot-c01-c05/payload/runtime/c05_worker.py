@@ -442,7 +442,11 @@ class C05WorkerLoop:
                 request_id, response=response, usage=usage, host_meta=host_meta,
                 expected_claim_epoch=expected_claim_epoch, ts_ms=now,
             )
-            return {'status': 'committed', 'kind': kind, 'request_id': request_id, 'compile_result': res, 'execution_authorized': False}
+            return {
+            'status': 'committed', 'kind': kind, 'request_id': request_id,
+            'compile_result': res, 'shared_c05_thread': self.runtime.store.update_c05_thread_state(increment_turns=True, ts_ms=now),
+            'execution_authorized': False,
+        }
 
         if kind == 'tier2_shock':
             regime_rev = int(pkt['regime_revision'])
@@ -489,7 +493,9 @@ class C05WorkerLoop:
             )
             return {
                 'status': 'committed', 'kind': kind, 'request_id': request_id,
-                'bulletin': bulletin, 'enqueued_tier3': enqueued_t3, 'execution_authorized': False,
+                'bulletin': bulletin, 'enqueued_tier3': enqueued_t3,
+                'shared_c05_thread': self.runtime.store.update_c05_thread_state(increment_turns=True, ts_ms=now),
+                'execution_authorized': False,
             }
 
         if kind == 'tier3_consult':
@@ -520,7 +526,12 @@ class C05WorkerLoop:
                 request_id, response=response, usage=usage, host_meta=host_meta,
                 expected_claim_epoch=expected_claim_epoch, ts_ms=now,
             )
-            return {'status': 'committed', 'kind': kind, 'request_id': request_id, 'consultation_result': res, 'execution_authorized': False}
+            return {
+                'status': 'committed', 'kind': kind, 'request_id': request_id,
+                'consultation_result': res,
+                'shared_c05_thread': self.runtime.store.update_c05_thread_state(increment_turns=True, ts_ms=now),
+                'execution_authorized': False,
+            }
 
         raise C05StateError(f'unhandled request kind: {kind}')
 
@@ -884,6 +895,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     sp_rq.add_argument('--db', required=True)
     sp_rq.add_argument('--lease-timeout-s', type=float, default=300.0)
 
+    sp_ts = sub.add_parser('thread-status', help='Show single-agent (Jackal) shared C05 thread state')
+    sp_ts.add_argument('--db', required=True)
+
+    sp_st_th = sub.add_parser('set-thread', help='Bind or rotate the single shared Jackal C05 thread')
+    sp_st_th.add_argument('--db', required=True)
+    sp_st_th.add_argument('--thread-id')
+    sp_st_th.add_argument('--agent-id')
+    sp_st_th.add_argument('--agent-name')
+    sp_st_th.add_argument('--rotate-reason')
+    sp_st_th.add_argument('--compact-after-turns', type=int)
+
     sp_sub = sub.add_parser('submit-response', help='Validate and commit a host LLM JSON response')
     sp_sub.add_argument('--db', required=True)
     sp_sub.add_argument('--request-id', required=True)
@@ -912,7 +934,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         elif a.cmd == 'poll-requests':
             statuses = [s.strip() for s in a.status.split(',') if s.strip()]
             reqs = worker.runtime.store.list_host_requests(statuses=statuses, kind=a.kind)
-            out = {'count': len(reqs), 'requests': reqs, 'execution_authorized': False}
+            out = {'count': len(reqs), 'requests': reqs, 'shared_c05_thread': worker.runtime.store.get_c05_thread_state(), 'execution_authorized': False}
         elif a.cmd == 'claim-request':
             claimed = worker.runtime.store.claim_host_request(a.request_id, claimant=a.claimant)
             out = {'claimed': claimed is not None, 'request': claimed, 'execution_authorized': False}
@@ -925,6 +947,16 @@ def main(argv: Optional[List[str]] = None) -> int:
         elif a.cmd == 'requeue-stale-claims':
             rq = worker.runtime.store.requeue_stale_claims(lease_timeout_ms=int(a.lease_timeout_s * 1000))
             out = {'requeued_count': len(rq), 'request_ids': [r['request_id'] for r in rq], 'requests': rq, 'execution_authorized': False}
+        elif a.cmd == 'thread-status':
+            out = {'shared_c05_thread': worker.runtime.store.get_c05_thread_state(), 'execution_authorized': False}
+        elif a.cmd == 'set-thread':
+            out = {
+                'shared_c05_thread': worker.runtime.store.update_c05_thread_state(
+                    thread_id=a.thread_id, agent_id=a.agent_id, agent_name=a.agent_name,
+                    rotate_reason=a.rotate_reason, context_compact_after_turns=a.compact_after_turns,
+                ),
+                'execution_authorized': False,
+            }
         elif a.cmd == 'submit-response':
             resp = json.loads(Path(a.response_file).read_text(encoding='utf-8'))
             host_meta = {'claimant': a.claimant, 'model': a.model, 'usage_source': 'unavailable_from_openbot_host'}

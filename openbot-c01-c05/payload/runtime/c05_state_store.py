@@ -345,6 +345,57 @@ class C05StateStore:
                 (key, _dumps(value), now),
             )
 
+    def get_c05_thread_state(self) -> Dict[str, Any]:
+        """Return single-agent (Jackal) shared C05 thread state (SQLite stays authoritative)."""
+        default = {
+            'agent_id': 'agent-36e3121b-17dd-49da-831f-13ef1f4a1dfb',
+            'agent_name': 'Jackal',
+            'thread_id': None,
+            'thread_generation': 0,
+            'turn_count': 0,
+            'context_compact_after_turns': 40,
+            'last_turn_ms': None,
+            'rotation_reason': None,
+        }
+        cur = self.get_meta('c05_shared_thread', None)
+        return {**default, **(cur if isinstance(cur, dict) else {})}
+
+    def update_c05_thread_state(
+        self,
+        *,
+        thread_id: Optional[str] = None,
+        agent_id: Optional[str] = None,
+        agent_name: Optional[str] = None,
+        increment_turns: bool = False,
+        rotate_reason: Optional[str] = None,
+        context_compact_after_turns: Optional[int] = None,
+        ts_ms: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Persist or rotate the single shared Jackal C05 thread metadata atomically."""
+        now = _now_ms() if ts_ms is None else int(ts_ms)
+        cur = self.get_c05_thread_state()
+        if agent_id is not None:
+            cur['agent_id'] = str(agent_id)
+        if agent_name is not None:
+            cur['agent_name'] = str(agent_name)
+        if context_compact_after_turns is not None:
+            cur['context_compact_after_turns'] = max(1, int(context_compact_after_turns))
+        if rotate_reason is not None:
+            cur['thread_generation'] = int(cur.get('thread_generation') or 0) + 1
+            cur['thread_id'] = thread_id
+            cur['turn_count'] = 0
+            cur['rotation_reason'] = str(rotate_reason)
+        elif thread_id is not None:
+            if cur.get('thread_id') != thread_id:
+                cur['thread_generation'] = int(cur.get('thread_generation') or 0) + 1
+            cur['thread_id'] = str(thread_id)
+        if increment_turns:
+            cur['turn_count'] = int(cur.get('turn_count') or 0) + 1
+            cur['last_turn_ms'] = now
+        cur['needs_thread_rotation'] = bool(cur['turn_count'] >= cur['context_compact_after_turns'])
+        self.set_meta('c05_shared_thread', cur, ts_ms=now)
+        return cur
+
     def current_regime_revision(self) -> int:
         with self._ro() as conn:
             row = conn.execute('SELECT COALESCE(MAX(regime_revision), 0) AS r FROM market_bulletins').fetchone()

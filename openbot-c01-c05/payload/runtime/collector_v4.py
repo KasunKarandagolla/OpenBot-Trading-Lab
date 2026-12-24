@@ -45,11 +45,14 @@ DEFAULT_BUSY_TIMEOUT_MS = 5_000
 MINUTE_MS = 60_000
 DAY_MS = 86_400_000
 
+# Native storage resolution per V4 lane (distinct from analytical aggregation windows).
+# Verified against live collector_v4.sqlite3: benchmark & focus store 1m rows (60_000 ms),
+# flow stores 5m rows (300_000 ms), profile stores 15m rows (900_000 ms), daily stores 1d rows.
 V4_LANES: dict[str, int] = {
     "flow": 5 * MINUTE_MS,
-    "benchmark": 15 * MINUTE_MS,
+    "benchmark": MINUTE_MS,
     "profile": 15 * MINUTE_MS,
-    "focus": 5 * MINUTE_MS,
+    "focus": MINUTE_MS,
     "daily": DAY_MS,
 }
 
@@ -1159,6 +1162,8 @@ class CollectorV4Reader:
                 "boot_ids": boots_seen,
                 "start_ms": start_ms,
                 "end_ms": end_ms,
+                "native_storage_resolution_ms": step,
+                "aggregation_window_ms": end_ms - start_ms,
                 "records": len(rows),
                 "expected_minutes": expected_minutes,
                 "observed_minutes": obs_min,

@@ -7,7 +7,7 @@ Covers:
    (`claim_epoch` rejects late zombie responses), and Tier 2 -> Tier 3 follow-up chain.
 3. Original decimal `150 MB/day` (`150_000_000` B = `143.05 MiB`) target consistency,
    measured payload vs estimated overhead vs unavailable LLM usage separation.
-4. Collector V4 benchmark lane alignment matches `collector_v4.V4_LANES` (15m = 900_000 ms).
+4. Collector V4 lane alignment matches `collector_v4.V4_LANES` (benchmark/focus=1m, flow=5m, profile=15m, daily=1d).
 5. Controlled C05 three-way scenario harness smoke verification (A: WP1 vs B: Tier 1 vs C: Arch D).
 """
 from decimal import Decimal
@@ -122,8 +122,30 @@ class P06BQualificationTests(unittest.TestCase):
         self.assertIsNone(bw['llm_bytes'])
 
     def test_v4_lane_alignment_matches_collector_v4_single_source(self):
+        self.assertEqual(cv4.V4_LANES['benchmark'], 60_000)
+        self.assertEqual(cv4.V4_LANES['focus'], 60_000)
+        self.assertEqual(cv4.V4_LANES['flow'], 300_000)
+        self.assertEqual(cv4.V4_LANES['profile'], 900_000)
+        self.assertEqual(cv4.V4_LANES['daily'], 86_400_000)
         for lane, step in cv4.V4_LANES.items():
             self.assertEqual(rt.SharedEvidenceHub._V4_LANE_MS.get(lane), step, f'mismatch on lane {lane}')
+
+    def test_jackal_shared_c05_thread_state_and_rotation(self):
+        with tempfile.TemporaryDirectory() as td:
+            st = st_mod.C05StateStore(Path(td) / 'c05.sqlite3')
+            s0 = st.get_c05_thread_state()
+            self.assertEqual(s0['agent_name'], 'Jackal')
+            self.assertIsNone(s0['thread_id'])
+            s1 = st.update_c05_thread_state(thread_id='th-jackal-c05-1', context_compact_after_turns=2)
+            self.assertEqual(s1['thread_generation'], 1)
+            s2 = st.update_c05_thread_state(increment_turns=True)
+            self.assertFalse(s2['needs_thread_rotation'])
+            s3 = st.update_c05_thread_state(increment_turns=True)
+            self.assertTrue(s3['needs_thread_rotation'])
+            s4 = st.update_c05_thread_state(thread_id='th-jackal-c05-2', rotate_reason='context_limit')
+            self.assertEqual(s4['thread_generation'], 2)
+            self.assertEqual(s4['turn_count'], 0)
+            self.assertFalse(s4['needs_thread_rotation'])
 
     def test_openbot_webhook_signature_contract_and_delivery(self):
         received = []
