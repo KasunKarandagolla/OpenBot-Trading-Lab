@@ -837,7 +837,8 @@ class C05WorkerLoop:
                 except Exception:
                     pass
             return {
-                'status': 'committed', 'kind': kind, 'request_id': request_id,
+                'status': 'committed', 'applied': True, 'application_outcome': 'applied',
+                'kind': kind, 'request_id': request_id,
                 'bulletin': bulletin, 'enqueued_tier3': enqueued_t3,
                 'shared_c05_thread': thread_st,
                 'execution_authorized': False,
@@ -966,6 +967,23 @@ class C05WorkerLoop:
                             'reason': f'{sym}:{reason_txt}',
                         })
                         continue
+                elif kind == 'tier2_shock':
+                    # Selectively warm any routed active plan symbols so follow-up Tier 3 snapshots use real fresh ticks!
+                    routing = (req.get('response') or {}).get('per_plan_routing') or {}
+                    stale_syms = []
+                    for pid_r, act_r in routing.items():
+                        if act_r != 'trigger_tier3_reassessment':
+                            continue
+                        pr = self.runtime.store.get_plan(pid_r)
+                        if pr is None:
+                            continue
+                        rsym = pr['symbol']
+                        rf = self.runtime.hub.evidence_freshness(rsym, now_ms=now_ms, decision_ms=now_ms)
+                        rtk_ok = bool(rf.get('tick') and rf['tick'].get('eligible_at_decision') is True and not rf['tick'].get('clock_inconsistent'))
+                        if not rtk_ok and rsym not in stale_syms:
+                            stale_syms.append(rsym)
+                    if stale_syms and self.enable_public_network and self.runtime.hub.native_client is not None:
+                        self.runtime.hub.poll_native_ticks(stale_syms, include_funding=False, now_ms=now_ms)
                 sub = self.submit_host_response(
                     rid,
                     req.get('response') or {},
@@ -1565,7 +1583,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     sp_rh.add_argument('--db', required=True)
     sp_rh.add_argument('--bundle-id', required=True)
 
-    sp_sub = sub.add_parser('submit-response', help='Submit a host LLM JSON response (queues tier3_consult durably for the running worker by default)')
+    sp_sub = sub.add_parser('submit-response', help='Submit a host LLM JSON response (queues tier2_shock and tier3_consult durably for the running worker by default)')
     sp_sub.add_argument('--db', required=True)
     sp_sub.add_argument('--request-id', required=True)
     sp_sub.add_argument('--response-file', required=True)
@@ -1575,7 +1593,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     sp_sub.add_argument('--claimant')
     sp_sub.add_argument('--claim-epoch', type=int)
     sp_sub.add_argument('--apply-mode', choices=('auto', 'queue', 'direct'), default='auto',
-                        help='auto queues tier3_consult durably for warm-hub worker application and commits compile/tier2 immediately')
+                        help='auto queues tier2_shock and tier3_consult durably for warm-hub worker application and commits c05_compile immediately')
 
     a = p.parse_args(argv)
     worker = _build_worker_from_args(a)
@@ -1634,7 +1652,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             if existing is None:
                 raise C05StateError(f'unknown request_id: {a.request_id}')
             mode = getattr(a, 'apply_mode', 'auto')
-            use_queue = (mode == 'queue') or (mode == 'auto' and existing['kind'] == 'tier3_consult')
+            use_queue = (mode == 'queue') or (mode == 'auto' and existing['kind'] in ('tier2_shock', 'tier3_consult'))
             if use_queue:
                 out = worker.queue_host_response(
                     a.request_id, resp, usage=usage_obj, host_meta=host_meta, expected_claim_epoch=a.claim_epoch,

@@ -293,19 +293,24 @@ class TestRC4DurableResponseQueue(unittest.TestCase):
                         'affected_dependencies': ['high_positive'],
                         'per_plan_routing': {pid: 'trigger_tier3_reassessment'},
                     }), encoding='utf-8')
-                    _run_cli([
+                    out_t2 = _run_cli([
                         'submit-response', '--db', str(db), '--request-id', t2['request_id'],
                         '--response-file', str(rf), '--claimant', 'jackal-c05-shared',
                         '--claim-epoch', str(c2['claim_epoch']),
                     ])
-                    t3_reqs = rt2.store.list_host_requests(statuses=('pending',), kind='tier3_consult')
-                    self.assertEqual(len(t3_reqs), 1)
-                    self.assertEqual(t3_reqs[0]['webhook_attempts'], 0)
+                    self.assertEqual(out_t2['status'], 'queued')
+                    self.assertFalse(out_t2['applied'])
+                    self.assertEqual(rt2.store.get_host_request(t2['request_id'])['status'], 'response_queued')
 
-                    # Running worker automatically dispatches follow-up Tier 3 webhook
+                    # Warm live tick in running worker ensures follow-up Tier 3 gets data_freshness_ok=True + real price band!
+                    rt2.hub.ingest_tick('BTCUSDT', last=100.2, observation_ms=now + 1500, available_ms=now + 1500)
                     w.run_once(now_ms=now + 1500)
                     time.sleep(0.4)
+                    t3_reqs = rt2.store.list_host_requests(statuses=('pending',), kind='tier3_consult')
+                    self.assertEqual(len(t3_reqs), 1)
                     t3_after = rt2.store.get_host_request(t3_reqs[0]['request_id'])
+                    self.assertTrue(t3_after['staleness_snapshot']['data_freshness_ok'])
+                    self.assertIsNotNone(t3_after['staleness_snapshot']['symbol_price_band'][0])
                     self.assertEqual(t3_after['webhook_attempts'], 1)
                     self.assertIsNotNone(t3_after['webhook_delivered_ms'])
                     types = [r['type'] for r in received]
