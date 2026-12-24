@@ -691,38 +691,113 @@ class SharedEvidenceHub:
     def read_compatible_history(
         self, symbol: str, lane: str, *, max_end_ms: Optional[int] = None, limit: int = 500,
     ) -> Dict[str, Any]:
-        """RC5 §32: Bounded read-only reuse of compatible closed history from research `market_cache_v2.sqlite`.
+        """RC5 §32 / RC5-F04: Bounded read-only reuse of compatible closed history from `market_cache_v2.sqlite`.
 
-        Never opens RW, never blocks long, never serves stale live quotes/order books as current,
-        and cleanly returns status='missing'|'empty'|'locked' so C05 falls back independently.
+        Matches `market_cache.read_compatible_bars()`'s canonical short-key schema
+        (`t, ct, o, h, l, c, v, qv, tb, tq, tc, source`), validates every bar explicitly,
+        calls `ingest_bar()` with keyword arguments, and distinguishes requested/retrieved/
+        validated/ingested/duplicate/rejected counts. Never reports 'ok' when retrieved > 0
+        but zero usable bars entered the hub.
         """
+        import math as _m
+        req_limit = max(1, int(limit))
+        base = {
+            'requested': req_limit, 'retrieved': 0, 'validated': 0, 'ingested': 0,
+            'duplicates': 0, 'rejected': 0, 'rejected_reasons': [], 'missing_intervals': [],
+            'bar_count': 0, 'rows': [], 'source': 'market_cache_v2',
+        }
         if self.market_cache_path is None:
-            return {'status': 'missing', 'reason': 'market_cache_path_not_configured', 'rows': [], 'bar_count': 0}
+            return {**base, 'status': 'missing', 'reason': 'market_cache_path_not_configured'}
         try:
             import market_cache as _mc
             res = _mc.read_compatible_bars(
                 self.market_cache_path, str(symbol), str(lane),
-                max_end_ms=max_end_ms, limit=limit,
+                max_end_ms=max_end_ms, limit=req_limit,
             )
-            if res.get('status') == 'ok' and res.get('rows'):
-                for r in res['rows']:
-                    try:
-                        # Ingest closed historical bars with honest observation/availability timestamps.
-                        ct = int(r.get('close_time_ms') or r.get('open_time_ms') or 0)
-                        ot = int(r.get('open_time_ms') or 0)
-                        if ct > 0 and ot > 0:
-                            self.ingest_bar(
-                                str(symbol), str(lane),
-                                {'t': ot, 'T': ct, 'o': r['open'], 'h': r['high'], 'l': r['low'], 'c': r['close'],
-                                 'v': r.get('volume', 0.0), 'qv': r.get('quote_volume', 0.0), 'x': True},
-                                available_ms=ct,
-                                source_lineage={'source': 'market_cache_v2_readonly', 'bar_source': r.get('source', 'native')},
-                            )
-                    except Exception:
-                        continue
-            return res
         except Exception as exc:
-            return {'status': 'error', 'reason': str(exc)[:160], 'rows': [], 'bar_count': 0}
+            return {**base, 'status': 'error', 'reason': str(exc)[:160]}
+        st = res.get('status')
+        raw_rows = list(res.get('rows') or ())
+        out = {**base, **{k: v for k, v in res.items() if k not in ('rows', 'bar_count', 'status')},
+               'requested': req_limit, 'retrieved': len(raw_rows), 'status': st, 'rows': raw_rows}
+        if st != 'ok' or not raw_rows:
+            return out
+
+        def _fin(val: Any) -> Optional[float]:
+            if isinstance(val, bool) or val is None:
+                return None
+            try:
+                f = float(val)
+                return f if _m.isfinite(f) else None
+            except (TypeError, ValueError):
+                return None
+
+        lane_ms = int(ws1.LANES.get(str(lane), 0))
+        existing_ts = {int(b['t']) for b in self.bar_history(str(symbol), str(lane), closed_only=True)}
+        prev_t: Optional[int] = None
+        validated = ingested = duplicates = rejected = 0
+        reasons: List[str] = []
+        missing_intervals: List[List[int]] = []
+        for r in raw_rows:
+            if not isinstance(r, dict):
+                rejected += 1
+                reasons.append('non_dict_row')
+                continue
+            ot_raw = r.get('t') if 't' in r else r.get('open_time_ms')
+            ct_raw = r.get('ct') if 'ct' in r else r.get('close_time_ms')
+            o_v = _fin(r.get('o') if 'o' in r else r.get('open'))
+            h_v = _fin(r.get('h') if 'h' in r else r.get('high'))
+            l_v = _fin(r.get('l') if 'l' in r else r.get('low'))
+            c_v = _fin(r.get('c') if 'c' in r else r.get('close'))
+            v_v = _fin(r.get('v') if 'v' in r else r.get('volume'))
+            qv_v = _fin(r.get('qv') if 'qv' in r else r.get('quote_volume'))
+            tb_v = _fin(r.get('tb') if 'tb' in r else r.get('taker_buy_base'))
+            tq_v = _fin(r.get('tq') if 'tq' in r else r.get('taker_buy_quote'))
+            tc_raw = r.get('tc') if 'tc' in r else r.get('trade_count')
+            if (ot_raw is None or ct_raw is None or o_v is None or h_v is None or l_v is None or c_v is None
+                    or o_v <= 0 or h_v <= 0 or l_v <= 0 or c_v <= 0 or h_v < l_v):
+                rejected += 1
+                reasons.append(f'invalid_ohlc_or_ts:{ot_raw}')
+                continue
+            try:
+                ot, ct = int(ot_raw), int(ct_raw)
+            except (TypeError, ValueError):
+                rejected += 1
+                reasons.append('non_integer_ts')
+                continue
+            if ct < ot or (max_end_ms is not None and ct > int(max_end_ms)):
+                rejected += 1
+                reasons.append(f'ts_out_of_bounds:{ot}-{ct}')
+                continue
+            if prev_t is not None and lane_ms > 0 and (ot - prev_t) > lane_ms:
+                missing_intervals.append([prev_t + lane_ms, ot - 1])
+            prev_t = ot
+            validated += 1
+            if ot in existing_ts:
+                duplicates += 1
+                continue
+            self.ingest_bar(
+                str(symbol), str(lane),
+                open_time_ms=ot, close_time_ms=ct,
+                o=o_v, h=h_v, l=l_v, c=c_v,
+                v=(0.0 if v_v is None else v_v),
+                qv=(0.0 if qv_v is None else qv_v),
+                tb=tb_v, tq=tq_v,
+                trade_count=(int(tc_raw) if isinstance(tc_raw, int) and not isinstance(tc_raw, bool) else None),
+                closed=True, observation_ms=ct, available_ms=ct,
+                source_lineage={'source': 'market_cache_v2_readonly', 'bar_source': r.get('source', 'native')},
+            )
+            existing_ts.add(ot)
+            ingested += 1
+        out.update(
+            validated=validated, ingested=ingested, duplicates=duplicates,
+            rejected=rejected, rejected_reasons=reasons[:20],
+            missing_intervals=missing_intervals[:20], bar_count=ingested + duplicates,
+        )
+        if len(raw_rows) > 0 and ingested == 0 and duplicates == 0:
+            out['status'] = 'incompatible'
+            out['reason'] = 'no_valid_bars_ingested'
+        return out
 
     def refresh_funding_info(self, *, now_ms: Optional[int] = None, max_age_ms: int = 6 * 3_600_000, force: bool = False) -> bool:
         """Fetch `/fapi/v1/fundingInfo` with restart-safe disk cache (6h default TTL for exchange schedule metadata)."""
@@ -737,7 +812,10 @@ class SharedEvidenceHub:
             if isinstance(raw, list):
                 self.ingest_funding_info(raw, fetched_ms=now)
                 self._save_funding_info_cache(ttl_s=max(1, int(max_age_ms // 1000)))
-                self._sync_native_bandwidth(ts_ms=now, note='c05_funding_info', dedup_key=f'funding_info:{now // max(1, max_age_ms)}')
+                self._sync_native_bandwidth(
+                    ts_ms=now, note='c05_funding_info', transport='rest',
+                    dedup_key=f'funding_info:{now}:{uuid.uuid4().hex[:12]}',
+                )
                 return True
         except Exception:
             pass
@@ -1187,7 +1265,10 @@ class SharedEvidenceHub:
                 out[ln] = entry
         return out
 
-    def _sync_native_bandwidth(self, *, ts_ms: Optional[int] = None, note: str = 'c05_native_poll', dedup_key: Optional[str] = None) -> int:
+    def _sync_native_bandwidth(
+        self, *, ts_ms: Optional[int] = None, note: str = 'c05_native_poll',
+        dedup_key: Optional[str] = None, transport: str = 'rest',
+    ) -> int:
         """Record incremental measured bytes from native_client into DailyBandwidthLedger."""
         if self.native_client is None or self._bw_ledger is None:
             return 0
@@ -1199,10 +1280,11 @@ class SharedEvidenceHub:
                 if delta <= 0:
                     return 0
                 self._last_native_bytes_recorded = cur_bytes
+            eff_key = dedup_key or f'{note}:{ts_ms or store_mod._now_ms()}:{uuid.uuid4().hex[:12]}'
             try:
                 self._bw_ledger.record_bytes(
                     'native', delta, ts_ms=ts_ms, bytes_basis='measured', note=note,
-                    run_id=self.run_id, dedup_key=dedup_key,
+                    run_id=self.run_id, dedup_key=eff_key, transport=transport,
                 )
             except TypeError:
                 self._bw_ledger.record_bytes('native', delta, ts_ms=ts_ms, bytes_basis='measured', note=note)
@@ -1385,65 +1467,67 @@ class SharedEvidenceHub:
     def latest_v4(
         self, symbol: str, lane: Optional[str], *, window_ms: Optional[int] = None, capability: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
-        """Return latest eligible V4 observation respecting exact requested timeframe/window.
+        """Return latest eligible V4 observation with unambiguous timeframe/window resolution (RC5-F10).
 
-        NEVER silently substitutes a 1-hour rolling aggregate for a requested ``5m`` metric!
+        - Explicit timeframe aliases (e.g. ``5m``, ``1h``) or ``window_ms`` return ONLY that exact window.
+        - Legacy untagged canonical lanes (e.g. ``'flow'`` with ``window_ms=None``) deterministically
+          resolve to the canonical default window (``_V4_LANE_DEFAULT_WINDOW_MS``: ``flow`` -> ``3_600_000``),
+          NEVER whichever timeframe happened to be inserted first!
+        - When ``lane is None``, returns ``None`` if multiple distinct ``(lane, window_ms)`` records exist
+          so callers cannot receive an arbitrary observation.
         """
         with self._lock:
             if self._v4_outage:
                 return None
             if lane is not None:
                 lstr = str(lane)
-                req_win = int(window_ms) if window_ms is not None else self._V4_TF_WINDOW_MS.get(lstr)
-                norm_lane, _ = self.resolve_v4_lane_and_window(lstr, capability=capability, default_window_ms=req_win)
-                if req_win is not None:
-                    exact = self._v4_window_metrics.get((symbol, norm_lane, req_win))
-                    if exact is not None:
-                        return copy.deepcopy(exact)
-                    # Check legacy slot ONLY if its recorded window matches (or is untagged legacy).
-                    cand = self._v4_metrics.get((symbol, lstr))
-                    if cand is not None and cand.get('window_ms') in (None, req_win):
-                        return copy.deepcopy(cand)
-                    cand_n = self._v4_metrics.get((symbol, norm_lane))
-                    if cand_n is not None and cand_n.get('window_ms') == req_win:
-                        return copy.deepcopy(cand_n)
-                    # Explicit mismatch: do NOT silently fall back to a different timeframe window!
-                    return None
-                if (symbol, lstr) in self._v4_metrics:
-                    return copy.deepcopy(self._v4_metrics[(symbol, lstr)])
-                if (symbol, norm_lane) in self._v4_metrics:
-                    return copy.deepcopy(self._v4_metrics[(symbol, norm_lane)])
+                norm_lane, def_win = self.resolve_v4_lane_and_window(lstr, capability=capability, default_window_ms=window_ms)
+                req_win = int(window_ms) if window_ms is not None else (
+                    self._V4_TF_WINDOW_MS.get(lstr) or self._V4_LANE_DEFAULT_WINDOW_MS.get(norm_lane, def_win)
+                )
+                exact = self._v4_window_metrics.get((symbol, norm_lane, req_win))
+                if exact is not None:
+                    return copy.deepcopy(exact)
+                cand = self._v4_metrics.get((symbol, lstr))
+                if cand is not None and cand.get('window_ms') in (None, req_win):
+                    return copy.deepcopy(cand)
+                cand_n = self._v4_metrics.get((symbol, norm_lane))
+                if cand_n is not None and cand_n.get('window_ms') in (None, req_win):
+                    return copy.deepcopy(cand_n)
                 return None
-            for (s, _l), val in self._v4_metrics.items():
-                if s == symbol:
-                    return copy.deepcopy(val)
-            return None
+            matches = [val for (s, _l, _w), val in self._v4_window_metrics.items() if s == symbol]
+            if not matches:
+                matches = [val for (s, _l), val in self._v4_metrics.items() if s == symbol]
+            return copy.deepcopy(matches[0]) if len(matches) == 1 else None
 
     def v4_history(
         self, symbol: str, lane: Optional[str], *, window_ms: Optional[int] = None, capability: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
-        """Return V4 history strictly scoped to the requested timeframe window when specified."""
+        """Return V4 history strictly scoped to a single unambiguous timeframe/window (RC5-F10).
+
+        Legacy untagged calls (e.g. ``lane='flow', window_ms=None``) deterministically scope
+        to ``_V4_LANE_DEFAULT_WINDOW_MS`` and NEVER mix ``5m`` and ``1h`` records!
+        """
         with self._lock:
             if self._v4_outage:
                 return []
             if lane is not None:
                 lstr = str(lane)
-                req_win = int(window_ms) if window_ms is not None else self._V4_TF_WINDOW_MS.get(lstr)
-                norm_lane, _ = self.resolve_v4_lane_and_window(lstr, capability=capability, default_window_ms=req_win)
-                if req_win is not None:
-                    whist = self._v4_window_history.get((symbol, norm_lane, req_win))
-                    if whist:
-                        return copy.deepcopy(whist)
-                    cand = [
-                        r for r in (self._v4_history.get((symbol, lstr)) or self._v4_history.get((symbol, norm_lane)) or [])
-                        if r.get('window_ms') == req_win or (r.get('requested_lane') == lstr and r.get('window_ms') in (None, req_win))
-                    ]
-                    return copy.deepcopy(cand)
-                hist = self._v4_history.get((symbol, lstr)) or self._v4_history.get((symbol, norm_lane)) or []
-                return copy.deepcopy(hist)
-            for (s, _l), hist in self._v4_history.items():
-                if s == symbol:
-                    return copy.deepcopy(hist)
+                norm_lane, def_win = self.resolve_v4_lane_and_window(lstr, capability=capability, default_window_ms=window_ms)
+                req_win = int(window_ms) if window_ms is not None else (
+                    self._V4_TF_WINDOW_MS.get(lstr) or self._V4_LANE_DEFAULT_WINDOW_MS.get(norm_lane, def_win)
+                )
+                whist = self._v4_window_history.get((symbol, norm_lane, req_win))
+                if whist:
+                    return copy.deepcopy(whist)
+                cand = [
+                    r for r in (self._v4_history.get((symbol, lstr)) or self._v4_history.get((symbol, norm_lane)) or [])
+                    if r.get('window_ms') == req_win or (r.get('window_ms') is None and r.get('requested_lane') in (lstr, norm_lane))
+                ]
+                return copy.deepcopy(cand)
+            keys = [k for k in self._v4_window_history if k[0] == symbol]
+            if len(keys) == 1:
+                return copy.deepcopy(self._v4_window_history[keys[0]])
             return []
 
     def tick_history(self, symbol: str) -> List[Dict[str, Any]]:
@@ -2186,10 +2270,39 @@ class Tier3ConsultationManager:
                     'validation': {'status': 'hard_incompatible', 'hard_reasons': [f'not_monitor_only:{prec["state"]}'], 'relevance_reasons': []},
                     'execution_authorized': False,
                 }
+            # RC5-F11: Schema-aware merge of known nested strategy sections (preserving untouched fields).
+            _NESTED_SECTIONS = {
+                'entry_policy': ('elastic_tolerance', 'missed_move_cancel'),
+                'stops_and_targets': (),
+                'sizing_and_costs': (),
+                'clocks': (),
+                'market_dependency_profile': (),
+                'worker_autonomy': (),
+                'wake_triggers': (),
+                'fallback_behavior': (),
+            }
             updates = response.get('updates') or response.get('plan') or {}
             merged_plan = copy.deepcopy(prec['plan'])
             for uk, uv in updates.items():
-                merged_plan[uk] = copy.deepcopy(uv)
+                if uk in _NESTED_SECTIONS and isinstance(uv, dict) and isinstance(merged_plan.get(uk), dict):
+                    base_sec = copy.deepcopy(merged_plan[uk])
+                    sub_keys = set(_NESTED_SECTIONS[uk])
+                    for sk, sv in uv.items():
+                        if sk in sub_keys and isinstance(sv, dict) and isinstance(base_sec.get(sk), dict):
+                            sub_sec = copy.deepcopy(base_sec[sk])
+                            for ssk, ssv in sv.items():
+                                if ssv is None:
+                                    sub_sec.pop(ssk, None)
+                                else:
+                                    sub_sec[ssk] = copy.deepcopy(ssv)
+                            base_sec[sk] = sub_sec
+                        elif sv is None:
+                            base_sec.pop(sk, None)
+                        else:
+                            base_sec[sk] = copy.deepcopy(sv)
+                    merged_plan[uk] = base_sec
+                else:
+                    merged_plan[uk] = copy.deepcopy(uv)
             merged_plan['disposition'] = 'prepare'
             merged_plan['execution_authorized'] = False
             eff_dir = response.get('direction') or merged_plan.get('direction') or prec.get('direction')
@@ -2235,17 +2348,25 @@ class Tier3ConsultationManager:
                                            'requested_risk_usd': req_risk, 'remaining_usd': cl_rem},
                             'execution_authorized': False,
                         }
-            # Promote atomically WITHOUT weakening revise_plan_in_place's risk-raise guard:
-            # supersede the original MONITOR_ONLY record and insert a versioned ARMED child plan
-            # linked via parent_plan_id and exposure_lineage_id.
-            new_pid = compiler._plan_key(prec['bundle_id'], f"{merged_plan.get('opportunity_id', prec['symbol'])}:promo:{now}", merged_plan.get('scenario_id'))
+            # RC5-F11: Single atomic transaction covers parent supersession, child creation,
+            # promotion event, AND compact decision evidence (zero orphaned events on rollback!).
+            promo_key = f"{merged_plan.get('opportunity_id', prec['symbol'])}:promo:{snapshot['plan_revision']}"
+            new_pid = compiler._plan_key(prec['bundle_id'], promo_key, merged_plan.get('scenario_id'))
             reason = response.get('reason') or 'tier3_promote_monitor_only'
+            ev_id = f'promo:{plan_id}:{new_pid}'
             with self.store._tx() as conn:
                 cur_row = conn.execute('SELECT * FROM plans WHERE plan_id=?', (plan_id,)).fetchone()
                 if cur_row is None or cur_row['state'] != 'MONITOR_ONLY' or int(cur_row['plan_revision']) != int(snapshot['plan_revision']):
                     return {
                         'applied': False,
                         'validation': {'status': 'hard_incompatible', 'hard_reasons': ['monitor_only_state_or_revision_changed'], 'relevance_reasons': []},
+                        'execution_authorized': False,
+                    }
+                dup_child = conn.execute('SELECT plan_id FROM plans WHERE plan_id=?', (new_pid,)).fetchone()
+                if dup_child is not None:
+                    return {
+                        'applied': False,
+                        'validation': {'status': 'duplicate_promotion', 'existing_plan_id': new_pid},
                         'execution_authorized': False,
                     }
                 conn.execute(
@@ -2274,10 +2395,22 @@ class Tier3ConsultationManager:
                         now, now,
                     ),
                 )
-            self.store.record_event_idempotent(
-                f'promo:{plan_id}:{new_pid}', 'MONITOR_ONLY_PROMOTED', plan_id=new_pid,
-                payload={'parent_plan_id': plan_id, 'risk_usd': req_risk, 'reason': reason}, ts_ms=now,
-            )
+                conn.execute(
+                    """
+                    INSERT INTO events(event_id, plan_id, position_id, ts_ms, event_type, epistemic_class, payload_json)
+                    VALUES (?, ?, NULL, ?, 'MONITOR_ONLY_PROMOTED', 'observed_live_shadow_decision', ?)
+                    """,
+                    (ev_id, new_pid, now, json.dumps({'parent_plan_id': plan_id, 'risk_usd': req_risk, 'reason': reason}, separators=(',', ':'))),
+                )
+                import c05_decision_evidence as _de
+                ev_rec = _de.build_decision_evidence(
+                    'monitor_only_promoted', plan_id=new_pid, symbol=prec['symbol'],
+                    plan_revision=1, state_from='MONITOR_ONLY', state_to='ARMED',
+                    reason=reason, price=current_price,
+                    evaluation_ms=now, transition_ms=now,
+                    metrics={'risk_usd': req_risk, 'parent_plan_id': plan_id},
+                )
+                self.store._insert_decision_evidence(conn, ev_rec, evidence_id=f'de-{ev_id}', ts_ms=now)
             return {'applied': True, 'action': 'promote_monitor_only', 'state': 'ARMED',
                     'plan_id': new_pid, 'parent_plan_id': plan_id, 'plan_revision': 1, 'execution_authorized': False}
         if action == 'suspend':
@@ -2807,12 +2940,54 @@ class Tier1Worker:
                 prec['profile_tier'] = new_tier
             in_region = (rlo <= price <= rhi)
             conf_val = engine.eval_expr(plan.get('confirmation_expr'), metrics_map, view, now) if plan.get('confirmation_expr') else True
-            # RC5 §16: Material contradictory confirmation on a resting order emits a reassessment wake
-            # so obsolete confirmation never protects a working order indefinitely.
-            if prec['state'] == 'SIM_ORDER_SUBMITTED' and conf_val is False:
-                wake_candidates.append({
-                    'plan_id': pid, 'reason': 'confirmation_contradicted', 'episode_key': 'conf_contradicted',
-                })
+            # RC5-F02: Material contradictory confirmation on a resting order blocks unauthorized
+            # new fills on the SAME tick AND subsequent ticks until validly reassessed or recovered!
+            conf_mode = str(ep.get('confirmation_mode') or 'mandatory').lower()
+            allow_conf_recovery = bool(ep.get('allow_confirmation_recovery', True))
+            wo_flag_key = f'working_order:{pid}'
+            wo_flag = self.store.get_meta(wo_flag_key) or {} if prec['state'] == 'SIM_ORDER_SUBMITTED' else {}
+            if prec['state'] == 'SIM_ORDER_SUBMITTED':
+                if conf_val is False:
+                    if not wo_flag.get('confirmation_contradicted'):
+                        wo_flag['confirmation_contradicted'] = True
+                        wo_flag['confirmation_contradicted_ms'] = now
+                        self.store.set_meta(wo_flag_key, wo_flag, ts_ms=now)
+                    wake_candidates.append({
+                        'plan_id': pid, 'reason': 'confirmation_contradicted', 'episode_key': 'conf_contradicted',
+                    })
+                    if conf_mode != 'advisory':
+                        self.store.release_portfolio_risk(pid, ts_ms=now)
+                        actions.append({
+                            'plan_id': pid, 'action': 'FILL_BLOCKED_CONFIRMATION_CONTRADICTED',
+                            'confirmation_mode': conf_mode,
+                        })
+                        try:
+                            import c05_decision_evidence as _de
+                            self.store.record_decision_evidence(
+                                _de.build_decision_evidence(
+                                    'confirmation_contradicted', plan_id=pid, symbol=prec['symbol'],
+                                    plan_revision=prec['plan_revision'], state_from=prec['state'], state_to=prec['state'],
+                                    reason='mandatory_confirmation_contradicted',
+                                    price=price, evaluation_ms=now, transition_ms=now,
+                                    metrics={'confirmation_mode': conf_mode},
+                                ),
+                                ts_ms=now,
+                            )
+                        except Exception:
+                            pass
+                        continue
+                elif conf_val is True and wo_flag.get('confirmation_contradicted'):
+                    if allow_conf_recovery and not wo_flag.get('require_llm_resume'):
+                        wo_flag['confirmation_contradicted'] = False
+                        wo_flag['confirmation_recovered_ms'] = now
+                        self.store.set_meta(wo_flag_key, wo_flag, ts_ms=now)
+                    elif conf_mode != 'advisory':
+                        actions.append({'plan_id': pid, 'action': 'FILL_BLOCKED_AWAITING_REASSESSMENT'})
+                        continue
+                elif conf_val is None and wo_flag.get('confirmation_contradicted') and conf_mode != 'advisory':
+                    # Contradiction stays latched while confirmation evidence is unavailable/unknown.
+                    actions.append({'plan_id': pid, 'action': 'FILL_BLOCKED_CONFIRMATION_CONTRADICTED', 'confirmation_mode': conf_mode})
+                    continue
             # Already-submitted working passive order stays eligible for bar fill evaluation
             if prec['state'] == 'SIM_ORDER_SUBMITTED' or (in_region and conf_val is True):
                 if prec['state'] == 'ARMED':
@@ -2868,32 +3043,91 @@ class Tier1Worker:
                                 )
                         else:
                             lim_px = float(wo['working_limit_price'])
+                            notional = float(wo.get('working_notional_usd') or notional)
                             if ep.get('allow_elastic_repricing') is True and order_type == 'limit':
                                 tk_sym = self.hub.latest_tick(prec['symbol']) or {}
                                 tick_sz = ep.get('tick_size') or tk_sym.get('tick_size')
                                 vol_bps = tk_sym.get('volatility_bps')
+                                bb = tk_sym.get('bid')
+                                ba = tk_sym.get('ask')
+                                bbo_age_ok = (
+                                    bb is not None and ba is not None and float(bb) > 0 and float(ba) > 0
+                                    and (now - int(tk_sym.get('available_ms') or tk_sym.get('ts_ms') or now)) <= int(ep.get('max_bbo_age_ms') or 15_000)
+                                )
+                                cap_sum = self.portfolio.risk_capacity_summary() if self.portfolio is not None else {}
+                                cl_id = prec.get('cluster_id')
+                                cl_rem = (
+                                    ((cap_sum.get('cluster_risk') or {}).get(cl_id) or {}).get('remaining_risk_usd', cap_sum.get('max_cluster_risk_usd'))
+                                    if cl_id and cap_sum.get('max_cluster_risk_usd') is not None else None
+                                )
+                                pos_cur = self.store.get_open_position(prec['plan_id'])
+                                filled_not = float((pos_cur or {}).get('filled_notional_usd') or 0.0)
                                 rprop = sem.propose_reprice(
                                     plan, direction=prec['direction'], current_price=price,
                                     working_limit=lim_px,
                                     tick_size=(float(tick_sz) if tick_sz else None),
                                     volatility_bps=(float(vol_bps) if vol_bps else None),
+                                    best_bid=(float(bb) if bb is not None else None),
+                                    best_ask=(float(ba) if ba is not None else None),
+                                    bbo_fresh=bbo_age_ok,
+                                    notional_usd=notional,
+                                    filled_notional_usd=filled_not,
+                                    qty_step=(float(sz['qty_step']) if sz.get('qty_step') else None),
+                                    min_notional_usd=(float(sz['min_notional_usd']) if sz.get('min_notional_usd') else None),
+                                    portfolio_remaining_usd=cap_sum.get('remaining_portfolio_risk_usd'),
+                                    cluster_remaining_usd=cl_rem,
                                 )
                                 if rprop['action'] == 'reprice':
                                     old_lim = lim_px
+                                    old_not = notional
                                     lim_px = float(rprop['new_limit'])
+                                    if rprop.get('adjusted_notional_usd') is not None:
+                                        notional = float(rprop['adjusted_notional_usd'])
                                     wo['working_limit_price'] = lim_px
+                                    wo['working_notional_usd'] = notional
+                                    if rprop.get('adjusted_qty') is not None:
+                                        wo['working_qty'] = float(rprop['adjusted_qty'])
                                     wo['last_reprice_ms'] = now
                                     wo['reprice_count'] = int(wo.get('reprice_count') or 0) + 1
                                     self.store.set_meta(wo_key, wo, ts_ms=now)
-                                    actions.append({
+                                    ev_payload = {
                                         'plan_id': prec['plan_id'], 'action': 'ELASTIC_REPRICE',
                                         'old_limit': old_lim, 'new_limit': lim_px,
+                                        'old_notional_usd': old_not, 'new_notional_usd': notional,
+                                        'quantity_reduced': bool(rprop.get('quantity_reduced')),
+                                        'original_loss_usd': rprop.get('original_loss_usd'),
+                                        'new_loss_usd': rprop.get('new_loss_usd'),
+                                        'best_bid': rprop.get('best_bid'), 'best_ask': rprop.get('best_ask'),
+                                        'passive_verified': rprop.get('passive_verified'),
                                         'bound': rprop.get('bound'), 'remaining_r': rprop.get('remaining_r'),
-                                    })
+                                        'reason': rprop.get('reason'),
+                                    }
+                                    actions.append(ev_payload)
+                                    try:
+                                        import c05_decision_evidence as _de
+                                        self.store.record_decision_evidence(
+                                            _de.build_decision_evidence(
+                                                'elastic_reprice', plan_id=prec['plan_id'],
+                                                symbol=prec['symbol'], plan_revision=prec['plan_revision'],
+                                                state_from=prec['state'], state_to=prec['state'],
+                                                reason=str(rprop.get('reason') or 'bounded_passive_follow'),
+                                                price=price, evaluation_ms=now, transition_ms=now,
+                                                metrics=ev_payload,
+                                            ),
+                                            ts_ms=now,
+                                        )
+                                    except Exception:
+                                        pass
                                 elif rprop['action'] == 'reassess':
                                     wake_candidates.append({
                                         'plan_id': prec['plan_id'], 'reason': f"elastic_reprice_reassess:{rprop.get('reason')}",
                                         'episode_key': 'elastic_bound_reached',
+                                    })
+                                    actions.append({
+                                        'plan_id': prec['plan_id'], 'action': 'ELASTIC_REPRICE_DEFERRED',
+                                        'reason': rprop.get('reason'),
+                                        'original_loss_usd': rprop.get('original_loss_usd'),
+                                        'candidate_loss_usd': rprop.get('candidate_loss_usd'),
                                     })
 
                         # Candidate executed bars from independent hub bar history (never evicted by quote churn!)

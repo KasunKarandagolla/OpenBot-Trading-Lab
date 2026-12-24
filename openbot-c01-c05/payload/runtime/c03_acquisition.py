@@ -166,22 +166,27 @@ class SharedLedger:
     Does not observe unrelated external IP traffic; accounts only for this run's owned calls.
     """
 
-    # Transfer telemetry is batched in-memory and flushed under the ledger
-    # file lock every _TRANSFER_FLUSH_EVERY transfers / _TRANSFER_FLUSH_BYTES,
-    # on summary(), and at process exit (atexit): per-transfer full-file
-    # fsync writes measured ~14ms each on top of reserve/finish (~+58%
-    # serialized ledger IO per dispatch). A hard crash can lose up to
-    # _TRANSFER_FLUSH_EVERY-1 transfers of telemetry per process; attempt/
-    # weight/denial accounting remains persisted per dispatch as before.
+    # Transfer telemetry is durably appended per completed transfer to a compact
+    # sidecar WAL (`<ledger>.transfers.jsonl`, flushed to OS cache without a
+    # full-ledger fsync per small transfer) and folded atomically into the main
+    # JSON ledger every _TRANSFER_FLUSH_EVERY transfers / _TRANSFER_FLUSH_BYTES,
+    # on large transfers (>= _LARGE_TRANSFER_FLUSH_BYTES), on reopen, on
+    # summary(), and at process exit (atexit). Replay is idempotent via unique
+    # `transfer_id` tracking in `applied_transfer_ids` so abrupt crashes after
+    # transfer measurement neither lose completed small transfers nor double-count
+    # them. Unavoidable measurement boundary: a termination occurring *before*
+    # `record_transfer()` writes its WAL line cannot be recovered.
     _TRANSFER_FLUSH_EVERY = 32
     _TRANSFER_FLUSH_BYTES = 1024 * 1024
     _LARGE_TRANSFER_FLUSH_BYTES = 65_536
+    _MAX_APPLIED_TRANSFER_IDS = 2048
 
     def __init__(self, path, run_id=None, max_attempts=None, caps=None, clock=time.time,
                  *, transfer_flush_every=None, transfer_flush_bytes=None, large_transfer_flush_bytes=None,
                  persist_transfers_immediately=False):
         self.path = validate_ledger_path(path).resolve()
         self.lock_path = self.path.with_name(self.path.name + '.lock')
+        self.transfers_wal_path = self.path.with_name(self.path.name + '.transfers.jsonl')
         self.clock = clock
         self._persist_transfers_immediately = bool(persist_transfers_immediately)
         self._flush_every = int(transfer_flush_every) if transfer_flush_every is not None else self._TRANSFER_FLUSH_EVERY
@@ -189,7 +194,7 @@ class SharedLedger:
         self._large_flush_bytes = int(large_transfer_flush_bytes) if large_transfer_flush_bytes is not None else self._LARGE_TRANSFER_FLUSH_BYTES
         self._thread_lock = threading.Lock()
         self._pending_lock = threading.Lock()
-        self._pending_transfers = {}  # domain -> [count, bytes, latency_ms]
+        self._pending_transfers = {}  # fallback in-memory map: domain -> [count, bytes, latency_ms]
         self._pending_count = 0
         self._pending_bytes = 0
         self._init_or_load(run_id, max_attempts, caps)
@@ -308,6 +313,7 @@ class SharedLedger:
                 if cap is not None:
                     d['cap'] = min(d['cap'], cap) if d.get('cap') is not None else cap
             self._write_unlocked(data)
+            self._replay_transfers_wal_unlocked(data)
 
     def _prune_domain(self, d, now_s):
         win = d.get('window_s') or 0
@@ -502,6 +508,81 @@ class SharedLedger:
                     ba['failures'] += 1
             self._write_unlocked(data)
 
+    def _append_transfer_wal_unlocked(self, rec):
+        self.transfers_wal_path.parent.mkdir(parents=True, exist_ok=True)
+        line = json.dumps(rec, ensure_ascii=False, separators=(',', ':'), allow_nan=False) + '\n'
+        with self.transfers_wal_path.open('a', encoding='utf-8', newline='\n') as fh:
+            fh.write(line)
+            fh.flush()
+
+    def _read_transfer_wal_unlocked(self):
+        if not self.transfers_wal_path.exists():
+            return []
+        entries = []
+        try:
+            with self.transfers_wal_path.open('r', encoding='utf-8', errors='replace') as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except ValueError:
+                        # Skip partial trailing line from abrupt termination mid-write.
+                        continue
+                    if isinstance(obj, dict) and isinstance(obj.get('id'), str) and isinstance(obj.get('d'), str):
+                        entries.append(obj)
+        except OSError:
+            return []
+        return entries
+
+    def _apply_transfer_entries_to_data(self, data, entries):
+        applied_list = list(data.get('applied_transfer_ids') or [])
+        applied_set = set(applied_list)
+        applied_count = 0
+        for rec in entries:
+            tid = rec.get('id')
+            if not tid or tid in applied_set:
+                continue
+            dom = rec.get('d')
+            if not isinstance(dom, str) or not dom:
+                continue
+            rb = rec.get('b')
+            lat = rec.get('l')
+            if rb is not None and (type(rb) is not int or rb < 0):
+                continue
+            if lat is not None and (isinstance(lat, bool) or not isinstance(lat, (int, float)) or lat < 0):
+                continue
+            d = data['domains'].setdefault(dom, {'window_s': 0, 'cap': None, 'events': [], 'inflight': {},
+                'last_observed_weight': None, 'last_observed_minute': None, 'attempts': 0, 'retries': 0,
+                'denials': 0, 'total_weight': 0, 'by_path': {}})
+            d['transfers'] = int(d.get('transfers', 0)) + 1
+            d['bytes_rx'] = int(d.get('bytes_rx', 0)) + (rb or 0)
+            d['latency_ms_total'] = float(d.get('latency_ms_total', 0.0)) + (float(lat) if lat is not None else 0.0)
+            applied_set.add(tid)
+            applied_list.append(tid)
+            applied_count += 1
+        if len(applied_list) > self._MAX_APPLIED_TRANSFER_IDS:
+            applied_list = applied_list[-self._MAX_APPLIED_TRANSFER_IDS:]
+        data['applied_transfer_ids'] = applied_list
+        return applied_count
+
+    def _replay_transfers_wal_unlocked(self, data):
+        wal_entries = self._read_transfer_wal_unlocked()
+        if not wal_entries:
+            return 0
+        applied = self._apply_transfer_entries_to_data(data, wal_entries)
+        if applied > 0:
+            self._write_unlocked(data)
+        try:
+            self.transfers_wal_path.unlink(missing_ok=True)
+        except OSError:
+            try:
+                self.transfers_wal_path.write_text('', encoding='utf-8')
+            except OSError:
+                pass
+        return applied
+
     def _queue_pending_locked(self, pending):
         for domain, (n, b, lat) in pending.items():
             cur = self._pending_transfers.setdefault(domain, [0, 0, 0.0])
@@ -509,22 +590,33 @@ class SharedLedger:
             self._pending_count += n
             self._pending_bytes += b
 
-    def flush_transfers(self):
-        """Merge batched transfer telemetry into the ledger file (additive,
-        under the file lock, so concurrent processes cannot lose counts).
-        Returns the number of transfers flushed; on failure the batch is
-        re-queued untouched and the exception propagates."""
+    def flush_transfers(self, *, _extra_entry=None):
+        """Merge pending WAL and in-memory transfer telemetry into the ledger file
+        atomically under the file lock (idempotent by `transfer_id`).
+
+        Truncates/removes the sidecar WAL ONLY AFTER the main ledger atomic
+        replace succeeds. Returns the number of newly applied transfers; on
+        failure any in-memory batch is re-queued untouched and the exception
+        propagates.
+        """
         with self._pending_lock:
             pending = self._pending_transfers
             self._pending_transfers = {}
             n_pending, b_pending = self._pending_count, self._pending_bytes
             self._pending_count = 0
             self._pending_bytes = 0
-        if not pending:
+        wal_exists = self.transfers_wal_path.exists()
+        if not pending and not wal_exists and _extra_entry is None:
             return 0
         try:
             with self._thread_lock, _file_lock(self.lock_path):
                 data = self._read_unlocked()
+                wal_entries = self._read_transfer_wal_unlocked()
+                entries = list(wal_entries)
+                if _extra_entry is not None:
+                    entries.append(_extra_entry)
+                wal_applied = self._apply_transfer_entries_to_data(data, entries) if entries else 0
+                mem_applied = 0
                 for domain, (n, b, lat) in pending.items():
                     d = data['domains'].setdefault(domain, {'window_s': 0, 'cap': None, 'events': [], 'inflight': {},
                         'last_observed_weight': None, 'last_observed_minute': None, 'attempts': 0, 'retries': 0,
@@ -532,49 +624,86 @@ class SharedLedger:
                     d['transfers'] = int(d.get('transfers', 0)) + n
                     d['bytes_rx'] = int(d.get('bytes_rx', 0)) + b
                     d['latency_ms_total'] = float(d.get('latency_ms_total', 0.0)) + lat
-                self._write_unlocked(data)
+                    mem_applied += n
+                if wal_applied > 0 or mem_applied > 0:
+                    self._write_unlocked(data)
+                if wal_exists or self.transfers_wal_path.exists():
+                    try:
+                        self.transfers_wal_path.unlink(missing_ok=True)
+                    except OSError:
+                        try:
+                            self.transfers_wal_path.write_text('', encoding='utf-8')
+                        except OSError:
+                            pass
         except Exception:
             with self._pending_lock:
                 self._queue_pending_locked(pending)
+                if _extra_entry is None and n_pending > len(pending):
+                    self._pending_count = max(self._pending_count, n_pending)
+                    self._pending_bytes = max(self._pending_bytes, b_pending)
             raise
-        return n_pending
+        return max(wal_applied + mem_applied, 0)
 
     def pending_transfers(self):
         with self._pending_lock:
             return self._pending_count
 
-    def record_transfer(self, domain, response_bytes=None, latency_ms=None, *, flush_immediate=False):
+    def record_transfer(self, domain, response_bytes=None, latency_ms=None, *, flush_immediate=False, transfer_id=None):
         """Record measured response bytes/latency for one completed dispatch.
 
         Bytes are measured at the transport (actual received payload), never
         estimated from weights. Unknown sizes stay uncounted (not zero-filled
         into a fabricated total): transfers with response_bytes=None increment
-        only the transfer count and latency when provided. Persistence is
-        batched (see _TRANSFER_FLUSH_EVERY) for small high-rate calls, while
-        large transfers (>= _large_flush_bytes, e.g. fundingInfo) or explicit
-        `flush_immediate=True` flush right away to remain restart-safe.
+        only the transfer count and latency when provided.
+
+        Crash durability: small transfers (< _large_flush_bytes) are appended
+        immediately to `<ledger>.transfers.jsonl` with a unique `transfer_id`
+        (flushed without full-ledger fsync) so abrupt process termination
+        preserves completed measurements; replay into the main JSON ledger is
+        idempotent and happens on reopen, threshold flush, `summary()`, and
+        normal exit. Large transfers or `flush_immediate=True` commit directly
+        to the main ledger in a single atomic replace.
         """
         if response_bytes is not None and (type(response_bytes) is not int or response_bytes < 0):
             raise ValueError('invalid response_bytes')
         if latency_ms is not None and (isinstance(latency_ms, bool) or not isinstance(latency_ms, (int, float)) or latency_ms < 0):
             raise ValueError('invalid latency_ms')
-        should_flush = False
+        tid = str(transfer_id) if transfer_id else uuid.uuid4().hex
+        rec = {
+            'id': tid,
+            'd': str(domain),
+            'b': response_bytes,
+            'l': float(latency_ms) if latency_ms is not None else None,
+            't': int(self.clock() * 1000),
+        }
         with self._pending_lock:
-            cur = self._pending_transfers.setdefault(domain, [0, 0, 0.0])
-            cur[0] += 1
-            cur[1] += response_bytes or 0
-            cur[2] += float(latency_ms) if latency_ms is not None else 0.0
-            self._pending_count += 1
-            self._pending_bytes += response_bytes or 0
+            new_count = self._pending_count + 1
+            new_bytes = self._pending_bytes + (response_bytes or 0)
             should_flush = (
                 flush_immediate
                 or self._persist_transfers_immediately
                 or (response_bytes is not None and response_bytes >= self._large_flush_bytes)
-                or self._pending_count >= self._flush_every
-                or self._pending_bytes >= self._flush_bytes
+                or new_count >= self._flush_every
+                or new_bytes >= self._flush_bytes
             )
         if should_flush:
-            self.flush_transfers()
+            self.flush_transfers(_extra_entry=rec)
+            return
+        wal_ok = False
+        try:
+            with self._thread_lock, _file_lock(self.lock_path):
+                self._append_transfer_wal_unlocked(rec)
+                wal_ok = True
+        except Exception:
+            wal_ok = False
+        with self._pending_lock:
+            if not wal_ok:
+                cur = self._pending_transfers.setdefault(domain, [0, 0, 0.0])
+                cur[0] += 1
+                cur[1] += response_bytes or 0
+                cur[2] += float(latency_ms) if latency_ms is not None else 0.0
+            self._pending_count += 1
+            self._pending_bytes += response_bytes or 0
 
     def record_basis_cache_hit(self, label='orderflow_read'):
         """Track cache reuse separately; cache hits are NEVER HTTP attempts."""

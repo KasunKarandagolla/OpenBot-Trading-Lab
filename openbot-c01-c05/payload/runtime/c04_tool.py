@@ -68,7 +68,7 @@ def _load_args(a, p):
     return args
 
 
-def _build_workspace(cfg):
+def _build_workspace(cfg, *, config_path=None):
     decision_ms = int(cfg['decision_ms'])
     reader = None
     pinned_src = cfg.get('pinned_registry_path')
@@ -139,8 +139,10 @@ def _build_workspace(cfg):
         collector_v4_path=v4_path,
         live_output_dir=live_out,
         clock_mode=cfg.get('clock_mode'),
-        config_path=cfg.get('_config_path'),
+        config_path=config_path or cfg.get('_config_path'),
     )
+    if type(cfg.get('initial_decision_ms')) is int and cfg['initial_decision_ms'] <= ws.effective_decision_ms:
+        ws.initial_decision_ms = cfg['initial_decision_ms']
     return ws, snapshot
 
 
@@ -212,29 +214,97 @@ def classify_tool_stage(tool):
     return _STAGE_BY_TOOL.get(tool, 'tool_execution')
 
 
-def _read_cache_scope_key(cfg):
+def _file_sha256_safe(path, *, max_bytes=4 * 1024 * 1024):
+    """Return hex SHA-256 of a small file, or ('missing', None) / ('error', None)."""
+    p = Path(path)
+    try:
+        if not p.is_file():
+            return 'missing', None
+        if p.stat().st_size > max_bytes:
+            return 'oversized', None
+        return 'ok', hashlib.sha256(p.read_bytes()).hexdigest()
+    except OSError:
+        return 'error', None
+
+
+def _live_registry_fingerprint(cfg):
+    live_dir = cfg.get('live_output_dir')
+    if not live_dir and cfg.get('output_dir'):
+        cand = Path(cfg['output_dir']) / 'live'
+        if cand.is_dir():
+            live_dir = str(cand)
+    if not live_dir:
+        return 'none', None
+    return _file_sha256_safe(Path(live_dir) / 'live_evidence_registry.json')
+
+
+def _read_cache_scope_key(cfg, *, live_reg_sha=None):
     return {
         'run_id': cfg.get('run_id'),
         'c04_run_id': cfg.get('c04_run_id'),
         'cutoff_ms': cfg.get('cutoff_ms'),
         'decision_ms': cfg.get('decision_ms'),
+        'effective_decision_ms': cfg.get('effective_decision_ms', cfg.get('decision_ms')),
+        'clock_mode': cfg.get('clock_mode'),
         'handover_sha256': cfg.get('handover_sha256'),
         'snapshot_sha256': cfg.get('snapshot_sha256'),
         'pinned_registry_sha256': cfg.get('pinned_registry_sha256'),
+        'base_state_revision': cfg.get('base_state_revision'),
+        'authorized_handles': sorted(str(h) for h in (cfg.get('authorized_handles') or ())),
+        'live_registry_sha256': live_reg_sha,
     }
+
+
+_REGISTRY_DEPENDENT_TOOLS = frozenset((
+    'artifact',
+    'evidence_status',
+    'context',
+    'candidate',
+    'report',
+))
 
 
 def _read_cache_lookup(cfg, tool, args):
     """Return (cache_key, cached_text) for a fresh compatible read hit, else (cache_key, None)."""
     if tool not in _CACHEABLE_READ_TOOLS or cfg.get('enable_read_cache', True) is False:
         return None, None
-    # Without a pinned registry digest, artifact/evidence_status must inspect live registry state.
-    if tool in ('artifact', 'evidence_status') and not cfg.get('pinned_registry_sha256'):
+    # Require pinned registry digest for any tool embedding mutable registry, dossier, or evidence state.
+    if tool in _REGISTRY_DEPENDENT_TOOLS and not cfg.get('pinned_registry_sha256'):
+        return None, None
+    if tool in ('candidate', 'context') and not cfg.get('handover_sha256'):
         return None, None
     if tool in ('frozen_measures', 'frozen_measures_batch') and not cfg.get('snapshot_sha256'):
         return None, None
+    live_st, live_sha = _live_registry_fingerprint(cfg)
+    if live_st in ('error', 'oversized'):
+        return None, None
+    dep_digests = {}
+    case_root = cfg.get('case_root')
+    if case_root and tool in ('candidate', 'context', 'report'):
+        cr_path = Path(case_root).resolve()
+        if tool in ('candidate', 'context'):
+            hst, hsha = _file_sha256_safe(cr_path / 'c03_handover.json')
+            if hst in ('error', 'oversized'):
+                return None, None
+            dep_digests['handover_live_sha256'] = hsha if hst == 'ok' else None
+        elif tool == 'report' and isinstance(args.get('name'), str):
+            rname = args['name']
+            if not rname or '/' in rname or '\\' in rname or '..' in rname:
+                return None, None
+            rp = (cr_path / rname).resolve()
+            if rp.parent != cr_path:
+                return None, None
+            rst, rsha = _file_sha256_safe(rp)
+            if rst in ('error', 'oversized'):
+                return None, None
+            dep_digests['report_live_sha256'] = rsha if rst == 'ok' else None
     norm = _safe_args(tool, args)
-    key_obj = {'scope': _read_cache_scope_key(cfg), 'tool': tool, 'arg_sha256': norm['argument_sha256']}
+    key_obj = {
+        'scope': _read_cache_scope_key(cfg, live_reg_sha=live_sha),
+        'deps': dep_digests,
+        'tool': tool,
+        'arg_sha256': norm['argument_sha256'],
+    }
     cache_key = hashlib.sha256(json.dumps(key_obj, sort_keys=True, ensure_ascii=False).encode('utf-8')).hexdigest()
     out_dir = cfg.get('output_dir')
     if not out_dir:
@@ -411,7 +481,10 @@ def main(argv=None):
         print(dump([{'name': n, 'description': d, 'input_schema':schema_for(n)} for n, d in TOOL_SPECS]), end='')
         return
 
-    cfg = read_json(a.config)
+    cfg_path = str(Path(a.config).resolve())
+    cfg = read_json(cfg_path)
+    if isinstance(cfg, dict):
+        cfg['_config_path'] = cfg_path
     args = _load_args(a, p)
     t0 = time.monotonic()
     tool_label = a.tool if a.cmd == 'call' else 'write-bundle'

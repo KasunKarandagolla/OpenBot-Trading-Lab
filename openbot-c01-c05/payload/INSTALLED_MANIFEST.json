@@ -82,8 +82,8 @@
       "bytes": 2843
     },
     "runtime/c03_acquisition.py": {
-      "sha256": "f9a1576dfefc4eebad833b4190c23831a5413b8173d47c9bb18470a2aef740ed",
-      "bytes": 52004
+      "sha256": "517fded78a1cbf9ea40ef98310b806fbfdf6ffecfc5d355699a3199cad7403dc",
+      "bytes": 58115
     },
     "runtime/c03_cli.py": {
       "sha256": "a55f93b7a1c1c188fb9a4847806691852990994d0dd82fe8a2c3eab718a4ae68",
@@ -206,8 +206,8 @@
       "bytes": 3052
     },
     "runtime/c04_tool.py": {
-      "sha256": "34a563f174a1be66eb8512a685d137b79d2f9158a8a7c59d3bd4035f248ec9de",
-      "bytes": 21703
+      "sha256": "3dec98ee1f1bf5ebf1eda964441447554a7a3d1dbbef7049425d4bd54bb17ea9",
+      "bytes": 24591
     },
     "runtime/c04_tool_schema.py": {
       "sha256": "a8337588cc2bef39ccac7709b89c91f85521f7344114a6f3cb5d57f2bd7fd42b",
@@ -226,8 +226,8 @@
       "bytes": 7718
     },
     "runtime/c05_compiler.py": {
-      "sha256": "f0ec78d709f4d5e6c34d30dc39ec8415566d21d6e6160080b1483373014fa08e",
-      "bytes": 43961
+      "sha256": "82ecd76ec3d4a1e1a45848364f9d3dc6be7d4fe26bac9d74a45a15b7b97982fa",
+      "bytes": 43996
     },
     "runtime/c05_decision_evidence.py": {
       "sha256": "60162209d5393a4b830c422a095576ce0d7cccfe7df09fe66bcf54b045facdf7",
@@ -242,8 +242,8 @@
       "bytes": 27296
     },
     "runtime/c05_logging.py": {
-      "sha256": "ba0c76b5414a9f0b13907f9d62d31eb3b4c3145342b288519f4c4b75a5abad43",
-      "bytes": 8556
+      "sha256": "abcf45c40003541d0ae6a4a1450b15d5cd5eb2448d2032feb83af5c0154c5e8f",
+      "bytes": 9963
     },
     "runtime/c05_monitor.cmd": {
       "sha256": "96e776bea57d0d11b9753f8904e9163f6c893baf7ae3b71db50fe50c30e80916",
@@ -258,16 +258,16 @@
       "bytes": 7151
     },
     "runtime/c05_runtime.py": {
-      "sha256": "15c461b00034cb88661170f3822dc0ebd9eff4d898f1d89bc4881ffc12ee3218",
-      "bytes": 177048
+      "sha256": "668b888e81ecbb8791d48a9cdc1555139464dd3c0f0d78796c8bba750504597e",
+      "bytes": 191398
     },
     "runtime/c05_schema.py": {
       "sha256": "aa06cca9049c26960e483feb6995cd9a68e81a72fe03c9d1442cd73cf07b5e1e",
       "bytes": 49467
     },
     "runtime/c05_semantics.py": {
-      "sha256": "a9440017d566c0322eb829713b491950313c759883e08b2932a82b1c561201db",
-      "bytes": 28738
+      "sha256": "11c4826de8bad37278647ca0cf16c58a3eadb6389a032dda73dd294a863c0e68",
+      "bytes": 41881
     },
     "runtime/c05_shadow.py": {
       "sha256": "1df5a142c5c72de6208005be686b08b5175c58ac7be02989e3c1409a6da58432",
@@ -282,8 +282,8 @@
       "bytes": 36594
     },
     "runtime/c05_worker.py": {
-      "sha256": "2366cdf5759f513d67f7eed763013a7c28cfda1fb96d7d8d9db91e73fa6d1ac3",
-      "bytes": 121967
+      "sha256": "fc2713c758d8b5a546ddb096669919015c9b130fce866429f881957d180df2b1",
+      "bytes": 127600
     },
     "runtime/chart_renderer.py": {
       "sha256": "dd809f53c40480f85f2ae8d83001ec5eb0bbceaa4fa4382802ec5679ec887bdf",
@@ -366,8 +366,8 @@
       "bytes": 68295
     },
     "runtime/shared_evidence.py": {
-      "sha256": "4d5b85b0f2afa23394599f43c31f4fe2ea54eecee1e0ae97d6f49d391a3073bd",
-      "bytes": 36890
+      "sha256": "2e527994d0dc56aa9ae6534ee8a62531a3fae785ada5f0093aa03e43c1d49ce7",
+      "bytes": 37248
     },
     "runtime/SHARED_INTELLIGENCE.md": {
       "sha256": "8c5aa2c15c3b87b9c8784ead7212b417124f1210511fe10492232ab51ce1ea8f",
@@ -382,8 +382,8 @@
       "bytes": 5109
     },
     "runtime/VISUAL_ANALYST_SKILL.md": {
-      "sha256": "c9392ec8fd5bcfafe7901f4e2aaedc73065f886da631390ab72e5d5241a18170",
-      "bytes": 5115
+      "sha256": "fc6377a203676b14deb0353db38ce012d08b23479d4549f9f73b408569c20e83",
+      "bytes": 5274
     },
     "runtime/visual_worker.py": {
       "sha256": "8bb7962d19e857e75860069b0c86af80535e7ad13a791fb5bbb3e54876bb2159",
@@ -474,8 +474,8 @@
       "bytes": 31132
     },
     "tests/test_p04_orchestration_and_compiler.py": {
-      "sha256": "3b61aee77cf6fd0d5816712f9dd0c1c5a9e7d09a211c58522c17ac8c1965a2ac",
-      "bytes": 21332
+      "sha256": "e57c800690da667186a883672a60da063ec3e3b13828f29ecd835ad56b46a79b",
+      "bytes": 21361
     },
     "tests/test_p05_adaptive_runtime.py": {
       "sha256": "f6ce9055662b71fb1354117e6e620711b02536110add9ae047c34bc1372142c3",
@@ -486,7 +486,7 @@
       "bytes": 25371
     },
     "tests/test_p06b_qualification.py": {
-      "sha256": "acf59dece77e06c586922685c92cf2d189b931c4d1738a5fc5addaffea24b046",
+      "sha256": "d6391a70859039fdc90875a5a6ca27bf2964817abceed6de51b75de3e938efa5",
       "bytes": 14737
     },
     "tests/test_rc2_closure_scenarios.py": {
@@ -505,21 +505,33 @@
       "sha256": "f401707c638717f2bf99dd9fa7dad8876d2c5460a101b5c6beb7d4964f479f36",
       "bytes": 10572
     },
+    "tests/test_rc5_patch_integration.py": {
+      "sha256": "5fcb5ff06d3dff50c21c37e14898d1a0b0f1d0affcd73cd4b842a2d5b9d4b476",
+      "bytes": 11512
+    },
+    "tests/test_rc5_patch_w1.py": {
+      "sha256": "244444fa756714822b99834a19b958dc33614e922b72ee49093f47e19776d691",
+      "bytes": 21420
+    },
+    "tests/test_rc5_patch_w2_w3.py": {
+      "sha256": "c9b8c93863ff601f67582167bcdcef1af2d2e56461f4bc20f8f4b42a59181509",
+      "bytes": 32484
+    },
     "tests/test_rc5_reliability.py": {
-      "sha256": "a94ed1e9de79430d1ac28affb7d45d9f1d9b37669a94a2b651c69c2ab8e4fd4b",
-      "bytes": 36696
+      "sha256": "e7479fe390cfa483570aa7e0e6293f73de17a1bbfb1c4e62513d71cdca664a1a",
+      "bytes": 36787
     },
     "tests/test_rc5_semantics.py": {
-      "sha256": "ad22f888ca94b9ea20cdaaff9f2da1ca716c756763fc66437228ea1e8c90c637",
-      "bytes": 12094
+      "sha256": "4117ff3bc05ae53fe20ac7670cac2b5932edfc480ab9ebb1432c3af2e732f887",
+      "bytes": 12603
     },
     "tests/test_rc5_wp1_wp5.py": {
       "sha256": "832e67da63f17cc82062ecc035768662a61532715126a50420db00f3ad07d9b1",
       "bytes": 28658
     },
     "tests/test_rc5_wp2_wp3.py": {
-      "sha256": "7c3603b0aa27fb71f3fe3795333ae2db7ac56e69e3da0e4221e4bc5b44390d01",
-      "bytes": 19765
+      "sha256": "4ed93391e0e1bdef9c82762ebf1370ec2a5805f0b07e1c51c832a69d2c353b16",
+      "bytes": 20020
     },
     "tests/test_rc5_wp4_efficiency.py": {
       "sha256": "6a611f96c1efb4c30d4f70bb26ca53981ffff0f5f6f75c51ce91014b705abf7c",

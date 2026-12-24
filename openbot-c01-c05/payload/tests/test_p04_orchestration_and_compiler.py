@@ -48,6 +48,7 @@ def _sample_prepare_plan(bundle_id, oid, sym, decision_ms, *, style='breakout_ac
         'opportunity_id': oid,
         'scenario_id': f'{oid}_s1',
         'symbol': sym,
+        'direction': 'long',
         'disposition': 'prepare',
         'rationale': f'Individualized {style} plan for {sym}',
         'hypothesis': f'{sym} expected to hold structure toward destination',

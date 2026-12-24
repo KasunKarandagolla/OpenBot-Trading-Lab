@@ -454,13 +454,17 @@ class DailyBandwidthLedger:
                     ts_ms=excluded.ts_ms,
                     day_utc=excluded.day_utc,
                     run_id=COALESCE(excluded.run_id, bandwidth_events.run_id),
-                    bytes_rx=excluded.bytes_rx,
-                    bytes_tx=excluded.bytes_tx,
-                    bytes_basis=excluded.bytes_basis,
+                    bytes_rx=COALESCE(excluded.bytes_rx, bandwidth_events.bytes_rx),
+                    bytes_tx=COALESCE(excluded.bytes_tx, bandwidth_events.bytes_tx),
+                    bytes_basis=CASE
+                        WHEN excluded.bytes_rx IS NULL AND bandwidth_events.bytes_rx IS NOT NULL
+                        THEN bandwidth_events.bytes_basis
+                        ELSE excluded.bytes_basis
+                    END,
                     transport=COALESCE(excluded.transport, bandwidth_events.transport),
                     direction_scope=COALESCE(excluded.direction_scope, bandwidth_events.direction_scope),
-                    window_ms=excluded.window_ms,
-                    note=excluded.note
+                    window_ms=COALESCE(excluded.window_ms, bandwidth_events.window_ms),
+                    note=COALESCE(excluded.note, bandwidth_events.note)
                 """,
                 (ts, _utc_day(ts), source, run_id, dedup_key, bytes_rx, bytes_tx, bytes_basis, transport, direction_scope, win, note),
             )

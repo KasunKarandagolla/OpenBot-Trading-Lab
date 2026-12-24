@@ -256,9 +256,9 @@ class TestRC5Reliability(unittest.TestCase):
                 parsed = json.loads(proc.stdout)
                 self.assertEqual(parsed['status'], 'duplicate_worker_blocked')
 
-                # Release cleanly -> lockfile removed
+                # Release cleanly -> sidecar metadata removed and OS lock re-acquirable (lockfile itself is never unlinked, RC5-F03)
                 lock1.release()
-                self.assertFalse(lock_path.exists())
+                self.assertFalse(lock1.meta_path.exists())
 
                 # Dead PID stale lockfile -> safely recovered
                 lock_path.write_text(json.dumps({'pid': 99999999, 'token': 'dead', 'started_ms': 1}), encoding='utf-8')
@@ -286,7 +286,7 @@ class TestRC5Reliability(unittest.TestCase):
                     capture_output=True, text=True, timeout=15,
                 )
                 self.assertEqual(proc_ok.returncode, 0, proc_ok.stdout + proc_ok.stderr)
-                self.assertFalse(lock_path.exists())
+                self.assertFalse(lock1.meta_path.exists())
                 self.assertTrue(log_path.is_file())
                 self.assertGreater(log_path.stat().st_size, 0)
             finally:

@@ -576,6 +576,10 @@ def validate_plan_v2(
                 _finite_nonneg(sz['assumed_slippage_bps'], 'sizing_and_costs.assumed_slippage_bps')
             except ValueError as exc:
                 err('sizing_and_costs.assumed_slippage_bps', str(exc))
+        if sz.get('expected_funding_bps') is not None:
+            ef = sz['expected_funding_bps']
+            if isinstance(ef, bool) or not isinstance(ef, (int, float)) or ef != ef or abs(ef) == float('inf'):
+                err('sizing_and_costs.expected_funding_bps', 'must be finite number (positive = paid cost, negative = earned carry)')
 
     # Optional explicit stops_and_targets for deterministic remaining-R & shadow stop math.
     sat = plan.get('stops_and_targets')
@@ -647,21 +651,18 @@ def validate_plan_v2(
                         except ValueError as exc:
                             err(f'management_rules.{i}.stop_policy.offset_bps', str(exc))
 
-    # --- Semantic & economic self-consistency (D-03 / RC5 §13) ---
+    # --- Semantic & economic self-consistency (D-03 / RC5-F05 / RC5 §13) ---
     # Only run when basic shapes passed (no TypeError surprises) and never reject
     # a valid conditional pullback solely because its entry is not currently at market.
     if isinstance(ep, dict) and isinstance(sz, dict) and (sat is None or isinstance(sat, dict)):
-        eff_dir = direction if direction in ('long', 'short') else plan.get('direction')
-        if eff_dir in ('long', 'short') or eff_dir is None:
-            # Skip modeled-loss check if basic notional/risk failed above, or check handles missing fields cleanly.
-            for issue in sem.check_plan_consistency(plan, direction=eff_dir):
-                msg = f"[{issue['code']}] {issue['message']}" + (f" -> {issue['repair_hint']}" if issue.get('repair_hint') else '')
-                if issue['severity'] == 'error':
-                    # Don't duplicate identical codes/paths if a shape error already hit that exact field.
-                    if not any(e['path'] == issue['path'] and issue['code'] in e['message'] for e in errors):
-                        err(issue['path'], msg)
-                else:
-                    warnings.append({'path': issue['path'], 'message': msg})
+        eff_dir = direction if direction is not None else plan.get('direction')
+        for issue in sem.check_plan_consistency(plan, direction=eff_dir):
+            msg = f"[{issue['code']}] {issue['message']}" + (f" -> {issue['repair_hint']}" if issue.get('repair_hint') else '')
+            if issue['severity'] == 'error':
+                if not any(e['path'] == issue['path'] and issue['code'] in e['message'] for e in errors):
+                    err(issue['path'], msg)
+            else:
+                warnings.append({'path': issue['path'], 'message': msg})
 
     return {
         'valid': not errors,

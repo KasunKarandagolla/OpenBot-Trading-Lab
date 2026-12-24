@@ -154,19 +154,56 @@ def _is_pid_alive(pid: int) -> bool:
         return False
 
 
-class WorkerInstanceLock:
-    """Atomic single-instance PID/lockfile guard with safe stale-lock recovery (RC5 §36).
+def _normalize_db_path(db_path: Optional[Any]) -> Optional[str]:
+    if db_path is None:
+        return None
+    return os.path.normcase(os.path.abspath(str(Path(db_path).resolve())))
 
-    Guards against duplicate workers AND recycled OS PIDs (comparing process
-    creation time when both recorded and current OS values are available).
+
+def _try_os_lock_handle(fh) -> None:
+    """Acquire non-blocking exclusive OS lock on byte 0 (Windows msvcrt / POSIX flock)."""
+    if os.name == 'nt':
+        import msvcrt
+        fh.seek(0)
+        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _release_os_lock_handle(fh) -> None:
+    """Release OS lock on byte 0."""
+    if os.name == 'nt':
+        import msvcrt
+        fh.seek(0)
+        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+class WorkerInstanceLock:
+    """Lifetime OS-level single-instance file lock with sidecar metadata (RC5-F03).
+
+    Uses mandatory byte-0 locking on Windows (`msvcrt.locking(..., LK_NBLCK, 1)`)
+    and advisory exclusive locking on POSIX (`fcntl.flock(..., LOCK_EX | LOCK_NB)`)
+    held on an open file handle for the entire worker lifetime. The OS kernel
+    releases the lock automatically on abrupt termination/crash.
+
+    The lockfile itself is NEVER unlinked or replaced, eliminating the stale-lock
+    unlink race. Diagnostic owner metadata lives in `<lock>.meta.json` updated
+    atomically while holding the OS lock so blocked readers never hit Windows
+    mandatory byte-lock `PermissionError`.
     """
 
     def __init__(self, lock_path: Any, *, db_path: Optional[Any] = None, logger: Optional[log_mod.C05Logger] = None):
         self.lock_path = Path(lock_path).resolve()
-        self.db_path = str(Path(db_path).resolve()) if db_path is not None else None
+        self.meta_path = self.lock_path.with_name(self.lock_path.name + '.meta.json')
+        self.db_path = _normalize_db_path(db_path)
         self.logger = logger
         self._pid = os.getpid()
         self._token = uuid.uuid4().hex
+        self._fh = None
         self._acquired = False
         self.recovered_stale_owner: Optional[Dict[str, Any]] = None
 
@@ -175,9 +212,9 @@ class WorkerInstanceLock:
         p = Path(db_path).resolve()
         return p.parent / f'{p.name}.worker.lock'
 
-    def _read_owner(self) -> Tuple[Optional[Dict[str, Any]], bool]:
+    def _read_meta_sidecar(self) -> Tuple[Optional[Dict[str, Any]], bool]:
         try:
-            raw = self.lock_path.read_text(encoding='utf-8')
+            raw = self.meta_path.read_text(encoding='utf-8')
             data = json.loads(raw)
             return (data if isinstance(data, dict) else None), True
         except FileNotFoundError:
@@ -185,17 +222,47 @@ class WorkerInstanceLock:
         except Exception:
             return None, True
 
+    def _read_legacy_lock_owner(self, fh) -> Tuple[Optional[Dict[str, Any]], bool]:
+        """Read legacy owner JSON directly from our locked handle (safe; lock is already held)."""
+        try:
+            fh.seek(0)
+            raw = fh.read(16_384)
+            if not raw:
+                return None, False
+            data = json.loads(raw.decode('utf-8', errors='replace'))
+            return (data if isinstance(data, dict) else None), True
+        except Exception:
+            return None, True
+
+    def _write_meta_sidecar(self, payload: Dict[str, Any]) -> None:
+        body = json.dumps(payload, separators=(',', ':'), ensure_ascii=False).encode('utf-8')
+        tmp = self.meta_path.with_name(f'.{self.meta_path.name}.{uuid.uuid4().hex[:10]}.tmp')
+        try:
+            with tmp.open('xb') as tf:
+                tf.write(body)
+                tf.flush()
+                os.fsync(tf.fileno())
+            import comp01_core as _core
+            _core.atomic_replace_with_retry(tmp, self.meta_path)
+        finally:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def _remove_meta_sidecar_if_owned(self) -> None:
+        owner, exists = self._read_meta_sidecar()
+        if exists and isinstance(owner, dict) and owner.get('pid') == self._pid and owner.get('token') == self._token:
+            try:
+                self.meta_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
     def _is_owner_stale(self, owner: Optional[Dict[str, Any]], *, file_exists: bool) -> Tuple[bool, str]:
         if not file_exists:
             return True, 'missing'
         if not owner:
-            try:
-                age_ms = (time.time() - self.lock_path.stat().st_mtime) * 1000.0
-            except OSError:
-                return True, 'unreadable_gone'
-            if age_ms >= _STALE_CORRUPT_LOCK_GRACE_MS:
-                return True, 'corrupt_or_empty_stale'
-            return False, 'initializing'
+            return True, 'corrupt_or_empty_stale'
         pid = owner.get('pid')
         if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
             return True, 'invalid_pid'
@@ -210,7 +277,35 @@ class WorkerInstanceLock:
         return False, 'alive'
 
     def acquire(self) -> Dict[str, Any]:
+        if self._acquired:
+            raise WorkerAlreadyRunningError(f'Lock handle already acquired for {self.lock_path}')
         self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        flags = os.O_RDWR | os.O_CREAT
+        if hasattr(os, 'O_BINARY'):
+            flags |= os.O_BINARY
+        fd = os.open(str(self.lock_path), flags, 0o600)
+        fh = os.fdopen(fd, 'r+b', buffering=0)
+        try:
+            _try_os_lock_handle(fh)
+        except OSError:
+            try:
+                fh.close()
+            except OSError:
+                pass
+            owner, _ = self._read_meta_sidecar()
+            if self.logger is not None:
+                self.logger.warning(
+                    'lock_duplicate_blocked',
+                    lock_path=str(self.lock_path),
+                    owner_pid=(owner or {}).get('pid'),
+                    reason='os_lock_held',
+                )
+            raise WorkerAlreadyRunningError(
+                f'C05 worker already running (lock={self.lock_path}, pid={(owner or {}).get("pid")}, reason=os_lock_held)',
+                owner=owner,
+            )
+
+        # OS lock is held on `fh` from this point until release() or process exit.
         payload = {
             'pid': self._pid,
             'token': self._token,
@@ -218,72 +313,79 @@ class WorkerInstanceLock:
             'create_time': _get_process_create_time(self._pid),
             'hostname': socket.gethostname(),
             'db_path': self.db_path,
+            'lock_mode': 'msvcrt_lk_nblck' if os.name == 'nt' else 'fcntl_flock',
         }
-        body = json.dumps(payload, separators=(',', ':'), ensure_ascii=False).encode('utf-8')
-        for attempt in range(4):
-            try:
-                fd = os.open(str(self.lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-                try:
-                    os.write(fd, body)
-                    os.fsync(fd)
-                finally:
-                    os.close(fd)
-                self._acquired = True
-                if self.logger is not None:
-                    self.logger.info(
-                        'lock_acquired',
-                        lock_path=str(self.lock_path),
-                        pid=self._pid,
-                        recovered_stale=bool(self.recovered_stale_owner),
-                    )
-                return payload
-            except FileExistsError:
-                owner, exists = self._read_owner()
-                stale, reason = self._is_owner_stale(owner, file_exists=exists)
+        try:
+            prev_owner, meta_exists = self._read_meta_sidecar()
+            legacy_owner, legacy_exists = self._read_legacy_lock_owner(fh)
+            if not meta_exists and legacy_exists:
+                prev_owner, meta_exists = legacy_owner, True
+            if meta_exists:
+                stale, reason = self._is_owner_stale(prev_owner, file_exists=True)
                 if not stale:
-                    if self.logger is not None:
-                        self.logger.warning(
-                            'lock_duplicate_blocked',
-                            lock_path=str(self.lock_path),
-                            owner_pid=(owner or {}).get('pid'),
-                            reason=reason,
-                        )
-                    raise WorkerAlreadyRunningError(
-                        f'C05 worker already running (lock={self.lock_path}, pid={(owner or {}).get("pid")}, reason={reason})',
-                        owner=owner,
-                    )
-                # Safe stale recovery: unlink and retry exclusive creation
-                self.recovered_stale_owner = {**(owner or {}), 'stale_reason': reason}
+                    reason = 'os_lock_released_prior_owner'
+                self.recovered_stale_owner = {**(prev_owner or {}), 'stale_reason': reason}
                 if self.logger is not None:
                     self.logger.warning(
                         'stale_lock_recovered',
                         lock_path=str(self.lock_path),
-                        stale_pid=(owner or {}).get('pid'),
+                        stale_pid=(prev_owner or {}).get('pid'),
                         stale_reason=reason,
                     )
+            if legacy_exists:
                 try:
-                    self.lock_path.unlink(missing_ok=True)
+                    fh.seek(0)
+                    fh.truncate(0)
                 except OSError:
-                    if attempt == 3:
-                        raise WorkerAlreadyRunningError(
-                            f'Failed to clear stale lockfile {self.lock_path}', owner=owner
-                        )
-                time.sleep(0.05)
-        raise WorkerAlreadyRunningError(f'Could not acquire worker lockfile {self.lock_path}')
+                    pass
+            self._write_meta_sidecar(payload)
+            self._fh = fh
+            self._acquired = True
+            if self.logger is not None:
+                self.logger.info(
+                    'lock_acquired',
+                    lock_path=str(self.lock_path),
+                    pid=self._pid,
+                    recovered_stale=bool(self.recovered_stale_owner),
+                )
+            return payload
+        except Exception:
+            try:
+                _release_os_lock_handle(fh)
+            except OSError:
+                pass
+            try:
+                fh.close()
+            except OSError:
+                pass
+            raise
 
     def release(self) -> None:
         if not self._acquired:
             return
+        fh = self._fh
+        self._fh = None
+        self._acquired = False
         try:
-            owner, exists = self._read_owner()
-            if exists and isinstance(owner, dict) and owner.get('pid') == self._pid and owner.get('token') == self._token:
-                self.lock_path.unlink(missing_ok=True)
-                if self.logger is not None:
-                    self.logger.info('lock_released', lock_path=str(self.lock_path), pid=self._pid)
+            self._remove_meta_sidecar_if_owned()
+            if fh is not None:
+                try:
+                    fh.seek(0)
+                    fh.truncate(0)
+                except OSError:
+                    pass
+                try:
+                    _release_os_lock_handle(fh)
+                except OSError:
+                    pass
+                try:
+                    fh.close()
+                except OSError:
+                    pass
+            if self.logger is not None:
+                self.logger.info('lock_released', lock_path=str(self.lock_path), pid=self._pid)
         except OSError:
             pass
-        finally:
-            self._acquired = False
 
     def __enter__(self) -> 'WorkerInstanceLock':
         self.acquire()
@@ -560,6 +662,7 @@ class C05WorkerLoop:
         self._last_l2_refresh_ms: Dict[str, int] = {}
         self._last_kline_poll_ms: int = 0
         self._last_bar_poll_ms: Dict[Tuple[str, str], int] = {}
+        self._cache_warmup_attempted: Dict[Tuple[str, str], int] = {}
         self._last_oi_poll_ms: int = 0
         self._last_oih_poll_ms: Dict[Tuple[str, str], int] = {}
         self._last_recovery_retry_ms: int = 0
@@ -1601,6 +1704,9 @@ class C05WorkerLoop:
         if len(self._last_bar_poll_ms) > 64:
             active_bars = set((deps.get('bar_requirements') or {}).keys())
             self._last_bar_poll_ms = {k: v for k, v in self._last_bar_poll_ms.items() if k in active_bars}
+        if len(self._cache_warmup_attempted) > 64:
+            active_bars = set((deps.get('bar_requirements') or {}).keys())
+            self._cache_warmup_attempted = {k: v for k, v in self._cache_warmup_attempted.items() if k in active_bars}
         if len(self._last_oih_poll_ms) > 64:
             active_oih = set((deps.get('oi_period_requirements') or {}).keys())
             self._last_oih_poll_ms = {k: v for k, v in self._last_oih_poll_ms.items() if k in active_oih}
@@ -1642,8 +1748,32 @@ class C05WorkerLoop:
         # 1. Targeted live acquisition (native REST fallback + strategy-driven multi-TF warmup/refresh + OI + L2)
         acq_info: Dict[str, Any] = {
             'polled_symbols': [], 'klines_polled': [], 'bars_warmed': [],
+            'cache_warmup': {'attempted': 0, 'ingested': 0, 'symbols': []},
             'oi_polled': [], 'oi_hist_polled': [], 'l2_refreshed': [], 'v4_refreshed': [],
         }
+        import c05_schema as _ws1
+        # RC5-F04: Bounded read-only compatible market-cache warmup before any native REST bar fetch
+        if self.runtime.hub.market_cache_path is not None and deps.get('bar_requirements'):
+            for (bsym, blane), need_depth in sorted(deps['bar_requirements'].items()):
+                if blane != '1m':
+                    self.runtime.hub.aggregate_bars_from_1m(bsym, blane)
+                closed_bars = self.runtime.hub.bar_history(bsym, blane, closed_only=True)
+                if len(closed_bars) < need_depth:
+                    last_cache_ms = self._cache_warmup_attempted.get((bsym, blane))
+                    if last_cache_ms is None or (now - last_cache_ms) >= 30_000:
+                        self._cache_warmup_attempted[(bsym, blane)] = now
+                        acq_info['cache_warmup']['attempted'] += 1
+                        before_cnt = len(closed_bars)
+                        cw_res = self.runtime.hub.read_compatible_history(
+                            bsym, blane, max_end_ms=now, limit=need_depth,
+                        )
+                        if blane != '1m':
+                            self.runtime.hub.aggregate_bars_from_1m(bsym, blane)
+                        after_cnt = len(self.runtime.hub.bar_history(bsym, blane, closed_only=True))
+                        ing = max(0, after_cnt - before_cnt)
+                        acq_info['cache_warmup']['ingested'] += ing
+                        acq_info['cache_warmup']['symbols'].append(f'{bsym}:{blane}:{cw_res.get("status")}:{ing}')
+
         if self.enable_public_network and self.runtime.hub.native_client is not None:
             need_rest = []
             mark_idx_set = set(deps['mark_index_symbols'])
@@ -1662,13 +1792,13 @@ class C05WorkerLoop:
                     self._last_funding_refresh_ms = now
 
             # Strategy-driven multi-timeframe bar warmup & incremental refresh (1m, 5m, 15m, 1h, 4h, 1d)
-            import c05_schema as _ws1
             for (bsym, blane), need_depth in sorted(deps['bar_requirements'].items()):
                 lane_ms = int(_ws1.LANES.get(blane, 60_000))
                 if blane != '1m':
                     self.runtime.hub.aggregate_bars_from_1m(bsym, blane)
                 closed_bars = self.runtime.hub.bar_history(bsym, blane, closed_only=True)
                 last_poll = self._last_bar_poll_ms.get((bsym, blane), 0)
+                expected_last_closed = (now // lane_ms) * lane_ms - 1
                 if len(closed_bars) < need_depth:
                     if (now - last_poll) >= 5_000:
                         req_lim = min(500, max(need_depth + 2, 5))
@@ -1681,11 +1811,12 @@ class C05WorkerLoop:
                 else:
                     lb = self.runtime.hub.latest_bar(bsym, blane, closed_only=False)
                     # Incremental refresh: 1m passive orders every ~15s when stale; higher TFs after new bucket boundary
-                    expected_last_closed = (now // lane_ms) * lane_ms - 1
                     stale_1m = (blane == '1m' and (lb is None or (now - int(lb['available_ms'])) > 15_000) and (now - last_poll) >= 5_000)
                     new_htf_bar = (blane != '1m' and (not closed_bars or int(closed_bars[-1]['ct']) < expected_last_closed) and (now - last_poll) >= 15_000)
                     if stale_1m or new_htf_bar:
-                        kp = self.runtime.hub.poll_native_klines([bsym], lane=blane, limit=3, now_ms=now)
+                        gap_bars = int((expected_last_closed - int(closed_bars[-1]['ct'])) // lane_ms) if closed_bars else 0
+                        inc_lim = min(500, max(3, gap_bars + 2))
+                        kp = self.runtime.hub.poll_native_klines([bsym], lane=blane, limit=inc_lim, now_ms=now)
                         if kp.get('updated'):
                             self._last_bar_poll_ms[(bsym, blane)] = now
                             acq_info['klines_polled'].append(f'{bsym}:{blane}')
@@ -2080,6 +2211,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     sp_run.add_argument('--db', required=True)
     sp_run.add_argument('--collector-v4')
     sp_run.add_argument('--bandwidth-ledger')
+    sp_run.add_argument('--market-cache', help='Optional read-only market_cache_v2.sqlite path for historical bar warmup')
+    sp_run.add_argument('--funding-info-cache', help='Optional funding_info_cache.json path (defaults to <db_dir>/funding_info_cache.json)')
     sp_run.add_argument('--c05-inbox')
     sp_run.add_argument('--enable-public-network', action='store_true')
     sp_run.add_argument('--enable-ws', action='store_true')

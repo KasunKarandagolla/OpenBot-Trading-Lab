@@ -231,14 +231,17 @@ class TestRC5WP2WP3(unittest.TestCase):
             app.step_tick(now_ms=dec + 1000)
             self.assertEqual(app.store.get_plan(pid)['state'], 'SIM_ORDER_SUBMITTED')
             self.assertAlmostEqual(app.store.get_meta(f'working_order:{pid}')['working_limit_price'], 0.5775)
-            # Second tick drifts slightly higher: elastic repricing moves working limit upward within bound
-            app.hub.ingest_tick('SUIUSDT', last=0.5810, ts_ms=dec + 2000)
+            # Second tick drifts slightly higher with fresh BBO: elastic repricing moves working limit upward within bound
+            # AND reduces notional to stay within $190 authorized risk (RC5-F01).
+            app.hub.ingest_tick('SUIUSDT', last=0.5810, bid=0.5809, ask=0.5811, ts_ms=dec + 2000)
             out2 = app.step_tick(now_ms=dec + 2000)
             rep = [a for a in out2['actions'] if a.get('action') == 'ELASTIC_REPRICE']
             self.assertTrue(rep)
             new_lim = app.store.get_meta(f'working_order:{pid}')['working_limit_price']
             self.assertGreater(new_lim, 0.5775)
+            self.assertLess(new_lim, 0.5811)
             self.assertLessEqual(new_lim, 0.5805 * 1.0015 + 1e-9)
+            self.assertLessEqual(rep[0]['new_loss_usd'], 190.0 + 1e-6)
             # Compound scenario #8: elastic reprice followed by material invalidation -> INVALIDATED (terminal!)
             app.hub.ingest_tick('SUIUSDT', last=0.5670, ts_ms=dec + 3000)
             app.step_tick(now_ms=dec + 3000)
@@ -286,7 +289,7 @@ class TestRC5WP2WP3(unittest.TestCase):
                                       region_low=94.0, region_high=95.0, intended_entry=94.5, limit_price=94.5,
                                       inv_level=92.0, stop_level=92.0, target_levels=(99.5,),
                                       destination_level=99.5, max_chase=97.0, min_rem_r=1.5,
-                                      notional_usd=5000.0, risk_usd=150.0),
+                                      notional_usd=5000.0, risk_usd=150.0, metrics=[m_trig]),
             }, current_price=95.5, now_ms=dec + 1000)
             self.assertTrue(ok_promo['applied'])
             self.assertEqual(app.store.get_plan(pid)['state'], 'SUPERSEDED')

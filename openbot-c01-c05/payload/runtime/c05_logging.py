@@ -29,15 +29,29 @@ DEFAULT_BACKUP_COUNT = 3             # ~20 MiB max total
 REDACTED = '[REDACTED]'
 
 _SENSITIVE_KEY_RE = re.compile(
-    r'(secret|token|signature|api[_-]?key|authorization|password|credential|hmac|private[_-]?key|webhook[_-]?secret)',
+    r'(secret|token|signature|api[_-]?key|x[-_]?mbx[-_]?apikey|authorization|password|credential|hmac|private[_-]?key|webhook[_-]?secret|access[_-]?token|client[_-]?secret|signing[_-]?secret)',
     re.IGNORECASE,
 )
 
 _INLINE_PATTERNS: Sequence[re.Pattern[str]] = (
-    re.compile(r'(?i)(bearer\s+)[^\s"\',;]+'),
-    re.compile(r'(?i)(x-openbot-signature["\']?\s*[:=]\s*["\']?)[^\s"\',;]+'),
-    re.compile(r'(?i)(sha256=)[0-9a-f]{32,}'),
-    re.compile(r'(?i)((?:api[_-]?key|secret|token|password|webhook[_-]?secret)["\']?\s*[:=]\s*["\']?)[^\s"\',;&}]+'),
+    # Authorization headers (preserve scheme label like Bearer/Basic for debuggability)
+    re.compile(r'(?i)(?:(?<=^)|(?<=[^A-Za-z0-9_])|(?<=%26)|(?<=%3f))(authorization["\']?\s*[:=]\s*["\']?(?:bearer|basic|token)\s+)(?!\[REDACTED\])(?:(?!%26)[^\s"\',;&}#\])]+)'),
+    re.compile(r'(?i)(?:(?<=^)|(?<=[^A-Za-z0-9_])|(?<=%26)|(?<=%3f))(authorization["\']?\s*[:=]\s*["\']?)(?!\[REDACTED\])(?:(?!%26)[^\s"\',;&}#\])]+)'),
+    re.compile(r'(?i)(?:(?<=^)|(?<=[^A-Za-z0-9_]))(bearer\s+)(?!\[REDACTED\])[^\s"\',;&}#\])]+'),
+    # Explicit sensitive HTTP / webhook / exchange headers
+    re.compile(
+        r'(?i)(?:(?<=^)|(?<=[^A-Za-z0-9_])|(?<=%26)|(?<=%3f))((?:x[-_]openbot[-_]signature|x[-_]hub[-_]signature(?:[-_]256)?|x[-_]webhook[-_]signature|'
+        r'x[-_]signature|x[-_]mbx[-_]apikey|x[-_]api[-_]key)["\']?\s*(?:[:=]|%3d)\s*["\']?)'
+        r'(?!\[REDACTED\])(?:(?!%26)[^\s"\',;&}#\])]+)'
+    ),
+    # Algorithm-prefixed HMAC / SHA256 digests
+    re.compile(r'(?i)(?:(?<=^)|(?<=[^A-Za-z0-9_]))((?:hmac[-_]?sha256|sha256)(?:=|:|%3d))[0-9a-f]{16,}'),
+    # Bare & query-parameter credentials (incl. bare signature=, mixed case, multi-param, %3D/%26)
+    re.compile(
+        r'(?i)(?:(?<=^)|(?<=[^A-Za-z0-9_])|(?<=%26)|(?<=%3f))((?:api[_-]?key|x[-_]mbx[-_]apikey|access[_-]?token|client[_-]?secret|webhook[_-]?secret|'
+        r'signing[_-]?secret|private[_-]?key|signature|hmac|secret|token|password)["\']?\s*(?:[:=]|%3d)\s*["\']?)'
+        r'(?!\[REDACTED\])(?:(?!%26)[^\s"\',;&}#\])]+)'
+    ),
 )
 
 
@@ -74,7 +88,9 @@ def redact_value(value: Any, *, _literals: Sequence[str] = (), _depth: int = 0) 
         return out
     if isinstance(value, (list, tuple, set)):
         return [redact_value(item, _literals=_literals, _depth=_depth + 1) for item in list(value)[:64]]
-    return _redact_string(repr(value)[:300], _literals)
+    if isinstance(value, BaseException):
+        return _redact_string(f'{type(value).__name__}: {value}', _literals)[:500]
+    return _redact_string(repr(value), _literals)[:300]
 
 
 class _FlushingRotatingFileHandler(RotatingFileHandler):

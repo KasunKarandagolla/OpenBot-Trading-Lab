@@ -179,14 +179,22 @@ class Repricing(unittest.TestCase):
         return p
 
     def test_explicit_limit_can_reprice_within_bound(self):
-        r = sem.propose_reprice(self.plan(), direction='long', current_price=0.5810, working_limit=0.5775, tick_size=0.0001)
+        r = sem.propose_reprice(
+            self.plan(), direction='long', current_price=0.5810, working_limit=0.5775,
+            tick_size=0.0001, best_bid=0.5809, best_ask=0.5811, bbo_fresh=True,
+        )
         self.assertEqual(r['action'], 'reprice')
         self.assertLessEqual(r['new_limit'], r['bound'])
         self.assertLessEqual(r['bound'], 0.5880)
+        self.assertLess(r['new_limit'], 0.5811)  # strictly passive below best_ask
         self.assertGreater(r['new_limit'], 0.5775)
+        self.assertLessEqual(r['new_loss_usd'], r['max_dollar_risk_usd'] + 1e-6)
 
     def test_never_beyond_bound_reassess_instead(self):
-        r = sem.propose_reprice(self.plan(), direction='long', current_price=0.5870, working_limit=0.5811, tick_size=0.0001)
+        r = sem.propose_reprice(
+            self.plan(), direction='long', current_price=0.5870, working_limit=0.5811,
+            tick_size=0.0001, best_bid=0.5869, best_ask=0.5871, bbo_fresh=True,
+        )
         self.assertIn(r['action'], ('reassess', 'hold'))
         if r['action'] == 'reprice':
             self.assertLessEqual(r['new_limit'], r['bound'])
@@ -200,8 +208,13 @@ class Repricing(unittest.TestCase):
                               'elastic_tolerance': {'bps': 50, 'rationale': 'x'},
                               'missed_move_cancel': {'destination_level': 90.0, 'min_remaining_r_ratio': 1.0, 'max_chase_level': 97.0}},
              'stops_and_targets': {'stop_level': 104.0, 'target_levels': [90.0]}, 'sizing_and_costs': {'order_type': 'limit'}}
-        r = sem.propose_reprice(p, direction='short', current_price=98.7, working_limit=101.0, tick_size=0.01)
-        self.assertEqual(r['action'], 'reprice'); self.assertGreaterEqual(r['new_limit'], r['bound'])
+        r = sem.propose_reprice(
+            p, direction='short', current_price=98.7, working_limit=101.0,
+            tick_size=0.01, best_bid=98.68, best_ask=98.72, bbo_fresh=True,
+        )
+        self.assertEqual(r['action'], 'reprice')
+        self.assertGreaterEqual(r['new_limit'], r['bound'])
+        self.assertGreater(r['new_limit'], 98.68)  # strictly passive above best_bid
 
 
 if __name__ == '__main__':

@@ -43,7 +43,7 @@ def _make_plan(bundle_id, oid, sym, dec, *, direction='long', btc_sens='high_pos
                eth_sens='moderate_positive', region_low=100.0, region_high=101.0,
                inv_level=98.0, stop_level=98.0, target_level=108.0, max_chase=104.0,
                min_rem_r=1.0, entry_hours=4, horizon_hours=24, order_type='market',
-               risk_usd=100.0, notional_usd=5000.0, fallback_open='tighten_to_breakeven',
+               risk_usd=100.0, notional_usd=2500.0, fallback_open='tighten_to_breakeven',
                mgmt_rules=None):
     return {
         'schema': comp.PLAN_V2_SCHEMA,

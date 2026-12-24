@@ -56,8 +56,15 @@ def _num(x: Any) -> Optional[float]:
     return v if math.isfinite(v) else None
 
 
+def normalize_direction(direction: Optional[str]) -> str:
+    """Strictly validate strategy direction; never silently default missing/invalid values to 'long'."""
+    if direction in ('long', 'short'):
+        return str(direction)
+    raise ValueError(f"explicit valid direction ('long' or 'short') required, got {direction!r}")
+
+
 def is_long(direction: Optional[str]) -> bool:
-    return (direction or 'long') != 'short'
+    return normalize_direction(direction) == 'long'
 
 
 def _ep(plan: Dict[str, Any]) -> Dict[str, Any]:
@@ -167,14 +174,67 @@ def cost_assumptions(plan: Dict[str, Any], *, entry_role: Optional[str], exit_ro
     maker = DEFAULT_MAKER_BPS if maker is None else maker
     taker = DEFAULT_TAKER_BPS if taker is None else taker
     slip = _num(sz.get('assumed_slippage_bps')) or 0.0
+    # Signed expected carry: positive = paid cost, negative = earned carry (distinct from stop-loss fees).
+    funding_raw = sz.get('expected_funding_bps')
+    if funding_raw is None:
+        funding_raw = sz.get('funding_bps')
+    funding_bps = _num(funding_raw) or 0.0
     fee = lambda role: None if role is None else (maker if role == 'maker' else taker)  # noqa: E731
     return {
         'entry_fee_bps': fee(entry_role) or 0.0,
         'exit_fee_bps': fee(exit_role) or 0.0,
         'slippage_bps': slip,
+        'expected_funding_bps': funding_bps,
+        'adverse_funding_bps': max(0.0, funding_bps),
         'entry_role': entry_role,
         'exit_role': exit_role,
         'fee_source': 'assumed_config',  # never claims verified account fees
+    }
+
+
+def compute_modeled_loss_usd(
+    plan: Dict[str, Any],
+    *,
+    direction: str,
+    entry_price: float,
+    notional_usd: float,
+    entry_role: str = 'maker',
+    exit_role: str = 'taker',
+    stop_price_override: Optional[float] = None,
+    funding_bps_override: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Single shared modeled stop-loss + assumed fees + slippage + adverse funding calculation.
+
+    Never lets speculative negative (earned) funding lower executable stop-loss exposure;
+    reports ``estimated_carry_bps`` separately from ``adverse_funding_bps``.
+    """
+    d = normalize_direction(direction)
+    sign = 1.0 if d == 'long' else -1.0
+    stop = ({'price': _num(stop_price_override), 'source': 'override'}
+            if stop_price_override is not None else resolve_stop(plan))
+    sp = stop['price']
+    if sp is None or entry_price <= 0 or notional_usd <= 0:
+        return {'status': 'unknown', 'loss_usd': None, 'loss_frac': None, 'stop_price': sp, 'stop_source': stop.get('source')}
+    gross_dist = sign * (entry_price - sp)
+    if gross_dist <= 0:
+        return {'status': 'invalid_stop', 'loss_usd': None, 'loss_frac': None, 'stop_price': sp, 'stop_source': stop.get('source')}
+    costs = cost_assumptions(plan, entry_role=entry_role, exit_role=exit_role)
+    fbps = costs['expected_funding_bps'] if funding_bps_override is None else (_num(funding_bps_override) or 0.0)
+    adverse_fbps = max(0.0, fbps)
+    # Match check_plan_consistency & scenario_economics (entry fee + stop taker fee + 2x slippage + adverse funding).
+    cost_bps = costs['entry_fee_bps'] + costs['exit_fee_bps'] + 2.0 * costs['slippage_bps'] + adverse_fbps
+    loss_frac = (gross_dist / entry_price) + (cost_bps / 10_000.0)
+    return {
+        'status': 'ok',
+        'loss_usd': round(notional_usd * loss_frac, 6),
+        'loss_frac': loss_frac,
+        'gross_stop_usd': round(notional_usd * (gross_dist / entry_price), 6),
+        'cost_usd': round(notional_usd * (cost_bps / 10_000.0), 6),
+        'adverse_funding_bps': adverse_fbps,
+        'estimated_carry_bps': fbps,
+        'stop_price': sp,
+        'stop_source': stop.get('source'),
+        'costs': costs,
     }
 
 
@@ -369,16 +429,25 @@ def check_plan_consistency(plan: Dict[str, Any], *, direction: Optional[str]) ->
     hint).  ``warn`` = valid but worth surfacing.  A pullback whose entry has not
     yet developed is *not* an issue; only self-contradiction is.
     """
-    d = 'long' if is_long(direction) else 'short'
-    sign = 1.0 if d == 'long' else -1.0
-    ep, sat, sz, mmc = _ep(plan), _sat(plan), _sz(plan), _mmc(plan)
     issues: List[Dict[str, str]] = []
 
     def add(sev: str, path: str, code: str, msg: str, hint: str = ''):
         issues.append({'severity': sev, 'path': path, 'code': code, 'message': msg, 'repair_hint': hint})
 
+    # RC5-F05: Never silently default missing/invalid direction to 'long'!
+    eff_dir = direction if direction is not None else plan.get('direction')
+    if eff_dir not in ('long', 'short'):
+        add('error', 'direction', 'direction_required_or_invalid',
+            f"explicit valid direction ('long' or 'short') is required, got {eff_dir!r}",
+            "set direction to 'long' or 'short' matching the authoritative opportunity")
+        return issues
+    d = str(eff_dir)
+    sign = 1.0 if d == 'long' else -1.0
+    ep, sat, sz, mmc = _ep(plan), _sat(plan), _sz(plan), _mmc(plan)
+
     lo, hi = _num(ep.get('region_low')), _num(ep.get('region_high'))
     ie = _num(ep.get('intended_entry_price'))
+    lp = _num(ep.get('limit_price'))
     if ie is not None and lo is not None and hi is not None and not (lo - EPS <= ie <= hi + EPS):
         add('error', 'entry_policy.intended_entry_price', 'intended_entry_outside_core_region',
             f'intended_entry_price {ie} lies outside core region [{lo}, {hi}]',
@@ -386,7 +455,17 @@ def check_plan_consistency(plan: Dict[str, Any], *, direction: Optional[str]) ->
     rp = resting_price(plan, d)
     stop = resolve_stop(plan)
     inval, stp = _num(sat.get('invalidation_level')), _num(sat.get('stop_level'))
-    ref_entry = ie if ie is not None else rp
+    # RC5-F05: Executable entry (limit_price when set, else intended_entry_price, else core edge)
+    # MUST govern executable economics, risk, stop and target consistency!
+    ref_entry = lp if lp is not None else (ie if ie is not None else rp)
+    if lp is not None and ie is not None and abs(lp - ie) > EPS:
+        add('warn', 'entry_policy.limit_price', 'limit_price_differs_from_intended_entry',
+            f'executable limit_price {lp} differs from intended_entry_price {ie}; '
+            f'economics and stop-loss risk are evaluated at executable limit_price {lp}')
+        if stop['price'] is not None and sign * (ie - stop['price']) <= 0:
+            add('error', 'entry_policy.intended_entry_price', 'intended_entry_stop_not_beyond_entry',
+                f'{d} intended_entry_price {ie} is not on the profitable side of stop {stop["price"]}',
+                'align intended_entry_price and limit_price on the profitable side of the stop')
     if stop['price'] is not None and ref_entry is not None and sign * (ref_entry - stop['price']) <= 0:
         add('error', 'stops_and_targets', 'stop_not_beyond_entry',
             f'{d} entry {ref_entry} is not on the profitable side of the stop {stop["price"]}',
@@ -436,7 +515,7 @@ def check_plan_consistency(plan: Dict[str, Any], *, direction: Optional[str]) ->
                 add('error', 'entry_policy.missed_move_cancel.destination_level', 'destination_not_in_profit_direction',
                     f'destination {dp} is not beyond the {d} entry {ref_entry}')
             else:
-                # Is the authored requirement reachable at the author's own intended entry (resting economics)?
+                # Evaluate at executable entry (limit_price when set, else intended_entry_price, else core edge).
                 ro = remaining_opportunity(plan, direction=d, current_price=ref_entry,
                                            entry_price_override=ref_entry)
                 best = lo if d == 'long' else hi
@@ -445,21 +524,23 @@ def check_plan_consistency(plan: Dict[str, Any], *, direction: Optional[str]) ->
                 if ro['status'] == 'ok' and ro['r'] < min_r:
                     reachable_somewhere = best_ro['status'] == 'ok' and best_ro['r'] >= min_r
                     add('error', 'entry_policy.missed_move_cancel.min_remaining_r_ratio', 'min_remaining_r_unreachable_at_intended_entry',
-                        f"net remaining R at the intended/resting entry {ref_entry} to destination {dp} (stop {stop['price']}) is "
+                        f"net remaining R at executable entry {ref_entry} to destination {dp} (stop {stop['price']}) is "
                         f"{ro['r']:.3f} < required {min_r}"
                         + ('; only reachable at the best core-region edge' if reachable_somewhere else ''),
                         'lower min_remaining_r_ratio, move the destination further (if the thesis supports it), tighten the executable '
-                        'stop, or move the intended entry - do not silently change the destination')
-    # modeled loss at stop vs authorized dollar risk
+                        'stop, or move the executable entry - do not silently change the destination')
+    # RC5-F05: Modeled loss at executable stop + assumed fees + slippage + adverse expected_funding_bps
     notional, max_risk = _num(sz.get('reference_notional_usd')), _num(sz.get('max_dollar_risk_usd'))
     if notional and max_risk and ref_entry and stop['price'] is not None and sign * (ref_entry - stop['price']) > 0:
-        costs = cost_assumptions(plan, entry_role='maker' if entry_mode(plan, d, None) == 'resting' else 'taker')
-        loss = notional * (sign * (ref_entry - stop['price']) / ref_entry
-                           + (costs['entry_fee_bps'] + costs['exit_fee_bps'] + 2 * costs['slippage_bps']) / 10_000.0)
-        if loss > max_risk * 1.0 + 1e-6:
+        entry_role = 'maker' if entry_mode(plan, d, None) == 'resting' else 'taker'
+        ml = compute_modeled_loss_usd(plan, direction=d, entry_price=ref_entry, notional_usd=notional, entry_role=entry_role)
+        if ml['status'] == 'ok' and ml['loss_usd'] > max_risk + 1e-6:
+            max_notional = max_risk / ml['loss_frac'] if ml['loss_frac'] > 0 else 0.0
+            fb_note = (f" incl. adverse funding {ml['adverse_funding_bps']} bps" if ml['adverse_funding_bps'] > 0 else '')
             add('error', 'sizing_and_costs', 'modeled_stop_loss_exceeds_max_dollar_risk',
-                f'modeled loss at the executable stop ${loss:.2f} exceeds max_dollar_risk_usd ${max_risk:.2f} '
-                f'(notional ${notional:.2f})', 'reduce reference_notional_usd, tighten the stop, or raise the authorized risk')
+                f"modeled loss at executable entry {ref_entry} to stop {stop['price']} is ${ml['loss_usd']:.2f}{fb_note}, "
+                f"exceeding max_dollar_risk_usd ${max_risk:.2f} (notional ${notional:.2f})",
+                f"reduce reference_notional_usd to <= ${max_notional:.2f}, tighten the stop, lower the executable entry, or raise max_dollar_risk_usd")
     return issues
 
 
@@ -501,32 +582,186 @@ def elastic_bound(plan: Dict[str, Any], direction: Optional[str], *, tick_size: 
 def propose_reprice(
     plan: Dict[str, Any], *, direction: Optional[str], current_price: float, working_limit: float,
     tick_size: Optional[float] = None, volatility_bps: Optional[float] = None,
+    best_bid: Optional[float] = None, best_ask: Optional[float] = None, bbo_fresh: Optional[bool] = None,
+    enforce_bbo_for_passive: bool = True,
+    notional_usd: Optional[float] = None, filled_notional_usd: float = 0.0,
+    qty_step: Optional[float] = None, min_notional_usd: Optional[float] = None,
+    allow_qty_reduction: Optional[bool] = None,
+    portfolio_remaining_usd: Optional[float] = None, cluster_remaining_usd: Optional[float] = None,
 ) -> Dict[str, Any]:
-    """Bounded passive follow of the market.  Result ``action``: hold | reprice | reassess.
+    """Bounded, risk-checked, BBO-aware passive follow of the market (RC5-F01).
 
-    reprice  -> new passive limit within authorized elastic bound and still economically valid
-    reassess -> market has moved beyond the authorized bound: material change for LLM judgment
-    (invalidation / destination-reached / chase breach are handled by the missed-move guard,
-    never by repricing).
+    Result ``action``: ``hold`` | ``reprice`` | ``reassess``.
+    - Uses actual fresh BBO (never ``last - 1 tick``) to verify nonmarketable passive intent.
+    - Recomputes complete modeled stop-loss + fees + slippage + adverse funding via
+      ``compute_modeled_loss_usd`` (accounting for any already-filled exposure).
+    - If repricing would exceed ``max_dollar_risk_usd``, attempts deterministic
+      quantity reduction (respecting ``qty_step`` / ``min_notional_usd``) when permitted;
+      otherwise requests LLM reassessment without ever raising authorized risk!
     """
-    d = 'long' if is_long(direction) else 'short'
+    d = normalize_direction(direction)
+    ep, sz = _ep(plan), _sz(plan)
     bound = elastic_bound(plan, d, tick_size=tick_size, volatility_bps=volatility_bps)
     if bound is None:
         return {'action': 'hold', 'reason': 'elastic_repricing_not_authorized'}
     sign = 1.0 if d == 'long' else -1.0
-    min_step = tick_size or 0.0
-    # market has not moved away: nothing to do
+    min_step = float(tick_size) if (tick_size and tick_size > 0) else 0.0
+    order_type = str(sz.get('order_type') or 'limit')
+    require_passive = (order_type == 'limit') and bool(enforce_bbo_for_passive)
+
+    # Market has not moved away from the working limit: nothing to reprice.
     if sign * (current_price - working_limit) <= 0:
         return {'action': 'hold', 'reason': 'market_at_or_through_working_limit'}
+
+    # 1. Verify BBO freshness & nonmarketable passive execution boundary (RC5-F01).
+    bb, ba = _num(best_bid), _num(best_ask)
+    passive_cap = None
+    passive_verified = False
+    if require_passive:
+        if bbo_fresh is False or bb is None or ba is None or bb <= 0 or ba <= 0 or bb > ba:
+            return {
+                'action': 'reassess',
+                'reason': 'bbo_missing_or_stale_for_passive_reprice',
+                'bound': bound,
+                'passive_verified': False,
+            }
+        # Long passive limit must sit STRICTLY below best_ask; short STRICTLY above best_bid.
+        if min_step > 0:
+            passive_cap = (ba - min_step) if d == 'long' else (bb + min_step)
+        else:
+            passive_cap = (ba * (1.0 - 1e-6)) if d == 'long' else (bb * (1.0 + 1e-6))
+        passive_verified = True
+
     target = min(current_price, bound) if d == 'long' else max(current_price, bound)
-    if tick_size:
-        steps = math.floor(target / tick_size + EPS) if d == 'long' else math.ceil(target / tick_size - EPS)
-        target = steps * tick_size
-    if sign * (target - working_limit) <= min_step - EPS or sign * (target - working_limit) <= 0:
-        reason = 'at_elastic_bound' if sign * (current_price - bound) > 0 else 'below_min_step'
-        return {'action': 'reassess' if reason == 'at_elastic_bound' else 'hold', 'reason': reason, 'bound': bound}
+    if passive_cap is not None:
+        target = min(target, passive_cap) if d == 'long' else max(target, passive_cap)
+    if min_step > 0:
+        steps = math.floor(target / min_step + EPS) if d == 'long' else math.ceil(target / min_step - EPS)
+        target = round(steps * min_step, 12)
+        if passive_cap is not None:
+            # Final strict non-cross assertion after tick rounding
+            if (d == 'long' and target >= ba - EPS) or (d == 'short' and target <= bb + EPS):
+                return {'action': 'hold', 'reason': 'passive_tick_would_cross_bbo', 'bound': bound,
+                        'best_bid': bb, 'best_ask': ba, 'passive_verified': True}
+    if sign * (target - working_limit) <= (min_step - EPS if min_step > 0 else 0.0) or sign * (target - working_limit) <= 0:
+        if sign * (current_price - bound) > 0:
+            reason = 'at_elastic_bound'
+        elif passive_cap is not None and sign * (current_price - passive_cap) > 0:
+            reason = 'at_passive_bbo_boundary'
+        else:
+            reason = 'below_min_step'
+        return {
+            'action': 'reassess' if reason == 'at_elastic_bound' else 'hold',
+            'reason': reason, 'bound': bound,
+            'best_bid': bb, 'best_ask': ba, 'passive_verified': passive_verified,
+        }
+
+    # 2. Remaining-opportunity guard check at candidate target price.
     ro = remaining_opportunity(plan, direction=d, current_price=current_price, entry_price_override=target)
     min_r = _num(_mmc(plan).get('min_remaining_r_ratio'))
     if min_r is not None and ro['status'] == 'ok' and ro['r'] < min_r:
-        return {'action': 'reassess', 'reason': 'repriced_economics_below_guard', 'bound': bound, 'remaining_r': ro['r']}
-    return {'action': 'reprice', 'new_limit': target, 'bound': bound, 'remaining_r': ro.get('r'), 'reason': 'bounded_passive_follow'}
+        return {
+            'action': 'reassess', 'reason': 'repriced_economics_below_guard',
+            'bound': bound, 'remaining_r': ro['r'], 'candidate_limit': target,
+            'passive_verified': passive_verified,
+        }
+
+    # 3. Complete modeled risk & portfolio headroom validation (RC5-F01).
+    orig_notional = _num(notional_usd) if notional_usd is not None else _num(sz.get('reference_notional_usd'))
+    max_risk = _num(sz.get('max_dollar_risk_usd'))
+    filled_not = max(0.0, _num(filled_notional_usd) or 0.0)
+    rem_notional = max(0.0, (orig_notional or 0.0) - filled_not) if orig_notional is not None else None
+    entry_role = 'maker' if order_type == 'limit' else 'taker'
+    qty_red_allowed = bool(ep.get('allow_risk_preserving_qty_reduction', True)) if allow_qty_reduction is None else bool(allow_qty_reduction)
+
+    orig_ml = compute_modeled_loss_usd(plan, direction=d, entry_price=working_limit, notional_usd=orig_notional, entry_role=entry_role) if orig_notional else None
+    filled_ml = compute_modeled_loss_usd(plan, direction=d, entry_price=working_limit, notional_usd=filled_not, entry_role=entry_role) if filled_not > 0 else None
+    new_rem_ml = compute_modeled_loss_usd(plan, direction=d, entry_price=target, notional_usd=rem_notional, entry_role=entry_role) if (rem_notional is not None and rem_notional > 0) else None
+
+    if new_rem_ml is not None and new_rem_ml['status'] == 'invalid_stop':
+        return {'action': 'reassess', 'reason': 'stop_not_beyond_repriced_entry', 'bound': bound, 'candidate_limit': target}
+
+    existing_filled_loss = float(filled_ml['loss_usd']) if (filled_ml and filled_ml['status'] == 'ok') else 0.0
+    new_rem_loss = float(new_rem_ml['loss_usd']) if (new_rem_ml and new_rem_ml['status'] == 'ok') else 0.0
+    orig_loss = float(orig_ml['loss_usd']) if (orig_ml and orig_ml['status'] == 'ok') else None
+    new_total_loss = round(existing_filled_loss + new_rem_loss, 6)
+    adj_notional = orig_notional
+    adj_rem_notional = rem_notional
+    adj_qty = (rem_notional / target) if (rem_notional is not None and target > 0) else None
+    qty_reduced = False
+
+    if max_risk is not None and new_rem_ml is not None and new_rem_ml['status'] == 'ok' and new_total_loss > max_risk + 1e-6:
+        if not qty_red_allowed or new_rem_ml['loss_frac'] <= 0:
+            return {
+                'action': 'reassess', 'reason': 'repriced_risk_exceeds_authorized_budget',
+                'bound': bound, 'candidate_limit': target,
+                'original_loss_usd': orig_loss, 'candidate_loss_usd': new_total_loss,
+                'max_dollar_risk_usd': max_risk, 'remaining_r': ro.get('r'),
+                'passive_verified': passive_verified,
+            }
+        allowed_rem_loss = max_risk - existing_filled_loss
+        if allowed_rem_loss <= 0:
+            return {
+                'action': 'reassess', 'reason': 'filled_exposure_exhausts_risk_budget',
+                'bound': bound, 'candidate_limit': target,
+                'original_loss_usd': orig_loss, 'candidate_loss_usd': new_total_loss,
+                'max_dollar_risk_usd': max_risk,
+            }
+        max_rem_not = allowed_rem_loss / float(new_rem_ml['loss_frac'])
+        cand_qty = max_rem_not / target
+        q_step = _num(qty_step) or _num(sz.get('qty_step'))
+        if q_step and q_step > 0:
+            cand_qty = math.floor(cand_qty / q_step + EPS) * q_step
+        cand_rem_not = round(cand_qty * target, 6)
+        min_not = _num(min_notional_usd) if min_notional_usd is not None else _num(sz.get('min_notional_usd'))
+        if cand_rem_not <= 0 or (min_not is not None and cand_rem_not < min_not - EPS):
+            return {
+                'action': 'reassess', 'reason': 'qty_reduction_below_min_notional',
+                'bound': bound, 'candidate_limit': target,
+                'original_loss_usd': orig_loss, 'candidate_loss_usd': new_total_loss,
+                'max_dollar_risk_usd': max_risk, 'reduced_rem_notional_usd': cand_rem_not,
+                'min_notional_usd': min_not,
+            }
+        adj_rem_notional = cand_rem_not
+        adj_notional = round(filled_not + cand_rem_not, 6)
+        adj_qty = cand_qty
+        new_rem_loss = round(cand_rem_not * float(new_rem_ml['loss_frac']), 6)
+        new_total_loss = round(existing_filled_loss + new_rem_loss, 6)
+        qty_reduced = True
+
+    # 4. Portfolio & cluster headroom check (never expand reservation beyond remaining headroom).
+    if orig_loss is not None:
+        delta_risk = max(0.0, new_total_loss - orig_loss)
+        if portfolio_remaining_usd is not None and delta_risk > float(portfolio_remaining_usd) + 1e-6:
+            return {
+                'action': 'reassess', 'reason': 'insufficient_portfolio_headroom',
+                'bound': bound, 'candidate_limit': target, 'delta_risk_usd': round(delta_risk, 6),
+                'portfolio_remaining_usd': float(portfolio_remaining_usd),
+            }
+        if cluster_remaining_usd is not None and delta_risk > float(cluster_remaining_usd) + 1e-6:
+            return {
+                'action': 'reassess', 'reason': 'insufficient_cluster_headroom',
+                'bound': bound, 'candidate_limit': target, 'delta_risk_usd': round(delta_risk, 6),
+                'cluster_remaining_usd': float(cluster_remaining_usd),
+            }
+
+    return {
+        'action': 'reprice',
+        'original_limit': working_limit,
+        'new_limit': target,
+        'bound': bound,
+        'remaining_r': ro.get('r'),
+        'original_loss_usd': orig_loss,
+        'new_loss_usd': new_total_loss,
+        'max_dollar_risk_usd': max_risk,
+        'original_notional_usd': orig_notional,
+        'adjusted_notional_usd': adj_notional,
+        'adjusted_rem_notional_usd': adj_rem_notional,
+        'adjusted_qty': round(adj_qty, 12) if adj_qty is not None else None,
+        'quantity_reduced': qty_reduced,
+        'filled_notional_usd': filled_not,
+        'passive_verified': passive_verified,
+        'best_bid': bb,
+        'best_ask': ba,
+        'reason': 'bounded_passive_follow_qty_reduced' if qty_reduced else 'bounded_passive_follow',
+    }
