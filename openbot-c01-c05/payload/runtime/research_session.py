@@ -26,12 +26,12 @@ import intelligence_state as ist
 import market_cache as mc
 from active_research_lock import acquire_lease, verify_lease, renew_lease, release_lease, inspect_lease
 
-VERSION='1.4.0-rc3'  # Runtime version
-RELEASE_ID='1.4.0-rc3'  # Upgraded C01-C05 Architecture D release identity
+VERSION='1.4.0-rc4'  # Runtime version
+RELEASE_ID='1.4.0-rc4'  # Upgraded C01-C05 Architecture D release identity
 _ROOT_DIR=Path(__file__).resolve().parents[1]
 # Immutable install nests runtime under <root>/releases/<version>; legacy layouts differ.
 _SETTINGS_ROOT=_ROOT_DIR.parent.parent if _ROOT_DIR.parent.name=='releases' else _ROOT_DIR
-DEFAULT_SETTINGS=_SETTINGS_ROOT/'settings.1.4.0-rc3.json'
+DEFAULT_SETTINGS=_SETTINGS_ROOT/'settings.1.4.0-rc4.json'
 RUN_RE=re.compile(r'^research-[0-9]{8}T[0-9]{6}Z-[a-f0-9]{8}$')
 
 def now_ms():return int(time.time()*1000)

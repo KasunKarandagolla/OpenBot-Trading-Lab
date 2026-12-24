@@ -3,7 +3,7 @@ name: openbot-integrated-market-research
 description: Perform fresh or follow-up evidence-grounded C01–C03 Binance USD-M USDT perpetual market research; acquire, understand, anticipate, discover and investigate with installed analytical resources. Research only.
 ---
 
-# Integrated Market Researcher — 1.4.0-rc3
+# Integrated Market Researcher — 1.4.0-rc4
 
 Use this skill when the owner requests fresh market research. Research only—no orders, account access, credentials, provider workarounds, or C04/C05 work. One active run at a time; coordinate acquisition through shared run tools. Use local read-only **Collector V4** (`COLLECTOR_GUIDE.md`, `0 MB` network) and native Binance feeds. **Basis is permanently retired** from active runtime dependencies.
 

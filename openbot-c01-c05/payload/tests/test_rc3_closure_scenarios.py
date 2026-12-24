@@ -930,7 +930,7 @@ class TestPackage4DefensiveAndP3Fixes(unittest.TestCase):
 
             # 4. Concurrent webhook overlap guard deduplicates identical in-flight request dispatch!
             rt_wh = rt.C05Runtime(Path(td) / 'c05_wh.sqlite3')
-            app = wk_mod.C05WorkerLoop(rt_wh, webhook_url='https://example.invalid/hook', webhook_secret='sec')
+            app = wk_mod.C05WorkerLoop(rt_wh, webhook_url='https://example.invalid/hook', webhook_secret='sec', agent_id='agent-test-rc3')
             gate = threading.Event()
             entered = threading.Event()
             call_count = [0]

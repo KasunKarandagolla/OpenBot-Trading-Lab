@@ -208,6 +208,11 @@ CREATE TABLE IF NOT EXISTS host_requests (
     webhook_last_ms INTEGER,
     webhook_last_error TEXT,
     webhook_delivered_ms INTEGER,
+    submitted_ms INTEGER,
+    apply_attempts INTEGER NOT NULL DEFAULT 0,
+    apply_last_ms INTEGER,
+    apply_last_error TEXT,
+    apply_outcome TEXT,
     staleness_snapshot_json TEXT,
     packet_json TEXT NOT NULL,
     response_json TEXT,
@@ -316,6 +321,16 @@ class C05StateStore:
                 conn.execute("ALTER TABLE host_requests ADD COLUMN webhook_last_error TEXT")
             if 'webhook_delivered_ms' not in hcols:
                 conn.execute("ALTER TABLE host_requests ADD COLUMN webhook_delivered_ms INTEGER")
+            if 'submitted_ms' not in hcols:
+                conn.execute("ALTER TABLE host_requests ADD COLUMN submitted_ms INTEGER")
+            if 'apply_attempts' not in hcols:
+                conn.execute("ALTER TABLE host_requests ADD COLUMN apply_attempts INTEGER NOT NULL DEFAULT 0")
+            if 'apply_last_ms' not in hcols:
+                conn.execute("ALTER TABLE host_requests ADD COLUMN apply_last_ms INTEGER")
+            if 'apply_last_error' not in hcols:
+                conn.execute("ALTER TABLE host_requests ADD COLUMN apply_last_error TEXT")
+            if 'apply_outcome' not in hcols:
+                conn.execute("ALTER TABLE host_requests ADD COLUMN apply_outcome TEXT")
             icols = {r[1] for r in conn.execute('PRAGMA table_info(handover_intake)').fetchall()}
             if 'attempt_count' not in icols:
                 conn.execute("ALTER TABLE handover_intake ADD COLUMN attempt_count INTEGER NOT NULL DEFAULT 0")
@@ -411,9 +426,13 @@ class C05StateStore:
             )
 
     def get_c05_thread_state(self) -> Dict[str, Any]:
-        """Return single-agent (Jackal) shared C05 thread state (SQLite stays authoritative)."""
+        """Return single-agent shared C05 thread state (SQLite stays authoritative).
+
+        Never falls back to any hardcoded previous agent ID; operational identity
+        must come from validated configuration or persisted state.
+        """
         default = {
-            'agent_id': 'agent-36e3121b-17dd-49da-831f-13ef1f4a1dfb',
+            'agent_id': None,
             'agent_name': 'Jackal',
             'thread_id': None,
             'thread_generation': 0,
@@ -424,6 +443,23 @@ class C05StateStore:
         }
         cur = self.get_meta('c05_shared_thread', None)
         return {**default, **(cur if isinstance(cur, dict) else {})}
+
+    def resolve_c05_agent_id(self, configured_agent_id: Optional[str] = None, *, required: bool = False) -> Optional[str]:
+        """Resolve operational agent_id from config, persisted state, or env — never a hardcoded fallback."""
+        import os as _os
+        cand = (str(configured_agent_id).strip() if configured_agent_id is not None else '') or None
+        if not cand:
+            st_aid = self.get_c05_thread_state().get('agent_id')
+            cand = (str(st_aid).strip() if st_aid is not None else '') or None
+        if not cand:
+            env_aid = _os.environ.get('C05_AGENT_ID', '').strip()
+            cand = env_aid or None
+        if required and not cand:
+            raise C05StateError(
+                'C05 operational agent_id is not configured or persisted; '
+                'provide --agent-id, set C05_AGENT_ID, or run set-thread --agent-id'
+            )
+        return cand
 
     def update_c05_thread_state(
         self,
@@ -1351,7 +1387,7 @@ class C05StateStore:
         with self._tx() as conn:
             if not billed:
                 conn.execute(
-                    "UPDATE consultation_budget SET status='RELEASED', actual_tokens=0, actual_usd=0.0, usage_basis='released_unbilled' WHERE budget_id=?",
+                    "UPDATE consultation_budget SET status='RELEASED', actual_tokens=0, actual_usd=0.0, usage_basis='released_unbilled' WHERE budget_id=? AND status='RESERVED'",
                     (budget_id,),
                 )
             else:
@@ -1359,7 +1395,7 @@ class C05StateStore:
                     'measured_host' if (actual_tokens is not None or actual_usd is not None) else 'estimated_unmeasured_host'
                 )
                 conn.execute(
-                    "UPDATE consultation_budget SET status='RECONCILED', actual_tokens=?, actual_usd=?, usage_basis=? WHERE budget_id=?",
+                    "UPDATE consultation_budget SET status='RECONCILED', actual_tokens=?, actual_usd=?, usage_basis=? WHERE budget_id=? AND status='RESERVED'",
                     (actual_tokens, actual_usd, basis, budget_id),
                 )
 
@@ -1417,6 +1453,11 @@ class C05StateStore:
             'webhook_last_ms': row['webhook_last_ms'] if 'webhook_last_ms' in row.keys() else None,
             'webhook_last_error': row['webhook_last_error'] if 'webhook_last_error' in row.keys() else None,
             'webhook_delivered_ms': row['webhook_delivered_ms'] if 'webhook_delivered_ms' in row.keys() else None,
+            'submitted_ms': row['submitted_ms'] if 'submitted_ms' in row.keys() else None,
+            'apply_attempts': int(row['apply_attempts']) if 'apply_attempts' in row.keys() else 0,
+            'apply_last_ms': row['apply_last_ms'] if 'apply_last_ms' in row.keys() else None,
+            'apply_last_error': row['apply_last_error'] if 'apply_last_error' in row.keys() else None,
+            'apply_outcome': row['apply_outcome'] if 'apply_outcome' in row.keys() else None,
             'staleness_snapshot': json.loads(row['staleness_snapshot_json']) if row['staleness_snapshot_json'] else None,
             'packet': json.loads(row['packet_json']),
             'response': json.loads(row['response_json']) if row['response_json'] else None,
@@ -1449,14 +1490,14 @@ class C05StateStore:
         with self._tx() as conn:
             if plan_id is not None:
                 dup = conn.execute(
-                    "SELECT * FROM host_requests WHERE kind=? AND plan_id=? AND status IN ('pending','claimed') LIMIT 1",
+                    "SELECT * FROM host_requests WHERE kind=? AND plan_id=? AND status IN ('pending','claimed','response_queued') LIMIT 1",
                     (kind, plan_id),
                 ).fetchone()
                 if dup is not None:
                     return {'enqueued': False, 'duplicate': True, 'request': self._row_to_host_request(dup)}
             elif bundle_id is not None:
                 dup = conn.execute(
-                    "SELECT * FROM host_requests WHERE kind=? AND bundle_id=? AND status IN ('pending','claimed') LIMIT 1",
+                    "SELECT * FROM host_requests WHERE kind=? AND bundle_id=? AND status IN ('pending','claimed','response_queued') LIMIT 1",
                     (kind, bundle_id),
                 ).fetchone()
                 if dup is not None:
@@ -1593,9 +1634,10 @@ class C05StateStore:
             if row is None:
                 return {'ok': False, 'status': 'unknown_request', 'request_id': request_id}
             req = self._row_to_host_request(row)
-            if req['status'] not in ('pending', 'claimed'):
+            if req['status'] not in ('pending', 'claimed', 'response_queued'):
                 return {
                     'ok': False, 'status': 'already_finalized', 'request_status': req['status'],
+                    'application_outcome': req.get('apply_outcome'),
                     'request_id': request_id, 'request': req,
                 }
             if not trusted_internal_override:
@@ -1641,6 +1683,185 @@ class C05StateStore:
                 }
             return {'ok': True, 'request': req}
 
+    def queue_host_response(
+        self,
+        request_id: str,
+        *,
+        response: Dict[str, Any],
+        usage: Optional[Dict[str, Any]] = None,
+        host_meta: Optional[Dict[str, Any]] = None,
+        expected_claim_epoch: Optional[int] = None,
+        expected_claimant: Optional[str] = None,
+        trusted_internal_override: bool = False,
+        ts_ms: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Durably queue a claimed host LLM response for warm-hub application by the running worker.
+
+        Preserves legitimate claim ownership (`claimant`, `claim_epoch`) while preventing
+        stale-claim requeueing or duplicate webhook nudges. Handles identical duplicates
+        idempotently and rejects conflicting duplicates or stale epochs.
+        """
+        now = _now_ms() if ts_ms is None else int(ts_ms)
+        resp_dump = _dumps(response)
+        with self._tx() as conn:
+            row = conn.execute('SELECT * FROM host_requests WHERE request_id=?', (request_id,)).fetchone()
+            if row is None:
+                return {'ok': False, 'status': 'unknown_request', 'request_id': request_id}
+            req = self._row_to_host_request(row)
+            if req['status'] == 'response_queued':
+                if expected_claim_epoch is not None and int(req['claim_epoch']) != int(expected_claim_epoch):
+                    return {
+                        'ok': False, 'status': 'stale_claim_rejected', 'request_id': request_id,
+                        'expected_claim_epoch': int(expected_claim_epoch), 'actual_claim_epoch': int(req['claim_epoch']),
+                        'request': req,
+                    }
+                if expected_claimant is not None and req.get('claimant') and req['claimant'] != str(expected_claimant):
+                    return {
+                        'ok': False, 'status': 'claimant_mismatch_rejected', 'request_id': request_id,
+                        'expected_claimant': str(expected_claimant), 'actual_claimant': req['claimant'],
+                        'request': req,
+                    }
+                if row['response_json'] == resp_dump:
+                    return {
+                        'ok': True, 'duplicate': True, 'status': 'queued', 'application_outcome': 'queued',
+                        'already_queued': True, 'request_id': request_id, 'request': req,
+                    }
+                return {
+                    'ok': False, 'status': 'response_already_queued_conflict', 'application_outcome': 'queued',
+                    'request_id': request_id, 'request': req,
+                }
+            chk = self.verify_active_claim(
+                request_id,
+                expected_claim_epoch=expected_claim_epoch,
+                expected_claimant=expected_claimant,
+                now_ms=now,
+                trusted_internal_override=trusted_internal_override,
+            )
+            if not chk['ok']:
+                return chk
+            clauses = ["request_id=?", "status='claimed'"]
+            params: List[Any] = [request_id]
+            if not trusted_internal_override:
+                clauses.append("claim_epoch=?")
+                params.append(int(expected_claim_epoch))
+            elif expected_claim_epoch is not None:
+                clauses.append("claim_epoch=?")
+                params.append(int(expected_claim_epoch))
+            cur = conn.execute(
+                f"UPDATE host_requests SET status='response_queued', submitted_ms=?, response_json=?, "
+                f"usage_json=?, host_meta_json=?, apply_outcome='queued', apply_last_error=NULL "
+                f"WHERE {' AND '.join(clauses)}",
+                [
+                    now, resp_dump,
+                    _dumps(usage) if usage is not None else None,
+                    _dumps(host_meta) if host_meta is not None else None,
+                    *params,
+                ],
+            )
+            if cur.rowcount != 1:
+                return {'ok': False, 'status': 'stale_claim_rejected', 'request_id': request_id}
+            new_row = conn.execute('SELECT * FROM host_requests WHERE request_id=?', (request_id,)).fetchone()
+            return {
+                'ok': True, 'duplicate': False, 'status': 'queued', 'application_outcome': 'queued',
+                'already_queued': False, 'request_id': request_id, 'request': self._row_to_host_request(new_row),
+            }
+
+    def list_queued_responses(self, *, kind: Optional[str] = None, now_ms: Optional[int] = None) -> List[Dict[str, Any]]:
+        """List durably queued responses awaiting warm-hub application (P0 first)."""
+        now = _now_ms() if now_ms is None else int(now_ms)
+        with self._ro() as conn:
+            clauses = ["status='response_queued'", "(deadline_ms IS NULL OR deadline_ms >= ?)"]
+            params: List[Any] = [now]
+            if kind:
+                clauses.append('kind=?')
+                params.append(kind)
+            rows = conn.execute(
+                f"SELECT * FROM host_requests WHERE {' AND '.join(clauses)} "
+                f"ORDER BY priority ASC, COALESCE(submitted_ms, created_ms) ASC, created_ms ASC",
+                params,
+            ).fetchall()
+            return [self._row_to_host_request(r) for r in rows]
+
+    def has_queued_responses(self) -> bool:
+        with self._ro() as conn:
+            row = conn.execute("SELECT 1 FROM host_requests WHERE status='response_queued' LIMIT 1").fetchone()
+            return row is not None
+
+    def has_pending_undelivered_webhooks(self) -> bool:
+        with self._ro() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM host_requests WHERE status='pending' AND webhook_delivered_ms IS NULL LIMIT 1"
+            ).fetchone()
+            return row is not None
+
+    def record_response_deferred(
+        self,
+        request_id: str,
+        *,
+        error: str,
+        expected_claim_epoch: Optional[int] = None,
+        max_apply_attempts: int = 5,
+        ts_ms: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Record a bounded deferral when live market evidence is temporarily unavailable."""
+        now = _now_ms() if ts_ms is None else int(ts_ms)
+        with self._tx() as conn:
+            row = conn.execute('SELECT * FROM host_requests WHERE request_id=?', (request_id,)).fetchone()
+            if row is None:
+                return {'ok': False, 'status': 'unknown_request', 'request_id': request_id}
+            req = self._row_to_host_request(row)
+            if req['status'] != 'response_queued':
+                return {'ok': False, 'status': 'not_queued', 'request_status': req['status'], 'request': req}
+            if expected_claim_epoch is not None and int(req['claim_epoch']) != int(expected_claim_epoch):
+                return {'ok': False, 'status': 'stale_claim_rejected', 'request': req}
+            next_att = int(req.get('apply_attempts') or 0) + 1
+            if next_att >= int(max_apply_attempts):
+                err_txt = f'evidence_unavailable_exhausted:{str(error)[:420]}'
+                conn.execute(
+                    "UPDATE host_requests SET status='rejected', completed_ms=?, apply_attempts=?, "
+                    "apply_last_ms=?, apply_last_error=?, apply_outcome='rejected', error=? "
+                    "WHERE request_id=? AND status='response_queued' AND claim_epoch=?",
+                    (now, next_att, now, err_txt, err_txt, request_id, int(req['claim_epoch'])),
+                )
+                fin = self._row_to_host_request(conn.execute('SELECT * FROM host_requests WHERE request_id=?', (request_id,)).fetchone())
+                return {'ok': True, 'outcome': 'rejected', 'exhausted': True, 'apply_attempts': next_att, 'request': fin}
+            err_txt = str(error)[:480]
+            conn.execute(
+                "UPDATE host_requests SET apply_attempts=?, apply_last_ms=?, apply_last_error=?, apply_outcome='deferred' "
+                "WHERE request_id=? AND status='response_queued' AND claim_epoch=?",
+                (next_att, now, err_txt, request_id, int(req['claim_epoch'])),
+            )
+            upd = self._row_to_host_request(conn.execute('SELECT * FROM host_requests WHERE request_id=?', (request_id,)).fetchone())
+            return {'ok': True, 'outcome': 'deferred', 'exhausted': False, 'apply_attempts': next_att, 'request': upd}
+
+    def finalize_queued_host_response(
+        self,
+        request_id: str,
+        *,
+        status: str,
+        apply_outcome: str,
+        error: Optional[str] = None,
+        expected_claim_epoch: Optional[int] = None,
+        ts_ms: Optional[int] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Atomically finalize a queued response as applied/completed or rejected (CAS fenced)."""
+        now = _now_ms() if ts_ms is None else int(ts_ms)
+        with self._tx() as conn:
+            clauses = ["request_id=?", "status='response_queued'"]
+            params: List[Any] = [request_id]
+            if expected_claim_epoch is not None:
+                clauses.append("claim_epoch=?")
+                params.append(int(expected_claim_epoch))
+            cur = conn.execute(
+                f"UPDATE host_requests SET status=?, completed_ms=?, apply_attempts=apply_attempts+1, "
+                f"apply_last_ms=?, apply_last_error=?, apply_outcome=?, error=? WHERE {' AND '.join(clauses)}",
+                [status, now, now, (str(error)[:480] if error else None), apply_outcome, (str(error)[:480] if error else None), *params],
+            )
+            if cur.rowcount != 1:
+                return None
+            row = conn.execute('SELECT * FROM host_requests WHERE request_id=?', (request_id,)).fetchone()
+            return self._row_to_host_request(row)
+
     def complete_host_request(
         self,
         request_id: str,
@@ -1649,12 +1870,15 @@ class C05StateStore:
         usage: Optional[Dict[str, Any]] = None,
         host_meta: Optional[Dict[str, Any]] = None,
         status: str = 'completed',
+        apply_outcome: Optional[str] = None,
+        error: Optional[str] = None,
         expected_claim_epoch: Optional[int] = None,
         expected_claimant: Optional[str] = None,
         trusted_internal_override: bool = False,
         ts_ms: Optional[int] = None,
     ) -> Dict[str, Any]:
         now = _now_ms() if ts_ms is None else int(ts_ms)
+        eff_outcome = apply_outcome or ('applied' if status == 'completed' else status)
         with self._tx() as conn:
             chk = self.verify_active_claim(
                 request_id,
@@ -1665,22 +1889,24 @@ class C05StateStore:
             )
             if not chk['ok']:
                 raise C05StateError(f"host_request fencing rejected ({chk['status']}): {request_id}")
-            clauses = ["request_id=?", "status IN ('pending','claimed')"]
+            clauses = ["request_id=?", "status IN ('pending','claimed','response_queued')"]
             params: List[Any] = [request_id]
             if not trusted_internal_override:
-                clauses[1] = "status='claimed'"
+                clauses[1] = "status IN ('claimed','response_queued')"
                 clauses.append("claim_epoch=?")
                 params.append(int(expected_claim_epoch))
             elif expected_claim_epoch is not None:
                 clauses.append("claim_epoch=?")
                 params.append(int(expected_claim_epoch))
             cur = conn.execute(
-                f"UPDATE host_requests SET status=?, completed_ms=?, response_json=?, usage_json=?, host_meta_json=? "
+                f"UPDATE host_requests SET status=?, completed_ms=?, response_json=?, usage_json=?, host_meta_json=?, "
+                f"apply_attempts=apply_attempts+1, apply_last_ms=?, apply_outcome=?, apply_last_error=?, error=? "
                 f"WHERE {' AND '.join(clauses)}",
                 [
                     status, now, _dumps(response),
                     _dumps(usage) if usage is not None else None,
                     _dumps(host_meta) if host_meta is not None else None,
+                    now, eff_outcome, (str(error)[:480] if error else None), (str(error)[:480] if error else None),
                     *params,
                 ],
             )
@@ -1790,13 +2016,13 @@ class C05StateStore:
         now = _now_ms() if now_ms is None else int(now_ms)
         with self._tx() as conn:
             rows = conn.execute(
-                "SELECT * FROM host_requests WHERE status IN ('pending','claimed') AND deadline_ms IS NOT NULL AND deadline_ms < ?",
+                "SELECT * FROM host_requests WHERE status IN ('pending','claimed','response_queued') AND deadline_ms IS NOT NULL AND deadline_ms < ?",
                 (now,),
             ).fetchall()
             expired = []
             for r in rows:
                 conn.execute(
-                    "UPDATE host_requests SET status='expired', completed_ms=?, error='deadline_expired' WHERE request_id=?",
+                    "UPDATE host_requests SET status='expired', completed_ms=?, apply_outcome='expired', error='deadline_expired' WHERE request_id=?",
                     (now, r['request_id']),
                 )
                 expired.append(self._row_to_host_request(conn.execute('SELECT * FROM host_requests WHERE request_id=?', (r['request_id'],)).fetchone()))

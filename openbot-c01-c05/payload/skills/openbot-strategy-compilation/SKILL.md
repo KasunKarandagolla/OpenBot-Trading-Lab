@@ -3,7 +3,7 @@ name: openbot-strategy-compilation
 description: Compile authoritative C04 opportunities into individualized C05 Architecture D plans (openbot-c05-plan-v2) in configurable batches; never execute real trades.
 ---
 
-# C05 Strategy Compilation & Shared Management (Architecture D, Release 1.4.0-rc3)
+# C05 Strategy Compilation & Shared Management (Architecture D, Release 1.4.0-rc4)
 
 Compile authoritative C04 opportunities (delivered via `c05_wp2_handover.json` with a stable `bundle_id`) into individualized C05 plans (`openbot-c05-plan-v2`). **Real-money execution remains structurally disabled (`execution_authorized=false`).** Legacy WP1 uniform `1+2 distinct-bar` templates, `REVIEW`-only management, and universal 8-hour tactical expiry are **retired**.
 

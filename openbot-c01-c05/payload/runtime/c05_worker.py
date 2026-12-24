@@ -242,6 +242,8 @@ class C05WorkerLoop:
         webhook_url: Optional[str] = None,
         webhook_secret: Optional[str] = None,
         allow_degraded_no_webhook: bool = False,
+        agent_id: Optional[str] = None,
+        max_apply_attempts: int = 5,
         offline_gap_threshold_ms: int = 120_000,
         tier_intervals_s: Optional[Dict[str, float]] = None,
         max_bg_workers: int = 3,
@@ -257,7 +259,22 @@ class C05WorkerLoop:
         self.shock_threshold_bps = float(shock_threshold_bps)
         self.shock_window_ms = int(shock_window_ms)
         self.shock_cooldown_ms = int(shock_cooldown_ms)
+        self.max_apply_attempts = max(1, int(max_apply_attempts))
         self.offline_gap_threshold_ms = max(10_000, int(offline_gap_threshold_ms))
+        persisted_aid = self.runtime.store.get_c05_thread_state().get('agent_id')
+        if agent_id is not None:
+            clean_aid = str(agent_id).strip()
+            if not clean_aid:
+                raise C05StateError('configured agent_id cannot be empty')
+            if persisted_aid and str(persisted_aid).strip() != clean_aid:
+                raise C05StateError(
+                    f'configured agent_id {clean_aid!r} does not match persisted operational agent_id {persisted_aid!r}'
+                )
+            if not persisted_aid:
+                self.runtime.store.update_c05_thread_state(agent_id=clean_aid)
+            self.agent_id: Optional[str] = clean_aid
+        else:
+            self.agent_id = (str(persisted_aid).strip() if persisted_aid else None)
         self.webhook_mode = 'disabled'
         if webhook_url:
             if not webhook_secret and not _is_loopback_webhook(webhook_url):
@@ -271,6 +288,8 @@ class C05WorkerLoop:
                         '(set C05_WEBHOOK_SECRET or --webhook-secret-file; unsigned remote webhooks are prohibited)'
                     )
             else:
+                if not _is_loopback_webhook(webhook_url):
+                    self.agent_id = self.runtime.store.resolve_c05_agent_id(self.agent_id, required=True)
                 self.webhook_url = webhook_url
                 self.webhook_secret = webhook_secret
                 self.webhook_mode = 'signed' if webhook_secret else 'loopback_test_unsigned'
@@ -342,6 +361,7 @@ class C05WorkerLoop:
         occ_iso = datetime.fromtimestamp(ts_s, tz=timezone.utc).isoformat(timespec='seconds').replace('+00:00', 'Z')
         did = delivery_id or f"c05-{req['request_id']}-{uuid.uuid4().hex[:8]}"
         thread_state = self.runtime.store.get_c05_thread_state()
+        resolved_aid = self.runtime.store.resolve_c05_agent_id(self.agent_id, required=not _is_loopback_webhook(self.webhook_url))
         body_obj = {
             'type': f"c05.{req['kind']}",
             'occurredAt': occ_iso,
@@ -355,7 +375,7 @@ class C05WorkerLoop:
                 'deadline_ms': req.get('deadline_ms'),
                 'attempt_count': int(req.get('attempt_count') or 0),
                 'shared_c05_thread': {
-                    'agent_id': thread_state.get('agent_id'),
+                    'agent_id': resolved_aid,
                     'agent_name': thread_state.get('agent_name'),
                     'thread_id': thread_state.get('thread_id'),
                     'thread_generation': thread_state.get('thread_generation'),
@@ -512,6 +532,55 @@ class C05WorkerLoop:
         return {
             'status': 'enqueued', 'request_id': enq['request']['request_id'],
             'priority': prep['priority'], 'budget_id': prep['budget_id'], 'execution_authorized': False,
+        }
+
+    # --- Durable Response Queue Submission (Standalone CLI -> Running Worker Warm Hub) ---
+    def queue_host_response(
+        self,
+        request_id: str,
+        response: Dict[str, Any],
+        *,
+        usage: Optional[Dict[str, Any]] = None,
+        host_meta: Optional[Dict[str, Any]] = None,
+        expected_claim_epoch: Optional[int] = None,
+        expected_claimant: Optional[str] = None,
+        trusted_internal_override: bool = False,
+        now_ms: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Durably queue a claimed host LLM response for application by the running C05 worker."""
+        now = store_mod._now_ms() if now_ms is None else int(now_ms)
+        claimant_arg = expected_claimant or ((host_meta or {}).get('claimant') if isinstance(host_meta, dict) else None)
+        q = self.runtime.store.queue_host_response(
+            request_id,
+            response=response,
+            usage=usage,
+            host_meta=host_meta,
+            expected_claim_epoch=expected_claim_epoch,
+            expected_claimant=claimant_arg,
+            trusted_internal_override=trusted_internal_override,
+            ts_ms=now,
+        )
+        if not q.get('ok'):
+            if q.get('status') == 'unknown_request':
+                raise C05StateError(f'unknown host_request: {request_id}')
+            out_rej = {k: v for k, v in q.items() if k not in ('ok', 'request')}
+            out_rej['applied'] = False
+            out_rej['execution_authorized'] = False
+            return out_rej
+        req = q['request']
+        return {
+            'status': 'queued',
+            'application_outcome': 'queued',
+            'applied': False,
+            'duplicate': bool(q.get('duplicate')),
+            'already_queued': bool(q.get('already_queued')),
+            'kind': req['kind'],
+            'request_id': request_id,
+            'claim_epoch': int(req['claim_epoch']),
+            'deadline_ms': req.get('deadline_ms'),
+            'shared_c05_thread': self.runtime.store.get_c05_thread_state(),
+            'note': 'Response durably queued for running C05 worker validation and application via warm Shared Evidence Hub.',
+            'execution_authorized': False,
         }
 
     # --- Host Response Submission (Real OpenBot Host -> Atomic Fenced C05 Commit!) ---
@@ -811,20 +880,122 @@ class C05WorkerLoop:
                     model=model,
                     now_ms=now,
                 )
+                applied = bool((res.get('result') or {}).get('applied'))
+                val_info = (res.get('result') or {}).get('validation') or {}
+                rej_reasons = list(val_info.get('hard_reasons') or ()) + list(val_info.get('relevance_reasons') or ())
+                if not applied and not rej_reasons:
+                    rej_reasons = [str(val_info.get('status') or (res.get('result') or {}).get('reason') or 'not_applied')]
+                final_status = 'completed' if applied else 'rejected'
+                final_outcome = 'applied' if applied else 'rejected'
+                final_err = None if applied else ','.join(str(r) for r in rej_reasons)[:480]
                 self.runtime.store.complete_host_request(
                     request_id, response=response, usage=usage, host_meta=host_meta,
+                    status=final_status, apply_outcome=final_outcome, error=final_err,
                     expected_claim_epoch=expected_claim_epoch, expected_claimant=claimant_arg,
                     trusted_internal_override=trusted_internal_override, ts_ms=now,
                 )
                 thread_st = self.runtime.store.update_c05_thread_state(increment_turns=True, ts_ms=now)
-            return {
-                'status': 'committed', 'kind': kind, 'request_id': request_id,
+            out_t3: Dict[str, Any] = {
+                'status': 'committed' if applied else 'rejected',
+                'applied': applied,
+                'application_outcome': final_outcome,
+                'kind': kind, 'request_id': request_id,
                 'consultation_result': res,
                 'shared_c05_thread': thread_st,
                 'execution_authorized': False,
             }
+            if not applied:
+                out_t3['rejection_reasons'] = rej_reasons
+            return out_t3
 
         raise C05StateError(f'unhandled request kind: {kind}')
+
+    def _process_submitted_responses(self, now_ms: int) -> List[Dict[str, Any]]:
+        """Apply durably queued CLI responses using this worker's warm Shared Evidence Hub.
+
+        Runs selective live tick refresh OUTSIDE SQLite transactions only when the
+        required symbol's tick is missing or stale. Defers with bounded backoff when
+        evidence is temporarily unavailable; never marks unapplied responses as applied,
+        and never stalls protection-critical deterministic Tier 1 monitoring.
+        """
+        outcomes: List[Dict[str, Any]] = []
+        queued = self.runtime.store.list_queued_responses(now_ms=now_ms)
+        for req in queued:
+            rid = req['request_id']
+            kind = req['kind']
+            try:
+                att = int(req.get('apply_attempts') or 0)
+                last_ms = req.get('apply_last_ms')
+                if att > 0 and last_ms is not None:
+                    backoff_ms = min(10_000, 2_000 * (2 ** min(att - 1, 3)))
+                    if (now_ms - int(last_ms)) < backoff_ms:
+                        outcomes.append({'request_id': rid, 'kind': kind, 'outcome': 'deferred_backoff', 'apply_attempts': att})
+                        continue
+                if kind == 'tier3_consult':
+                    pid = req.get('plan_id')
+                    prec = self.runtime.store.get_plan(pid) if pid else None
+                    if prec is None:
+                        self.runtime.store.finalize_queued_host_response(
+                            rid, status='rejected', apply_outcome='rejected',
+                            error=f'unknown_plan:{pid}', expected_claim_epoch=req['claim_epoch'], ts_ms=now_ms,
+                        )
+                        if req.get('budget_id'):
+                            self.runtime.store.reconcile_consultation_budget(req['budget_id'], billed=True, usage_basis='estimated_unmeasured_host')
+                        outcomes.append({'request_id': rid, 'kind': kind, 'outcome': 'rejected', 'applied': False, 'reason': 'unknown_plan'})
+                        continue
+                    sym = prec['symbol']
+                    fresh = self.runtime.hub.evidence_freshness(sym, now_ms=now_ms, decision_ms=now_ms)
+                    tk_ok = bool(fresh.get('tick') and fresh['tick'].get('eligible_at_decision') is True and not fresh['tick'].get('clock_inconsistent'))
+                    if not tk_ok and self.enable_public_network and self.runtime.hub.native_client is not None:
+                        # Selective single-symbol refresh outside any SQLite transaction!
+                        self.runtime.hub.poll_native_ticks([sym], include_funding=False, now_ms=now_ms)
+                        fresh = self.runtime.hub.evidence_freshness(sym, now_ms=now_ms, decision_ms=now_ms)
+                        tk_ok = bool(fresh.get('tick') and fresh['tick'].get('eligible_at_decision') is True and not fresh['tick'].get('clock_inconsistent'))
+                    if not tk_ok:
+                        reason_txt = 'live_tick_missing_or_stale' if fresh.get('tick') is None else 'live_tick_ineligible_at_decision'
+                        d_res = self.runtime.store.record_response_deferred(
+                            rid, error=f'{sym}:{reason_txt}', expected_claim_epoch=req['claim_epoch'],
+                            max_apply_attempts=self.max_apply_attempts, ts_ms=now_ms,
+                        )
+                        if d_res.get('exhausted') and req.get('budget_id'):
+                            self.runtime.store.reconcile_consultation_budget(req['budget_id'], billed=True, usage_basis='estimated_unmeasured_host')
+                        outcomes.append({
+                            'request_id': rid, 'kind': kind,
+                            'outcome': d_res.get('outcome', 'deferred'),
+                            'applied': False, 'apply_attempts': d_res.get('apply_attempts'),
+                            'reason': f'{sym}:{reason_txt}',
+                        })
+                        continue
+                sub = self.submit_host_response(
+                    rid,
+                    req.get('response') or {},
+                    usage=req.get('usage'),
+                    host_meta=req.get('host_meta'),
+                    expected_claim_epoch=req['claim_epoch'],
+                    expected_claimant=req.get('claimant'),
+                    now_ms=now_ms,
+                )
+                outcomes.append({
+                    'request_id': rid, 'kind': kind,
+                    'outcome': sub.get('application_outcome') or sub.get('status'),
+                    'status': sub.get('status'),
+                    'applied': bool(sub.get('applied', sub.get('status') == 'committed')),
+                    'rejection_reasons': sub.get('rejection_reasons'),
+                })
+            except Exception as exc:
+                d_res = self.runtime.store.record_response_deferred(
+                    rid, error=f'{type(exc).__name__}:{str(exc)[:180]}',
+                    expected_claim_epoch=req.get('claim_epoch'),
+                    max_apply_attempts=self.max_apply_attempts, ts_ms=now_ms,
+                )
+                if d_res.get('exhausted') and req.get('budget_id'):
+                    self.runtime.store.reconcile_consultation_budget(req['budget_id'], billed=True, usage_basis='estimated_unmeasured_host')
+                outcomes.append({
+                    'request_id': rid, 'kind': kind,
+                    'outcome': d_res.get('outcome', 'deferred'),
+                    'applied': False, 'error': f'{type(exc).__name__}:{str(exc)[:180]}',
+                })
+        return outcomes
 
     # --- Non-blocking Async Dispatch Helpers ---
     def _dispatch_bg(self, key: str, fn: Callable[[], Dict[str, Any]]) -> bool:
@@ -1149,13 +1320,17 @@ class C05WorkerLoop:
         expired_fallbacks = []
         for er in expired_reqs:
             if er.get('budget_id'):
-                self.runtime.store.reconcile_consultation_budget(er['budget_id'], billed=False)
+                # If a response had already been submitted before expiring, LLM usage occurred (reconcile once as billed).
+                self.runtime.store.reconcile_consultation_budget(er['budget_id'], billed=(er.get('submitted_ms') is not None))
             if er['kind'] == 'tier3_consult' and er.get('plan_id'):
                 prec = self.runtime.store.get_plan(er['plan_id'])
                 if prec and prec['state'] not in TERMINAL_STATES:
                     tk = self.runtime.hub.latest_tick(prec['symbol'])
                     fb = self.runtime.tier3._execute_fallback(prec, price=(tk['last'] if tk else None), reason='host_request_expired', now_ms=now)
                     expired_fallbacks.append({'request_id': er['request_id'], 'plan_id': er['plan_id'], 'fallback': fb})
+
+        # 3b. Process durably queued CLI responses promptly via this worker's warm Shared Evidence Hub
+        submitted_outcomes = self._process_submitted_responses(now)
 
         # 4. Run Tier 1 deterministic step (ALWAYS non-blocking!)
         t1 = self.runtime.step_tick(now_ms=now, auto_consult_wakes=False)
@@ -1197,6 +1372,7 @@ class C05WorkerLoop:
             'requeued_claims': [r['request_id'] for r in requeued_claims],
             'retried_webhooks': retried_webhooks,
             'expired_fallbacks': expired_fallbacks,
+            'submitted_responses': submitted_outcomes,
             'pending_bg_keys': self.pending_bg_keys(),
             'webhook_mode': self.webhook_mode,
             'execution_authorized': False,
@@ -1225,6 +1401,10 @@ class C05WorkerLoop:
                 if duration_s is not None and (time.monotonic() - t0) >= duration_s:
                     break
                 sleep_s = self.current_tick_interval_s()
+                if self.runtime.store.has_queued_responses():
+                    sleep_s = min(sleep_s, 1.0)
+                elif self.webhook_url and self.runtime.store.has_pending_undelivered_webhooks():
+                    sleep_s = min(sleep_s, 2.0)
                 if duration_s is not None:
                     rem = max(0.0, duration_s - (time.monotonic() - t0))
                     sleep_s = min(sleep_s, rem)
@@ -1243,7 +1423,7 @@ class C05WorkerLoop:
             'runtime_status': self.runtime.status(),
             'bandwidth_24h': self.runtime.hub.shared_bandwidth_summary(),
             'budget_24h': self.runtime.store.budget_summary_24h(),
-            'pending_host_requests': len(self.runtime.store.list_host_requests(statuses=('pending', 'claimed'))),
+            'pending_host_requests': len(self.runtime.store.list_host_requests(statuses=('pending', 'claimed', 'response_queued'))),
             'execution_authorized': False,
         }
 
@@ -1319,6 +1499,7 @@ def _build_worker_from_args(args: argparse.Namespace) -> C05WorkerLoop:
         webhook_url=getattr(args, 'webhook_url', None),
         webhook_secret=_load_webhook_secret(args),
         allow_degraded_no_webhook=bool(getattr(args, 'allow_degraded_no_webhook', False)),
+        agent_id=getattr(args, 'agent_id', None),
     )
 
 
@@ -1338,6 +1519,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     sp_run.add_argument('--webhook-secret-env', default='C05_WEBHOOK_SECRET')
     sp_run.add_argument('--webhook-secret-file')
     sp_run.add_argument('--allow-degraded-no-webhook', action='store_true', help='Explicitly allow degraded non-autonomous mode if non-loopback webhook secret is absent')
+    sp_run.add_argument('--agent-id', help='Operational OpenBot agent ID (falls back to persisted state or C05_AGENT_ID; never a hardcoded legacy ID)')
     sp_run.add_argument('--max-ticks', type=int)
     sp_run.add_argument('--duration-s', type=float)
 
@@ -1383,7 +1565,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     sp_rh.add_argument('--db', required=True)
     sp_rh.add_argument('--bundle-id', required=True)
 
-    sp_sub = sub.add_parser('submit-response', help='Validate and commit a host LLM JSON response')
+    sp_sub = sub.add_parser('submit-response', help='Submit a host LLM JSON response (queues tier3_consult durably for the running worker by default)')
     sp_sub.add_argument('--db', required=True)
     sp_sub.add_argument('--request-id', required=True)
     sp_sub.add_argument('--response-file', required=True)
@@ -1392,6 +1574,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     sp_sub.add_argument('--model')
     sp_sub.add_argument('--claimant')
     sp_sub.add_argument('--claim-epoch', type=int)
+    sp_sub.add_argument('--apply-mode', choices=('auto', 'queue', 'direct'), default='auto',
+                        help='auto queues tier3_consult durably for warm-hub worker application and commits compile/tier2 immediately')
 
     a = p.parse_args(argv)
     worker = _build_worker_from_args(a)
@@ -1404,7 +1588,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 'monitoring_tier': worker.current_monitoring_tier(),
                 'budget_24h': worker.runtime.store.budget_summary_24h(),
                 'bandwidth_24h': worker.runtime.hub.shared_bandwidth_summary(),
-                'pending_host_requests': worker.runtime.store.list_host_requests(statuses=('pending', 'claimed')),
+                'pending_host_requests': worker.runtime.store.list_host_requests(statuses=('pending', 'claimed', 'response_queued')),
+                'queued_response_count': len(worker.runtime.store.list_queued_responses()),
                 'execution_authorized': False,
             }
         elif a.cmd == 'enqueue-handover':
@@ -1445,9 +1630,19 @@ def main(argv: Optional[List[str]] = None) -> int:
                 'model': a.model or (usage_obj or {}).get('model'),
                 'usage_source': 'measured_host_usage_file' if usage_obj else 'unavailable_from_openbot_host',
             }
-            out = worker.submit_host_response(
-                a.request_id, resp, usage=usage_obj, host_meta=host_meta, expected_claim_epoch=a.claim_epoch,
-            )
+            existing = worker.runtime.store.get_host_request(a.request_id)
+            if existing is None:
+                raise C05StateError(f'unknown request_id: {a.request_id}')
+            mode = getattr(a, 'apply_mode', 'auto')
+            use_queue = (mode == 'queue') or (mode == 'auto' and existing['kind'] == 'tier3_consult')
+            if use_queue:
+                out = worker.queue_host_response(
+                    a.request_id, resp, usage=usage_obj, host_meta=host_meta, expected_claim_epoch=a.claim_epoch,
+                )
+            else:
+                out = worker.submit_host_response(
+                    a.request_id, resp, usage=usage_obj, host_meta=host_meta, expected_claim_epoch=a.claim_epoch,
+                )
         else:
             raise ValueError(f'unknown command: {a.cmd}')
         print(json.dumps(out, indent=2, ensure_ascii=False))
