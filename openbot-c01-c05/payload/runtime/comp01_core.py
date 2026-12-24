@@ -1366,9 +1366,10 @@ class BoundedClient:
         # Keyed by (path, canonical params); only successful responses are cached
         # for this client's lifetime, so a deliberate later re-fetch after a
         # failure or a new client instance still hits the network.
-        self._response_cache = {}
+        self._response_cache = {}  # key -> (deepcopied response, retrieved_ms)
         self._key_locks = {}
         self._cache_lock = threading.Lock()
+        self._meta_local = threading.local()  # per-thread pending dedup-hit meta
         self._stats = {"requests_completed": 0, "dedup_hits": 0, "response_bytes": 0, "latency_ms_total": 0, "errors": 0}
 
     @staticmethod
@@ -1377,6 +1378,34 @@ class BoundedClient:
             return path + "\x00" + json.dumps(params or {}, sort_keys=True, default=str)
         except (TypeError, ValueError):
             return None
+
+    def pop_cache_meta(self):
+        """Original-fetch provenance for a dedup hit on this thread, once.
+
+        Returns {'path', 'retrieved_ms', 'cache_hit': True, 'hit_ms'} when
+        the immediately preceding get() on this thread was served from the
+        memo, else None. Callers must use retrieved_ms (when the data was
+        actually fetched), never the hit time, as availability evidence.
+        """
+        meta = getattr(self._meta_local, 'cache_meta', None)
+        self._meta_local.cache_meta = None
+        return meta
+
+    def _dedup_eligible(self, path, params):
+        # Closed anchored windows only: endTime present AND already in the
+        # past. A future endTime can still return the forming bar; memoizing
+        # it would serve that stale forming snapshot for the client's whole
+        # lifetime and hide the closed-bar/corrected version.
+        if path not in self._DEDUP_PATHS or not params or 'endTime' not in params:
+            return False
+        v = params['endTime']
+        if type(v) is int:
+            end_ms = v
+        elif isinstance(v, str) and v.isdigit():
+            end_ms = int(v)
+        else:
+            return False
+        return end_ms < int(time.time() * 1000)
 
     def stats(self):
         with self._cache_lock:
@@ -1434,27 +1463,37 @@ class BoundedClient:
                               '/futures/data/topLongShortPositionRatio', '/futures/data/takerlongshortRatio'))
 
     def get(self, path, params=None, tag=""):
-        # Dedup only closed anchored windows (params carry endTime); an
-        # unanchored kline request may include the forming bar and must
-        # always be fetched fresh.
-        key = self._cache_key(path, params) if path in self._DEDUP_PATHS and params and 'endTime' in params else None
+        # Dedup only past-closed anchored windows (see _dedup_eligible);
+        # unanchored or future-anchored requests may include the forming
+        # bar and must always be fetched fresh.
+        self._meta_local.cache_meta = None
+        key = self._cache_key(path, params) if self._dedup_eligible(path, params) else None
         if key is None:
             return self._fetch(path, params, tag)
+
+        def _hit(entry):
+            resp, retrieved_ms = entry
+            self._meta_local.cache_meta = {
+                'path': path, 'retrieved_ms': retrieved_ms,
+                'cache_hit': True, 'hit_ms': int(time.time() * 1000),
+            }
+            return copy.deepcopy(resp)
+
         with self._cache_lock:
             cached = self._response_cache.get(key)
             if cached is not None:
                 self._stats["dedup_hits"] += 1
-                return copy.deepcopy(cached)
+                return _hit(cached)
             key_lock = self._key_locks.setdefault(key, threading.Lock())
         with key_lock:
             with self._cache_lock:
                 cached = self._response_cache.get(key)
                 if cached is not None:
                     self._stats["dedup_hits"] += 1
-                    return copy.deepcopy(cached)
+                    return _hit(cached)
             res = self._fetch(path, params, tag)
             with self._cache_lock:
-                self._response_cache[key] = copy.deepcopy(res)
+                self._response_cache[key] = (copy.deepcopy(res), int(time.time() * 1000))
             return res
 
     def _fetch(self, path, params=None, tag=""):

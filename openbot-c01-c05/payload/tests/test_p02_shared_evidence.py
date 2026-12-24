@@ -165,7 +165,7 @@ class SharedEvidenceTests(unittest.TestCase):
         self.assertEqual(n['bar_count'], 3)
         self.assertEqual(n['last_close_ms'], cut)
         self.assertFalse(n['eligible_at_decision'])  # retrieved after decision time
-        v = se.v4_row_timing({'end_ms': cut, 'available_ms': cut - 10, 'quality': 'partial'}, decision_ms=cut)
+        v = se.v4_row_timing({'end_ms': cut, 'available_ms': cut, 'quality': 'partial', 'segment_id': 'seg-1'}, decision_ms=cut)
         self.assertTrue(v['eligible_at_decision'])
         self.assertEqual(v['quality'], 'partial')
 
@@ -187,9 +187,27 @@ class SharedEvidenceTests(unittest.TestCase):
     def test_combined_bandwidth_measured_only(self):
         out = se.combined_bandwidth({'rx_bytes': 1000, 'window_ms': 86400000},
                                     {'bytes_rx_total': 2000, 'transfers_total': 3, 'latency_ms_total': 9.0},
-                                    llm_bytes=500, daily_target_bytes=15000)
+                                    llm_bytes=500, daily_target_bytes=15000, native_window_ms=86400000,
+                                    llm_window_ms=86400000)
         self.assertEqual(out['total_measured_bytes'], 3500)
         self.assertAlmostEqual(out['fraction_of_target'], 3500 / 15000, places=6)
+        self.assertTrue(out['comparable_windows'])
+        self.assertEqual(out['unmeasured_sources'], [])
+        self.assertAlmostEqual(out['total_measured_mb'], 0.0035, places=9)
+        self.assertAlmostEqual(out['total_measured_mib'], 3500 / 1048576, places=6)
+
+    def test_combined_bandwidth_incomparable_windows_and_incomplete_coverage(self):
+        # V4 1h rolling window + native run-cumulative (no declared window):
+        # summing them against a daily target would be meaningless.
+        out = se.combined_bandwidth({'rx_bytes': 1000, 'window_ms': 3600000},
+                                    {'bytes_rx_total': 2000, 'transfers_total': 3},
+                                    daily_target_bytes=15000)
+        self.assertFalse(out['comparable_windows'])
+        self.assertIsNone(out['fraction_of_target'])
+        self.assertEqual(out['total_measured_bytes'], 3000)
+        self.assertEqual(out['unmeasured_sources'], ['llm_bytes'])
+        self.assertEqual(out['window_ms_by_source']['collector_v4_rx_bytes'], 3600000)
+        self.assertIsNone(out['window_ms_by_source']['native_rx_bytes'])
         none_out = se.combined_bandwidth()
         self.assertEqual(none_out['total_measured_bytes'], 0)
         self.assertEqual(none_out['sources_measured'], [])
@@ -212,6 +230,170 @@ class SharedEvidenceTests(unittest.TestCase):
             lines = p.read_text(encoding='utf-8').splitlines()
             self.assertEqual(len(lines), 3)
             self.assertEqual(json.loads(lines[0])['stage'], 'c03')
+
+
+class ClosureTimingTests(unittest.TestCase):
+    def test_future_observation_is_clock_inconsistent_and_ineligible(self):
+        t = se.timing(5000, 6000, decision_ms=7000, now_ms=4000)
+        self.assertTrue(t['clock_inconsistent'])
+        self.assertFalse(t['eligible_at_decision'])
+
+    def test_negative_delivery_latency_is_clock_inconsistent(self):
+        t = se.timing(5000, 4000, decision_ms=6000, now_ms=6000)
+        self.assertEqual(t['delivery_latency_ms'], -1000)
+        self.assertTrue(t['clock_inconsistent'])
+        self.assertFalse(t['eligible_at_decision'])
+
+    def test_consistent_timing_not_flagged(self):
+        t = se.timing(1000, 1500, decision_ms=2000, now_ms=3000)
+        self.assertFalse(t['clock_inconsistent'])
+        self.assertTrue(t['eligible_at_decision'])
+
+    def test_v4_fallback_availability_unknown_eligibility(self):
+        # No receipt/daily lineage: available_ms fell back to window end,
+        # so true availability is unverified and eligibility must be unknown.
+        row = {'end_ms': 1000, 'available_ms': 1000, 'segment_id': None, 'quality': 'partial'}
+        out = se.v4_row_timing(row, decision_ms=2000)
+        self.assertIsNone(out['eligible_at_decision'])
+        self.assertEqual(out['availability_basis'], 'window_end_fallback_unverified')
+        self.assertFalse(out['availability_known'])
+        known = dict(row, segment_id='seg-1', available_ms=1500)
+        out2 = se.v4_row_timing(known, decision_ms=2000)
+        self.assertTrue(out2['eligible_at_decision'])
+        self.assertTrue(out2['availability_known'])
+
+    def test_native_timing_retrieved_before_close_flagged(self):
+        rows = bars([10, 11])
+        cut = 2 * STEP - 1
+        out = se.native_closed_timing(rows, retrieved_ms=cut - 5000, cutoff_ms=cut,
+                                      decision_ms=cut, now_ms=cut)
+        self.assertTrue(out['clock_inconsistent'])
+        self.assertFalse(out['eligible_at_decision'])
+
+
+class ClosureDedupTests(unittest.TestCase):
+    def test_future_endtime_never_deduped(self):
+        import time as _t
+        t = MetaTransport()
+        c = core.BoundedClient(t, max_attempts=10)
+        p = {'symbol': 'BTCUSDT', 'interval': '1h', 'limit': 2,
+             'endTime': int(_t.time() * 1000) + 3600000}
+        c.get('/fapi/v1/klines', p)
+        c.get('/fapi/v1/klines', dict(p))
+        self.assertEqual(t.calls, 2)  # forming/future window must refetch
+
+    def test_dedup_hit_reports_original_retrieved_ms(self):
+        t = MetaTransport()
+        c = core.BoundedClient(t, max_attempts=10)
+        p = {'symbol': 'BTCUSDT', 'interval': '1h', 'limit': 2, 'endTime': 999}
+        c.get('/fapi/v1/klines', p)
+        self.assertIsNone(c.pop_cache_meta())  # a fetch, not a hit
+        c.get('/fapi/v1/klines', dict(p))
+        meta = c.pop_cache_meta()
+        self.assertIsNotNone(meta)
+        self.assertTrue(meta['cache_hit'])
+        self.assertIsInstance(meta['retrieved_ms'], int)
+        self.assertIsNone(c.pop_cache_meta())  # consumed once
+
+    def test_concurrent_identical_requests_singleflight(self):
+        import time as _t
+
+        class SlowTransport(MetaTransport):
+            def __call__(self, path, params):
+                _t.sleep(0.05)
+                return super().__call__(path, params)
+
+        t = SlowTransport()
+        c = core.BoundedClient(t, max_attempts=10)
+        p = {'symbol': 'BTCUSDT', 'interval': '1h', 'limit': 2, 'endTime': 999}
+        results = []
+        threads = [threading.Thread(target=lambda: results.append(c.get('/fapi/v1/klines', dict(p))))
+                   for _ in range(4)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join(10)
+        self.assertEqual(t.calls, 1)
+        self.assertEqual(len(results), 4)
+
+    def test_positioning_dedup_hit_keeps_original_availability(self):
+        import time as _t
+        cut = 4 * STEP
+
+        def fake(path, params):
+            return [{'symbol': 'BTCUSDT', 'timestamp': cut - STEP, 'buySellRatio': '1.05'}]
+
+        c = core.BoundedClient(fake, max_attempts=10)
+        r1 = acq.positioning(c, 'BTCUSDT', 'taker_ls', cut, limit=10, period='1h')
+        _t.sleep(0.02)
+        r2 = acq.positioning(c, 'BTCUSDT', 'taker_ls', cut, limit=10, period='1h')
+        self.assertTrue(r2.get('retrieved_from_cache'))
+        self.assertEqual(r2['retrieved_ms'], r1['retrieved_ms'])
+        self.assertEqual(r2['timing']['available_ms'], r1['retrieved_ms'])
+
+
+class ClosureLedgerTests(unittest.TestCase):
+    def test_transfer_batching_flushes_on_summary_and_threshold(self):
+        with tempfile.TemporaryDirectory() as td:
+            lp = Path(td) / 'ledger.json'
+            led = acq.SharedLedger(lp, run_id='p02closure', max_attempts=10000)
+            for _ in range(3):
+                led.record_transfer('binance_fapi_weight', response_bytes=100, latency_ms=1.0)
+            on_disk = json.loads(lp.read_text(encoding='utf-8'))
+            self.assertEqual(int(on_disk['domains']['binance_fapi_weight'].get('transfers', 0)), 0)  # batched, not yet flushed
+            s = led.summary()  # summary flushes
+            self.assertEqual(s['transfers_total'], 3)
+            self.assertEqual(s['bytes_rx_total'], 300)
+            for _ in range(40):
+                led.record_transfer('binance_fapi_weight', response_bytes=10, latency_ms=1.0)
+            on_disk = json.loads(lp.read_text(encoding='utf-8'))
+            self.assertGreaterEqual(int(on_disk['domains']['binance_fapi_weight'].get('transfers', 0)), 32)  # threshold flush
+
+    def test_two_ledger_instances_merge_without_loss(self):
+        with tempfile.TemporaryDirectory() as td:
+            lp = Path(td) / 'ledger.json'
+            a = acq.SharedLedger(lp, run_id='p02closure', max_attempts=10000)
+            b = acq.SharedLedger(lp, run_id='p02closure', max_attempts=10000)
+            for _ in range(40):
+                a.record_transfer('binance_fapi_weight', response_bytes=10, latency_ms=1.0)
+            for _ in range(40):
+                b.record_transfer('binance_fapi_weight', response_bytes=20, latency_ms=1.0)
+            b.flush_transfers()  # what atexit does at real process exit
+            s = a.summary()
+            self.assertEqual(s['transfers_total'], 80)
+            self.assertEqual(s['bytes_rx_total'], 40 * 10 + 40 * 20)
+
+
+class ClosureWarmTests(unittest.TestCase):
+    def test_warm_incremental_across_client_instances_via_saved_rows(self):
+        import comp01_acquire as acquire
+        dataset = bars([100 + i for i in range(60)])
+        cut1 = 48 * STEP - 1
+        cut2 = cut1 + STEP
+
+        def make_client(counter):
+            def fake(path, params):
+                counter.append(dict(params))
+                sel = [r for r in dataset if params['startTime'] <= r['t'] <= params['endTime']]
+                return [[r['t'], r['o'], r['h'], r['l'], r['c'], r['v'], r['ct'], r['qv'], 10, r['tb'], r['tq'], 0] for r in sel]
+            return core.BoundedClient(fake, max_attempts=20)
+
+        with tempfile.TemporaryDirectory() as td:
+            calls1 = []
+            c1 = make_client(calls1)
+            rows1, rep1 = acquire.fetch_klines_incremental(c1, 'BTCUSDT', '1h', cut1, cold_start_bars=48, page_limit=99)
+            self.assertEqual(rep1['status'], 'ok')
+            csv_path = str(Path(td) / 'BTCUSDT_1h.csv')
+            core.save_klines_csv(csv_path, rows1, cutoff_ms=cut1)
+            loaded = core.load_klines_csv(csv_path)
+            calls2 = []
+            c2 = make_client(calls2)  # fresh client: no in-memory dedup survives
+            rows2, rep2 = acquire.fetch_klines_incremental(
+                c2, 'BTCUSDT', '1h', cut2, existing_rows=loaded,
+                prior_cutoff_ms=cut1, cold_start_bars=48, page_limit=99)
+            self.assertEqual(rep2['status'], 'ok')
+            self.assertEqual(len(rows2), 49)
+            self.assertEqual(len(calls2), 1)  # one overlap+delta page, not a cold refetch
 
 
 class PrimitiveTests(unittest.TestCase):

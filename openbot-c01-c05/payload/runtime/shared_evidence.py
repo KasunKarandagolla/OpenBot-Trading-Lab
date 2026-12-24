@@ -11,6 +11,13 @@ V4 collector and from native acquisition:
 
 All byte counts here are measured values only. Unknown sizes stay None
 and are excluded from totals rather than estimated or zero-filled.
+
+Integration status (P02 closure): these are shared utilities. Active
+runtime wiring is limited to positioning() timing in c03_acquisition and
+the BoundedClient/SharedLedger transfer accounting; per-stage consumers
+(C01-C05 intelligence) are deferred to P03/P05. LLM telemetry stays
+explicitly unavailable (llm_bytes=None) until actual host usage data can
+be obtained - no host source exists in this repository today.
 """
 from __future__ import annotations
 
@@ -31,12 +38,34 @@ def _ms(value, name):
     return value
 
 
+DAY_MS = 86_400_000
+
+
 def timing(observation_end_ms, available_ms, decision_ms=None, now_ms=None):
-    """Ages/latency/decision-time eligibility for one evidence item."""
+    """Ages/latency/decision-time eligibility for one evidence item.
+
+    Clock-inconsistent timestamps (availability before observation end,
+    or observation/availability in the future relative to now_ms) are
+    flagged and never eligible: a future observation cannot support a
+    decision, whatever the nominal availability comparison says.
+    """
     obs = _ms(observation_end_ms, 'observation_end_ms')
     avail = _ms(available_ms, 'available_ms')
     dec = _ms(decision_ms, 'decision_ms')
     now = _ms(now_ms, 'now_ms')
+    inconsistent = None
+    if obs is not None and avail is not None:
+        inconsistent = avail < obs
+    if now is not None and obs is not None:
+        inconsistent = bool(inconsistent) or obs > now
+    if now is not None and avail is not None:
+        inconsistent = bool(inconsistent) or avail > now
+    if avail is None or dec is None:
+        eligible = None
+    elif inconsistent:
+        eligible = False
+    else:
+        eligible = avail <= dec
     return {
         'observation_end_ms': obs,
         'available_ms': avail,
@@ -45,8 +74,9 @@ def timing(observation_end_ms, available_ms, decision_ms=None, now_ms=None):
         'market_age_ms': (now - obs) if obs is not None and now is not None else None,
         'receipt_age_ms': (now - avail) if avail is not None and now is not None else None,
         'age_at_decision_ms': (dec - obs) if obs is not None and dec is not None else None,
-        'eligible_at_decision': (avail <= dec) if avail is not None and dec is not None else None,
+        'eligible_at_decision': eligible,
         'received_after_decision': (avail > dec) if avail is not None and dec is not None else None,
+        'clock_inconsistent': inconsistent,
     }
 
 
@@ -67,14 +97,31 @@ def native_closed_timing(rows, retrieved_ms, cutoff_ms=None, decision_ms=None, n
 
 
 def v4_row_timing(row, decision_ms=None, now_ms=None):
-    """Timing for one decoded CollectorV4 row (end_ms / available_ms)."""
+    """Timing for one decoded CollectorV4 row (end_ms / available_ms).
+
+    Availability basis matters: receipt seal/publish/ingest timestamps
+    (segment rows) and daily-lineage built_ms are real availability;
+    the decoder's window-end fallback (no receipt, no lineage) is not,
+    so eligibility stays unknown (None) instead of optimistically true.
+    """
     out = timing(row.get('end_ms'), row.get('available_ms'), decision_ms, now_ms)
+    if row.get('segment_id') is not None or row.get('receipt_sha256') is not None:
+        basis, known = 'receipt_timestamps', True
+    elif row.get('daily_lineage') is not None:
+        basis, known = 'daily_lineage_built_ms', True
+    else:
+        basis, known = 'window_end_fallback_unverified', False
+    if not known:
+        out['eligible_at_decision'] = None
+        out['received_after_decision'] = None
     out.update({
         'status': 'ok' if row.get('end_ms') is not None else 'insufficient',
         'source_schema': row.get('source_schema', 'collector_v4'),
         'quality': row.get('quality'),
         'segment_id': row.get('segment_id'),
         'receipt_sha256': row.get('receipt_sha256'),
+        'availability_basis': basis,
+        'availability_known': known,
     })
     return out
 
@@ -88,13 +135,20 @@ def _measured_bytes(value, name):
 
 
 def combined_bandwidth(v4_summary=None, native_summary=None, llm_bytes=None,
-                       daily_target_bytes=DEFAULT_DAILY_TARGET_BYTES):
-    """Measured-only daily bandwidth across V4 plugin, native REST and LLM.
+                       daily_target_bytes=DEFAULT_DAILY_TARGET_BYTES,
+                       native_window_ms=None, llm_window_ms=None):
+    """Measured-only bandwidth across V4 plugin, native REST and LLM.
 
     Sources must be disjoint for the caller (e.g. do not pass both a ledger
     summary and a client stats dict describing the same transfers).
-    Limits are NOT tuned here: this only measures and reports position
-    against the configurable target.
+    Windows must be comparable before any fraction-of-target is reported:
+    every measured source must declare the same rolling 24h window
+    (DAY_MS); a run-cumulative native total with no declared window is
+    reported in the total but keeps fraction_of_target=None. Coverage is
+    explicit: unmeasured_sources lists what is missing (llm_bytes stays
+    None/unavailable until actual host usage data exists). Units are
+    reported in both MB (10^6) and MiB (2^20), always labelled.
+    Limits are NOT tuned here.
     """
     if type(daily_target_bytes) is not int or daily_target_bytes <= 0:
         raise ValueError('invalid daily_target_bytes')
@@ -107,17 +161,33 @@ def combined_bandwidth(v4_summary=None, native_summary=None, llm_bytes=None,
             native_rx = sum(int(v.get('bytes_rx', 0)) for v in native_summary['domains'].values())
     llm = _measured_bytes(llm_bytes, 'llm_bytes')
     parts = {'collector_v4_rx_bytes': v4_rx, 'native_rx_bytes': native_rx, 'llm_bytes': llm}
-    total = sum(v for v in parts.values() if v is not None)
+    windows = {
+        'collector_v4_rx_bytes': (v4_summary or {}).get('window_ms'),
+        'native_rx_bytes': native_window_ms,
+        'llm_bytes': llm_window_ms,
+    }
+    measured = {k: v for k, v in parts.items() if v is not None}
+    comparable = bool(measured) and all(windows[k] == DAY_MS for k in measured)
+    total = sum(measured.values())
     return {
         **parts,
         'bytes_basis': 'measured_only_unknown_sizes_excluded',
         'total_measured_bytes': total,
-        'sources_measured': sorted(k for k, v in parts.items() if v is not None),
+        'total_measured_mb': round(total / 1_000_000, 6),
+        'total_measured_mib': round(total / 1_048_576, 6),
+        'sources_measured': sorted(measured),
+        'unmeasured_sources': sorted(k for k, v in parts.items() if v is None),
+        'coverage_complete': len(measured) == len(parts),
+        'window_ms_by_source': windows,
+        'comparable_windows': comparable,
         'daily_target_bytes': daily_target_bytes,
-        'fraction_of_target': round(total / daily_target_bytes, 6) if daily_target_bytes else None,
+        'daily_target_mb': round(daily_target_bytes / 1_000_000, 6),
+        'daily_target_mib': round(daily_target_bytes / 1_048_576, 6),
+        'fraction_of_target': round(total / daily_target_bytes, 6) if comparable else None,
         'v4_window_ms': (v4_summary or {}).get('window_ms'),
         'native_transfers': (native_summary or {}).get('transfers_total'),
         'native_latency_ms_total': (native_summary or {}).get('latency_ms_total'),
+        'native_pending_transfers_unflushed': (native_summary or {}).get('pending_transfers_unflushed'),
     }
 
 

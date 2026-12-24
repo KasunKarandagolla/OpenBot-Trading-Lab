@@ -2,6 +2,7 @@
 Supports separate Binance USD-M FAPI, Funding 5m, Futures Data, and Spot rate domains,
 plus optional disk-persisted SharedLedger for cross-process run budget/rate accounting.
 """
+import atexit
 import concurrent.futures
 from collections import deque
 from contextlib import contextmanager
@@ -134,12 +135,34 @@ class SharedLedger:
     Does not observe unrelated external IP traffic; accounts only for this run's owned calls.
     """
 
+    # Transfer telemetry is batched in-memory and flushed under the ledger
+    # file lock every _TRANSFER_FLUSH_EVERY transfers / _TRANSFER_FLUSH_BYTES,
+    # on summary(), and at process exit (atexit): per-transfer full-file
+    # fsync writes measured ~14ms each on top of reserve/finish (~+58%
+    # serialized ledger IO per dispatch). A hard crash can lose up to
+    # _TRANSFER_FLUSH_EVERY-1 transfers of telemetry per process; attempt/
+    # weight/denial accounting remains persisted per dispatch as before.
+    _TRANSFER_FLUSH_EVERY = 32
+    _TRANSFER_FLUSH_BYTES = 1024 * 1024
+
     def __init__(self, path, run_id=None, max_attempts=None, caps=None, clock=time.time):
         self.path = Path(path).resolve()
         self.lock_path = self.path.with_name(self.path.name + '.lock')
         self.clock = clock
         self._thread_lock = threading.Lock()
+        self._pending_lock = threading.Lock()
+        self._pending_transfers = {}  # domain -> [count, bytes, latency_ms]
+        self._pending_count = 0
+        self._pending_bytes = 0
         self._init_or_load(run_id, max_attempts, caps)
+
+        def _flush_at_exit():
+            try:
+                self.flush_transfers()
+            except Exception:
+                pass
+
+        atexit.register(_flush_at_exit)
 
     def _empty_state(self, run_id, max_attempts, caps):
         now_ms = int(self.clock() * 1000)
@@ -417,29 +440,73 @@ class SharedLedger:
                     ba['failures'] += 1
             self._write_unlocked(data)
 
+    def _queue_pending_locked(self, pending):
+        for domain, (n, b, lat) in pending.items():
+            cur = self._pending_transfers.setdefault(domain, [0, 0, 0.0])
+            cur[0] += n; cur[1] += b; cur[2] += lat
+            self._pending_count += n
+            self._pending_bytes += b
+
+    def flush_transfers(self):
+        """Merge batched transfer telemetry into the ledger file (additive,
+        under the file lock, so concurrent processes cannot lose counts).
+        Returns the number of transfers flushed; on failure the batch is
+        re-queued untouched and the exception propagates."""
+        with self._pending_lock:
+            pending = self._pending_transfers
+            self._pending_transfers = {}
+            n_pending, b_pending = self._pending_count, self._pending_bytes
+            self._pending_count = 0
+            self._pending_bytes = 0
+        if not pending:
+            return 0
+        try:
+            with self._thread_lock, _file_lock(self.lock_path):
+                data = self._read_unlocked()
+                for domain, (n, b, lat) in pending.items():
+                    d = data['domains'].setdefault(domain, {'window_s': 0, 'cap': None, 'events': [], 'inflight': {},
+                        'last_observed_weight': None, 'last_observed_minute': None, 'attempts': 0, 'retries': 0,
+                        'denials': 0, 'total_weight': 0, 'by_path': {}})
+                    d['transfers'] = int(d.get('transfers', 0)) + n
+                    d['bytes_rx'] = int(d.get('bytes_rx', 0)) + b
+                    d['latency_ms_total'] = float(d.get('latency_ms_total', 0.0)) + lat
+                self._write_unlocked(data)
+        except Exception:
+            with self._pending_lock:
+                self._queue_pending_locked(pending)
+            raise
+        return n_pending
+
+    def pending_transfers(self):
+        with self._pending_lock:
+            return self._pending_count
+
     def record_transfer(self, domain, response_bytes=None, latency_ms=None):
         """Record measured response bytes/latency for one completed dispatch.
 
         Bytes are measured at the transport (actual received payload), never
         estimated from weights. Unknown sizes stay uncounted (not zero-filled
         into a fabricated total): transfers with response_bytes=None increment
-        only the transfer count and latency when provided.
+        only the transfer count and latency when provided. Persistence is
+        batched (see _TRANSFER_FLUSH_EVERY); call summary() or
+        flush_transfers() to force the merged write.
         """
         if response_bytes is not None and (type(response_bytes) is not int or response_bytes < 0):
             raise ValueError('invalid response_bytes')
         if latency_ms is not None and (isinstance(latency_ms, bool) or not isinstance(latency_ms, (int, float)) or latency_ms < 0):
             raise ValueError('invalid latency_ms')
-        with self._thread_lock, _file_lock(self.lock_path):
-            data = self._read_unlocked()
-            d = data['domains'].setdefault(domain, {'window_s': 0, 'cap': None, 'events': [], 'inflight': {},
-                'last_observed_weight': None, 'last_observed_minute': None, 'attempts': 0, 'retries': 0,
-                'denials': 0, 'total_weight': 0, 'by_path': {}})
-            d['transfers'] = int(d.get('transfers', 0)) + 1
-            if response_bytes is not None:
-                d['bytes_rx'] = int(d.get('bytes_rx', 0)) + response_bytes
-            if latency_ms is not None:
-                d['latency_ms_total'] = float(d.get('latency_ms_total', 0.0)) + float(latency_ms)
-            self._write_unlocked(data)
+        should_flush = False
+        with self._pending_lock:
+            cur = self._pending_transfers.setdefault(domain, [0, 0, 0.0])
+            cur[0] += 1
+            cur[1] += response_bytes or 0
+            cur[2] += float(latency_ms) if latency_ms is not None else 0.0
+            self._pending_count += 1
+            self._pending_bytes += response_bytes or 0
+            should_flush = (self._pending_count >= self._TRANSFER_FLUSH_EVERY
+                            or self._pending_bytes >= self._TRANSFER_FLUSH_BYTES)
+        if should_flush:
+            self.flush_transfers()
 
     def record_basis_cache_hit(self, label='orderflow_read'):
         """Track cache reuse separately; cache hits are NEVER HTTP attempts."""
@@ -450,6 +517,10 @@ class SharedLedger:
             self._write_unlocked(data)
 
     def summary(self):
+        try:
+            self.flush_transfers()
+        except Exception:
+            pass  # persisted totals still returned; pending count reported below
         with self._thread_lock, _file_lock(self.lock_path):
             data = self._read_unlocked()
             ba = data.get('basis_accounting') or {}
@@ -495,6 +566,7 @@ class SharedLedger:
                 'bytes_rx_total': sum(v['bytes_rx'] for v in domains.values()),
                 'latency_ms_total': sum(v['latency_ms_total'] for v in domains.values()),
                 'transfers_total': sum(v['transfers'] for v in domains.values()),
+                'pending_transfers_unflushed': self.pending_transfers(),
                 'domains': domains,
             }
 
@@ -860,10 +932,12 @@ def positioning(client, symbol, kind, cutoff_ms, limit=100, period=None, start_m
         if not isinstance(raw, dict) or raw.get('symbol', symbol) != symbol or type(raw.get('time')) is not int:
             raise ValueError('invalid oi_live response')
         from shared_evidence import timing as _timing
+        if callable(getattr(client, 'pop_cache_meta', None)):
+            client.pop_cache_meta()  # oi_live is never deduped; drain for hygiene
         _retrieved = int(time.time() * 1000)
         return {
             'kind': kind, 'symbol': symbol, 'source': 'Binance USD-M public REST', 'path': path,
-            'params': {'symbol': symbol}, 'retrieved_ms': _retrieved, 'cutoff_ms': cutoff_ms,
+            'params': {'symbol': symbol}, 'retrieved_ms': _retrieved, 'retrieved_from_cache': False, 'cutoff_ms': cutoff_ms,
             'timing': _timing(raw['time'], _retrieved, decision_ms=cutoff_ms, now_ms=_retrieved),
             'rows': [raw], 'received': 1, 'availability': 'instantaneous live OI snapshot; separate from closed anchor',
         }
@@ -890,12 +964,16 @@ def positioning(client, symbol, kind, cutoff_ms, limit=100, period=None, start_m
     if len({int(r[key]) for r in rows}) != len(rows):
         raise ValueError('duplicate observation times')
     from shared_evidence import timing as _timing
-    _retrieved = int(time.time() * 1000)
+    _now = int(time.time() * 1000)
+    # A dedup hit must carry the ORIGINAL fetch time as availability, not
+    # the hit time; eligibility is judged at the original availability.
+    _cache_meta = client.pop_cache_meta() if callable(getattr(client, 'pop_cache_meta', None)) else None
+    _retrieved = int(_cache_meta['retrieved_ms']) if _cache_meta else _now
     _obs_end = max((int(r[key]) for r in rows), default=None)
     return {
         'kind': kind, 'symbol': symbol, 'source': 'Binance USD-M public REST', 'path': path, 'params': params,
-        'retrieved_ms': _retrieved, 'cutoff_ms': cutoff_ms,
-        'timing': _timing(_obs_end, _retrieved, decision_ms=cutoff_ms, now_ms=_retrieved),
+        'retrieved_ms': _retrieved, 'retrieved_from_cache': bool(_cache_meta), 'cutoff_ms': cutoff_ms,
+        'timing': _timing(_obs_end, _retrieved, decision_ms=cutoff_ms, now_ms=_now),
         'rows': rows, 'received': len(raw),
         'availability': 'retrieved after/before cutoff as recorded; not proven historical as-of',
     }

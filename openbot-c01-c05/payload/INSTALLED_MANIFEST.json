@@ -142,8 +142,8 @@
       "bytes": 25507
     },
     "runtime/c03_acquisition.py": {
-      "sha256": "bb9ddf53430a2ade0517355d91b8de6c00e9d853b17372e477cd22325cb9bcd4",
-      "bytes": 43436
+      "sha256": "7e44ef5e20cf5ba98642b909240cd9962ad0a3452461f0025ee08a0ded363f23",
+      "bytes": 47094
     },
     "runtime/c03_cli.py": {
       "sha256": "a55f93b7a1c1c188fb9a4847806691852990994d0dd82fe8a2c3eab718a4ae68",
@@ -318,8 +318,8 @@
       "bytes": 16914
     },
     "runtime/comp01_core.py": {
-      "sha256": "05704b814fb0c0b6e400f3dd8db947b753b28d0062433aa8fbf8615c94f1bdb2",
-      "bytes": 68644
+      "sha256": "fd903208b4bc4f4b9f0ff689d559d0a8941191c4473c6cc91144cbbc28930b43",
+      "bytes": 70334
     },
     "runtime/diagnose_basis.py": {
       "sha256": "c2c1cfdcae8b5864261a2ba3ff7178d856c7ec71ee3743584b9d9a082c5732c5",
@@ -354,8 +354,8 @@
       "bytes": 63317
     },
     "runtime/shared_evidence.py": {
-      "sha256": "b6fde3114dba314c50187a3a933a4818662a7fe3ffbf84e5b5b49dc6c43e1227",
-      "bytes": 8358
+      "sha256": "f66ea3622d709f5b58fd21bd6a09ab81f2ec32586bc88da6506728b48e031355",
+      "bytes": 11606
     },
     "runtime/visual_worker.py": {
       "sha256": "8bb7962d19e857e75860069b0c86af80535e7ad13a791fb5bbb3e54876bb2159",
@@ -430,8 +430,8 @@
       "bytes": 12100
     },
     "tests/test_p02_shared_evidence.py": {
-      "sha256": "0218641bbd176f2319e4f02ff1f64aaa03c91b2dc90d6558c227e04bdec957fd",
-      "bytes": 11501
+      "sha256": "4f3cb752c0f2d10a20b05a05e1ae126e7997a8c012ccc1babeec30bf138d4592",
+      "bytes": 20699
     },
     "tests/test_v11.py": {
       "sha256": "2524d72722a9717866bcd888f24719cb3e1bf0d7974a2976561aeb7bc6f48b96",
