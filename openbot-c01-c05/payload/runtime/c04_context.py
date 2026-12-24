@@ -93,10 +93,25 @@ class EvidenceReader:
     non-JSON artifacts do not qualify as numeric evidence; closure fails closed.
     No promotion into the real state and no inferred registry creation.
     """
-    def __init__(self, registry, runs_root, decision_ms):
+    def __init__(self, registry, runs_root, decision_ms, *, extra_roots=None):
         if not isinstance(registry,dict): raise ValueError('registry must be a mapping')
-        self.registry=registry; self.root=Path(runs_root); self.decision_ms=decision_ms
+        self.registry=dict(registry); self.root=Path(runs_root); self.decision_ms=decision_ms
+        self.extra_roots={str(k):Path(v) for k,v in (extra_roots or {}).items()}
         self.cache={}; self.active=set()
+
+    def _root_for(self, entry):
+        ar=entry.get('archive_run_id')
+        return self.extra_roots.get(ar, self.root)
+
+    def register_live(self, handle, entry, root_dir):
+        """Register a freshly acquired C04 live evidence handle without overwriting inherited entries."""
+        if not isinstance(handle,str) or not HANDLE.fullmatch(handle):
+            raise ValueError('invalid live handle')
+        if handle in self.registry and self.registry[handle].get('archive_run_id') != entry.get('archive_run_id'):
+            raise ValueError('refusing to overwrite inherited registry handle')
+        self.registry[handle]=dict(entry)
+        self.extra_roots[str(entry['archive_run_id'])]=Path(root_dir)
+        self.cache.pop(handle, None)
 
     def inspect(self,h):
         if not isinstance(h,str) or not HANDLE.fullmatch(h): raise ValueError('invalid handle')
@@ -106,7 +121,7 @@ class EvidenceReader:
         result={'status':'unresolved','eligible':False}
         try:
             e=self.registry[h]
-            p=ist._resolve_artifact_path(e,self.root)
+            p=ist._resolve_artifact_path(e,self._root_for(e))
             if p.suffix.lower()!='.json': raise ValueError('opaque artifact; no structured numeric verification')
             # Hash and parse the same bytes, guarding the normal read/verify gap.
             raw=p.read_bytes()
@@ -162,7 +177,8 @@ class EvidenceReader:
     def artifact(self,h):
         meta=self.inspect(h)
         if not meta['eligible']: raise ValueError('artifact not authoritative')
-        p=ist._resolve_artifact_path(self.registry[h],self.root)
+        e=self.registry[h]
+        p=ist._resolve_artifact_path(e,self._root_for(e))
         raw=p.read_bytes()
         if hashlib.sha256(raw).hexdigest()!=meta['sha256']: raise ValueError('artifact changed after eligibility check')
         data=parse_json(raw.decode('utf-8-sig'))
@@ -176,7 +192,7 @@ class EvidenceReader:
         meta=self.inspect(h)
         if h not in self.registry: raise ValueError('unknown handle')
         e=self.registry[h]
-        p=ist._resolve_artifact_path(e,self.root)
+        p=ist._resolve_artifact_path(e,self._root_for(e))
         if p.suffix.lower()!='.json': raise ValueError('opaque artifact')
         raw=p.read_bytes()
         if hashlib.sha256(raw).hexdigest()!=e['sha256']: raise ValueError('artifact changed during read')

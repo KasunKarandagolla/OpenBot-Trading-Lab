@@ -199,6 +199,14 @@ def _derive_source_status(data, reg_entry):
     prov = data.get('provenance') if isinstance(data.get('provenance'), dict) else {}
     tool = str(prov.get('tool') or '')
     if tool in ('collector_market','collector_cards') or reg_entry.get('source_type') in ('collector_market','collector_cards') or prov.get('collector_dependency') is True:
+        # Legacy V3/unqualified collector outputs remain supporting only.
+        # Qualified Collector V4 profile/daily WAL cards with complete coverage
+        # (no partial/missing/degraded rows) may serve as authoritative refs.
+        if prov.get('source_class') == 'collector_v4_wal' and prov.get('lane') in ('profile', 'daily'):
+            _rows = data.get('rows') if isinstance(data.get('rows'), list) else []
+            _bad = frozenset(('unknown', 'partial', 'missing', 'stale', 'evicted', 'unavailable', 'quarantined', 'invalid'))
+            if _rows and all(isinstance(r, dict) and r.get('status') == 'evaluated' and r.get('quality') not in _bad for r in _rows):
+                return 'evaluated', tool or 'collector_v4_cards', False
         return 'collector_supporting_only', tool or reg_entry.get('source_type'), False
     spec_status = prov.get('specialist_status')
     top_status = data.get('status')

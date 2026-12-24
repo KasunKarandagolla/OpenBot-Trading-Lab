@@ -24,6 +24,11 @@ SCHEMAS={
  'build_c1_packet':spec({'chart_records':A},{'mask_tickers':{'type':['object','null'],'additionalProperties':S},'extra_neutral_legend':{'type':['array','null'],'items':S}}),
  'record_c2_adjudication':spec({'topic':S,'c1_observation':S,'numerical_checks':A,'verdict':S,'handles':A},{'notes':{'type':['string','null']}}),
  'validate_draft':spec({'draft':O},{'full_receipt':B}),
+ 'live_price_and_bars':spec({'symbol':S},{'lane':WINDOW['lane'],'limit':I,'as_of_ms':I,'include_ticker':B}),
+ 'live_positioning':spec({'symbol':S},{'kind':{'type':'string','enum':['oi','oi_live','funding','global_account_ls','top_pos_ls','taker_ls']},'period':S,'limit':I,'as_of_ms':I,'start_ms':I,'include_snapshot':B}),
+ 'live_l2_depth':spec({'symbol':S},{'limit':I,'notionals_usd':{'type':'array','items':N},'operating_size_usd':N}),
+ 'live_v4_cards':spec({'symbols':{'type':'array','items':S},'start_ms':I,'end_ms':I},{'lane':{'type':'string','enum':['profile','flow','benchmark','daily']},'detail':B,'as_of_ms':I}),
+ 'live_v4_primitives':spec({'op':{'type':'string','enum':['flow_breadth','delta_displacement','poc_migration','lvn_zones','developing_structure','flow_oi_co_movement']}},{'handle_id':S,'handles':{'type':'array','items':S},'symbol':S,'lane':WINDOW['lane'],'cohorts':O,'low_volume_fraction':N,'recent_bars':I,'oi_handle':S,'bucket_ms':I,'first_open':N,'last_close':N}),
 }
 
 def normalize(method,args):

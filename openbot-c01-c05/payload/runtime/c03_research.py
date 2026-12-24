@@ -128,9 +128,10 @@ class Research:
             key=(e['symbol'],e['kind'],e.get('period'));self.evidence.scope([key[0]])
             if key in seen or key[1] not in ('oi','funding') or (key[1]=='oi' and key[2] not in retained.PERIODS) or (key[1]=='funding' and key[2] is not None):raise ValueError('invalid positioning overlay')
             seen.add(key);p=self._local_path(e['file'],'native_positioning',f'{key[0]}_{key[1]}_{key[2] or "none"}.json')
-            entry=dict(e,file=str(p));raw,status,reason=retained.read_entry(entry,self.cutoff,self.evidence.mode)
+            _entry_cut=e['as_of_ms'] if type(e.get('as_of_ms')) is int else self.cutoff
+            entry=dict(e,file=str(p));raw,status,reason=retained.read_entry(entry,_entry_cut,self.evidence.mode)
             if status!='evaluated':raise ValueError('positioning overlay: '+str(reason))
-            self._validate_position_rows(raw,*key)
+            self._validate_position_rows(raw,*key,cutoff_override=_entry_cut)
             response=self._local_path(e['response_file'],'native_positioning','response.json')
             if response.parent!=p.parent or digest(response)!=e['response_sha256']:raise ValueError('positioning response hash mismatch')
             if type(e.get('requested_limit'))!=int or e['requested_limit']<1:raise ValueError('invalid positioning requested_limit')
@@ -148,9 +149,10 @@ class Research:
             if stamp!=self._index_stamp:self._load_overlay(index_bytes)
     def _save_overlay(self):
         write_json(self._index_path,self._index);self._load_overlay()
-    def _validate_position_rows(self,rows,symbol,kind,period):
+    def _validate_position_rows(self,rows,symbol,kind,period,cutoff_override=None):
         t=retained.TIMES[kind]
-        if not isinstance(rows,list) or not rows or any(not isinstance(r,dict) or r.get('symbol',symbol)!=symbol or type(r.get(t))!=int or r[t]>self.cutoff for r in rows):raise ValueError('invalid fetched positioning rows')
+        eff_cut=self.cutoff if cutoff_override is None else cutoff_override
+        if not isinstance(rows,list) or not rows or any(not isinstance(r,dict) or r.get('symbol',symbol)!=symbol or type(r.get(t))!=int or r[t]>eff_cut for r in rows):raise ValueError('invalid fetched positioning rows')
         times=[r[t] for r in rows]
         if times!=sorted(set(times)):raise ValueError('positioning timestamps not unique and ordered')
         return rows
@@ -775,22 +777,24 @@ class Research:
                     self._save_overlay();rep['c03_overlay_status']='indexed'
                 write_json(dest/'acquisition.json',{'cutoff_ms':self.cutoff,'results':[dict(symbol=s,lane=l,**r) for (s,l),r in result['results'].items() if r], 'errors':result['errors'],'unpublished':result['unpublished'],'attempts':result['attempts'],'stopped':result['stopped'],'call_receipts':self.native.calls})
             out=self.inventory(scope,[lane]);out['requested_depth']=depth;out['acquisition_attempted_symbols']=todo;out['native_attempts']=self.native.attempts;return out
-    def position_record(self,symbol,kind,period=None,limit=100,fetch=False):
+    def position_record(self,symbol,kind,period=None,limit=100,fetch=False,as_of_ms=None):
         self.evidence.scope([symbol]);core._integer(limit,'limit');key=(symbol,kind,period)
+        if as_of_ms is not None:core._integer(as_of_ms,'as_of_ms',0)
+        eff_cutoff=self.cutoff if as_of_ms is None else as_of_ms
         if kind not in retained.POSITION_KINDS or (kind in ('funding','oi_live') and period is not None) or (kind not in ('funding','oi_live') and period not in retained.PERIODS):raise ValueError('invalid positioning kind/period')
         if fetch:
             if not self.native:raise RuntimeError('native acquisition disabled')
             if kind not in ('oi','funding'):raise ValueError('live fetch limited to authorized OI and funding history')
             with acq._file_lock(self._index_lock,timeout_s=120):
                 self._load_overlay()
-                old=self.position_record(symbol,kind,period,limit,False)
+                old=self.position_record(symbol,kind,period,limit,False,as_of_ms=eff_cutoff)
                 entry=self.position_entries.get(key,{})
                 _step_ms=core._KLINE_STEP_MS.get(period) if hasattr(core,'_KLINE_STEP_MS') else None
                 if _step_ms is None:
                     _step_ms={'5m':300000,'15m':900000,'30m':1800000,'1h':3600000,'2h':7200000,'4h':14400000,'6h':21600000,'12h':43200000,'1d':86400000}.get(period,3600000)
                 _last_obs=old.get('last_observation_ms') if old['status']=='evaluated' else None
-                _fresh_at_cutoff=(type(_last_obs) is int and _last_obs >= self.cutoff - _step_ms)
-                if old['status']=='evaluated' and _fresh_at_cutoff and (len(old['rows'])>=limit or entry.get('requested_limit',0)>=limit):return old
+                _fresh_at_target=(type(_last_obs) is int and _last_obs >= eff_cutoff - _step_ms)
+                if old['status']=='evaluated' and _fresh_at_target and (len(old['rows'])>=limit or entry.get('requested_limit',0)>=limit):return old
                 # Warm delta fetch: start at the retained watermark (overlap
                 # row included for merge conflict detection) instead of
                 # re-downloading the full retained window. Request enough
@@ -798,27 +802,28 @@ class Research:
                 _start_ms=acq.positioning_watermark(old.get('rows') or [],kind) if old['status']=='evaluated' else None
                 _max_lim=acq.POSITIONING_ENDPOINTS[kind][2] or limit
                 _fetch_limit=min(limit+len(old.get('rows') or []),_max_lim) if _start_ms is not None else limit
-                record=acq.positioning(self.native,symbol,kind,self.cutoff,_fetch_limit,period,start_ms=_start_ms)
+                record=acq.positioning(self.native,symbol,kind,eff_cutoff,_fetch_limit,period,start_ms=_start_ms)
                 if not record['rows']:return dict(status='insufficient',reason='empty fetched history',rows=[])
-                rows=self._validate_position_rows(record['rows'],symbol,kind,period)
+                rows=self._validate_position_rows(record['rows'],symbol,kind,period,cutoff_override=eff_cutoff) if as_of_ms is not None else self._validate_position_rows(record['rows'],symbol,kind,period)
                 # Do not replace deeper or contradictory retained evidence. Merge matching observations.
-                raw,st,_=retained.read_entry(entry,self.cutoff,self.evidence.mode)
+                raw,st,_=retained.read_entry(entry,eff_cutoff,self.evidence.mode)
                 t=retained.TIMES[kind];merged={r[t]:r for r in rows}
                 if st=='evaluated' and raw:
                     for r in raw:
-                        if r[t]>self.cutoff:continue
+                        if r[t]>eff_cutoff:continue
                         if r[t] in merged and merged[r[t]]!=r:raise ValueError('conflicting positioning overlap')
                         merged[r[t]]=r
-                rows=self._validate_position_rows([merged[k] for k in sorted(merged)],symbol,kind,period)
+                rows=self._validate_position_rows([merged[k] for k in sorted(merged)],symbol,kind,period,cutoff_override=eff_cutoff) if as_of_ms is not None else self._validate_position_rows([merged[k] for k in sorted(merged)],symbol,kind,period)
                 dest=self.root/'native_positioning'/uuid.uuid4().hex;dest.mkdir(parents=True)
                 p=dest/f'{symbol}_{kind}_{period or "none"}.json';write_json(p,rows)
                 response=dest/'response.json';write_json(response,record)
                 e=dict(symbol=symbol,kind=kind,period=period,file=p.relative_to(self.root).as_posix(),sha256=digest(p),available_ms=record['retrieved_ms'],requested_limit=limit,response_file=response.relative_to(self.root).as_posix(),response_sha256=digest(response))
+                if as_of_ms is not None:e['as_of_ms']=eff_cutoff
                 self._index['positioning']=[v for v in self._index['positioning'] if (v['symbol'],v['kind'],v.get('period'))!=key]+[e]
                 self._save_overlay()
-                return self.position_record(symbol,kind,period,limit,False)
+                return self.position_record(symbol,kind,period,limit,False,as_of_ms=eff_cutoff)
         entry=self.position_entries.get(key)
-        raw,status,reason=retained.read_entry(entry,self.cutoff,self.evidence.mode)
+        raw,status,reason=retained.read_entry(entry,eff_cutoff,self.evidence.mode)
         if status!='evaluated':return dict(status=status,reason=reason,rows=[])
         try:
             items=raw if isinstance(raw,list) else [raw] if kind=='oi_live' else None
@@ -827,14 +832,14 @@ class Research:
             if len({r[t] for r in items})!=len(items):raise ValueError('duplicate observation timestamps')
             # Instantaneous OI snapshot is separate from historical OI; do not pretend it existed at anchor.
             if kind=='oi_live':
-                rows=items if self.evidence.mode!='strict_asof' else [r for r in items if r[t]<=self.cutoff]
-            else:rows=sorted([r for r in items if r[t]<=self.cutoff],key=lambda r:r[t])[-limit:]
-            return dict(status='evaluated' if rows else 'insufficient',kind=kind,symbol=symbol,period=period,source_file=entry['file'],sha256=entry['sha256'],available_ms=entry.get('available_ms'),cutoff_ms=self.cutoff,rows=rows,
+                rows=items if self.evidence.mode!='strict_asof' else [r for r in items if r[t]<=eff_cutoff]
+            else:rows=sorted([r for r in items if r[t]<=eff_cutoff],key=lambda r:r[t])[-limit:]
+            return dict(status='evaluated' if rows else 'insufficient',kind=kind,symbol=symbol,period=period,source_file=entry['file'],sha256=entry['sha256'],available_ms=entry.get('available_ms'),cutoff_ms=eff_cutoff,rows=rows,
                         first_observation_ms=rows[0][t] if rows else None,last_observation_ms=rows[-1][t] if rows else None,
                         acquired_response_sha256=entry.get('response_sha256'),snapshot_only=kind=='oi_live',availability_known=type(entry.get('available_ms'))==int,after_anchor=any(r[t]>self.cutoff for r in rows) or (type(entry.get('available_ms'))==int and entry['available_ms']>self.cutoff))
         except (ValueError,KeyError,TypeError,OverflowError) as exc:return dict(status='invalid',reason=str(exc)[:300],rows=[])
-    def positioning(self,symbol,kind,period=None,limit=100,steps=None,last_n=9,fetch=False):
-        record=self.position_record(symbol,kind,period,limit,fetch)
+    def positioning(self,symbol,kind,period=None,limit=100,steps=None,last_n=9,fetch=False,as_of_ms=None):
+        record=self.position_record(symbol,kind,period,limit,fetch,as_of_ms=as_of_ms)
         if record['status']!='evaluated':return {k:v for k,v in record.items() if k!='rows'}
         if kind=='oi':
             ms={'5m':300000,'15m':900000,'30m':1800000,'1h':3600000,'2h':7200000,'4h':14400000,'6h':21600000,'12h':43200000,'1d':86400000}[period]

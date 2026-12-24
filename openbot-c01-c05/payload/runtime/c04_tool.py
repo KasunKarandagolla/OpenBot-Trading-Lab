@@ -44,6 +44,11 @@ TOOL_SPECS = [
     ('build_c1_packet', 'Build thesis-free C1 visual packet from charts in bound chart_dir.'),
     ('record_c2_adjudication', 'Record C2 numerical adjudication for material visual findings.'),
     ('validate_draft', 'Validate openbot-c04-handover-v1-draft and compute geometry/blockers.'),
+    ('live_price_and_bars', 'Fetch current closed klines (up to as_of_ms/decision_ms) and optional live ticker through shared bounded client; registers handle separately from frozen snapshot.'),
+    ('live_positioning', 'Fetch fresh OI/oi_live/funding/LS positioning evaluated relative to as_of_ms/decision_ms (plus optional fundingInfo/premiumIndex cadence snapshot).'),
+    ('live_l2_depth', 'Fetch live public Binance Futures L2 depth slippage curve with live_observed_ms provenance through shared bounded client.'),
+    ('live_v4_cards', 'Read current Collector V4 WAL cards (profile/flow/benchmark/daily) with coverage, gaps, shard health and provenance.'),
+    ('live_v4_primitives', 'Run objective V4/native analytical primitives over permitted or live handles (zero network, no intent labels).'),
 ]
 
 
@@ -104,6 +109,19 @@ def _build_workspace(cfg):
     if type(_rtb) is not bool:raise ValueError('require_two_book in owner config must be boolean')
     _m = re.match(r'^(\d+)\.(\d+)\.(\d+)', _rv) if isinstance(_rv,str) else None
     if _m and (int(_m.group(1)),int(_m.group(2)),int(_m.group(3)))>=(1,3,0) and _rtb is not True:raise ValueError('owner-enforced Two-Book: v1.3 config must bind require_two_book=true')
+    native_client = None
+    if cfg.get('live_native_enabled') is True:
+        import c03_acquisition as _acq
+        native_client = _acq.public_client(
+            int(cfg.get('native_max_attempts', 50)),
+            int(cfg.get('native_weight_cap', 600)),
+            ledger_path=cfg.get('acquisition_ledger'),
+            run_id=cfg.get('c04_run_id') or cfg['run_id'],
+            run_max_attempts=cfg.get('run_max_attempts'),
+            domain_caps=cfg.get('domain_caps'),
+        )
+    v4_path = cfg.get('collector_v4_path')
+    live_out = cfg.get('live_output_dir') or (str(Path(cfg['output_dir']) / 'live') if (cfg.get('output_dir') and (native_client is not None or v4_path)) else None)
     ws = C04Workspace(
         cfg['case_root'],
         run_id=cfg['run_id'],
@@ -116,6 +134,9 @@ def _build_workspace(cfg):
         authorized_handles=cfg.get('authorized_handles') or (),
         direct_image_transport_verified=bool(cfg.get('direct_image_transport_verified', False)),
         require_two_book=_rtb,release_version=_rv,
+        native_client=native_client,
+        collector_v4_path=v4_path,
+        live_output_dir=live_out,
     )
     return ws, snapshot
 
@@ -209,6 +230,16 @@ def main(argv=None):
     finally:
         if snap is not None:
             snap.close()
+        if getattr(ws, 'native_client', None) is not None:
+            led = getattr(ws.native_client, 'ledger', None)
+            if led is not None:
+                try:
+                    led.flush_transfers()
+                except OSError:
+                    pass
+            tr = getattr(ws.native_client, 'transport', None)
+            if tr is not None and callable(getattr(tr, 'close', None)):
+                tr.close()
 
 
 if __name__ == '__main__':
