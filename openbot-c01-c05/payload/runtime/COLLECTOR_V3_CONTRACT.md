@@ -1,3 +1,5 @@
+> **SUPERSEDED BY COLLECTOR V4 (P03):** Retained for historical archive compatibility only. Active local executed-market reads use Collector V4 (`collector_v4.sqlite3`, WAL mode) per `COLLECTOR_GUIDE.md`. Basis is permanently retired.
+
 # Jackal collector V3 — integrated retention, transport and local intelligence contract
 Status: production-intended release candidate; no automatic production authority.
 Parent: collector-rust-v2, 0e3cd4d1d691b211e111421a9f321f468a2fafbf.

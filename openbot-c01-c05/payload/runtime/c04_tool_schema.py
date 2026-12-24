@@ -13,6 +13,7 @@ SCHEMAS={
  'capabilities':spec(),'context':spec(),'candidate':spec({'opportunity_id':S}), 'report':spec({'name':S}),
  'evidence_status':spec(H),'artifact':spec(H,P),'artifact_unqualified':spec(H,P),
  'geometry':spec({**G,'references':{'type':'array','items':{'type':'object','required':['id','level'],'properties':{'id':S,'level':N},'additionalProperties':True}}}), 'carry':spec({'direction':G['direction'],'rate_pct':N,'cadence_hours':N,'settlements':I}),
+ 'settlements':spec({'horizon_ms':I,'cadence_hours':N}),
  'friction':spec({'direction':G['direction'],'slippage':O},{'fee_rt_bps':NN,'carry_cost_pct':NN,'extra_spread_bps':NN,'slippage_includes_spread':{'type':['boolean','null']}}),
  'adjusted':spec({**G,'destination':N,'favorable_cost_pct':NN,'adverse_cost_pct':NN}),
  'bps_to_pct':spec({'bps':N}),'pct_to_bps':spec({'pct':N}), 'count_claim':spec({'claim':O,'measurement':O}),

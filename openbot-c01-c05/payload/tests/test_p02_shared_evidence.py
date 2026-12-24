@@ -37,6 +37,8 @@ class MetaTransport:
     def __call__(self, path, params):
         self.calls += 1
         self._meta = {'bytes': 123, 'latency_ms': 4.5, 'status': 200}
+        if path in ('/fapi/v1/klines', '/api/v3/klines'):
+            return [[0, '100', '101', '99', '100', '1', 3599999, '100', 1, '0.5', '50', '0']]
         return [{'x': 1}]
 
     def pop_response_meta(self):
@@ -53,7 +55,7 @@ class DedupTests(unittest.TestCase):
         a.append({'mutated': True})
         b = c.get('/fapi/v1/klines', dict(p))
         self.assertEqual(t.calls, 1)
-        self.assertEqual(b, [{'x': 1}])  # mutation of first result does not poison cache
+        self.assertEqual(b, [[0, '100', '101', '99', '100', '1', 3599999, '100', 1, '0.5', '50', '0']])  # mutation of first result does not poison cache
         st = c.stats()
         self.assertEqual(st['dedup_hits'], 1)
         self.assertEqual(st['response_bytes'], 123)  # counted once, at the wire

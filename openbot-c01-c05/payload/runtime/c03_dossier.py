@@ -191,23 +191,101 @@ DOSSIER_SCHEMA = 'openbot-c03-candidate-dossier-v1'
 PACKET_SCHEMA = 'openbot-c04-candidate-packet-v1'
 
 
-def handover_candidate_packet(item, tier, cutoff_ms):
+def _compact_row_metrics(row, max_keys=16):
+    """Extract bounded scalar/small-dict metrics from a matching artifact row."""
+    out = {}
+    if not isinstance(row, dict):
+        return out
+    preferred = (
+        'status', 'depth_status', 'lane', 'period', 'last_close_ms', 'observed_ms',
+        'poc', 'vah', 'val', 'vwap', 'vwap_price_display', 'delta_fraction',
+        'oi_latest', 'oi_change_pct', 'funding_rate', 'cadence_hours',
+        'slippage', 'slippage_by_notional', 'measurements', 'executionEstimate',
+        'coverage_status', 'quality', 'tick_reconciled', 'after_anchor',
+    )
+    for k in preferred:
+        if k not in row:
+            continue
+        v = row[k]
+        if isinstance(v, (int, float, bool, str)) or v is None:
+            out[k] = v
+        elif isinstance(v, list) and len(v) <= 4 and all(isinstance(x, (int, float, bool, str)) or x is None for x in v):
+            out[k] = v
+        elif isinstance(v, dict) and len(v) <= 12:
+            # Keep shallow scalars/short dicts only (no raw ladders/arrays).
+            sub = {}
+            for sk, sv in v.items():
+                if isinstance(sv, (int, float, bool, str)) or sv is None:
+                    sub[sk] = sv
+                elif isinstance(sv, dict) and len(sv) <= 8:
+                    inner = {ik: iv for ik, iv in sv.items() if isinstance(iv, (int, float, bool, str)) or iv is None}
+                    if inner:
+                        sub[sk] = inner
+            if sub:
+                out[k] = sub
+        if len(out) >= max_keys:
+            break
+    return out
+
+
+def handover_candidate_packet(item, tier, cutoff_ms, *, reader=None):
     """Compact per-candidate packet synthesized from a validated handover item.
 
-    Used when a priority/reserve candidate has no evidence-qualified
-    candidate_dossier artifact: C04 still starts from complete structured
-    context (thesis, cross-TF references, liquidity/positioning summary,
-    rivals, dependency links, handle pointers) instead of an empty
-    candidate_dossiers list, and drills into handles only for anomalies.
-    The packet is explicitly NOT evidence-qualified measurement content.
+    When `reader` is supplied, extracts compact evidence-qualified measurements
+    from eligible declared `evidence_handles` matching the candidate symbol
+    so C04 starts with real quantitative context rather than narrative alone.
+    Keeps `qualified=False` because this packet is still not a full
+    openbot-c03-candidate-dossier-v1 artifact.
     """
     if not isinstance(item, dict):
         raise ValueError('handover item must be an object')
+    sym = item.get('symbol')
+    ev_handles = list(item.get('evidence_handles') or ())
+    qualified_measurements = []
+    measurement_handles = []
+    ineligible_handles = []
+    if reader is not None:
+        for h in ev_handles:
+            try:
+                insp = reader.inspect(h)
+            except Exception:
+                ineligible_handles.append({'handle': h, 'reason': 'inspect_error'})
+                continue
+            if not insp.get('eligible'):
+                ineligible_handles.append({'handle': h, 'reason': insp.get('reason') or insp.get('status') or 'ineligible'})
+                continue
+            try:
+                art = reader.artifact(h)
+            except Exception as exc:
+                ineligible_handles.append({'handle': h, 'reason': f'load_error:{type(exc).__name__}'})
+                continue
+            prov = art.get('provenance') or {}
+            rows = art.get('rows') or []
+            matched = [r for r in rows if isinstance(r, dict) and r.get('symbol') == sym]
+            if not matched and not rows and art.get('symbol') == sym:
+                matched = [art]
+            if not matched:
+                continue
+            compact_rows = [_compact_row_metrics(r) for r in matched[:2]]
+            compact_rows = [cr for cr in compact_rows if cr]
+            if not compact_rows:
+                continue
+            measurement_handles.append(h)
+            qualified_measurements.append({
+                'handle': h,
+                'tool': prov.get('tool'),
+                'lane': prov.get('lane') or (prov.get('arguments') or {}).get('lane'),
+                'symbol': sym,
+                'cutoff_ms': prov.get('cutoff_ms'),
+                'available_ms': insp.get('available_ms') or prov.get('available_ms') or prov.get('retrieved_ms'),
+                'metrics': compact_rows[0] if len(compact_rows) == 1 else compact_rows,
+            })
+    has_meas = bool(qualified_measurements)
     return {
         'schema': PACKET_SCHEMA,
-        'packet_kind': 'handover_packet_not_evidence_qualified',
+        'packet_kind': ('evidence_backed_handover_packet' if has_meas else 'handover_packet_narrative_only'),
         'opportunity_id': item.get('opportunity_id'),
-        'symbol': item.get('symbol'),
+        'symbol': sym,
         'horizon': item.get('horizon'),
         'inherited_tier': tier,
         'conditional_direction': item.get('conditional_direction'),
@@ -215,19 +293,25 @@ def handover_candidate_packet(item, tier, cutoff_ms):
         'origin_and_stage': item.get('origin_and_stage'),
         'cross_tf_references': list(item.get('nearby_references') or ()),
         'liquidity_positioning_summary': item.get('liquidity_positioning_summary') or {},
+        'qualified_measurements': qualified_measurements,
+        'qualified_measurement_count': len(qualified_measurements),
+        'measurement_handles': measurement_handles,
+        'ineligible_handles': ineligible_handles,
         'rivals': list(item.get('competing_interpretations') or ()),
         'reconsideration_conditions': list(item.get('reconsideration_conditions') or ()),
         'remaining_consequential_question': item.get('remaining_consequential_question'),
         'dependency_links': list(item.get('dependency_links') or ()),
         'cluster_ids': list(item.get('cluster_ids') or ()),
-        'evidence_handles': list(item.get('evidence_handles') or ()),
+        'evidence_handles': ev_handles,
         'dossier_handles': list(item.get('dossier_handles') or ()),
         'cutoff_ms': cutoff_ms,
         'qualified': False,
         'limitations': [
-            'Synthesized from the validated C03 handover item at C04 preparation; '
-            'not an evidence-qualified candidate_dossier artifact. Measurements '
-            'must be read from evidence_handles (eligible artifacts only).'
+            ('Synthesized from the validated C03 handover item with compact metrics extracted '
+             'from eligible evidence_handles; not a full openbot-c03-candidate-dossier-v1 artifact.'
+             if has_meas else
+             'Synthesized from the validated C03 handover item without eligible symbol-matched '
+             'measurements; read raw evidence_handles before asserting numeric claims.')
         ],
     }
 

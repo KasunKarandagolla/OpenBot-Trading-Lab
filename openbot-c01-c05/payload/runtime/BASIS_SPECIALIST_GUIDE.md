@@ -1,4 +1,6 @@
-# Specialist Evidence Guide — 1.3.2-rc3
+> **RETIRED / HISTORICAL ARCHIVE ONLY (P03):** Basis is permanently retired from active runtime dependencies and tools. Do not probe or call `basis_specialist`, `basis_schema`, `basis_batch`, or `basis_profile`. Use local read-only Collector V4 (`COLLECTOR_GUIDE.md`) and native Binance feeds for active research. Only read-only `basis_detail` remains for inspecting archived historical Basis artifacts.
+
+# Specialist Evidence Guide — 1.3.2-rc3 (Historical Reference Only)
 
 ## 1. Supplementary source — follow COLLECTOR_GUIDE.md first
 Basis is optional and question-driven. Prefer appropriately covered local collector supporting observations plus native Binance candles, depth and positioning for ordinary research. Reuse valid qualified historical handles, and request fresh Basis only to resolve material gaps (including unsupported specialist or cross-venue information). No mandatory per-coin pack, quota or automatic fallback. Native research continues when either specialist source is unavailable. Existing G1–G4 and quota/authorization controls below remain unchanged.

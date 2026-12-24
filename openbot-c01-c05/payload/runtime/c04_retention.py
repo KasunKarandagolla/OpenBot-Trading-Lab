@@ -66,3 +66,57 @@ def reassessment_plan(dossiers, *, changed_handles, changed_dependency_refs, obs
         status['structural_ready_supported']=False
         results.append({'opportunity_id':oid,'symbol':d['symbol'],'changed_handles':eh,'changed_dependencies':dep,'conditions':status,'scenario_statuses':scenarios,'reassessment_reasons':reasons,'requires_researcher_review':bool(reasons),'production_routable':False})
     return {'affected_symbols':sorted({r['symbol'] for r in results if r['requires_researcher_review']}),'dossiers':results,'note':'Pure scoped diagnostic. Unknown conditions remain unknown; no monitoring or acquisition performed.'}
+
+
+def prune_diagnostic_artifacts(runs_dir, *, keep_latest=10, max_age_days=None, dry_run=True, now_ms=None, active_run_ids=()):
+    """Opt-in diagnostic artifact pruning (never deletes active or authoritative published bundles).
+
+    Targets heavy per-run diagnostic subdirectories (`native_histories`,
+    `native_positioning`, `feature_cache`) only in older non-active runs while
+    preserving reports, handovers, receipts, state JSONs, and authoritative
+    published bundles. Defaults to `dry_run=True`.
+    """
+    import shutil
+    import time
+    from pathlib import Path
+    root = Path(runs_dir).resolve()
+    if type(keep_latest) is not int or keep_latest < 0:
+        raise ValueError('keep_latest must be nonnegative int')
+    if max_age_days is not None and (isinstance(max_age_days, bool) or not isinstance(max_age_days, (int, float)) or max_age_days < 0):
+        raise ValueError('max_age_days must be nonnegative number or None')
+    now_s = (time.time() if now_ms is None else now_ms / 1000.0)
+    active = set(active_run_ids or ())
+    if not root.is_dir():
+        return {'status': 'missing_root', 'dry_run': bool(dry_run), 'candidates': [], 'reclaimed_bytes': 0}
+    runs = sorted(
+        (p for p in root.iterdir() if p.is_dir() and p.name not in active),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    diag_names = ('native_histories', 'native_positioning', 'feature_cache')
+    candidates = []
+    reclaimed = 0
+    for idx, rdir in enumerate(runs):
+        if idx < keep_latest:
+            continue
+        if (rdir / 'authoritative_bundle.json').exists() or (rdir / 'c04_authoritative_bundle').is_dir():
+            continue
+        if max_age_days is not None and (now_s - rdir.stat().st_mtime) < float(max_age_days) * 86400.0:
+            continue
+        for sub_name in diag_names:
+            for target in (rdir / sub_name, rdir / 'research' / sub_name, rdir / 'research' / 'c03_out' / sub_name):
+                if not target.is_dir():
+                    continue
+                size = sum(f.stat().st_size for f in target.rglob('*') if f.is_file())
+                candidates.append({'run_id': rdir.name, 'path': str(target), 'bytes': size})
+                reclaimed += size
+                if not dry_run:
+                    shutil.rmtree(target)
+    return {
+        'status': 'dry_run' if dry_run else 'pruned',
+        'dry_run': bool(dry_run),
+        'keep_latest': keep_latest,
+        'max_age_days': max_age_days,
+        'candidates': candidates,
+        'reclaimed_bytes': reclaimed,
+    }

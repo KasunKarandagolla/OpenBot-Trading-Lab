@@ -297,12 +297,18 @@ def prepare_c04_session(
                 candidate_dossiers.extend(qualify_candidate_dossiers(single,reader.artifact,expected_cutoff_ms=cutoff_ms))
     _qualified_oids={d.get('opportunity_id') for d in candidate_dossiers}
     _packet_oids=[]
+    _ev_backed=0
+    _narrative_only=0
     for tier in ('priority','reserve'):
         for item in norm_handover.get(tier) or []:
             if item.get('opportunity_id') not in _qualified_oids:
-                candidate_dossiers.append(handover_candidate_packet(item,tier,cutoff_ms))
+                pkt=handover_candidate_packet(item,tier,cutoff_ms,reader=reader)
+                candidate_dossiers.append(pkt)
                 _packet_oids.append(item.get('opportunity_id'))
+                if pkt.get('packet_kind')=='evidence_backed_handover_packet':_ev_backed+=1
+                else:_narrative_only+=1
     dossier_synthesis={'qualified_dossiers':len(_qualified_oids),'handover_packets':len(_packet_oids),
+                       'evidence_backed_packets':_ev_backed,'narrative_only_packets':_narrative_only,
                        'packet_opportunity_ids':_packet_oids}
 
     handoff_obj = {

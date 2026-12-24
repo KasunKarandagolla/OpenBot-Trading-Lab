@@ -25,7 +25,7 @@ This is the active evidence acquisition policy for **Hosted Collector V4 + Local
 - **C01:** Read broad `5m` flow breadth, benchmark `1m`/`15m` cards, and `14d` daily session value migration; express benchmark boundaries as operational regime-transition conditions.
 - **C02:** Frame full-universe anticipatory lenses regardless of V4 shard outages; note where V4 flow/profile observations sharpen discrimination.
 - **C03:** Reuse C01 handles; run broad independent native discovery (`4h`/`1h`/`15m`), then targeted V4 cards (including quiet/contrary controls) and `batch_candidate_bundle` for shortlisted candidates.
-- **C04:** Qualified V4 `15m` profiles (`POC`/`VAH`/`VAL`/LVN; `profile`/`benchmark` alias to `15m`, `daily` aliases to `1d`) and cross-TF native levels may bind as authoritative references when provenance, coverage, and `available_ms <= decision_ms` hold. `5m` flow/focus summaries remain supporting flow observations. Do not mutate `collector_v4.sqlite3` from C04.
+- **C04:** Qualified V4 `15m` profiles (`POC`/`VAH`/`VAL`/LVN; `profile` aliases to `15m`, `daily` aliases to `1d`) and cross-TF native levels may bind as authoritative references when provenance, coverage, and `available_ms <= decision_ms` hold. `benchmark` (`1m` resolution sealed in `15m` segments) and `5m` flow/focus summaries must not bind as structural `15m` boundaries. Do not mutate `collector_v4.sqlite3` from C04.
 - **C05:** Tier 1/2 reads V4 via short-lived WAL queries (implementation in P05; no live execution in P03).
 
 ## Bandwidth & honesty

@@ -1399,6 +1399,33 @@ class BoundedClient:
                       '30m': 1800000, '1h': 3600000, '2h': 7200000, '4h': 14400000,
                       '6h': 21600000, '12h': 43200000, '1d': 86400000}
 
+    def _response_closed_cacheable(self, path, params, res, now_ms):
+        """Verify actual returned kline bars are closed before memoizing.
+
+        Request endTime alignment alone cannot guarantee closure under clock
+        skew or lagging exchange closes. Empty/malformed/forming responses
+        must never be pinned in _response_cache.
+        """
+        if path not in ('/fapi/v1/klines', '/api/v3/klines'):
+            return True
+        step = self._KLINE_STEP_MS.get((params or {}).get('interval'))
+        if step is None or not isinstance(res, list) or not res:
+            return False
+        end_bound = None
+        if params and 'endTime' in params and type(params['endTime']) is int:
+            end_bound = params['endTime']
+        for bar in res:
+            if not isinstance(bar, (list, tuple)) or len(bar) < 7:
+                return False
+            ct = bar[6]
+            if type(ct) is not int or ct < 0:
+                return False
+            if (ct + 1) % step != 0 or ct >= now_ms:
+                return False
+            if end_bound is not None and ct > end_bound:
+                return False
+        return True
+
     def _dedup_eligible(self, path, params):
         # Closed anchored windows only: endTime present AND already in the
         # past. A future endTime can still return the forming bar; memoizing
@@ -1513,8 +1540,9 @@ class BoundedClient:
             res = self._fetch(path, params, tag)
             _retrieved_ms = int(time.time() * 1000)
             self._meta_local.last_retrieved_ms = _retrieved_ms
-            with self._cache_lock:
-                self._response_cache[key] = (copy.deepcopy(res), _retrieved_ms)
+            if self._response_closed_cacheable(path, params, res, _retrieved_ms):
+                with self._cache_lock:
+                    self._response_cache[key] = (copy.deepcopy(res), _retrieved_ms)
             return res
 
     def _fetch(self, path, params=None, tag=""):

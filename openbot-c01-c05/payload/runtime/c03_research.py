@@ -314,6 +314,75 @@ class Research:
         return dict(handle=handle,field=field,quality=row.get('quality'),status='supporting_only',total=len(data),
                     next_offset=offset+limit if offset+limit<len(data) else None,items=data[offset:offset+limit])
 
+    def v4_primitives(self, op, handle=None, handles=None, symbol=None, lane='15m',
+                      cohorts=None, low_volume_fraction=0.4, recent_bars=None,
+                      oi_handle=None, bucket_ms=None, first_open=None, last_close=None):
+        """Run objective V4/native analytical primitives over retained handles (zero network).
+
+        Supported ops: flow_breadth, delta_displacement, poc_migration,
+        lvn_zones, developing_structure, flow_oi_co_movement. Returns
+        measurements only — never participant-intent labels.
+        """
+        import analytical_microstructure as am
+        if op == 'flow_breadth':
+            if not handle:
+                raise ValueError('flow_breadth requires handle')
+            obj = self.store.load(handle)
+            return am.v4_flow_breadth(obj.get('rows') or [], cohorts=cohorts)
+        if op == 'delta_displacement':
+            if not handle or first_open is None or last_close is None:
+                raise ValueError('delta_displacement requires handle, first_open, last_close')
+            obj = self.store.load(handle)
+            rows = obj.get('rows') or []
+            card = next((r for r in rows if not symbol or r.get('symbol') == symbol), None)
+            if card is None:
+                raise ValueError('no matching card in handle')
+            return am.v4_delta_displacement(card, first_open, last_close)
+        if op == 'poc_migration':
+            if not handles:
+                raise ValueError('poc_migration requires handles list')
+            profs = []
+            for h in handles:
+                obj = self.store.load(h)
+                for r in obj.get('rows') or []:
+                    if not symbol or r.get('symbol') == symbol:
+                        profs.append(r)
+            return am.poc_migration_velocity(profs)
+        if op == 'lvn_zones':
+            if not handle:
+                raise ValueError('lvn_zones requires handle')
+            obj = self.store.load(handle)
+            rows = obj.get('rows') or []
+            card = next((r for r in rows if not symbol or r.get('symbol') == symbol), None)
+            if card is None:
+                raise ValueError('no matching card in handle')
+            return am.lvn_zones(card.get('levels') or [], low_volume_fraction=low_volume_fraction)
+        if op == 'developing_structure':
+            if not symbol:
+                raise ValueError('developing_structure requires symbol')
+            got = self.evidence.get(self.evidence.scope([symbol])[0], lane)
+            if got['status'] != 'evaluated':
+                return {'status': 'insufficient', 'construct_type': 'developing_structure', 'reason': got.get('reason')}
+            prof = None
+            if handle:
+                obj = self.store.load(handle)
+                prof = next((r for r in (obj.get('rows') or []) if r.get('symbol') == symbol), None)
+            return am.developing_structure(got['rows'], profile=prof, cutoff_ms=self.cutoff, recent_bars=recent_bars)
+        if op == 'flow_oi_co_movement':
+            if not handle or not oi_handle:
+                raise ValueError('flow_oi_co_movement requires handle and oi_handle')
+            fobj = self.store.load(handle)
+            oobj = self.store.load(oi_handle)
+            frows = [r for r in (fobj.get('rows') or []) if not symbol or r.get('symbol') == symbol]
+            orows = [r for r in (oobj.get('rows') or []) if not symbol or r.get('symbol') == symbol]
+            prows = None
+            if symbol:
+                got = self.evidence.get(self.evidence.scope([symbol])[0], lane)
+                if got['status'] == 'evaluated':
+                    prows = got['rows']
+            return am.flow_oi_co_movement(frows, orows, bucket_ms=bucket_ms, price_rows=prows)
+        raise ValueError(f'unsupported v4_primitives op: {op!r}')
+
     def collector_reconcile(self,handle,lane):
         # This is a diagnostic, not G1 qualification. No fresh native requests.
         if lane not in LANES:raise ValueError('native retained lane must be 15m, 1h or 4h')
@@ -716,7 +785,12 @@ class Research:
                 self._load_overlay()
                 old=self.position_record(symbol,kind,period,limit,False)
                 entry=self.position_entries.get(key,{})
-                if old['status']=='evaluated' and (len(old['rows'])>=limit or entry.get('requested_limit',0)>=limit):return old
+                _step_ms=core._KLINE_STEP_MS.get(period) if hasattr(core,'_KLINE_STEP_MS') else None
+                if _step_ms is None:
+                    _step_ms={'5m':300000,'15m':900000,'30m':1800000,'1h':3600000,'2h':7200000,'4h':14400000,'6h':21600000,'12h':43200000,'1d':86400000}.get(period,3600000)
+                _last_obs=old.get('last_observation_ms') if old['status']=='evaluated' else None
+                _fresh_at_cutoff=(type(_last_obs) is int and _last_obs >= self.cutoff - _step_ms)
+                if old['status']=='evaluated' and _fresh_at_cutoff and (len(old['rows'])>=limit or entry.get('requested_limit',0)>=limit):return old
                 # Warm delta fetch: start at the retained watermark (overlap
                 # row included for merge conflict detection) instead of
                 # re-downloading the full retained window. Request enough

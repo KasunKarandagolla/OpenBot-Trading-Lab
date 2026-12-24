@@ -53,6 +53,7 @@ TOOL_EXAMPLES={
     'collector_market':'{"start_ms":1734825600000,"end_ms":1734829200000,"symbols":["BTCUSDT","ETHUSDT"]}',
     'candidate_dossier':'{"symbol":"BTCUSDT","lane":"1h","vp_bins":24,"delta_window":32}',
     'batch_candidate_bundle':'{"symbols":["BTCUSDT","ETHUSDT"],"period":"4h","positioning_limit":48,"include_l2":true,"notionals_usd":[10000,100000],"collector_lane":"profile","collector_start_ms":1734825600000,"collector_end_ms":1734829200000}',
+    'v4_primitives':'{"op":"flow_breadth","handle":"<32hex>","cohorts":{"majors":["BTCUSDT","ETHUSDT"]}}',
 }
 
 def schema(required,properties):return {'type':'object','properties':properties,'required':required,'additionalProperties':False}
@@ -99,6 +100,7 @@ TOOLS={
 'basis_health':('Read-only Basis route health snapshot (quota remaining, cooldown, endpoint breaker state); never probes network or exposes secrets.',schema([],{})),
 'native_l2_depth':('Fetch public Binance USD-M Futures L2 orderbook depth and compute qualified multi-tier slippage (operating size + $10k + $100k) with live_observed_ms provenance.',schema(['symbol'],{'symbol':S,'limit':I,'notionals_usd':{'type':'array','items':{'type':'number'}},'operating_size_usd':{'type':'number'}})),
 'batch_candidate_bundle':('Batched multi-symbol candidate bundle: combines targeted positioning, per-symbol native L2 depth curves, and optional Collector V4 cards in one compact round-trip with handle pointers.',schema(['symbols'],{'symbols':STRINGS,'period':S,'positioning_limit':I,'fetch_positioning':B,'include_l2':B,'l2_limit':I,'notionals_usd':{'type':'array','items':{'type':'number'}},'operating_size_usd':{'type':'number'},'collector_lane':S,'collector_start_ms':I,'collector_end_ms':I,'collector_detail':B})),
+'v4_primitives':('Run objective Collector V4 / native analytical primitives over retained handles (zero network, no intent labels): flow_breadth, delta_displacement, poc_migration, lvn_zones, developing_structure, flow_oi_co_movement.',schema(['op'],{'op':{'type':'string','enum':['flow_breadth','delta_displacement','poc_migration','lvn_zones','developing_structure','flow_oi_co_movement']},'handle':S,'handles':STRINGS,'symbol':S,'lane':S,'cohorts':O,'low_volume_fraction':{'type':'number'},'recent_bars':I,'oi_handle':S,'bucket_ms':I,'first_open':{'type':'number'},'last_close':{'type':'number'}})),
 'normalized_positioning_snapshot':('Normalize retained premium_all and funding_info snapshots; preserves rateType and keeps omitted fundingInfo cadence strictly null/unverified.',schema([],{'symbols':STRINGS})),
 'broad_positioning_survey':('Cost-controlled broad native positioning survey across authorized universe using cheap snapshots without claiming full-universe OI recall.',schema([],{'symbols':STRINGS})),
 'targeted_positioning':('Combine normalized native premium/funding_info snapshot with targeted openInterestHist and settled fundingRate retrieval for investigated symbols.',schema(['symbols'],{'symbols':STRINGS,'period':S,'limit':I,'fetch':B})),

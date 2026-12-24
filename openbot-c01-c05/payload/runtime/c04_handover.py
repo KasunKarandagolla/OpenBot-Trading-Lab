@@ -10,7 +10,7 @@ import re
 from c04_context import HANDLE, permitted_evidence_scope
 from c04_scenario_state import contract_blockers, leaves
 from c04_conditions import validate_condition, ms, text, LANES
-from c04_economics import geometry, number, reference_friction, carry_sensitivity, adjusted_geometry, slippage_only_adjusted_geometry
+from c04_economics import geometry, number, reference_friction, carry_sensitivity, settlements_for_horizon, adjusted_geometry, slippage_only_adjusted_geometry
 import intelligence_state as ist
 
 SCHEMA='openbot-c04-handover-v1-draft'
@@ -109,20 +109,34 @@ def _extract_symbol_and_lane(artifact, trail, parts):
     return sym, lane
 
 
-# CollectorV4 lane names and their bar-grid equivalents. V4 profile/
-# benchmark rows are exact 15m ladders; daily rollups are 1d. A C04
-# reference may bind either spelling, but the source lane must still
-# resolve to the same grid lane (flow/focus 5m is not a structural lane).
-_V4_LANE_ALIASES = {'profile': '15m', 'benchmark': '15m', 'daily': '1d'}
+# CollectorV4 lane resolution mapping:
+# - profile rows are exact 15m ladders -> structural lane '15m'
+# - daily rollups are 1d -> structural lane '1d'
+# - benchmark rows hold 1m bars (sealed in 15m segments) -> resolution '1m',
+#   NOT structural '15m' (must never satisfy a '15m' binding!)
+# - flow/focus are 5m supporting summaries (not structural bar-grid lanes).
+_V4_LANE_ALIASES = {'profile': '15m', 'daily': '1d'}
+_V4_NON_STRUCTURAL_RESOLUTIONS = {'benchmark': '1m', 'flow': '5m', 'focus': '5m'}
+
+
+def _resolve_lane_token(tok):
+    if not isinstance(tok, str):
+        return tok
+    low = tok.strip().lower()
+    if low in _V4_LANE_ALIASES:
+        return _V4_LANE_ALIASES[low]
+    if low in _V4_NON_STRUCTURAL_RESOLUTIONS:
+        return _V4_NON_STRUCTURAL_RESOLUTIONS[low]
+    return low
 
 
 def _binding(b, label, symbol, expected_level, hs, reader, blockers):
     if not isinstance(b, dict) or set(b) != {'handle_id', 'field', 'symbol', 'lane'}:
         raise ValueError(f'{label}: exact binding fields required')
     h = b['handle_id']; field = text(b['field'], label + ' field')
-    _blane = _V4_LANE_ALIASES.get(b['lane'], b['lane']) if isinstance(b.get('lane'), str) else b.get('lane')
+    _blane = _resolve_lane_token(b['lane']) if isinstance(b.get('lane'), str) else b.get('lane')
     if h not in hs or b['symbol'] != symbol or (b['lane'] is not None and _blane not in LANES):
-        raise ValueError(f'{label}: binding identity mismatch')
+        raise ValueError(f'{label}: binding identity mismatch (lane={b.get("lane")!r} resolves to {_blane!r})')
     # Only simple exact paths, not Python, shell, expression or JSONPath execution.
     if not re.fullmatch(r'[A-Za-z0-9_.:-]+', field) or '..' in field:
         raise ValueError('invalid field path')
@@ -143,12 +157,12 @@ def _binding(b, label, symbol, expected_level, hs, reader, blockers):
         observed_symbol, observed_lane = _extract_symbol_and_lane(artifact, trail, parts)
         if observed_symbol != symbol:
             raise ValueError('source symbol unproven or mismatched')
-        _obs_lane = _V4_LANE_ALIASES.get(str(observed_lane).lower(), str(observed_lane).lower()) if observed_lane is not None else None
+        _obs_lane = _resolve_lane_token(observed_lane) if observed_lane is not None else None
         if b['lane'] is None:
             if observed_lane is not None:
                 raise ValueError(f'source carries bar lane {observed_lane!r}; binding lane cannot be null')
         elif _obs_lane != _blane:
-            raise ValueError(f'source lane unproven or mismatched: expected {b["lane"]!r}, got {observed_lane!r}')
+            raise ValueError(f'source lane unproven or mismatched: expected {b["lane"]!r} ({_blane!r}), got {observed_lane!r} ({_obs_lane!r})')
         rel, abs_ = _trusted_numeric_tolerances(field)
         if not math.isclose(val, expected_level, rel_tol=rel, abs_tol=abs_):
             raise ValueError('source numeric mismatch')
@@ -370,6 +384,8 @@ def _scenario(s, o, hs, reader, blockers):
             for bad_k in ('rate','rate_bps'):
                 if bad_k in fu: raise ValueError(f'ambiguous or unsupported funding unit key: {bad_k}')
             carry=carry_sensitivity(s['direction'],fu.get('rate_pct'),fu.get('cadence_hours'),fu.get('settlements'))
+            if fu.get('horizon_ms') is not None:
+                carry=dict(carry,settlement_bounds=settlements_for_horizon(fu['horizon_ms'],fu['cadence_hours']))
             _reconcile_funding(fu, o['symbol'], hs, reader, blockers)
         out['carry']=carry
         out['friction']=reference_friction(s['direction'],sl,fee_rt_bps=fr.get('fee_rt_bps_assumed'),carry_cost_pct=carry['cost_pct'] if carry else None,extra_spread_bps=fr.get('extra_spread_bps_assumed'),slippage_includes_spread=fr.get('slippage_includes_spread'))

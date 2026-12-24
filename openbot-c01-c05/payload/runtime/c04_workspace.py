@@ -7,7 +7,7 @@ import re
 import uuid
 from pathlib import Path
 from c04_context import prepare,candidate,report,sha256,_case_path,permitted_evidence_scope
-from c04_economics import geometry,carry_sensitivity,reference_friction,adjusted_geometry,bps_to_pct,pct_to_bps
+from c04_economics import geometry,carry_sensitivity,settlements_for_horizon,reference_friction,adjusted_geometry,bps_to_pct,pct_to_bps
 from c04_diagnostics import count_claim,watermark_relation
 from c04_handover import validate_draft, compact_receipt
 from c04_projection import project
@@ -34,7 +34,7 @@ class C04Workspace:
         self.permitted_handles=permitted_evidence_scope(self.context,reader=self.reader,authorized_handles=self.authorized_handles)
     def capabilities(self):
         return {'mode':'offline_draft_only','decision_ms':self.decision_ms,'source_run_id':self.context['source_run_id'],'require_two_book':self.require_two_book,'release_version':self.release_version,
-                'methods':['capabilities','context','candidate','report','evidence_status','artifact','artifact_unqualified','geometry','carry','friction','adjusted','bps_to_pct','pct_to_bps','count_claim','watermark','frozen_measures','frozen_measures_batch','frozen_microstructure','frozen_bars','frozen_chart','handoff_freshness','build_c1_packet','record_c2_adjudication','validate_draft'],
+                'methods':['capabilities','context','candidate','report','evidence_status','artifact','artifact_unqualified','geometry','carry','settlements','friction','adjusted','bps_to_pct','pct_to_bps','count_claim','watermark','frozen_measures','frozen_measures_batch','frozen_microstructure','frozen_bars','frozen_chart','handoff_freshness','build_c1_packet','record_c2_adjudication','validate_draft'],
                 'exact_artifacts_available':self.reader is not None,'permitted_handle_count':len(self.permitted_handles),
                 'frozen_bars_available':self.snapshot is not None,'local_render_available':self.snapshot is not None and self.chart_dir is not None,
                 'direct_image_transport_verified':self.direct_image_transport_verified,'specialist_network_enabled':False,'state_publication_enabled':False,'production_routable':False}
@@ -71,7 +71,7 @@ class C04Workspace:
                 result['data']=project(result['data'],handle=h,meta=self.reader.inspect(h),**opts)
                 return result
             return project(self.reader.artifact(h),handle=h,meta=self.reader.inspect(h),**opts)
-        funcs={'geometry':geometry,'carry':carry_sensitivity,'friction':reference_friction,'adjusted':adjusted_geometry,'bps_to_pct':bps_to_pct,'pct_to_bps':pct_to_bps,'count_claim':count_claim,'watermark':watermark_relation,'record_c2_adjudication':record_c2_adjudication}
+        funcs={'geometry':geometry,'carry':carry_sensitivity,'settlements':settlements_for_horizon,'friction':reference_friction,'adjusted':adjusted_geometry,'bps_to_pct':bps_to_pct,'pct_to_bps':pct_to_bps,'count_claim':count_claim,'watermark':watermark_relation,'record_c2_adjudication':record_c2_adjudication}
         if method in funcs:return funcs[method](**a)
         if method=='build_c1_packet':
             chart_records=a.get('chart_records')

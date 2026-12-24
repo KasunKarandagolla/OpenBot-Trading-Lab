@@ -28,6 +28,7 @@ TOOL_SPECS = [
     ('artifact_unqualified', 'Read a non-authoritative/partial/unreconciled JSON artifact with quarantine warning.'),
     ('geometry', 'Compute signed long/short entry-region sensitivity, risk, room, and gross R intervals.'),
     ('carry', 'Compute signed funding carry sensitivity in pct and bps for explicit settlement count.'),
+    ('settlements', 'Compute cadence-matched funding settlement count bounds (min/max/expected) for a holding horizon.'),
     ('friction', 'Compute reference-notional slippage/fee/spread/carry sensitivity in bps and pct.'),
     ('adjusted', 'Compute separate favorable/adverse path cost-adjusted net R geometry.'),
     ('bps_to_pct', 'Convert basis points to percentage (12 bps = 0.12%).'),

@@ -256,7 +256,7 @@ def prepare(root, *, reader=None, expected_run_id=None, expected_cutoff_ms=None,
             rec['candidate_dossiers']=[]
             if not rec.get('dossier_handles'):
                 from c03_dossier import handover_candidate_packet
-                rec['candidate_dossiers'].append(handover_candidate_packet(item,tier,obj['cutoff_ms']))
+                rec['candidate_dossiers'].append(handover_candidate_packet(item,tier,obj['cutoff_ms'],reader=reader))
             for _h in rec.get('dossier_handles') or []:
                 _meta={'handle':_h,'eligible':False,'qualified':False}
                 if reader is not None:
