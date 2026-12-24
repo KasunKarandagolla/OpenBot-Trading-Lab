@@ -40,6 +40,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 import c05_compiler as compiler
 import c05_engine as engine
+import c05_schema as ws1
 import c05_shadow as shadow_mod
 import c05_state_store as store_mod
 import shared_evidence as se
@@ -83,7 +84,11 @@ class SharedEvidenceHub:
         self._l2_books: Dict[str, Dict[str, Any]] = {}
         self._funding_state: Dict[str, Dict[str, Any]] = {}
         self._funding_info: Dict[str, float] = {}
+        self._funding_inferred: Dict[str, float] = {}
         self._funding_info_fetched_ms: Optional[int] = None
+        self._oi_snapshots: Dict[str, Dict[str, Any]] = {}
+        self._oi_periods: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+        self._bar_max_len: int = 512
         self._extra_symbols: set = set()
         self._v4_outage: bool = False
         self._last_native_bytes_recorded: int = 0
@@ -102,30 +107,91 @@ class SharedEvidenceHub:
         with self._lock:
             self._extra_symbols.add(str(symbol))
 
-    def subscribed_symbols(self, store: C05StateStore) -> List[str]:
+    def discover_strategy_dependencies(self, store: C05StateStore) -> Dict[str, Any]:
+        """Discover exact symbol, timeframe, warmup, OI, mark/index, L2, and V4 requirements from active plans."""
         with self._lock:
-            syms = {'BTCUSDT', 'ETHUSDT'} | set(self._extra_symbols)
-        for p in store.list_plans(states=ACTIVE_PRE_ENTRY_STATES | OPEN_POSITION_STATES):
-            syms.add(p['symbol'])
-        return sorted(syms)
+            all_syms = {'BTCUSDT', 'ETHUSDT'} | set(self._extra_symbols)
+        passive_1m: set = set()
+        bar_reqs: Dict[Tuple[str, str], int] = {}
+        oi_snap_syms: set = set()
+        oi_period_reqs: Dict[Tuple[str, str], int] = {}
+        mark_index_syms: set = set()
+        l2_syms: set = set()
+        v4_reqs: Dict[str, set] = {}
 
-    def passive_bar_symbols(self, store: C05StateStore) -> List[str]:
-        """Targeted subset of symbols actually requiring live executed-bar (1m kline) evidence.
+        def _bump_bar(sym: str, lane: str, need: int) -> None:
+            k = (str(sym), str(lane))
+            bar_reqs[k] = min(500, max(bar_reqs.get(k, 0), int(need)))
 
-        Never subscribes to unnecessary symbols: includes only symbols with active
-        passive (`limit`/`stop_limit`) pre-entry plans or plans declaring `bar.*`/`math.*` metrics.
-        """
-        syms: set = set()
         for p in store.list_plans(states=ACTIVE_PRE_ENTRY_STATES | OPEN_POSITION_STATES):
+            psym = p['symbol']
+            all_syms.add(psym)
             plan = p.get('plan') or {}
             sz = plan.get('sizing_and_costs') or {}
             if p['state'] in ACTIVE_PRE_ENTRY_STATES and sz.get('order_type') in ('limit', 'stop_limit'):
-                syms.add(p['symbol'])
+                passive_1m.add(psym)
+                _bump_bar(psym, '1m', 3)
             for m in plan.get('metrics') or ():
+                if not isinstance(m, dict):
+                    continue
                 cap = str(m.get('capability') or '')
-                if cap.startswith(('bar.', 'math.')):
-                    syms.add(m.get('symbol') or p['symbol'])
-        return sorted(syms)
+                msym = str(m.get('symbol') or psym)
+                lane = m.get('lane')
+                params = m.get('params') or {}
+                all_syms.add(msym)
+                if cap in ('live.mark', 'live.index', 'snapshot.funding_rate', 'snapshot.funding_next_ms', 'snapshot.oi_usd'):
+                    mark_index_syms.add(msym)
+                if cap in ('snapshot.oi_quantity', 'snapshot.oi_usd'):
+                    oi_snap_syms.add(msym)
+                if cap == 'snapshot.depth_impact_bps':
+                    l2_syms.add(msym)
+                if cap == 'math.oi_change_fraction':
+                    olane = str(lane or '5m')
+                    n_len = int(params.get('length') or 1)
+                    oi_period_reqs[(msym, olane)] = min(500, max(oi_period_reqs.get((msym, olane), 0), n_len + 2))
+                elif cap.startswith('bar.'):
+                    blane = str(lane or '1m')
+                    _bump_bar(msym, blane, 3)
+                    if blane == '1m':
+                        passive_1m.add(msym)
+                elif cap.startswith('math.'):
+                    blane = str(lane or '1m')
+                    n_len = int(params['length']) if params.get('length') is not None else 24
+                    if cap == 'math.range_atr_ratio':
+                        need = n_len + 3
+                    elif cap in ('math.atr', 'math.signed_efficiency', 'math.quote_volume_ratio'):
+                        need = n_len + 2
+                    elif cap == 'math.vwap' and params.get('anchor') in ('daily_utc', 'weekly_utc'):
+                        lane_ms = int(ws1.LANES.get(blane, 3_600_000))
+                        span = 86_400_000 if params.get('anchor') == 'daily_utc' else 7 * 86_400_000
+                        need = min(500, max(24, int(span // max(1, lane_ms)) + 2))
+                    else:
+                        need = n_len + 2
+                    _bump_bar(msym, blane, need)
+                    if blane == '1m':
+                        passive_1m.add(msym)
+                elif cap.startswith('v4.'):
+                    vlane = self._V4_LANE_ALIAS.get(str(lane or ''), str(lane or ''))
+                    if not vlane:
+                        vlane = 'profile' if 'profile' in cap or 'lvn' in cap else 'flow'
+                    v4_reqs.setdefault(msym, set()).add(vlane)
+        return {
+            'all_symbols': sorted(all_syms),
+            'passive_bar_symbols': sorted(passive_1m),
+            'bar_requirements': bar_reqs,
+            'oi_snapshot_symbols': sorted(oi_snap_syms),
+            'oi_period_requirements': oi_period_reqs,
+            'mark_index_symbols': sorted(mark_index_syms),
+            'l2_symbols': sorted(l2_syms),
+            'v4_requirements': {s: sorted(ls) for s, ls in v4_reqs.items()},
+        }
+
+    def subscribed_symbols(self, store: C05StateStore) -> List[str]:
+        return self.discover_strategy_dependencies(store)['all_symbols']
+
+    def passive_bar_symbols(self, store: C05StateStore) -> List[str]:
+        """Targeted subset of symbols actually requiring live 1m executed-bar evidence."""
+        return self.discover_strategy_dependencies(store)['passive_bar_symbols']
 
     def ingest_bar(
         self,
@@ -199,9 +265,50 @@ class SharedEvidenceHub:
             if not replaced:
                 hist.append(bar_rec)
                 hist.sort(key=lambda r: r['t'])
-                if len(hist) > 64:
-                    del hist[:-64]
+                if len(hist) > self._bar_max_len:
+                    del hist[:-self._bar_max_len]
         return copy.deepcopy(bar_rec)
+
+    def aggregate_bars_from_1m(self, symbol: str, target_lane: str) -> List[Dict[str, Any]]:
+        """Aggregate closed 1m bars into exchange-aligned higher-timeframe bars when contiguous buckets are complete."""
+        lane_ms = int(ws1.LANES.get(target_lane, 0))
+        if lane_ms <= 60_000 or lane_ms % 60_000 != 0:
+            return []
+        need_per_bucket = lane_ms // 60_000
+        bars_1m = self.bar_history(symbol, '1m', closed_only=True)
+        if len(bars_1m) < need_per_bucket:
+            return []
+        buckets: Dict[int, List[Dict[str, Any]]] = {}
+        for b in bars_1m:
+            bt = (int(b['t']) // lane_ms) * lane_ms
+            buckets.setdefault(bt, []).append(b)
+        built: List[Dict[str, Any]] = []
+        for bt in sorted(buckets.keys()):
+            grp = sorted(buckets[bt], key=lambda r: int(r['t']))
+            if len(grp) != need_per_bucket:
+                continue
+            # Ensure exact contiguous 1m alignment with no internal missing minute
+            if any(int(grp[i]['t']) != bt + i * 60_000 for i in range(need_per_bucket)):
+                continue
+            ct = bt + lane_ms - 1
+            avail = max(int(r['available_ms']) for r in grp)
+            has_tb = all(r.get('tb') is not None for r in grp)
+            has_tq = all(r.get('tq') is not None for r in grp)
+            has_tc = all(r.get('tc') is not None for r in grp)
+            agg = self.ingest_bar(
+                symbol, target_lane,
+                open_time_ms=bt, close_time_ms=ct,
+                o=float(grp[0]['o']), h=max(float(r['h']) for r in grp),
+                l=min(float(r['l']) for r in grp), c=float(grp[-1]['c']),
+                v=sum(float(r['v']) for r in grp), qv=sum(float(r['qv']) for r in grp),
+                tb=(sum(float(r['tb']) for r in grp) if has_tb else None),
+                tq=(sum(float(r['tq']) for r in grp) if has_tq else None),
+                trade_count=(sum(int(r['tc']) for r in grp) if has_tc else None),
+                closed=True, observation_ms=ct, available_ms=avail,
+                source_lineage={'source': 'aggregated_from_1m', 'symbol': symbol, 'lane': target_lane},
+            )
+            built.append(agg)
+        return built
 
     def bar_history(self, symbol: str, lane: str = '1m', *, closed_only: bool = False) -> List[Dict[str, Any]]:
         with self._lock:
@@ -265,18 +372,25 @@ class SharedEvidenceHub:
         last_seen_ms: int,
         now_ms: int,
         lane: str = '1m',
-        max_bars: int = 500,
+        max_bars: int = 2000,
+        max_pages_per_gap: int = 6,
     ) -> Dict[str, List[Dict[str, Any]]]:
-        """Acquire missing historical bars over `[last_seen_ms, now_ms]` for offline recovery.
+        """Acquire missing historical bars over `[last_seen_ms, now_ms]` with interval-level coverage & pagination.
 
-        Reuses Collector V4 WAL rows first (0 MB network); uses bounded native `/fapi/v1/klines`
-        fallback only for uncovered symbols when `native_client` is configured.
+        - Reuses Collector V4 WAL rows wherever valid/complete (0 MB network).
+        - Assesses actual leading, internal, and terminal missing intervals per symbol (never letting
+          1 V4 bar suppress 59 minutes of native backfill!).
+        - Paginates bounded native `/fapi/v1/klines` beyond 500 bars for prolonged (12-24h) outages
+          up to `max_bars` per symbol and `max_pages_per_gap` per gap.
+        - Deduplicates overlapping evidence and returns chronologically ordered valid closed bars.
         """
         out: Dict[str, List[Dict[str, Any]]] = {}
         syms = sorted({str(s) for s in symbols if s})
-        uncovered: List[str] = []
+        v4_bars_by_sym: Dict[str, List[Dict[str, Any]]] = {s: [] for s in syms}
+        v4_ok = not self._v4_outage and self.collector_v4_path is not None
+
         # 1. Reuse retained Collector V4 WAL rows first (0 MB network)
-        if not self._v4_outage and self.collector_v4_path is not None:
+        if v4_ok:
             try:
                 from collector_v4 import CollectorV4Reader
                 reader = CollectorV4Reader(self.collector_v4_path)
@@ -290,47 +404,106 @@ class SharedEvidenceHub:
                     bars = [
                         {
                             't': int(r['start_ms']), 'ct': int(r['end_ms']),
+                            'interval_ms': int(r['end_ms']) - int(r['start_ms']),
                             'o': float(r['open']), 'h': float(r['high']), 'l': float(r['low']), 'c': float(r['close']),
                             'v': float(r['buy']) + float(r['sell']), 'qv': float(r['quote']),
-                            'closed': True, 'source': f'collector_v4_{v4_lane}',
+                            'closed': True, 'quality': str(r.get('quality') or 'complete'),
+                            'source': f'collector_v4_{v4_lane}',
                         }
                         for r in (res.get('rows') or ())
-                        if r.get('quality') not in ('missing', 'unavailable', 'quarantined')
+                        if r.get('quality') not in ('missing', 'unavailable', 'quarantined', 'incomplete', 'partial')
+                        and int(r['end_ms']) <= now_ms
                     ]
-                    if bars:
-                        out[sym] = bars
-                    else:
-                        uncovered.append(sym)
+                    v4_bars_by_sym[sym] = bars
             except Exception:
-                uncovered = list(syms)
-        else:
-            uncovered = list(syms)
+                v4_ok = False
+                v4_bars_by_sym = {s: [] for s in syms}
 
-        # 2. Bounded native REST kline fallback for uncovered symbols
-        if uncovered and self.native_client is not None:
-            for sym in uncovered:
-                try:
-                    raw = self.native_client.get(
-                        '/fapi/v1/klines',
-                        {'symbol': sym, 'interval': lane, 'startTime': int(last_seen_ms), 'endTime': int(now_ms), 'limit': min(int(max_bars), 1000)},
-                        tag=f'c05_gap_{sym}_{lane}',
-                    )
-                    bars = []
-                    if isinstance(raw, list):
+        # 2. Assess interval-level coverage per symbol & paginate native REST ONLY for uncovered sub-intervals!
+        step_ms = int(ws1.LANES.get(lane, 60_000))
+        any_native_fetched = False
+        for sym in syms:
+            v4_bars = v4_bars_by_sym.get(sym) or []
+            cov = shadow_mod.assess_interval_coverage(
+                v4_bars, start_ms=last_seen_ms, end_ms=now_ms, v4_integrity_ok=v4_ok, boundary_tolerance_ms=step_ms,
+            )
+            missing_intervals = cov['unresolved_intervals']
+            native_bars: List[Dict[str, Any]] = []
+            if missing_intervals and self.native_client is not None:
+                fetched_total = 0
+                for gap_s, gap_e in missing_intervals:
+                    cursor = int(gap_s)
+                    pages = 0
+                    while cursor < int(gap_e) and fetched_total < int(max_bars) and pages < int(max_pages_per_gap):
+                        req_limit = min(1000, int(max_bars) - fetched_total)
+                        if req_limit <= 0:
+                            break
+                        try:
+                            raw = self.native_client.get(
+                                '/fapi/v1/klines',
+                                {'symbol': sym, 'interval': lane, 'startTime': cursor, 'endTime': int(gap_e), 'limit': req_limit},
+                                tag=f'c05_gap_{sym}_{lane}_p{pages}',
+                            )
+                        except Exception:
+                            break
+                        pages += 1
+                        any_native_fetched = True
+                        if not isinstance(raw, list) or not raw:
+                            break
+                        max_ct_seen = cursor - 1
+                        added_page = 0
                         for k in raw:
                             if not isinstance(k, list) or len(k) < 11:
                                 continue
+                            ot = int(k[0])
                             ct = int(k[6])
-                            if ct <= now_ms:
-                                bars.append({
-                                    't': int(k[0]), 'ct': ct,
+                            if ct > max_ct_seen:
+                                max_ct_seen = ct
+                            if ct <= now_ms and ct >= int(last_seen_ms):
+                                native_bars.append({
+                                    't': ot, 'ct': ct, 'interval_ms': max(1, ct - ot + 1),
                                     'o': float(k[1]), 'h': float(k[2]), 'l': float(k[3]), 'c': float(k[4]),
-                                    'v': float(k[5]), 'qv': float(k[7]), 'closed': True, 'source': 'binance_fapi_rest',
+                                    'v': float(k[5]), 'qv': float(k[7]),
+                                    'tb': float(k[9]), 'tq': float(k[10]), 'tc': int(k[8]),
+                                    'closed': True, 'source': 'binance_fapi_rest',
                                 })
-                    if bars:
-                        out[sym] = bars
-                except Exception:
-                    pass
+                                added_page += 1
+                                fetched_total += 1
+                        if max_ct_seen < cursor or added_page == 0:
+                            break
+                        next_cursor = max_ct_seen + 1
+                        if next_cursor <= cursor:
+                            break
+                        cursor = next_cursor
+                        # If exchange returned fewer rows than requested and already reached gap_e, stop paging
+                        if len(raw) < req_limit and cursor >= int(gap_e) - step_ms:
+                            break
+
+            # 3. Merge, deduplicate (prefer finer native 1m over coarse V4 when overlapping), sort chronologically
+            merged: List[Dict[str, Any]] = []
+            if native_bars and v4_bars:
+                native_spans = [shadow_mod._bar_bounds(b, step_ms) for b in native_bars]
+                for vb in v4_bars:
+                    vs, ve = shadow_mod._bar_bounds(vb, step_ms)
+                    # Keep V4 bar unless fully covered by finer native bars
+                    covered_by_native = any(ns <= vs and ne >= ve for ns, ne in native_spans)
+                    if not covered_by_native:
+                        merged.append(vb)
+                merged.extend(native_bars)
+            else:
+                merged.extend(v4_bars)
+                merged.extend(native_bars)
+            dedup: Dict[Tuple[int, int], Dict[str, Any]] = {}
+            for b in merged:
+                k = shadow_mod._bar_bounds(b, step_ms)
+                prev = dedup.get(k)
+                if prev is None or (str(prev.get('source', '')).startswith('collector_v4') and not str(b.get('source', '')).startswith('collector_v4')):
+                    dedup[k] = b
+            final_bars = [dedup[k] for k in sorted(dedup.keys())]
+            if final_bars:
+                out[sym] = final_bars
+
+        if any_native_fetched:
             self._sync_native_bandwidth(ts_ms=now_ms, note='c05_offline_gap_recovery')
         return out
 
@@ -342,39 +515,58 @@ class SharedEvidenceHub:
         bid: Optional[float] = None,
         ask: Optional[float] = None,
         mark: Optional[float] = None,
+        index: Optional[float] = None,
         ts_ms: Optional[int] = None,
         observation_ms: Optional[int] = None,
         available_ms: Optional[int] = None,
         source_lineage: Optional[Dict[str, Any]] = None,
         bar: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """Ingest a live tick preserving separate exchange observation_ms and local available_ms."""
+        """Ingest a live tick preserving separate exchange observation_ms and local available_ms.
+
+        Enforces S2-03 chronological integrity: delayed/out-of-order observations NEVER
+        overwrite a newer authoritative current snapshot or regress observation timestamps.
+        """
         base_now = store_mod._now_ms() if ts_ms is None else int(ts_ms)
         obs = base_now if observation_ms is None else int(observation_ms)
         avail = (max(base_now, obs) if available_ms is None else int(available_ms))
         tmeta = se.timing(obs, avail, decision_ms=avail, now_ms=avail)
-        rec = {
-            'symbol': symbol,
-            'last': float(last),
-            'bid': float(bid if bid is not None else last),
-            'ask': float(ask if ask is not None else last),
-            'mark': float(mark if mark is not None else last),
-            'ts_ms': obs,
-            'observation_end_ms': obs,
-            'available_ms': avail,
-            'delivery_latency_ms': tmeta['delivery_latency_ms'],
-            'clock_inconsistent': tmeta['clock_inconsistent'],
-            'evidence_kind': 'executed_bar' if (isinstance(bar, dict) and bar.get('evidence_kind') != 'quote_only') else 'quote_only',
-            'source_lineage': copy.deepcopy(source_lineage or {'source': 'live_tick_input', 'symbol': symbol}),
-            'bar': copy.deepcopy(bar) if bar else None,
-        }
         with self._lock:
-            self._live_ticks[symbol] = rec
+            existing = self._live_ticks.get(symbol)
+            eff_mark = float(mark) if mark is not None else (float(existing['mark']) if (existing and existing.get('mark') is not None and mark is None) else float(last))
+            eff_index = float(index) if index is not None else (float(existing['index']) if (existing and existing.get('index') is not None) else None)
+            rec = {
+                'symbol': symbol,
+                'last': float(last),
+                'bid': float(bid if bid is not None else last),
+                'ask': float(ask if ask is not None else last),
+                'mark': eff_mark,
+                'index': eff_index,
+                'ts_ms': obs,
+                'observation_end_ms': obs,
+                'available_ms': avail,
+                'delivery_latency_ms': tmeta['delivery_latency_ms'],
+                'clock_inconsistent': tmeta['clock_inconsistent'],
+                'evidence_kind': 'executed_bar' if (isinstance(bar, dict) and bar.get('evidence_kind') != 'quote_only') else 'quote_only',
+                'source_lineage': copy.deepcopy(source_lineage or {'source': 'live_tick_input', 'symbol': symbol}),
+                'bar': copy.deepcopy(bar) if bar else None,
+            }
+            # Chronological guard (S2-03): never let a delayed quote overwrite a newer current snapshot!
+            if existing is None or obs >= int(existing['observation_end_ms']):
+                self._live_ticks[symbol] = rec
+            elif index is not None and existing.get('index') is None:
+                existing['index'] = float(index)
             hist = self._tick_history.setdefault(symbol, [])
-            if hist and hist[-1]['observation_end_ms'] == obs:
-                hist[-1] = rec
-            elif not hist or obs > hist[-1]['observation_end_ms']:
+            replaced = False
+            for idx_h, hrec in enumerate(hist):
+                if hrec['observation_end_ms'] == obs:
+                    if avail >= int(hrec['available_ms']):
+                        hist[idx_h] = rec
+                    replaced = True
+                    break
+            if not replaced:
                 hist.append(rec)
+                hist.sort(key=lambda r: int(r['observation_end_ms']))
                 if len(hist) > 32:
                     del hist[:-32]
         # Mirror explicit executed bars into the independent per-(symbol, lane) bar history so
@@ -412,6 +604,9 @@ class SharedEvidenceHub:
         avail = int(available_ms) if available_ms is not None else now
         tmeta = se.timing(obs, avail, decision_ms=avail, now_ms=avail)
         with self._lock:
+            existing = self._l2_books.get(symbol)
+            if existing is not None and obs < int(existing['observation_end_ms']):
+                return
             self._l2_books[symbol] = {
                 'book': copy.deepcopy(book),
                 'observation_end_ms': obs,
@@ -455,13 +650,40 @@ class SharedEvidenceHub:
             pass
         return False
 
-    def funding_cadence(self, symbol: str) -> Tuple[Optional[float], str]:
-        """Resolve funding cadence using unified C03/C05 provenance without blind 8h defaults."""
+    def ingest_funding_rate_history(self, symbol: str, records: Iterable[Dict[str, Any]]) -> Optional[float]:
+        """Infer symbol funding cadence from consecutive settled `/fapi/v1/fundingRate` timestamps."""
+        ts_list = sorted({int(r['fundingTime']) for r in (records or ()) if isinstance(r, dict) and r.get('fundingTime') is not None})
+        if len(ts_list) < 2:
+            return None
+        diffs_h = [round((ts_list[i] - ts_list[i - 1]) / 3_600_000.0, 4) for i in range(1, len(ts_list)) if ts_list[i] > ts_list[i - 1]]
+        if not diffs_h:
+            return None
+        cand = diffs_h[-1]
+        if cand in (1.0, 2.0, 4.0, 8.0, 12.0, 24.0):
+            with self._lock:
+                self._funding_inferred[str(symbol)] = cand
+            return cand
+        return None
+
+    def funding_cadence(self, symbol: str, *, allow_documented_exchange_default: bool = False) -> Tuple[Optional[float], str]:
+        """Resolve funding cadence aligned with C03 (S4-04): NEVER silently default omitted symbols to 8h!
+
+        Distinguishes:
+        - `verified_from_fundingInfo`: explicitly present in `/fapi/v1/fundingInfo`.
+        - `inferred_from_fundingRate_history`: inferred from consecutive settled timestamps.
+        - `unverified_omitted_from_fundingInfo`: `fundingInfo` fetched but symbol omitted (cadence=None unless explicit default opt-in).
+        - `documented_exchange_default_unverified`: 8h ONLY when caller explicitly passes `allow_documented_exchange_default=True`.
+        - `unknown_fundingInfo_not_fetched`: `fundingInfo` not yet retrieved.
+        """
         with self._lock:
             if symbol in self._funding_info:
                 return (self._funding_info[symbol], 'verified_from_fundingInfo')
+            if symbol in self._funding_inferred:
+                return (self._funding_inferred[symbol], 'inferred_from_fundingRate_history')
             if self._funding_info_fetched_ms is not None:
-                return (8.0, 'documented_default_omitted_from_fundingInfo')
+                if allow_documented_exchange_default:
+                    return (8.0, 'documented_exchange_default_unverified')
+                return (None, 'unverified_omitted_from_fundingInfo')
         return (None, 'unknown_fundingInfo_not_fetched')
 
     def ingest_funding_snapshot(
@@ -471,6 +693,7 @@ class SharedEvidenceHub:
         last_funding_rate: float,
         mark_price: float,
         next_funding_time_ms: int,
+        index_price: Optional[float] = None,
         cadence_hours: Optional[float] = None,
         cadence_source: Optional[str] = None,
         observation_ms: Optional[int] = None,
@@ -485,16 +708,148 @@ class SharedEvidenceHub:
         else:
             cad_val, cad_src = self.funding_cadence(symbol)
         with self._lock:
+            existing = self._funding_state.get(symbol)
+            if existing is not None and obs < int(existing['observation_end_ms']):
+                return
             self._funding_state[symbol] = {
                 'symbol': symbol,
                 'rate_pct': float(last_funding_rate) * 100.0,
                 'mark_price': float(mark_price),
+                'index_price': float(index_price) if index_price is not None else None,
                 'next_funding_time_ms': int(next_funding_time_ms),
                 'cadence_hours': cad_val,
                 'cadence_source': cad_src,
+                'cadence_verified': cad_src == 'verified_from_fundingInfo',
                 'observation_end_ms': obs,
                 'available_ms': avail,
             }
+
+    def ingest_oi_snapshot(
+        self,
+        symbol: str,
+        *,
+        open_interest_qty: float,
+        mark_price: Optional[float] = None,
+        observation_ms: Optional[int] = None,
+        available_ms: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        now = store_mod._now_ms()
+        obs = now if observation_ms is None else int(observation_ms)
+        avail = now if available_ms is None else int(available_ms)
+        tmeta = se.timing(obs, avail, decision_ms=avail, now_ms=avail)
+        qty = float(open_interest_qty)
+        tk = self.latest_tick(symbol)
+        mp = float(mark_price) if mark_price is not None else (float(tk['mark']) if tk and tk.get('mark') else None)
+        rec = {
+            'symbol': str(symbol),
+            'oi_quantity': qty,
+            'oi_usd': round(qty * mp, 6) if (mp is not None and mp > 0) else None,
+            'observation_end_ms': obs,
+            'available_ms': avail,
+            'delivery_latency_ms': tmeta['delivery_latency_ms'],
+            'clock_inconsistent': tmeta['clock_inconsistent'],
+        }
+        with self._lock:
+            existing = self._oi_snapshots.get(str(symbol))
+            if existing is None or obs >= int(existing['observation_end_ms']):
+                self._oi_snapshots[str(symbol)] = rec
+        return copy.deepcopy(rec)
+
+    def latest_oi(self, symbol: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            r = self._oi_snapshots.get(str(symbol))
+            return copy.deepcopy(r) if r else None
+
+    def ingest_oi_period(
+        self,
+        symbol: str,
+        lane: str,
+        *,
+        timestamp_ms: int,
+        sum_open_interest: float,
+        sum_open_interest_value: Optional[float] = None,
+        available_ms: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        obs = int(timestamp_ms)
+        avail = store_mod._now_ms() if available_ms is None else int(available_ms)
+        tmeta = se.timing(obs, avail, decision_ms=avail, now_ms=avail)
+        rec = {
+            'symbol': str(symbol),
+            'lane': str(lane),
+            't': obs,
+            'observation_end_ms': obs,
+            'available_ms': avail,
+            'oi_quantity': float(sum_open_interest),
+            'oi_usd': float(sum_open_interest_value) if sum_open_interest_value is not None else None,
+            'delivery_latency_ms': tmeta['delivery_latency_ms'],
+            'clock_inconsistent': tmeta['clock_inconsistent'],
+        }
+        key = (str(symbol), str(lane))
+        with self._lock:
+            hist = self._oi_periods.setdefault(key, [])
+            replaced = False
+            for idx, ex in enumerate(hist):
+                if ex['t'] == obs:
+                    if avail >= int(ex['available_ms']):
+                        hist[idx] = rec
+                    replaced = True
+                    break
+            if not replaced:
+                hist.append(rec)
+                hist.sort(key=lambda r: int(r['t']))
+                if len(hist) > self._bar_max_len:
+                    del hist[:-self._bar_max_len]
+        return copy.deepcopy(rec)
+
+    def oi_period_history(self, symbol: str, lane: str) -> List[Dict[str, Any]]:
+        with self._lock:
+            return copy.deepcopy(list(self._oi_periods.get((str(symbol), str(lane))) or ()))
+
+    def poll_native_oi(self, symbols: Iterable[str], *, now_ms: Optional[int] = None) -> Dict[str, Any]:
+        """Selective `/fapi/v1/openInterest` snapshot polling ONLY for strategies requesting OI."""
+        if self.native_client is None:
+            return {'ok': False, 'reason': 'native_client_not_configured', 'updated': [], 'errors': []}
+        updated, errors = [], []
+        for sym in sorted({str(s) for s in symbols if s}):
+            try:
+                raw = self.native_client.get('/fapi/v1/openInterest', {'symbol': sym}, tag=f'c05_oi_{sym}')
+                avail = store_mod._now_ms() if now_ms is None else int(now_ms)
+                obs = int(raw['time']) if type(raw.get('time')) is int and raw['time'] > 0 else avail
+                self.ingest_oi_snapshot(sym, open_interest_qty=float(raw['openInterest']), observation_ms=obs, available_ms=avail)
+                updated.append(sym)
+            except Exception as exc:
+                errors.append({'symbol': sym, 'endpoint': '/fapi/v1/openInterest', 'error': str(exc)[:160]})
+        delta_b = self._sync_native_bandwidth(ts_ms=now_ms, note='c05_rest_oi')
+        return {'ok': bool(updated) or not symbols, 'updated': updated, 'errors': errors, 'bytes_recorded': delta_b}
+
+    def poll_native_oi_hist(self, symbol: str, lane: str, *, limit: int = 30, now_ms: Optional[int] = None) -> Dict[str, Any]:
+        """Selective `/futures/data/openInterestHist` acquisition ONLY for strategies declaring `math.oi_change_fraction`."""
+        if self.native_client is None:
+            return {'ok': False, 'reason': 'native_client_not_configured', 'count': 0}
+        try:
+            raw = self.native_client.get(
+                '/futures/data/openInterestHist',
+                {'symbol': str(symbol), 'period': str(lane), 'limit': min(500, max(2, int(limit)))},
+                tag=f'c05_oih_{symbol}_{lane}',
+            )
+            avail = store_mod._now_ms() if now_ms is None else int(now_ms)
+            cnt = 0
+            if isinstance(raw, list):
+                for row in raw:
+                    if not isinstance(row, dict) or row.get('timestamp') is None or row.get('sumOpenInterest') is None:
+                        continue
+                    self.ingest_oi_period(
+                        symbol, lane,
+                        timestamp_ms=int(row['timestamp']),
+                        sum_open_interest=float(row['sumOpenInterest']),
+                        sum_open_interest_value=(float(row['sumOpenInterestValue']) if row.get('sumOpenInterestValue') is not None else None),
+                        available_ms=avail,
+                    )
+                    cnt += 1
+            self._sync_native_bandwidth(ts_ms=avail, note=f'c05_rest_oih_{lane}')
+            return {'ok': True, 'symbol': symbol, 'lane': lane, 'count': cnt}
+        except Exception as exc:
+            return {'ok': False, 'symbol': symbol, 'lane': lane, 'error': str(exc)[:160]}
 
     def latest_funding(self, symbol: str) -> Optional[Dict[str, Any]]:
         with self._lock:
@@ -527,14 +882,22 @@ class SharedEvidenceHub:
             'source_lineage': copy.deepcopy(source_lineage or {'source': 'collector_v4', 'symbol': symbol, 'lane': lane}),
         }
         with self._lock:
-            self._v4_metrics[(symbol, lane)] = rec
+            existing = self._v4_metrics.get((symbol, lane))
+            if existing is None or obs >= int(existing['observation_end_ms']):
+                self._v4_metrics[(symbol, lane)] = rec
             hist = self._v4_history.setdefault((symbol, lane), [])
-            if hist and hist[-1]['observation_end_ms'] == obs:
-                hist[-1] = rec
-            elif not hist or obs > hist[-1]['observation_end_ms']:
+            replaced = False
+            for idx_h, hrec in enumerate(hist):
+                if hrec['observation_end_ms'] == obs:
+                    if avail >= int(hrec['available_ms']):
+                        hist[idx_h] = rec
+                    replaced = True
+                    break
+            if not replaced:
                 hist.append(rec)
-                if len(hist) > 8:
-                    del hist[:-8]
+                hist.sort(key=lambda r: int(r['observation_end_ms']))
+                if len(hist) > 16:
+                    del hist[:-16]
 
     _V4_LANE_MS = {'benchmark': 60_000, 'flow': 300_000, 'profile': 900_000, 'focus': 60_000, 'daily': 86_400_000}
 
@@ -562,57 +925,77 @@ class SharedEvidenceHub:
         except Exception:
             return None
 
-    def refresh_v4_symbol(self, symbol: str, *, now_ms: Optional[int] = None, window_ms: int = 3_600_000) -> Dict[str, Any]:
-        """Populate hub V4 flow + profile metrics directly from live Collector V4 WAL cards."""
+    def refresh_v4_symbol(
+        self,
+        symbol: str,
+        *,
+        lanes: Optional[Iterable[str]] = None,
+        now_ms: Optional[int] = None,
+        window_ms: int = 3_600_000,
+    ) -> Dict[str, Any]:
+        """Populate hub V4 metrics across requested lanes (`flow`, `profile`, `benchmark`, `daily`) from live WAL cards."""
         now = store_mod._now_ms() if now_ms is None else int(now_ms)
-        out: Dict[str, Any] = {'symbol': symbol, 'flow': None, 'profile': None}
+        req_lanes = [self._V4_LANE_ALIAS.get(str(l), str(l)) for l in (lanes or ('flow', 'profile'))]
+        out: Dict[str, Any] = {'symbol': symbol, 'flow': None, 'profile': None, 'benchmark': None, 'daily': None}
         with self._lock:
             if self._v4_outage or self.collector_v4_path is None:
                 return out
-        fc = self.read_v4_live_card(symbol, 'flow', now - window_ms, now, now, now_ms=now)
-        if not (fc and fc.get('status') == 'evaluated' and fc.get('availability_known')):
-            step_f = self._V4_LANE_MS['flow']
-            fc = self.read_v4_live_card(symbol, 'flow', now - window_ms - step_f, now - step_f, now - step_f, now_ms=now)
-        if fc and fc.get('status') == 'evaluated' and fc.get('availability_known'):
-            df = fc.get('delta_fraction')
-            df_val = (float(df[0]) / float(df[1])) if (isinstance(df, (list, tuple)) and len(df) == 2 and df[1]) else None
-            avail = int(fc['availability_ms'])
-            obs_end = int(fc.get('observation_end_ms') or fc.get('end_ms') or avail)
-            vals = {}
-            if df_val is not None:
-                vals['flow_delta_fraction'] = round(df_val, 8)
-            lineage = {
-                'source': 'collector_v4', 'lane': 'flow', 'symbol': symbol,
-                'proof_sha256': fc.get('proof_sha256'), 'gaps_in_window': fc.get('gaps_in_window'),
-                'availability_basis': fc.get('availability_basis'), 'shard_health': fc.get('shard_health'),
-            }
-            self.ingest_v4_metrics(
-                symbol, 'flow', vals, available_ms=avail, observation_end_ms=obs_end,
-                quality=str(fc.get('quality') or 'unknown'), source_lineage=lineage,
-            )
-            out['flow'] = {'observation_end_ms': obs_end, 'available_ms': avail, 'quality': fc.get('quality'), 'values': vals, 'source_lineage': lineage}
-        pc = self.read_v4_live_card(symbol, 'profile', now - window_ms, now, now, now_ms=now)
-        if not (pc and pc.get('status') == 'evaluated' and pc.get('availability_known')):
-            step_p = self._V4_LANE_MS['profile']
-            pc = self.read_v4_live_card(symbol, 'profile', now - window_ms - step_p, now - step_p, now - step_p, now_ms=now)
-        if pc and pc.get('status') == 'evaluated' and pc.get('availability_known'):
-            ppd = pc.get('profile_prices_display') or {}
-            avail = int(pc['availability_ms'])
-            obs_end = int(pc.get('observation_end_ms') or pc.get('end_ms') or avail)
-            vals = {}
+        for ln in dict.fromkeys(req_lanes):
+            if ln not in ('flow', 'profile', 'benchmark', 'daily'):
+                continue
+            win = 14 * 86_400_000 if ln == 'daily' else (900_000 if ln == 'benchmark' else window_ms)
+            card = self.read_v4_live_card(symbol, ln, now - win, now, now, now_ms=now)
+            if not (card and card.get('status') == 'evaluated' and card.get('availability_known')):
+                step = self._V4_LANE_MS[ln]
+                card = self.read_v4_live_card(symbol, ln, now - win - step, now - step, now - step, now_ms=now)
+            if not (card and card.get('status') == 'evaluated' and card.get('availability_known')):
+                continue
+            avail = int(card['availability_ms'])
+            obs_end = int(card.get('observation_end_ms') or card.get('end_ms') or avail)
+            vals: Dict[str, Any] = {}
+            df = card.get('delta_fraction')
+            if isinstance(df, (list, tuple)) and len(df) == 2 and df[1]:
+                vals['flow_delta_fraction'] = round(float(df[0]) / float(df[1]), 8)
+            if card.get('vwap_price_display') is not None:
+                vals['vwap_price'] = float(card['vwap_price_display'])
+            if isinstance(card.get('vwap_fraction'), (list, tuple)) and len(card['vwap_fraction']) == 2 and card.get('grid'):
+                try:
+                    ps, qs = int(card['grid'][0]), int(card['grid'][1])
+                    vals['quote_volume'] = float(card['vwap_fraction'][0]) / (10 ** (ps + qs))
+                except Exception:
+                    pass
+            ppd = card.get('profile_prices_display') or {}
             for k_src, k_dst in (('poc', 'profile_poc'), ('vah', 'profile_vah'), ('val', 'profile_val')):
                 if ppd.get(k_src) is not None:
                     vals[k_dst] = float(ppd[k_src])
+            # Derive lvn_proximity_bps & delta_displacement when profile/flow + live price are available
+            tk = self.latest_tick(symbol)
+            if tk and tk.get('last') and ppd.get('lvns'):
+                try:
+                    lpx = float(tk['last'])
+                    dists = [abs(lpx - float(lv)) / lpx * 10_000.0 for lv in ppd['lvns'] if float(lv) > 0]
+                    if dists:
+                        vals['lvn_proximity_bps'] = round(min(dists), 4)
+                except Exception:
+                    pass
+            if card.get('first_open_display') and card.get('last_close_display'):
+                try:
+                    import analytical_microstructure as _am
+                    dd = _am.v4_delta_displacement(card, float(card['first_open_display']), float(card['last_close_display']))
+                    if dd.get('status') == 'ok' and dd.get('delta_quote_per_pct_displacement') is not None:
+                        vals['delta_displacement'] = float(dd['delta_quote_per_pct_displacement'])
+                except Exception:
+                    pass
             lineage = {
-                'source': 'collector_v4', 'lane': 'profile', 'symbol': symbol,
-                'proof_sha256': pc.get('proof_sha256'), 'gaps_in_window': pc.get('gaps_in_window'),
-                'availability_basis': pc.get('availability_basis'), 'shard_health': pc.get('shard_health'),
+                'source': 'collector_v4', 'lane': ln, 'symbol': symbol,
+                'proof_sha256': card.get('proof_sha256'), 'gaps_in_window': card.get('gaps_in_window'),
+                'availability_basis': card.get('availability_basis'), 'shard_health': card.get('shard_health'),
             }
             self.ingest_v4_metrics(
-                symbol, 'profile', vals, available_ms=avail, observation_end_ms=obs_end,
-                quality=str(pc.get('quality') or 'unknown'), source_lineage=lineage,
+                symbol, ln, vals, available_ms=avail, observation_end_ms=obs_end,
+                quality=str(card.get('quality') or 'unknown'), source_lineage=lineage,
             )
-            out['profile'] = {'observation_end_ms': obs_end, 'available_ms': avail, 'quality': pc.get('quality'), 'values': vals, 'source_lineage': lineage}
+            out[ln] = {'observation_end_ms': obs_end, 'available_ms': avail, 'quality': card.get('quality'), 'values': vals, 'source_lineage': lineage}
         return out
 
     def _sync_native_bandwidth(self, *, ts_ms: Optional[int] = None, note: str = 'c05_native_poll') -> int:
@@ -633,14 +1016,14 @@ class SharedEvidenceHub:
             return 0
 
     def record_ws_bytes(self, byte_count: int, *, ts_ms: Optional[int] = None, note: str = 'c05_ws_payload') -> None:
-        """Accumulate WebSocket UTF-8 payload bytes in memory (zero per-frame SQLite transactions)."""
+        """Accumulate WebSocket UTF-8 payload bytes in memory with non-blocking background flushes."""
         if type(byte_count) is not int or byte_count <= 0:
             return
         with self._lock:
             self._ws_bytes_total += byte_count
         if self._bw_ledger is not None:
             try:
-                self._bw_ledger.record_bytes_buffered('native', byte_count, ts_ms=ts_ms, bytes_basis='measured', note=note)
+                self._bw_ledger.record_bytes_buffered('native', byte_count, ts_ms=ts_ms, bytes_basis='measured', note=note, non_blocking=True)
             except Exception:
                 pass
 
@@ -652,11 +1035,19 @@ class SharedEvidenceHub:
         except Exception:
             return 0
 
-    def poll_native_ticks(self, symbols: Iterable[str], *, include_funding: bool = False, now_ms: Optional[int] = None) -> Dict[str, Any]:
+    def poll_native_ticks(
+        self,
+        symbols: Iterable[str],
+        *,
+        include_funding: bool = False,
+        mark_index_symbols: Optional[Iterable[str]] = None,
+        now_ms: Optional[int] = None,
+    ) -> Dict[str, Any]:
         """Targeted live native REST acquisition reusing C03BoundedClient + measured bandwidth accounting."""
         if self.native_client is None:
             return {'ok': False, 'reason': 'native_client_not_configured', 'updated': [], 'errors': []}
         syms = sorted({str(s) for s in symbols if s})
+        mi_set = {str(s) for s in (mark_index_symbols or ())}
         updated: List[str] = []
         errors: List[Dict[str, str]] = []
         if include_funding:
@@ -669,11 +1060,14 @@ class SharedEvidenceHub:
                 ask = float(raw['askPrice'])
                 mid = (bid + ask) / 2.0
                 obs = int(raw['time']) if type(raw.get('time')) is int and raw['time'] > 0 else avail
-                mark = mid
-                if include_funding:
+                mark = None
+                idx_px = None
+                if include_funding or sym in mi_set:
                     try:
                         pm = self.native_client.get('/fapi/v1/premiumIndex', {'symbol': sym}, tag=f'c05_pm_{sym}')
                         mark = float(pm.get('markPrice', mid))
+                        if pm.get('indexPrice') is not None:
+                            idx_px = float(pm['indexPrice'])
                         pm_obs = int(pm['time']) if type(pm.get('time')) is int and pm['time'] > 0 else avail
                         if pm.get('lastFundingRate') is not None and pm.get('nextFundingTime'):
                             cad_h, cad_src = self.funding_cadence(sym)
@@ -681,6 +1075,7 @@ class SharedEvidenceHub:
                                 sym,
                                 last_funding_rate=float(pm['lastFundingRate']),
                                 mark_price=mark,
+                                index_price=idx_px,
                                 next_funding_time_ms=int(pm['nextFundingTime']),
                                 cadence_hours=cad_h,
                                 cadence_source=cad_src,
@@ -690,7 +1085,7 @@ class SharedEvidenceHub:
                     except Exception as exc:
                         errors.append({'symbol': sym, 'endpoint': '/fapi/v1/premiumIndex', 'error': str(exc)[:160]})
                 self.ingest_tick(
-                    sym, last=mid, bid=bid, ask=ask, mark=mark,
+                    sym, last=mid, bid=bid, ask=ask, mark=mark, index=idx_px,
                     observation_ms=obs, available_ms=avail,
                     source_lineage={'source': 'binance_fapi_rest', 'path': '/fapi/v1/ticker/bookTicker', 'symbol': sym},
                 )
@@ -909,6 +1304,27 @@ class V2MetricView:
             if self.wp1_view is not None:
                 return self.wp1_view.metric(m, t)
             return None
+        if cap == 'math.oi_change_fraction':
+            lane = m.get('lane') or '5m'
+            params = m.get('params') or {}
+            n_len = int(params.get('length') or 1)
+            ois = [
+                r for r in self.hub.oi_period_history(sym, lane)
+                if not r.get('clock_inconsistent')
+                and int(r['available_ms']) <= t
+                and int(r['observation_end_ms']) <= t
+            ]
+            if len(ois) >= n_len + 1:
+                cur_oi = ois[-1]
+                base_oi = ois[-(n_len + 1)]
+                obs = int(cur_oi['observation_end_ms'])
+                avail = int(cur_oi['available_ms'])
+                if (t - obs) <= max_age and float(base_oi['oi_quantity']) > 0:
+                    val = (float(cur_oi['oi_quantity']) - float(base_oi['oi_quantity'])) / float(base_oi['oi_quantity'])
+                    return {'value': str(val), 'event_ms': obs, 'available_ms': avail}
+            if self.wp1_view is not None:
+                return self.wp1_view.metric(m, t)
+            return None
         if cap.startswith('math.'):
             lane = m.get('lane') or '1m'
             params = m.get('params') or {}
@@ -923,46 +1339,22 @@ class V2MetricView:
                 obs = int(last_b['observation_end_ms'])
                 avail = int(last_b['available_ms'])
                 if (t - obs) <= max_age:
-                    import c03_math as _cm
-                    import analytical_microstructure as _am
-                    n_len = int(params['length']) if params.get('length') is not None else None
-                    val = None
-                    if cap == 'math.atr' and n_len and len(bars) >= n_len + 1:
-                        r = _cm.wilder_atr(bars, n_len, cutoff_ms=obs)
-                        val = r.get('atr') if r.get('status') == 'ok' else None
-                    elif cap == 'math.range_atr_ratio' and n_len and len(bars) >= n_len + 2:
-                        r = _cm.wilder_atr(bars[:-1], n_len, cutoff_ms=int(bars[-2]['ct']))
-                        a = r.get('atr') if r.get('status') == 'ok' else None
-                        if a and a > 0:
-                            val = (float(last_b['h']) - float(last_b['l'])) / float(a)
-                    elif cap == 'math.signed_efficiency' and n_len and len(bars) >= n_len + 1:
-                        r = _cm.signed_efficiency(bars, n_len, cutoff_ms=obs)
-                        val = r.get('signed_efficiency') if r.get('status') == 'ok' else None
-                    elif cap == 'math.quote_volume_ratio' and n_len and len(bars) >= n_len + 1:
-                        qvs = [float(b['qv']) for b in bars[-(n_len + 1):] if b.get('qv') is not None]
-                        if len(qvs) == n_len + 1:
-                            import statistics as _st
-                            base_v = _st.median(qvs[:-1]) if params.get('baseline') == 'median' else _st.mean(qvs[:-1])
-                            val = (qvs[-1] / base_v) if base_v > 0 else None
-                    elif cap.startswith('math.bar_vp_') and n_len and len(bars) >= n_len:
-                        r = _am.approximate_volume_profile(
-                            bars[-n_len:], bins=int(params.get('bins', 24)),
-                            value_area_pct=float(params.get('value_area_fraction', '0.7')),
-                            cutoff_ms=obs, use_quote_volume=True,
-                        )
-                        if r.get('status') == 'bar_approximated':
-                            val = r.get(cap.rsplit('_', 1)[1])
-                    elif cap == 'math.vwap':
-                        if params.get('anchor') == 'rolling' and n_len and len(bars) >= n_len:
-                            seg = bars[-n_len:]
-                            tot_qv = sum(float(b['qv']) for b in seg)
-                            tot_v = sum(float(b['v']) for b in seg)
-                            val = (tot_qv / tot_v) if tot_v > 0 else None
-                        elif params.get('anchor') in ('daily_utc', 'weekly_utc'):
-                            r = _am.anchored_session_vwap(bars, anchor_kind=params['anchor'], cutoff_ms=obs)
-                            val = r.get('vwap') if r.get('status') == 'ok' else None
+                    val = self._eval_math_on_bars(cap, params, bars)
                     if val is not None:
                         return {'value': str(val), 'event_ms': obs, 'available_ms': avail}
+            if self.wp1_view is not None:
+                return self.wp1_view.metric(m, t)
+            return None
+        if cap in ('snapshot.oi_quantity', 'snapshot.oi_usd'):
+            oi = self.hub.latest_oi(sym)
+            if oi is not None and not oi.get('clock_inconsistent'):
+                obs = int(oi['observation_end_ms'])
+                avail = int(oi['available_ms'])
+                tm = se.timing(obs, avail, decision_ms=t, now_ms=t)
+                if not tm['clock_inconsistent'] and tm['eligible_at_decision'] is True and (tm['market_age_ms'] is not None and tm['market_age_ms'] <= max_age):
+                    val = oi['oi_quantity'] if cap == 'snapshot.oi_quantity' else oi.get('oi_usd')
+                    if val is not None:
+                        return {'value': str(val), 'event_ms': obs, 'available_ms': avail, 'delivery_latency_ms': tm['delivery_latency_ms']}
             if self.wp1_view is not None:
                 return self.wp1_view.metric(m, t)
             return None
@@ -1002,6 +1394,50 @@ class V2MetricView:
             return self.wp1_view.metric(m, t)
         return None
 
+    @staticmethod
+    def _eval_math_on_bars(cap: str, params: Dict[str, Any], bars: List[Dict[str, Any]]) -> Optional[float]:
+        if not bars:
+            return None
+        last_b = bars[-1]
+        obs = int(last_b['observation_end_ms'])
+        import c03_math as _cm
+        import analytical_microstructure as _am
+        n_len = int(params['length']) if params.get('length') is not None else None
+        if cap == 'math.atr' and n_len and len(bars) >= n_len + 1:
+            r = _cm.wilder_atr(bars, n_len, cutoff_ms=obs)
+            return r.get('atr') if r.get('status') == 'ok' else None
+        if cap == 'math.range_atr_ratio' and n_len and len(bars) >= n_len + 2:
+            r = _cm.wilder_atr(bars[:-1], n_len, cutoff_ms=int(bars[-2]['ct']))
+            a = r.get('atr') if r.get('status') == 'ok' else None
+            return ((float(last_b['h']) - float(last_b['l'])) / float(a)) if (a and a > 0) else None
+        if cap == 'math.signed_efficiency' and n_len and len(bars) >= n_len + 1:
+            r = _cm.signed_efficiency(bars, n_len, cutoff_ms=obs)
+            return r.get('signed_efficiency') if r.get('status') == 'ok' else None
+        if cap == 'math.quote_volume_ratio' and n_len and len(bars) >= n_len + 1:
+            qvs = [float(b['qv']) for b in bars[-(n_len + 1):] if b.get('qv') is not None]
+            if len(qvs) == n_len + 1:
+                import statistics as _st
+                base_v = _st.median(qvs[:-1]) if params.get('baseline') == 'median' else _st.mean(qvs[:-1])
+                return (qvs[-1] / base_v) if base_v > 0 else None
+        if cap.startswith('math.bar_vp_') and n_len and len(bars) >= n_len:
+            r = _am.approximate_volume_profile(
+                bars[-n_len:], bins=int(params.get('bins', 24)),
+                value_area_pct=float(params.get('value_area_fraction', '0.7')),
+                cutoff_ms=obs, use_quote_volume=True,
+            )
+            if r.get('status') == 'bar_approximated':
+                return r.get(cap.rsplit('_', 1)[1])
+        if cap == 'math.vwap':
+            if params.get('anchor') == 'rolling' and n_len and len(bars) >= n_len:
+                seg = bars[-n_len:]
+                tot_qv = sum(float(b['qv']) for b in seg)
+                tot_v = sum(float(b['v']) for b in seg)
+                return (tot_qv / tot_v) if tot_v > 0 else None
+            if params.get('anchor') in ('daily_utc', 'weekly_utc'):
+                r = _am.anchored_session_vwap(bars, anchor_kind=params['anchor'], cutoff_ms=obs)
+                return r.get('vwap') if r.get('status') == 'ok' else None
+        return None
+
     def cross(self, m: Dict[str, Any], t: int, direction: str, level: str) -> Optional[bool]:
         if self.wp1_view is not None:
             res = self.wp1_view.cross(m, t, direction, level)
@@ -1032,13 +1468,10 @@ class V2MetricView:
         if cap.startswith('bar.'):
             bmap = {'open': 'o', 'high': 'h', 'low': 'l', 'close': 'c', 'quote_volume': 'qv', 'base_volume': 'v', 'trade_count': 'tc'}
             bk = bmap.get(key)
-            if not bk:
-                return None
             lane = m.get('lane') or '1m'
             hist = [
                 b for b in self.hub.bar_history(sym, lane, closed_only=True)
-                if b.get(bk) is not None
-                and not b.get('clock_inconsistent')
+                if not b.get('clock_inconsistent')
                 and int(b['available_ms']) <= t
                 and int(b['observation_end_ms']) <= t
             ]
@@ -1047,8 +1480,54 @@ class V2MetricView:
             prev_r, cur_r = hist[-2], hist[-1]
             if (t - int(cur_r['observation_end_ms'])) > max_age or int(prev_r['observation_end_ms']) >= int(cur_r['observation_end_ms']):
                 return None
-            a, b = Decimal(str(prev_r[bk])), Decimal(str(cur_r[bk]))
+            if bk and prev_r.get(bk) is not None and cur_r.get(bk) is not None:
+                a, b = Decimal(str(prev_r[bk])), Decimal(str(cur_r[bk]))
+            elif key in ('taker_buy_share', 'taker_delta'):
+                basis = (m.get('params') or {}).get('basis', 'quote')
+                tot_k, buy_k = ('qv', 'tq') if basis == 'quote' else ('v', 'tb')
+                if any(r.get(tot_k) is None or r.get(buy_k) is None for r in (prev_r, cur_r)):
+                    return None
+                def _tkv(r):
+                    av, bv = float(r[tot_k]), float(r[buy_k])
+                    return (bv / av if av > 0 else None) if key == 'taker_buy_share' else (2.0 * bv - av)
+                va, vb = _tkv(prev_r), _tkv(cur_r)
+                if va is None or vb is None:
+                    return None
+                a, b = Decimal(str(va)), Decimal(str(vb))
+            else:
+                return None
             x = Decimal(level)
+            return (a <= x < b) if direction == 'above' else (a >= x > b)
+        if cap == 'math.oi_change_fraction':
+            lane = m.get('lane') or '5m'
+            n_len = int((m.get('params') or {}).get('length') or 1)
+            ois = [
+                r for r in self.hub.oi_period_history(sym, lane)
+                if not r.get('clock_inconsistent') and int(r['available_ms']) <= t and int(r['observation_end_ms']) <= t
+            ]
+            if len(ois) < n_len + 2 or (t - int(ois[-1]['observation_end_ms'])) > max_age:
+                return None
+            b0, b1 = float(ois[-(n_len + 2)]['oi_quantity']), float(ois[-(n_len + 1)]['oi_quantity'])
+            if b0 <= 0 or b1 <= 0:
+                return None
+            va = (float(ois[-2]['oi_quantity']) - b0) / b0
+            vb = (float(ois[-1]['oi_quantity']) - b1) / b1
+            a, b, x = Decimal(str(va)), Decimal(str(vb)), Decimal(level)
+            return (a <= x < b) if direction == 'above' else (a >= x > b)
+        if cap.startswith('math.'):
+            lane = m.get('lane') or '1m'
+            params = m.get('params') or {}
+            hist = [
+                b for b in self.hub.bar_history(sym, lane, closed_only=True)
+                if not b.get('clock_inconsistent') and int(b['available_ms']) <= t and int(b['observation_end_ms']) <= t
+            ]
+            if len(hist) < 2 or (t - int(hist[-1]['observation_end_ms'])) > max_age:
+                return None
+            va = self._eval_math_on_bars(cap, params, hist[:-1])
+            vb = self._eval_math_on_bars(cap, params, hist)
+            if va is None or vb is None:
+                return None
+            a, b, x = Decimal(str(va)), Decimal(str(vb)), Decimal(level)
             return (a <= x < b) if direction == 'above' else (a >= x > b)
         return None
 
@@ -1252,7 +1731,13 @@ class Tier3ConsultationManager:
         self.max_usd_24h = float(max_usd_24h)
         self.p0_reserve_fraction = float(p0_reserve_fraction)
         self.tier3_llm_fn = tier3_llm_fn
-        self._last_wake_by_plan: Dict[str, Tuple[int, Optional[float], str]] = {}
+        # P3: Persist wake cooldowns in SQLite runtime_meta across restarts
+        persisted_cd = self.store.get_meta('tier3_wake_cooldowns') or {}
+        self._last_wake_by_plan: Dict[str, Tuple[int, Optional[float], str]] = {
+            str(k): (int(v[0]), (float(v[1]) if v[1] is not None else None), str(v[2]))
+            for k, v in persisted_cd.items()
+            if isinstance(v, (list, tuple)) and len(v) == 3
+        }
         self._in_flight: Dict[str, str] = {}
 
     def _priority_for(self, prec: Dict[str, Any], reason: str) -> str:
@@ -1466,6 +1951,7 @@ class Tier3ConsultationManager:
                 updates=updates,
                 reason=response.get('reason') or 'tier3_revision',
                 is_protective=False,
+                max_cluster_risk_usd=(self.portfolio.max_cluster_risk_usd if self.portfolio is not None else None),
                 ts_ms=now,
             )
             return {'applied': True, 'action': 'revise_plan', 'plan_revision': updated['plan_revision'], 'execution_authorized': False}
@@ -1629,6 +2115,14 @@ class Tier3ConsultationManager:
             except Exception:
                 pass
         self._last_wake_by_plan[plan_id] = (dispatched_ms or now, price_at_dispatch, episode_key)
+        try:
+            self.store.set_meta(
+                'tier3_wake_cooldowns',
+                {k: [v[0], v[1], v[2]] for k, v in self._last_wake_by_plan.items()},
+                ts_ms=now,
+            )
+        except Exception:
+            pass
         tk_after = self.hub.latest_tick(prec['symbol'])
         px_after = tk_after['last'] if tk_after else price_at_dispatch
         fresh_after = self.hub.evidence_freshness(prec['symbol'], now_ms=now, decision_ms=now)
@@ -1823,14 +2317,29 @@ class Tier1Worker:
                         target_stop = mr.get('new_stop_level')
                         sp = mr.get('stop_policy')
                         if target_stop is None and sp is None and isinstance(mr.get('target'), str) and mr['target'] in compiler.STOP_POLICY_MODES:
-                            sp = {'mode': mr['target'], 'offset_bps': 0.0}
+                            sp = {'mode': mr['target'], 'offset_bps': float(mr.get('offset_bps') or 0.0)}
                         if target_stop is None and isinstance(sp, dict):
                             mode = sp.get('mode')
                             off_bps = float(sp.get('offset_bps') or 0.0)
                             if mode == 'breakeven':
                                 base_px = float(pos['entry_avg_price'])
                             elif mode == 'breakeven_plus_fees':
-                                fee_pad_bps = float(sz_open.get('assumed_taker_bps', 5.0)) * 2.0 + off_bps
+                                # P3: Use actual entry fee basis (maker for passive_limit, taker for market/stop) + taker exit fee!
+                                try:
+                                    pos_assump = json.loads(pos.get('assumptions_json') or '{}')
+                                except Exception:
+                                    pos_assump = {}
+                                entry_fee_bps = (
+                                    float(pos_assump['applied_fee_bps'])
+                                    if pos_assump.get('applied_fee_bps') is not None
+                                    else (
+                                        float(sz_open.get('assumed_maker_bps', 2.0))
+                                        if pos_assump.get('slippage_model') == 'passive_limit'
+                                        else float(sz_open.get('assumed_taker_bps', 5.0))
+                                    )
+                                )
+                                exit_fee_bps = float(sz_open.get('assumed_taker_bps', 5.0))
+                                fee_pad_bps = entry_fee_bps + exit_fee_bps + off_bps
                                 base_px = float(pos['entry_avg_price']) * (1.0 + fee_pad_bps / 10_000.0 if pos['direction'] == 'long' else 1.0 - fee_pad_bps / 10_000.0)
                                 off_bps = 0.0
                             elif mode == 'entry_mid':
@@ -2094,7 +2603,12 @@ class Tier1Worker:
                     )
                     actions.append({'plan_id': prec['plan_id'], 'action': 'SIM_FILL', 'result': filled})
 
-        self.store.set_meta('last_seen_ms', now, ts_ms=now)
+        # Separate live observation cursor from verified historical recovery watermark:
+        # NEVER overwrite last_seen_ms while unresolved historical recovery intervals remain!
+        self.store.set_meta('live_observation_cursor_ms', now, ts_ms=now)
+        unresolved_rec = self.store.get_meta('unresolved_recovery_intervals') or {}
+        if not unresolved_rec:
+            self.store.set_meta('last_seen_ms', now, ts_ms=now)
         return {'now_ms': now, 'actions': actions, 'wake_candidates': wake_candidates, 'execution_authorized': False}
 
 
@@ -2221,12 +2735,16 @@ class C05Runtime:
 
     def recover_from_offline(self, *, now_ms: int, bars_by_symbol: Dict[str, List[Dict[str, Any]]],
                              v4_integrity_ok: bool = True, btc_eth_move_bps: Optional[float] = None,
-                             has_1m_disambiguation: bool = False) -> Dict[str, Any]:
+                             has_1m_disambiguation: Optional[bool] = None,
+                             benchmark_coverage: Optional[Dict[str, Dict[str, Any]]] = None) -> Dict[str, Any]:
         last_seen = self.store.get_meta('last_seen_ms', now_ms)
+        rec_wm = self.store.get_meta('recovery_watermark_ms')
+        eff_start = min(int(last_seen), int(rec_wm)) if rec_wm is not None else int(last_seen)
         return shadow_mod.recover_offline_gap(
-            self.store, last_seen_ms=int(last_seen), now_ms=now_ms,
+            self.store, last_seen_ms=eff_start, now_ms=now_ms,
             bars_by_symbol=bars_by_symbol, v4_integrity_ok=v4_integrity_ok,
             btc_eth_move_bps=btc_eth_move_bps, has_1m_disambiguation=has_1m_disambiguation,
+            benchmark_coverage=benchmark_coverage,
         )
 
     def status(self) -> Dict[str, Any]:

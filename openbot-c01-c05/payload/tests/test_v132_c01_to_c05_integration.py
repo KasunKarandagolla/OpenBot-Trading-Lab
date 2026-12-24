@@ -70,6 +70,7 @@ def _make_fake_native_depth_client(symbol: str = "ENAUSDT"):
 
 
 class TestV132C01ToC05Integration(unittest.TestCase):
+    @unittest.skipUnless((FIX_DIR / "bundle_receipt.json").is_file(), "private local c05_real fixture absent in portable checkout")
     def test_01_real_dec20_c04_draft_with_v132_additive_metadata_compiles_to_c05(self):
         # A. Compile untouched c05_real bundle directory directly
         res_dir = bridge.compile_c04_draft_to_c05_plans(FIX_DIR)
@@ -265,6 +266,7 @@ class TestV132C01ToC05Integration(unittest.TestCase):
             self.assertFalse(r3["accepted"])
             self.assertIn("C05_LIVE_ROUTE_NOT_QUALIFIED",r3["reason"])
 
+    @unittest.skipUnless((FIX_DIR / "bundle_receipt.json").is_file(), "private local c05_real fixture absent in portable checkout")
     def test_03_basis_outage_at_c05_trigger_native_advances_specialist_required_stays_unresolved(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -357,6 +359,7 @@ class TestV132C01ToC05Integration(unittest.TestCase):
             self.assertEqual(next_state["terminal_reason"], "invalidated")
             self.assertTrue(any(e["kind"] == "source_invalidation" for e in evs))
 
+    @unittest.skipUnless((FIX_DIR / "bundle_receipt.json").is_file(), "private local c05_real fixture absent in portable checkout")
     def test_04_late_async_specialist_response_cannot_resurrect_invalidated_or_expired_plan(self):
         compiled = bridge.compile_c04_draft_to_c05_plans(FIX_DIR)
         ena_entry = next(r for r in compiled["compiled"] if r["symbol"] == "ENAUSDT")

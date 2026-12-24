@@ -49,9 +49,10 @@ def evaluate_passive_limit_fill(
     limit_price: float,
     bar: Dict[str, Any],
     min_volume_at_level: Optional[float] = None,
+    volume_unit: Optional[str] = None,
     order_activated_ms: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """Evaluate passive limit fill realism against an executed bar (high/low/volume).
+    """Evaluate passive limit fill realism against an executed bar (high/low + optional level volume).
 
     - Rejects quote-only updates or missing OHLC bar evidence.
     - Enforces post-activation chronology when `order_activated_ms` is supplied:
@@ -59,7 +60,10 @@ def evaluate_passive_limit_fill(
       create retrospective false fills!
     - Buy limit: trade-through requires `low < limit_price`; touch-only is `low == limit_price`.
     - Sell limit: trade-through requires `high > limit_price`; touch-only is `high == limit_price`.
-    - Touch-only WITHOUT sufficient volume evidence logs `touched_unfilled`.
+    - NEVER treats aggregate candle volume (`v` or `qv`) as executed volume at the limit price,
+      and NEVER mixes base-asset and quote-notional units. Level-volume touch fills require
+      explicit `bar['level_executed_volume']` with compatible `bar['level_volume_unit']`.
+    - Touch-only WITHOUT suitable level-specific executed-volume evidence logs `touched_unfilled`.
     - Always discloses `queue_position_certainty: False`.
     """
     if not isinstance(bar, dict) or bar.get('evidence_kind') == 'quote_only' or bar.get('h') is None or bar.get('l') is None:
@@ -95,7 +99,6 @@ def evaluate_passive_limit_fill(
     is_closed = bar.get('closed', True) is not False
     hi = float(bar['h'])
     lo = float(bar['l'])
-    vol = float(bar.get('v') or bar.get('qv') or 0.0)
     if direction == 'long':
         traded_through = lo < limit_price
         touched = lo <= limit_price <= hi
@@ -112,24 +115,45 @@ def evaluate_passive_limit_fill(
             'queue_position_certainty': False,
             'queue_disclosure': 'Trade-through supports simulated fill assumption but does not establish actual queue-position certainty.',
         }
-    if touched and min_volume_at_level is not None and vol >= min_volume_at_level:
+    # S2-02: Level-specific volume threshold ONLY when explicit level_executed_volume
+    # with compatible units is provided (never whole-candle v/qv fallback).
+    lvl_vol_raw = bar.get('level_executed_volume')
+    lvl_unit = bar.get('level_volume_unit')
+    units_compatible = (
+        volume_unit is None
+        or (lvl_unit is not None and str(lvl_unit).lower() == str(volume_unit).lower())
+    )
+    if (
+        touched
+        and min_volume_at_level is not None
+        and lvl_vol_raw is not None
+        and not isinstance(lvl_vol_raw, bool)
+        and float(lvl_vol_raw) >= float(min_volume_at_level)
+        and units_compatible
+    ):
         return {
             'filled': True,
             'fill_status': 'filled_volume_evidence',
             'fill_price': limit_price,
-            'fill_confidence': 'simulated_volume_threshold' if is_closed else 'simulated_volume_threshold_developing',
+            'fill_confidence': 'simulated_level_volume_threshold' if is_closed else 'simulated_level_volume_threshold_developing',
             'bar_closed': is_closed,
+            'level_volume_unit': lvl_unit,
             'queue_position_certainty': False,
-            'queue_disclosure': 'Traded volume at level supports simulated fill assumption but does not establish actual queue-position certainty.',
+            'queue_disclosure': 'Explicit level-specific executed volume supports simulated fill assumption but does not establish actual queue-position certainty.',
         }
     if touched:
+        reason_note = (
+            'Touch-only without level-specific executed-volume evidence (aggregate candle volume is not used); left unfilled conservatively.'
+            if min_volume_at_level is not None
+            else 'Touch-only without trade-through or level-specific volume evidence; left unfilled conservatively.'
+        )
         return {
             'filled': False,
             'fill_status': 'touched_unfilled',
             'fill_price': None,
             'fill_confidence': 'touch_only_unfilled',
             'queue_position_certainty': False,
-            'queue_disclosure': 'Touch-only without trade-through or level-volume evidence; left unfilled conservatively.',
+            'queue_disclosure': reason_note,
         }
     return {
         'filled': False,
@@ -490,6 +514,135 @@ class ShadowExecutionEngine:
             }
 
 
+def _bar_bounds(bar: Dict[str, Any], default_step_ms: int = 60_000) -> Tuple[int, int]:
+    """Return `(start_ms, end_ms)` for a historical bar, normalizing Binance close_ms (`ct = t + span - 1`)."""
+    t_raw = bar.get('t')
+    ct_raw = bar.get('ct', bar.get('T'))
+    if t_raw is not None and ct_raw is not None:
+        s = int(t_raw)
+        e = int(ct_raw)
+        if e >= s and (e - s + 1) in (60_000, 300_000, 900_000, 3_600_000, 14_400_000, 86_400_000):
+            e += 1
+        return (s, max(s, e))
+    if ct_raw is not None:
+        e = int(ct_raw)
+        return (max(0, e - default_step_ms), e)
+    s = int(t_raw or 0)
+    return (s, s + default_step_ms)
+
+
+def _is_valid_closed_recovery_bar(bar: Dict[str, Any], *, v4_integrity_ok: bool = True) -> bool:
+    """Exclude developing/incomplete/quarantined bars (and V4 bars when V4 integrity failed) from definitive replay."""
+    if not isinstance(bar, dict):
+        return False
+    if bar.get('closed') is False:
+        return False
+    if bar.get('evidence_kind') == 'quote_only':
+        return False
+    if bar.get('quality') in ('missing', 'unavailable', 'quarantined', 'incomplete', 'partial'):
+        return False
+    src = str(bar.get('source') or '')
+    if not v4_integrity_ok and src.startswith('collector_v4'):
+        return False
+    return bar.get('h') is not None and bar.get('l') is not None
+
+
+def assess_interval_coverage(
+    bars: Iterable[Dict[str, Any]],
+    *,
+    start_ms: int,
+    end_ms: int,
+    v4_integrity_ok: bool = True,
+    boundary_tolerance_ms: int = 60_000,
+) -> Dict[str, Any]:
+    """Assess actual interval-level coverage over `[start_ms, end_ms]` (leading, internal, terminal gaps)."""
+    s0, e0 = int(start_ms), int(end_ms)
+    if e0 <= s0:
+        return {
+            'complete': True,
+            'coverage_fraction': 1.0,
+            'verified_intervals': [[s0, e0]],
+            'unresolved_intervals': [],
+            'verified_watermark_ms': e0,
+            'bar_count': 0,
+            'resolutions_ms': [],
+            'has_1m_only': False,
+        }
+    spans: List[Tuple[int, int]] = []
+    resolutions = set()
+    valid_count = 0
+    for b in bars or ():
+        if not _is_valid_closed_recovery_bar(b, v4_integrity_ok=v4_integrity_ok):
+            continue
+        bs, be = _bar_bounds(b)
+        if be <= s0 or bs >= e0:
+            continue
+        valid_count += 1
+        resolutions.add(max(1, be - bs))
+        spans.append((max(s0, bs), min(e0, be)))
+    if not spans:
+        return {
+            'complete': False,
+            'coverage_fraction': 0.0,
+            'verified_intervals': [],
+            'unresolved_intervals': [[s0, e0]],
+            'verified_watermark_ms': s0,
+            'bar_count': 0,
+            'resolutions_ms': [],
+            'has_1m_only': False,
+        }
+    spans.sort()
+    merged: List[List[int]] = [[spans[0][0], spans[0][1]]]
+    for bs, be in spans[1:]:
+        if bs <= merged[-1][1] + 1000:
+            if be > merged[-1][1]:
+                merged[-1][1] = be
+        else:
+            merged.append([bs, be])
+    unresolved: List[List[int]] = []
+    cursor = s0
+    for ms, me in merged:
+        if ms > cursor:
+            unresolved.append([cursor, ms])
+        cursor = max(cursor, me)
+    if cursor < e0:
+        unresolved.append([cursor, e0])
+    material_unresolved: List[List[int]] = [
+        [us, ue] for us, ue in unresolved if (ue - us) >= int(boundary_tolerance_ms)
+    ]
+    covered_ms = sum(me - ms for ms, me in merged)
+    total_ms = max(1, e0 - s0)
+    cov_frac = round(min(1.0, covered_ms / float(total_ms)), 6)
+    if material_unresolved:
+        verified_wm = max(s0, min(e0, material_unresolved[0][0]))
+    else:
+        verified_wm = e0
+    return {
+        'complete': not material_unresolved,
+        'coverage_fraction': cov_frac,
+        'verified_intervals': merged,
+        'unresolved_intervals': material_unresolved,
+        'verified_watermark_ms': verified_wm,
+        'bar_count': valid_count,
+        'resolutions_ms': sorted(resolutions),
+        'has_1m_only': bool(resolutions) and max(resolutions) <= 90_000,
+    }
+
+
+def _bar_has_1m_disambiguation(bar: Dict[str, Any], global_override: Optional[bool]) -> bool:
+    """Per-bar mixed-resolution disambiguation check (S4-03 / P3)."""
+    if global_override is False:
+        return False
+    src = str(bar.get('source') or '')
+    if src == 'collector_v4_flow':
+        return False
+    bs, be = _bar_bounds(bar)
+    span_ms = be - bs
+    if span_ms > 0:
+        return span_ms <= 90_000
+    return bool(global_override)
+
+
 def recover_offline_gap(
     store: C05StateStore,
     *,
@@ -499,17 +652,17 @@ def recover_offline_gap(
     v4_integrity_ok: bool = True,
     btc_eth_move_bps: Optional[float] = None,
     btc_eth_shock_threshold_bps: float = 200.0,
-    has_1m_disambiguation: bool = False,
+    has_1m_disambiguation: Optional[bool] = None,
+    benchmark_coverage: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
-    """Laptop shutdown & disconnect recovery (Blueprint §3.5).
+    """Laptop shutdown & disconnect recovery with interval-level coverage & watermark integrity.
 
-    1. Replays ONLY supported deterministic decisions chronologically over `[last_seen_ms, now_ms]`.
-    2. Never invents offline LLM consultations; records missed discretionary decisions honestly.
-    3. Enforces non-resurrectable invalidations, passed `entry_expiry_ts`, and conservative
-       `ambiguous_intrabar` handling with dual bounds.
-    4. Stamps all offline-gap outcomes as `retrospective_offline_reconstruction`.
-    5. Recommends Tier-2 Sentinel check ONLY if BTC/ETH moved materially beyond threshold,
-       and wakes Tier 3 ONLY for surviving plans whose deadlines passed or dependencies shifted.
+    1. Assesses leading, internal, and terminal coverage per affected symbol using closed valid bars only.
+    2. Replays ONLY supported deterministic decisions chronologically over `[last_seen_ms, now_ms]`.
+    3. Applies per-symbol, per-bar mixed-resolution disambiguation (1m vs 5m/15m coarse bars).
+    4. NEVER silently advances `last_seen_ms` / `recovery_watermark_ms` past unresolved gaps;
+       persists unresolved intervals durably and separates `live_observation_cursor_ms`.
+    5. Idempotent across repeated restarts via deterministic event IDs.
     """
     if now_ms < last_seen_ms:
         raise C05StateError('now_ms precedes last_seen_ms')
@@ -518,9 +671,40 @@ def recover_offline_gap(
     outcomes: List[Dict[str, Any]] = []
     tier3_wake_plan_ids: List[str] = []
     missed_discretionary: List[Dict[str, Any]] = []
+    coverage_by_symbol: Dict[str, Dict[str, Any]] = {}
+    unresolved_by_symbol: Dict[str, List[List[int]]] = {}
+    evidence_uncertainty: List[str] = []
+    if not v4_integrity_ok:
+        evidence_uncertainty.append('collector_v4_integrity_failed_v4_bars_excluded')
+
+    open_positions = store.list_positions(status='OPEN')
+    pre_entry_plans = store.list_plans(states=('ARMED', 'CONDITION_SATISFIED', 'ENTRY_ELIGIBLE', 'SIM_ORDER_SUBMITTED'))
+    affected_syms = sorted({p['symbol'] for p in open_positions} | {p['symbol'] for p in pre_entry_plans})
+
+    valid_bars_by_symbol: Dict[str, List[Dict[str, Any]]] = {}
+    for sym in affected_syms:
+        raw_bars = [
+            b for b in (bars_by_symbol.get(sym) or ())
+            if _is_valid_closed_recovery_bar(b, v4_integrity_ok=v4_integrity_ok)
+        ]
+        seen_keys = {}
+        for b in raw_bars:
+            bs, be = _bar_bounds(b)
+            if be <= last_seen_ms or bs > now_ms:
+                continue
+            k = (bs, be)
+            prev = seen_keys.get(k)
+            if prev is None or (str(prev.get('source', '')).startswith('collector_v4') and not str(b.get('source', '')).startswith('collector_v4')):
+                seen_keys[k] = b
+        ordered_bars = [seen_keys[k] for k in sorted(seen_keys.keys())]
+        valid_bars_by_symbol[sym] = ordered_bars
+        cov = assess_interval_coverage(ordered_bars, start_ms=last_seen_ms, end_ms=now_ms, v4_integrity_ok=v4_integrity_ok)
+        coverage_by_symbol[sym] = cov
+        if cov['unresolved_intervals']:
+            unresolved_by_symbol[sym] = cov['unresolved_intervals']
 
     # 1. Restore & replay OPEN positions first (decision-critical priority!)
-    for pos in store.list_positions(status='OPEN'):
+    for pos in open_positions:
         pid = pos['plan_id']
         prec = store.get_plan(pid)
         if prec is None:
@@ -530,19 +714,17 @@ def recover_offline_gap(
         stop_lv = pos.get('stop_level') or sat.get('stop_level') or sat.get('invalidation_level')
         targets = sat.get('target_levels') or []
         target_lv = float(targets[0]) if targets else None
-        bars = sorted(
-            [b for b in (bars_by_symbol.get(sym) or ()) if last_seen_ms <= int(b.get('ct', b.get('t', 0))) <= now_ms],
-            key=lambda b: int(b.get('ct', b.get('t', 0))),
-        )
+        bars = valid_bars_by_symbol.get(sym) or []
         closed_in_gap = False
         for bar in bars:
-            bts = int(bar.get('ct', bar.get('t')))
+            bts = int(bar.get('ct', bar.get('T', bar.get('t'))))
+            bar_1m = _bar_has_1m_disambiguation(bar, has_1m_disambiguation)
             if stop_lv is not None and target_lv is not None:
                 amb = check_intrabar_ambiguity(
                     direction=pos['direction'], bar=bar, stop_level=float(stop_lv),
                     target_level=target_lv, qty=pos['qty_remaining'],
                     entry_price=pos['entry_avg_price'],
-                    has_1m_disambiguation=has_1m_disambiguation,
+                    has_1m_disambiguation=bar_1m,
                 )
                 if amb['hit_stop'] or amb['hit_target']:
                     res = shadow.exit_position(
@@ -557,7 +739,11 @@ def recover_offline_gap(
                         epistemic_class=epistemic,
                         ts_ms=bts,
                     )
-                    outcomes.append({'plan_id': pid, 'position_id': pos['position_id'], 'outcome': res['status'], 'sequencing_status': amb['sequencing_status'], 'dual_bounds': amb.get('dual_bounds'), 'epistemic_class': epistemic})
+                    outcomes.append({
+                        'plan_id': pid, 'position_id': pos['position_id'], 'outcome': res['status'],
+                        'sequencing_status': amb['sequencing_status'], 'dual_bounds': amb.get('dual_bounds'),
+                        'bar_has_1m_disambiguation': bar_1m, 'epistemic_class': epistemic,
+                    })
                     closed_in_gap = True
                     break
             elif stop_lv is not None:
@@ -585,22 +771,22 @@ def recover_offline_gap(
             elif clocks.get('reassessment_deadline_ts') and now_ms >= clocks['reassessment_deadline_ts']:
                 tier3_wake_plan_ids.append(pid)
                 missed_discretionary.append({'plan_id': pid, 'reason': 'reassessment_deadline_passed_offline'})
+            if sym in unresolved_by_symbol:
+                tier3_wake_plan_ids.append(pid)
+                missed_discretionary.append({'plan_id': pid, 'reason': 'incomplete_offline_history_reassess_open_position'})
 
     # 2. Replay surviving pre-entry armed plans (non-resurrectable invalidations & passed entry_expiry_ts)
-    for prec in store.list_plans(states=('ARMED', 'CONDITION_SATISFIED', 'ENTRY_ELIGIBLE', 'SIM_ORDER_SUBMITTED')):
+    for prec in pre_entry_plans:
         pid = prec['plan_id']
         sym = prec['symbol']
         plan = prec['plan']
         clocks = plan.get('clocks') or {}
         inv_lv = (plan.get('stops_and_targets') or {}).get('invalidation_level')
-        bars = sorted(
-            [b for b in (bars_by_symbol.get(sym) or ()) if last_seen_ms <= int(b.get('ct', b.get('t', 0))) <= now_ms],
-            key=lambda b: int(b.get('ct', b.get('t', 0))),
-        )
+        bars = valid_bars_by_symbol.get(sym) or []
         invalidated = False
         if inv_lv is not None:
             for bar in bars:
-                bts = int(bar.get('ct', bar.get('t')))
+                bts = int(bar.get('ct', bar.get('T', bar.get('t'))))
                 breached = (float(bar['l']) <= float(inv_lv)) if prec['direction'] == 'long' else (float(bar['h']) >= float(inv_lv))
                 if breached:
                     store.transition_plan(
@@ -626,14 +812,80 @@ def recover_offline_gap(
             tier3_wake_plan_ids.append(pid)
             missed_discretionary.append({'plan_id': pid, 'reason': 'reassessment_deadline_passed_offline'})
 
-    tier2_needed = bool(btc_eth_move_bps is not None and abs(btc_eth_move_bps) >= btc_eth_shock_threshold_bps)
-    store.set_meta('last_seen_ms', now_ms, ts_ms=now_ms)
+    # 3. Determine watermark integrity (NEVER advance recovery watermark or last_seen_ms past unresolved gaps!)
+    still_active_syms = sorted(
+        {p['symbol'] for p in store.list_positions(status='OPEN')}
+        | {p['symbol'] for p in store.list_plans(states=('ARMED', 'CONDITION_SATISFIED', 'ENTRY_ELIGIBLE', 'SIM_ORDER_SUBMITTED'))}
+    )
+    active_unresolved = {s: unresolved_by_symbol[s] for s in still_active_syms if s in unresolved_by_symbol}
+    if not affected_syms:
+        completeness = 'complete'
+        recovery_wm = now_ms
+        recovery_outcome = 'no_active_strategies'
+        recovery_reason = 'no_active_positions_or_pre_entry_plans'
+    elif not active_unresolved and not unresolved_by_symbol and v4_integrity_ok:
+        completeness = 'complete'
+        recovery_wm = now_ms
+        recovery_outcome = 'complete'
+        recovery_reason = 'all_affected_intervals_verified'
+    elif not active_unresolved and not unresolved_by_symbol and not v4_integrity_ok:
+        all_non_v4_complete = all(coverage_by_symbol[s]['complete'] for s in affected_syms)
+        if all_non_v4_complete:
+            completeness = 'complete_via_native_fallback'
+            recovery_wm = now_ms
+            recovery_outcome = 'complete_with_v4_outage'
+            recovery_reason = 'native_fallback_verified_all_intervals_during_v4_outage'
+        else:
+            completeness = 'incomplete'
+            recovery_wm = min(coverage_by_symbol[s]['verified_watermark_ms'] for s in affected_syms)
+            recovery_outcome = 'partial_v4_integrity_failed'
+            recovery_reason = 'v4_integrity_failed_without_complete_native_coverage'
+    else:
+        any_covered = any(coverage_by_symbol[s]['bar_count'] > 0 for s in affected_syms)
+        completeness = 'partial' if any_covered else 'unavailable'
+        recovery_wm = min(coverage_by_symbol[s]['verified_watermark_ms'] for s in affected_syms)
+        if not v4_integrity_ok and not any_covered:
+            recovery_wm = min(recovery_wm, last_seen_ms)
+        recovery_outcome = 'partial_unresolved_gaps' if any_covered else 'unresolved_no_historical_bars'
+        recovery_reason = (
+            'unresolved_historical_intervals_persisted_for_retry'
+            if any_covered
+            else 'zero_valid_closed_bars_available_watermark_held'
+        )
+        evidence_uncertainty.append(f'unresolved_symbols:{",".join(sorted(unresolved_by_symbol.keys()))}')
+
+    bench_cov_incomplete = False
+    if isinstance(benchmark_coverage, dict) and benchmark_coverage:
+        for bsym, bcov in benchmark_coverage.items():
+            if not bcov.get('complete'):
+                bench_cov_incomplete = True
+                evidence_uncertainty.append(f'benchmark_coverage_incomplete:{bsym}')
+    tier2_needed = bool(
+        (btc_eth_move_bps is not None and abs(btc_eth_move_bps) >= btc_eth_shock_threshold_bps)
+        or (bench_cov_incomplete and bool(still_active_syms) and (now_ms - last_seen_ms) >= 300_000)
+    )
+
+    store.set_meta('live_observation_cursor_ms', now_ms, ts_ms=now_ms)
+    store.set_meta('recovery_watermark_ms', recovery_wm, ts_ms=now_ms)
+    store.set_meta('unresolved_recovery_intervals', unresolved_by_symbol, ts_ms=now_ms)
+    store.set_meta('last_seen_ms', recovery_wm, ts_ms=now_ms)
+
     return {
-        'schema': 'openbot-c05-offline-recovery-v1',
+        'schema': 'openbot-c05-offline-recovery-v2',
         'epistemic_class': epistemic,
         'last_seen_ms': last_seen_ms,
         'now_ms': now_ms,
         'gap_ms': now_ms - last_seen_ms,
+        'recovery_watermark_ms': recovery_wm,
+        'live_observation_cursor_ms': now_ms,
+        'coverage_completeness': completeness,
+        'verified_intervals': {s: coverage_by_symbol[s]['verified_intervals'] for s in affected_syms},
+        'unresolved_intervals': unresolved_by_symbol,
+        'coverage_by_symbol': coverage_by_symbol,
+        'benchmark_coverage': benchmark_coverage or {},
+        'evidence_uncertainty': evidence_uncertainty,
+        'outcome': recovery_outcome,
+        'reason': recovery_reason,
         'v4_integrity_ok': bool(v4_integrity_ok),
         'outcomes': outcomes,
         'missed_discretionary_decisions': missed_discretionary,

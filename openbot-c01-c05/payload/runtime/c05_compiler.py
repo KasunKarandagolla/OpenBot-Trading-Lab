@@ -43,16 +43,24 @@ V2_EXTRA_CAPABILITIES = {
     'v4.profile_poc': {'kind': 'v4', 'params': '', 'unit': 'price', 'enabled': True},
     'v4.profile_vah': {'kind': 'v4', 'params': '', 'unit': 'price', 'enabled': True},
     'v4.profile_val': {'kind': 'v4', 'params': '', 'unit': 'price', 'enabled': True},
+    'v4.vwap_price': {'kind': 'v4', 'params': '', 'unit': 'price', 'enabled': True},
+    'v4.quote_volume': {'kind': 'v4', 'params': '', 'unit': 'quote', 'enabled': True},
     'v4.lvn_proximity_bps': {'kind': 'v4', 'params': '', 'unit': 'bps', 'enabled': True},
     'v4.delta_displacement': {'kind': 'v4', 'params': '', 'unit': 'ratio', 'enabled': True},
     'v4.flow_breadth': {'kind': 'v4', 'params': '', 'unit': 'fraction', 'enabled': True},
+    'snapshot.oi_usd': {'kind': 'snapshot', 'params': '', 'unit': 'quote', 'enabled': True},
     'plan.remaining_r_ratio': {'kind': 'plan', 'params': '', 'unit': 'ratio', 'enabled': True},
     'plan.distance_to_entry_bps': {'kind': 'plan', 'params': '', 'unit': 'bps', 'enabled': True},
 }
 
 
 def validate_v2_metric(m: Dict[str, Any], path: str) -> None:
-    """Validate a metric against WP1 CATALOG or Architecture D V4/plan extensions."""
+    """Validate a metric against executable Architecture D runtime capabilities.
+
+    Explicitly rejects retired specialist/Basis capabilities and unknown capabilities
+    as `structurally_unsupported` with actionable repair guidance so no permanently
+    unevaluable condition is silently accepted.
+    """
     if not isinstance(m, dict):
         raise ws1.ContractError(path, 'invalid', 'metric must be dict')
     cap = m.get('capability')
@@ -65,12 +73,70 @@ def validate_v2_metric(m: Dict[str, Any], path: str) -> None:
             if m['lane'] is not None and m['lane'] not in ('1m', '5m', '15m', '1d', 'flow', 'profile', 'benchmark', 'daily'):
                 raise ws1.ContractError(path + '.lane', 'invalid', f"unsupported V4 lane: {m['lane']!r}")
         else:
-            ws1.need(m['lane'] is None, path + '.lane', 'plan metric lane must be null')
+            ws1.need(m['lane'] is None, path + '.lane', f"{spec['kind']} metric lane must be null")
         ws1.integer(m['max_age_ms'], path + '.max_age_ms', 1, 30 * 86400000)
         ws1.boolean(m['required'], path + '.required')
         ws1.need(isinstance(m['params'], dict), path + '.params', 'params must be dict')
         return
+    if isinstance(cap, str) and cap in ws1.CATALOG:
+        spec = ws1.CATALOG[cap]
+        if spec.get('kind') == 'specialist':
+            raise ws1.ContractError(
+                path + '.capability',
+                'structurally_unsupported',
+                f"retired specialist capability {cap!r} is structurally unsupported in Architecture D runtime; "
+                "replace with native bar.*/math.*/live.*/snapshot.* or v4.* capability",
+            )
+    elif isinstance(cap, str):
+        raise ws1.ContractError(
+            path + '.capability',
+            'structurally_unsupported',
+            f"unknown capability {cap!r} is structurally unsupported; use an executable live.*, bar.*, math.*, snapshot.*, v4.*, or plan.* capability",
+        )
     ws1.validate_metric(m, path)
+
+
+def classify_capability_status(
+    m: Dict[str, Any],
+    *,
+    hub: Optional[Any] = None,
+    now_ms: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Classify an executable metric into the 4 explicit runtime readiness states (S2-01)."""
+    try:
+        validate_v2_metric(m, 'metric')
+    except ws1.ContractError as exc:
+        return {
+            'status': 'structurally_unsupported',
+            'capability': m.get('capability') if isinstance(m, dict) else None,
+            'code': exc.item['code'],
+            'reason': exc.item['message'],
+            'repair_hint': 'Replace with a supported live.*, bar.*, math.*, snapshot.*, v4.*, or plan.* metric.',
+        }
+    cap = m['capability']
+    sym = m['symbol']
+    lane = m.get('lane') or '1m'
+    if hub is None:
+        return {'status': 'supported_requires_warmup_or_acquisition', 'capability': cap, 'symbol': sym, 'lane': lane}
+    if cap.startswith('v4.') and getattr(hub, '_v4_outage', False):
+        return {
+            'status': 'temporarily_unavailable_or_degraded',
+            'capability': cap, 'symbol': sym, 'lane': lane,
+            'reason': 'collector_v4_outage_active',
+        }
+    try:
+        import c05_runtime as _rt
+        t = int(now_ms) if now_ms is not None else int(__import__('time').time() * 1000)
+        val = _rt.V2MetricView(hub).metric(m, t)
+        if val is not None:
+            return {'status': 'supported_immediately_available', 'capability': cap, 'symbol': sym, 'lane': lane}
+    except Exception:
+        pass
+    return {
+        'status': 'supported_requires_warmup_or_acquisition',
+        'capability': cap, 'symbol': sym, 'lane': lane,
+        'reason': 'awaiting_selective_acquisition_or_historical_warmup',
+    }
 DEFAULT_CONFIG = {
     'batch_size_min': 2,
     'batch_size_max': 4,

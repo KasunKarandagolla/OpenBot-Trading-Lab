@@ -18,6 +18,8 @@ from c05_store import Store
 import c03_math as cm
 
 FIX=HERE/"fixtures"/"c05_real"
+if not (FIX/"bundle_receipt.json").is_file():
+    raise unittest.SkipTest("private local c05_real fixture absent in portable checkout")
 B=FixtureBundle(FIX)
 PACKETS={x["dossier"]["symbol"]:x for x in B.packets()}
 T=B.draft["decision_ms"]

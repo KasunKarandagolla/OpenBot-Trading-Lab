@@ -16,7 +16,7 @@ from c03_sandbox import IsolatedRunner
 import c03_retained as retained
 import collector_evidence as collector
 
-VERSION='1.4.0-rc2'
+VERSION='1.4.0-rc3'
 OPERATIONS={n:getattr(core,n) for n in ('returns_at','efficiency_at','block_table','episode_metrics','range_at','rolling_range_percentile','atr_pct','vwap','vol_split')}
 OPERATIONS.update({n:getattr(cm,n) for n in ('wilder_atr','signed_efficiency','strict_swings_causal','frozen_range_chronology','lag_trained_residual_split','reference_distance')})
 OPERATIONS.update(range_at=cm.range_with_time,episode_metrics=cm.episode_with_time,pearson_corr_beta=cm.pearson_aligned,anchored_vwap=cm.anchored_vwap)

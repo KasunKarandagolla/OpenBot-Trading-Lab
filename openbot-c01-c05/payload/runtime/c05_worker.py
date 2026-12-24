@@ -283,12 +283,18 @@ class C05WorkerLoop:
         self._bg_lock = threading.Lock()
         self._bg_futures: Dict[str, concurrent.futures.Future] = {}
         self._bg_results: List[Dict[str, Any]] = []
+        self._webhook_lock = threading.Lock()
+        self._inflight_webhooks: set = set()
         self._stop_event = threading.Event()
         self._ws_client: Optional[BinanceBookTickerWS] = None
 
         self._last_v4_refresh_ms: int = 0
         self._last_l2_refresh_ms: Dict[str, int] = {}
         self._last_kline_poll_ms: int = 0
+        self._last_bar_poll_ms: Dict[Tuple[str, str], int] = {}
+        self._last_oi_poll_ms: int = 0
+        self._last_oih_poll_ms: Dict[Tuple[str, str], int] = {}
+        self._last_recovery_retry_ms: int = 0
         self._last_funding_refresh_ms: int = 0
         self._last_shock_ms: int = 0
         self._last_ws_reconnect_seen: int = 0
@@ -376,18 +382,30 @@ class C05WorkerLoop:
         except Exception as exc:
             return {'delivered': False, 'error': f'{type(exc).__name__}:{str(exc)[:120]}', 'delivery_id': did}
 
-    def _dispatch_webhook(self, req: Dict[str, Any], *, now_ms: Optional[int] = None) -> None:
-        """Send webhook nudge off the Tier 1 thread and persist delivery status for retry recovery."""
+    def _dispatch_webhook(self, req: Dict[str, Any], *, now_ms: Optional[int] = None) -> bool:
+        """Send webhook nudge off the Tier 1 thread with in-flight overlap guard (P3)."""
+        rid = str(req['request_id'])
+        with self._webhook_lock:
+            if rid in self._inflight_webhooks:
+                return False
+            self._inflight_webhooks.add(rid)
+
         def _send():
-            res = self._notify_webhook(req)
-            if isinstance(res, dict):
-                self.runtime.store.record_webhook_result(
-                    req['request_id'],
-                    delivered=bool(res.get('delivered')),
-                    error=res.get('error'),
-                    ts_ms=now_ms,
-                )
+            try:
+                res = self._notify_webhook(req)
+                if isinstance(res, dict):
+                    self.runtime.store.record_webhook_result(
+                        rid,
+                        delivered=bool(res.get('delivered')),
+                        error=res.get('error'),
+                        ts_ms=now_ms,
+                    )
+            finally:
+                with self._webhook_lock:
+                    self._inflight_webhooks.discard(rid)
+
         self._executor.submit(_send)
+        return True
 
     # --- Host Request Queue Producers (Non-blocking!) ---
     def enqueue_handover_for_host(self, handover_path: Any, *, c05_decision_ms: Optional[int] = None, now_ms: Optional[int] = None) -> Dict[str, Any]:
@@ -496,7 +514,7 @@ class C05WorkerLoop:
             'priority': prep['priority'], 'budget_id': prep['budget_id'], 'execution_authorized': False,
         }
 
-    # --- Host Response Submission (Real OpenBot Host -> Validated C05 Commit!) ---
+    # --- Host Response Submission (Real OpenBot Host -> Atomic Fenced C05 Commit!) ---
     def submit_host_response(
         self,
         request_id: str,
@@ -505,32 +523,35 @@ class C05WorkerLoop:
         usage: Optional[Dict[str, Any]] = None,
         host_meta: Optional[Dict[str, Any]] = None,
         expected_claim_epoch: Optional[int] = None,
+        expected_claimant: Optional[str] = None,
+        trusted_internal_override: bool = False,
         now_ms: Optional[int] = None,
     ) -> Dict[str, Any]:
-        """Validate and commit a real OpenBot host response for c05_compile, tier2_shock, or tier3_consult."""
+        """Atomically validate claim fencing and commit a host response in ONE SQLite transaction.
+
+        Expensive CPU validation/preparation happens outside the write transaction; then a single
+        `BEGIN IMMEDIATE` transaction revalidates claim status/epoch/claimant/deadline and commits
+        ALL authorized state mutations + request completion (or rolls back completely with zero
+        stale side effects, zero budget consumption, and zero handover failure poisoning).
+        """
         now = store_mod._now_ms() if now_ms is None else int(now_ms)
-        req = self.runtime.store.get_host_request(request_id)
-        if req is None:
-            raise C05StateError(f'unknown host_request: {request_id}')
-        if req['status'] not in ('pending', 'claimed'):
-            return {'status': 'already_finalized', 'request_status': req['status'], 'request_id': request_id, 'execution_authorized': False}
-        # S5-07: Mandatory claim_epoch fencing when committing against a claimed request!
-        if req['status'] == 'claimed' and expected_claim_epoch is None:
-            return {
-                'status': 'missing_claim_epoch_rejected',
-                'request_id': request_id,
-                'actual_claim_epoch': int(req['claim_epoch']),
-                'reason': 'expected_claim_epoch is mandatory when submitting a response for a claimed request',
-                'execution_authorized': False,
-            }
-        if expected_claim_epoch is not None and int(req['claim_epoch']) != int(expected_claim_epoch):
-            return {
-                'status': 'stale_claim_rejected',
-                'request_id': request_id,
-                'expected_claim_epoch': int(expected_claim_epoch),
-                'actual_claim_epoch': int(req['claim_epoch']),
-                'execution_authorized': False,
-            }
+        claimant_arg = expected_claimant or ((host_meta or {}).get('claimant') if isinstance(host_meta, dict) else None)
+        # Fast pre-flight read outside transaction (authoritative re-check runs inside BEGIN IMMEDIATE!)
+        pre = self.runtime.store.verify_active_claim(
+            request_id,
+            expected_claim_epoch=expected_claim_epoch,
+            expected_claimant=claimant_arg,
+            now_ms=now,
+            trusted_internal_override=trusted_internal_override,
+        )
+        if not pre['ok']:
+            if pre['status'] == 'unknown_request':
+                raise C05StateError(f'unknown host_request: {request_id}')
+            out_rej = {k: v for k, v in pre.items() if k not in ('ok', 'request')}
+            out_rej['execution_authorized'] = False
+            return out_rej
+
+        req = pre['request']
         lat_ms = float(now - int(req['claimed_ms'] or req['created_ms']))
         kind = req['kind']
         pkt = req['packet']
@@ -538,30 +559,120 @@ class C05WorkerLoop:
         model = (host_meta or {}).get('model') or u.get('model')
         out_bytes = len(json.dumps(response, ensure_ascii=False).encode('utf-8'))
 
+        # --- 1. c05_compile: validate pure CPU compilation outside tx, commit/fail atomically inside tx ---
         if kind == 'c05_compile':
             ho = pkt['handover']
             raw_plans = response.get('plans') if isinstance(response, dict) else response
-            if not isinstance(raw_plans, list):
-                self.runtime.store.fail_host_request(request_id, error='response must contain plans list', expected_claim_epoch=expected_claim_epoch, ts_ms=now)
-                self.runtime.store.record_handover_failure(
-                    ho['bundle_id'], c04_run_id=ho.get('c04_run_id', 'unknown'),
-                    error='response must contain plans list', max_attempts=2, ts_ms=now,
+            bad_shape = not isinstance(raw_plans, list)
+            compiled_accepted: List[Dict[str, Any]] = []
+            compiled_rejected: List[Dict[str, Any]] = []
+            missing_disps: List[str] = []
+            batch_count = 0
+            surviving_count = 0
+
+            if not bad_shape:
+                by_oid: Dict[str, List[Dict[str, Any]]] = {}
+                for p in raw_plans:
+                    if isinstance(p, dict) and p.get('opportunity_id'):
+                        by_oid.setdefault(p['opportunity_id'], []).append(p)
+                surviving = [
+                    {'plan_id': p['plan_id'], 'symbol': p['symbol'], 'direction': p['direction'], 'state': p['state'], 'cluster_id': p['cluster_id']}
+                    for p in self.runtime.store.list_plans(states=ACTIVE_PRE_ENTRY_STATES | OPEN_POSITION_STATES)
+                ]
+                surviving_count = len(surviving)
+                batches = compiler.plan_compilation_batches(
+                    ho,
+                    shared_regime_context=self.runtime.store.latest_bulletin() or {},
+                    surviving_plans_summary=surviving,
+                    portfolio_risk_capacity=self.runtime.portfolio.risk_capacity_summary(),
                 )
-                raise C05StateError('c05_compile response must contain a plans list')
-            by_oid = {}
-            for p in raw_plans:
-                if isinstance(p, dict) and p.get('opportunity_id'):
-                    by_oid.setdefault(p['opportunity_id'], []).append(p)
+                batch_count = len(batches)
+                existing_ids = {p['plan_id'] for p in self.runtime.store.list_plans()}
+                for batch in batches:
+                    res_b = compiler.compile_batch(
+                        batch,
+                        compiler_fn=lambda b: [item for o in b['opportunities'] for item in by_oid.get(o['opportunity_id'], [])],
+                        existing_plan_ids=existing_ids,
+                        c05_decision_ms=int(pkt['c05_decision_ms']),
+                    )
+                    compiled_accepted.extend(res_b['accepted_plans'])
+                    compiled_rejected.extend(res_b['rejected_plans'])
+                    missing_disps.extend(res_b['missing_dispositions'])
+                    existing_ids.update(p['plan_id'] for p in res_b['accepted_plans'])
 
-            def _from_host(batch):
-                out = []
-                for o in batch['opportunities']:
-                    out.extend(by_oid.get(o['opportunity_id'], []))
-                return out
-
-            res = self.runtime.ingest_handover(
-                ho, compiler_fn=_from_host, c05_decision_ms=int(pkt['c05_decision_ms']), ts_ms=now,
-            )
+            with self.runtime.store.atomic():
+                chk = self.runtime.store.verify_active_claim(
+                    request_id,
+                    expected_claim_epoch=expected_claim_epoch,
+                    expected_claimant=claimant_arg,
+                    now_ms=now,
+                    trusted_internal_override=trusted_internal_override,
+                )
+                if not chk['ok']:
+                    out_rej = {k: v for k, v in chk.items() if k not in ('ok', 'request')}
+                    out_rej['execution_authorized'] = False
+                    return out_rej
+                if bad_shape:
+                    failed = self.runtime.store.fail_host_request(
+                        request_id, error='response must contain plans list',
+                        expected_claim_epoch=expected_claim_epoch, expected_claimant=claimant_arg,
+                        trusted_internal_override=trusted_internal_override, ts_ms=now,
+                    )
+                    if failed is None:
+                        return {'status': 'stale_claim_rejected', 'request_id': request_id, 'execution_authorized': False}
+                    self.runtime.store.record_handover_failure(
+                        ho['bundle_id'], c04_run_id=ho.get('c04_run_id', 'unknown'),
+                        error='response must contain plans list', max_attempts=2, ts_ms=now,
+                    )
+                    bad_shape_raise = True
+                else:
+                    bad_shape_raise = False
+                    if missing_disps or compiled_rejected:
+                        err_msg = f"compile_validation_failed:{compiled_rejected or sorted(set(missing_disps))}"
+                        failed = self.runtime.store.fail_host_request(
+                            request_id, error=err_msg,
+                            expected_claim_epoch=expected_claim_epoch, expected_claimant=claimant_arg,
+                            trusted_internal_override=trusted_internal_override, ts_ms=now,
+                        )
+                        if failed is None:
+                            return {'status': 'stale_claim_rejected', 'request_id': request_id, 'execution_authorized': False}
+                        intake_fail = self.runtime.store.record_handover_failure(
+                            ho['bundle_id'], c04_run_id=ho.get('c04_run_id', 'unknown'),
+                            error=err_msg, max_attempts=2, ts_ms=now,
+                        )
+                        out_fail = {
+                            'status': 'validation_failed', 'request_id': request_id,
+                            'compile_result': {
+                                'status': 'failed', 'bundle_id': ho.get('bundle_id'),
+                                'accepted_count': len(compiled_accepted),
+                                'rejected_plans': compiled_rejected,
+                                'missing_dispositions': sorted(set(missing_disps)),
+                                'execution_authorized': False,
+                            },
+                            'handover_intake': intake_fail, 'execution_authorized': False,
+                        }
+                    else:
+                        commit = self.runtime.store.commit_handover_plans(
+                            bundle_id=ho['bundle_id'],
+                            c04_run_id=ho['c04_run_id'],
+                            state_revision=ho.get('state_revision'),
+                            plans=compiled_accepted,
+                            ts_ms=now,
+                        )
+                        self.runtime.store.complete_host_request(
+                            request_id, response=response, usage=usage, host_meta=host_meta,
+                            expected_claim_epoch=expected_claim_epoch, expected_claimant=claimant_arg,
+                            trusted_internal_override=trusted_internal_override, ts_ms=now,
+                        )
+                        thread_st = self.runtime.store.update_c05_thread_state(increment_turns=True, ts_ms=now)
+                        out_fail = None
+                        out_ok = {
+                            'status': 'committed', 'kind': kind, 'request_id': request_id,
+                            'compile_result': {**commit, 'surviving_plans_preserved': surviving_count, 'batch_count': batch_count},
+                            'shared_c05_thread': thread_st,
+                            'execution_authorized': False,
+                        }
+            # Record LLM telemetry outside SQLite transaction (never poisons commit)
             if self.runtime.hub.bandwidth_ledger is not None:
                 try:
                     self.runtime.hub.bandwidth_ledger.record_llm_call(
@@ -572,51 +683,80 @@ class C05WorkerLoop:
                     )
                 except Exception:
                     pass
-            if res.get('status') not in ('consumed', 'duplicate_ignored'):
-                err_msg = f"compile_validation_failed:{res.get('rejected_plans') or res.get('missing_dispositions')}"
-                self.runtime.store.fail_host_request(request_id, error=err_msg, expected_claim_epoch=expected_claim_epoch, ts_ms=now)
-                intake_fail = self.runtime.store.record_handover_failure(
-                    ho['bundle_id'], c04_run_id=ho.get('c04_run_id', 'unknown'),
-                    error=err_msg, max_attempts=2, ts_ms=now,
-                )
-                return {
-                    'status': 'validation_failed', 'request_id': request_id,
-                    'compile_result': res, 'handover_intake': intake_fail, 'execution_authorized': False,
-                }
-            self.runtime.store.complete_host_request(
-                request_id, response=response, usage=usage, host_meta=host_meta,
-                expected_claim_epoch=expected_claim_epoch, ts_ms=now,
-            )
-            return {
-            'status': 'committed', 'kind': kind, 'request_id': request_id,
-            'compile_result': res, 'shared_c05_thread': self.runtime.store.update_c05_thread_state(increment_turns=True, ts_ms=now),
-            'execution_authorized': False,
-        }
+            if bad_shape_raise:
+                raise C05StateError('c05_compile response must contain a plans list')
+            return out_fail if out_fail is not None else out_ok
 
+        # --- 2. tier2_shock: atomic claim check + bulletin publish + routed Tier 3 enqueue + complete ---
         if kind == 'tier2_shock':
             regime_rev = int(pkt['regime_revision'])
-            active = self.runtime.store.list_plans(states=ACTIVE_PRE_ENTRY_STATES | OPEN_POSITION_STATES)
-            dep_by_id = {p['plan_id']: p['dependency'] for p in active}
-            routing = response.get('per_plan_routing') or {}
-            routed_tier3: List[str] = []
-            for pid, act in routing.items():
-                if pid not in dep_by_id:
-                    continue
-                if act == 'trigger_tier3_reassessment':
-                    dep = dep_by_id[pid]
-                    is_idio = (dep.get('btc_sensitivity') == 'low_idiosyncratic' and dep.get('eth_sensitivity') == 'low_idiosyncratic')
-                    if not is_idio or response.get('override_idiosyncratic_reason'):
-                        routed_tier3.append(pid)
-            bulletin = {
-                'regime_revision': regime_rev,
-                'detected_ms': pkt['detected_ms'],
-                'what_changed': response.get('what_changed') or pkt['shock_summary'],
-                'why_it_matters': response.get('why_it_matters') or '',
-                'affected_dependencies': response.get('affected_dependencies') or [],
-                'per_plan_routing': routing,
-                'routed_tier3_plan_ids': sorted(routed_tier3),
-            }
-            self.runtime.store.publish_market_bulletin(regime_rev, bulletin, published_ms=now)
+            pending_webhooks: List[Dict[str, Any]] = []
+            with self.runtime.store.atomic():
+                chk = self.runtime.store.verify_active_claim(
+                    request_id,
+                    expected_claim_epoch=expected_claim_epoch,
+                    expected_claimant=claimant_arg,
+                    now_ms=now,
+                    trusted_internal_override=trusted_internal_override,
+                )
+                if not chk['ok']:
+                    out_rej = {k: v for k, v in chk.items() if k not in ('ok', 'request')}
+                    out_rej['execution_authorized'] = False
+                    return out_rej
+                active = self.runtime.store.list_plans(states=ACTIVE_PRE_ENTRY_STATES | OPEN_POSITION_STATES)
+                dep_by_id = {p['plan_id']: p['dependency'] for p in active}
+                routing = response.get('per_plan_routing') or {}
+                routed_tier3: List[str] = []
+                for pid, act in routing.items():
+                    if pid not in dep_by_id:
+                        continue
+                    if act == 'trigger_tier3_reassessment':
+                        dep = dep_by_id[pid]
+                        is_idio = (dep.get('btc_sensitivity') == 'low_idiosyncratic' and dep.get('eth_sensitivity') == 'low_idiosyncratic')
+                        if not is_idio or response.get('override_idiosyncratic_reason'):
+                            routed_tier3.append(pid)
+                bulletin = {
+                    'regime_revision': regime_rev,
+                    'detected_ms': pkt['detected_ms'],
+                    'what_changed': response.get('what_changed') or pkt['shock_summary'],
+                    'why_it_matters': response.get('why_it_matters') or '',
+                    'affected_dependencies': response.get('affected_dependencies') or [],
+                    'per_plan_routing': routing,
+                    'routed_tier3_plan_ids': sorted(routed_tier3),
+                }
+                self.runtime.store.publish_market_bulletin(regime_rev, bulletin, published_ms=now)
+                enqueued_t3 = []
+                for pid in sorted(routed_tier3):
+                    prep = self.runtime.tier3.prepare_async_consultation(
+                        pid, reason='tier2_routed', episode_key=f'shock:{regime_rev}', now_ms=now,
+                    )
+                    if not prep.get('ready'):
+                        enqueued_t3.append(prep)
+                        continue
+                    enq_r = self.runtime.store.enqueue_host_request(
+                        kind='tier3_consult', plan_id=pid, budget_id=prep['budget_id'], priority=prep['priority'],
+                        staleness_snapshot=prep['snapshot'], packet=prep['packet'],
+                        deadline_ms=prep['snapshot']['deadline_ms'], ts_ms=prep['dispatched_ms'],
+                    )
+                    if not enq_r['enqueued']:
+                        self.runtime.store.reconcile_consultation_budget(prep['budget_id'], billed=False)
+                        enqueued_t3.append({'status': 'duplicate_in_flight', 'request_id': enq_r['request']['request_id'], 'execution_authorized': False})
+                    else:
+                        pending_webhooks.append(enq_r['request'])
+                        enqueued_t3.append({
+                            'status': 'enqueued', 'request_id': enq_r['request']['request_id'],
+                            'priority': prep['priority'], 'budget_id': prep['budget_id'], 'execution_authorized': False,
+                        })
+                self.runtime.store.complete_host_request(
+                    request_id, response=response, usage=usage, host_meta=host_meta,
+                    expected_claim_epoch=expected_claim_epoch, expected_claimant=claimant_arg,
+                    trusted_internal_override=trusted_internal_override, ts_ms=now,
+                )
+                thread_st = self.runtime.store.update_c05_thread_state(increment_turns=True, ts_ms=now)
+            # Dispatch webhook nudges & telemetry ONLY AFTER SQLite commit succeeded!
+            if self.webhook_url:
+                for p_req in pending_webhooks:
+                    self._dispatch_webhook(p_req, now_ms=now)
             if self.runtime.hub.bandwidth_ledger is not None:
                 try:
                     self.runtime.hub.bandwidth_ledger.record_llm_call(
@@ -627,22 +767,14 @@ class C05WorkerLoop:
                     )
                 except Exception:
                     pass
-            enqueued_t3 = []
-            for pid in sorted(routed_tier3):
-                enqueued_t3.append(self.enqueue_tier3_for_host(
-                    pid, reason='tier2_routed', episode_key=f'shock:{regime_rev}', now_ms=now,
-                ))
-            self.runtime.store.complete_host_request(
-                request_id, response=response, usage=usage, host_meta=host_meta,
-                expected_claim_epoch=expected_claim_epoch, ts_ms=now,
-            )
             return {
                 'status': 'committed', 'kind': kind, 'request_id': request_id,
                 'bulletin': bulletin, 'enqueued_tier3': enqueued_t3,
-                'shared_c05_thread': self.runtime.store.update_c05_thread_state(increment_turns=True, ts_ms=now),
+                'shared_c05_thread': thread_st,
                 'execution_authorized': False,
             }
 
+        # --- 3. tier3_consult: atomic claim check + consultation commit + budget + request completion ---
         if kind == 'tier3_consult':
             merged_resp = dict(response)
             if u.get('actual_tokens') is not None:
@@ -653,28 +785,42 @@ class C05WorkerLoop:
                 merged_resp.setdefault('prompt_tokens', u['prompt_tokens'])
             if u.get('completion_tokens') is not None:
                 merged_resp.setdefault('completion_tokens', u['completion_tokens'])
-            res = self.runtime.tier3.commit_async_consultation(
-                plan_id=req['plan_id'],
-                budget_id=req['budget_id'],
-                snapshot=req['staleness_snapshot'],
-                response=merged_resp,
-                episode_key=pkt.get('episode_key') or 'host_bridge',
-                reason=pkt.get('wake_reason') or 'tier3_host',
-                priority=req['priority'],
-                dispatched_ms=req['created_ms'],
-                price_at_dispatch=(pkt.get('live_tick') or {}).get('last'),
-                latency_ms=lat_ms,
-                model=model,
-                now_ms=now,
-            )
-            self.runtime.store.complete_host_request(
-                request_id, response=response, usage=usage, host_meta=host_meta,
-                expected_claim_epoch=expected_claim_epoch, ts_ms=now,
-            )
+            with self.runtime.store.atomic():
+                chk = self.runtime.store.verify_active_claim(
+                    request_id,
+                    expected_claim_epoch=expected_claim_epoch,
+                    expected_claimant=claimant_arg,
+                    now_ms=now,
+                    trusted_internal_override=trusted_internal_override,
+                )
+                if not chk['ok']:
+                    out_rej = {k: v for k, v in chk.items() if k not in ('ok', 'request')}
+                    out_rej['execution_authorized'] = False
+                    return out_rej
+                res = self.runtime.tier3.commit_async_consultation(
+                    plan_id=req['plan_id'],
+                    budget_id=req['budget_id'],
+                    snapshot=req['staleness_snapshot'],
+                    response=merged_resp,
+                    episode_key=pkt.get('episode_key') or 'host_bridge',
+                    reason=pkt.get('wake_reason') or 'tier3_host',
+                    priority=req['priority'],
+                    dispatched_ms=req['created_ms'],
+                    price_at_dispatch=(pkt.get('live_tick') or {}).get('last'),
+                    latency_ms=lat_ms,
+                    model=model,
+                    now_ms=now,
+                )
+                self.runtime.store.complete_host_request(
+                    request_id, response=response, usage=usage, host_meta=host_meta,
+                    expected_claim_epoch=expected_claim_epoch, expected_claimant=claimant_arg,
+                    trusted_internal_override=trusted_internal_override, ts_ms=now,
+                )
+                thread_st = self.runtime.store.update_c05_thread_state(increment_turns=True, ts_ms=now)
             return {
                 'status': 'committed', 'kind': kind, 'request_id': request_id,
                 'consultation_result': res,
-                'shared_c05_thread': self.runtime.store.update_c05_thread_state(increment_turns=True, ts_ms=now),
+                'shared_c05_thread': thread_st,
                 'execution_authorized': False,
             }
 
@@ -801,64 +947,75 @@ class C05WorkerLoop:
         gap_threshold_ms: Optional[int] = None,
         bars_by_symbol: Optional[Dict[str, List[Dict[str, Any]]]] = None,
     ) -> Optional[Dict[str, Any]]:
-        """Detect meaningful offline/disconnect observation gaps on startup or reconnect and run deterministic recovery.
-
-        Acquires missing historical bars ONLY for affected active symbols + BTC/ETH (V4 first,
-        bounded native fallback), executes `recover_from_offline()` BEFORE ordinary monitoring resumes,
-        enqueues Tier 2 shock if benchmarks moved materially, and enqueues Tier 3 wakes for plans
-        whose deadlines passed offline. Idempotent and crash-recoverable.
-        """
+        """Detect meaningful offline/disconnect observation gaps (or unresolved recovery intervals) and run deterministic recovery."""
         now = store_mod._now_ms() if now_ms is None else int(now_ms)
         last_seen = self.runtime.store.get_meta('last_seen_ms')
-        if last_seen is None:
+        rec_wm = self.runtime.store.get_meta('recovery_watermark_ms')
+        unresolved_prev = self.runtime.store.get_meta('unresolved_recovery_intervals') or {}
+        if last_seen is None and rec_wm is None:
             return None
-        last_seen_i = int(last_seen)
+        last_seen_i = min(int(last_seen), int(rec_wm)) if (last_seen is not None and rec_wm is not None) else int(last_seen if last_seen is not None else rec_wm)
         thresh = int(gap_threshold_ms if gap_threshold_ms is not None else self.offline_gap_threshold_ms)
-        if (now - last_seen_i) < thresh:
+        if not unresolved_prev and (now - last_seen_i) < thresh:
             return None
         active_plans = self.runtime.store.list_plans(states=ACTIVE_PRE_ENTRY_STATES | OPEN_POSITION_STATES)
         if not active_plans:
             self.runtime.store.set_meta('last_seen_ms', now, ts_ms=now)
+            self.runtime.store.set_meta('recovery_watermark_ms', now, ts_ms=now)
+            self.runtime.store.set_meta('unresolved_recovery_intervals', {}, ts_ms=now)
             return None
         affected_syms = sorted({p['symbol'] for p in active_plans} | {'BTCUSDT', 'ETHUSDT'})
         if bars_by_symbol is None:
             gap_bars = self.runtime.hub.fetch_gap_bars(affected_syms, last_seen_ms=last_seen_i, now_ms=now, lane='1m')
         else:
             gap_bars = dict(bars_by_symbol)
-        # Reconstruct benchmark move across the gap from available bars
-        bench_moves = {}
+        v4_ok = not getattr(self.runtime.hub, '_v4_outage', False)
+        # Reconstruct benchmark move across the gap WITH explicit interval coverage verification
+        # (never treat truncated endpoints as full-interval proof!).
+        import c05_shadow as _sh
+        bench_moves: Dict[str, float] = {}
+        bench_coverage: Dict[str, Dict[str, Any]] = {}
         for bsym in ('BTCUSDT', 'ETHUSDT'):
-            bb = gap_bars.get(bsym) or []
+            bb = [b for b in (gap_bars.get(bsym) or ()) if _sh._is_valid_closed_recovery_bar(b, v4_integrity_ok=v4_ok)]
+            bcov = _sh.assess_interval_coverage(bb, start_ms=last_seen_i, end_ms=now, v4_integrity_ok=v4_ok)
+            bench_coverage[bsym] = bcov
             if bb:
-                first_o = float(bb[0].get('o', bb[0].get('c', 0.0)))
-                last_c = float(bb[-1].get('c', 0.0))
+                bb_sorted = sorted(bb, key=lambda b: _sh._bar_bounds(b))
+                first_o = float(bb_sorted[0].get('o', bb_sorted[0].get('c', 0.0)))
+                last_c = float(bb_sorted[-1].get('c', 0.0))
                 if first_o > 0 and last_c > 0:
-                    bench_moves[bsym] = (last_c - first_o) / first_o * 10_000.0
+                    # Only record full-interval shock move if endpoints cover both edges,
+                    # OR record observed move if material (>= threshold) while flagging incomplete coverage.
+                    mv_bps = (last_c - first_o) / first_o * 10_000.0
+                    if bcov['complete'] or abs(mv_bps) >= self.shock_threshold_bps:
+                        bench_moves[bsym] = mv_bps
         max_bench_bps = max((abs(v) for v in bench_moves.values()), default=None)
         rec = self.runtime.recover_from_offline(
             now_ms=now,
             bars_by_symbol=gap_bars,
-            v4_integrity_ok=not getattr(self.runtime.hub, '_v4_outage', False),
+            v4_integrity_ok=v4_ok,
             btc_eth_move_bps=max_bench_bps,
-            has_1m_disambiguation=bool(gap_bars) and all(
-                b.get('source') != 'collector_v4_flow'
-                and (int(b.get('T') or b.get('ct') or 0) - int(b.get('t') or 0)) <= 90_000
-                for bl in gap_bars.values() for b in bl
-            ),
+            has_1m_disambiguation=None,
+            benchmark_coverage=bench_coverage,
         )
-        # Enqueue Tier 2 shock if benchmarks moved materially during the offline gap
+        # Enqueue Tier 2 shock if benchmarks moved materially or benchmark coverage was incomplete across a long gap
         if rec.get('tier2_sentinel_check_recommended'):
+            cov_note = 'complete' if all(c.get('complete') for c in bench_coverage.values()) else 'incomplete_coverage'
             self.enqueue_tier2_for_host(
-                shock_summary=f'Offline gap benchmark move: BTC {bench_moves.get("BTCUSDT", 0.0):+.1f} bps, ETH {bench_moves.get("ETHUSDT", 0.0):+.1f} bps',
+                shock_summary=f'Offline gap benchmark check ({cov_note}): BTC {bench_moves.get("BTCUSDT", 0.0):+.1f} bps, ETH {bench_moves.get("ETHUSDT", 0.0):+.1f} bps',
                 btc_move_bps=bench_moves.get('BTCUSDT', 0.0),
                 eth_move_bps=bench_moves.get('ETHUSDT', 0.0),
                 now_ms=now,
             )
-        # Enqueue Tier 3 wakes for surviving plans whose deadlines passed offline
+        # Enqueue Tier 3 wakes for surviving plans whose deadlines passed offline or history remained incomplete
         for pid in rec.get('tier3_wake_plan_ids') or ():
-            self.enqueue_tier3_for_host(pid, reason='offline_gap_deadline_passed', episode_key=f'offline:{last_seen_i}', now_ms=now)
+            self.enqueue_tier3_for_host(pid, reason='offline_gap_deadline_or_uncertainty', episode_key=f'offline:{last_seen_i}', now_ms=now)
         self.runtime.store.set_meta('last_recovery_summary', {
             'last_seen_ms': last_seen_i, 'now_ms': now, 'gap_ms': rec['gap_ms'],
+            'recovery_watermark_ms': rec['recovery_watermark_ms'],
+            'coverage_completeness': rec['coverage_completeness'],
+            'unresolved_intervals': rec['unresolved_intervals'],
+            'outcome': rec['outcome'], 'reason': rec['reason'],
             'outcomes_count': len(rec['outcomes']), 'tier2_recommended': rec['tier2_sentinel_check_recommended'],
             'tier3_wakes': rec['tier3_wake_plan_ids'],
         }, ts_ms=now)
@@ -869,47 +1026,96 @@ class C05WorkerLoop:
         """Execute one complete non-blocking operational cycle."""
         now = store_mod._now_ms() if now_ms is None else int(now_ms)
 
-        # 0. Automatic offline-gap recovery on startup, WS reconnect, or in-process suspend/resume jump (F-06/S5-02)
+        # 0. Automatic offline-gap recovery on startup, WS reconnect, clock jump, or unresolved intervals (F-06/S4-01..03)
         recovery_res = None
         ws_reconnected = (self._ws_client is not None and self._ws_client.reconnect_count > self._last_ws_reconnect_seen)
         clock_gap = (self._last_tick_now_ms is not None and (now - self._last_tick_now_ms) >= self.offline_gap_threshold_ms)
-        if not self._startup_recovery_checked or ws_reconnected or clock_gap:
+        has_unresolved = bool(self.runtime.store.get_meta('unresolved_recovery_intervals'))
+        retry_unresolved = has_unresolved and (now - self._last_recovery_retry_ms) >= 30_000
+        if not self._startup_recovery_checked or ws_reconnected or clock_gap or retry_unresolved:
             self._startup_recovery_checked = True
+            self._last_recovery_retry_ms = now
             if self._ws_client is not None:
                 self._last_ws_reconnect_seen = self._ws_client.reconnect_count
             recovery_res = self.recover_if_gap(now_ms=now)
         self._last_tick_now_ms = now
 
-        syms = self.runtime.hub.subscribed_symbols(self.runtime.store)
+        # Strategy-driven dependency discovery (cross-symbol, multi-TF, OI, mark/index, L2, V4 lanes)
+        deps = self.runtime.hub.discover_strategy_dependencies(self.runtime.store)
+        syms = deps['all_symbols']
 
-        # 1. Targeted live acquisition (native REST fallback if no fresh WS tick, + targeted klines for passive orders + on-demand L2)
-        acq_info: Dict[str, Any] = {'polled_symbols': [], 'klines_polled': [], 'l2_refreshed': [], 'v4_refreshed': []}
+        # 1. Targeted live acquisition (native REST fallback + strategy-driven multi-TF warmup/refresh + OI + L2)
+        acq_info: Dict[str, Any] = {
+            'polled_symbols': [], 'klines_polled': [], 'bars_warmed': [],
+            'oi_polled': [], 'oi_hist_polled': [], 'l2_refreshed': [], 'v4_refreshed': [],
+        }
         if self.enable_public_network and self.runtime.hub.native_client is not None:
             need_rest = []
+            mark_idx_set = set(deps['mark_index_symbols'])
             for s in syms:
                 tk = self.runtime.hub.latest_tick(s)
-                if tk is None or (now - int(tk['available_ms'])) > int(self.current_tick_interval_s() * 1500):
+                missing_idx = (s in mark_idx_set and (tk is None or tk.get('index') is None))
+                if tk is None or missing_idx or (now - int(tk['available_ms'])) > int(self.current_tick_interval_s() * 1500):
                     need_rest.append(s)
             if need_rest:
                 include_fund = (now - self._last_funding_refresh_ms) >= int(self.funding_refresh_interval_s * 1000)
-                poll = self.runtime.hub.poll_native_ticks(need_rest, include_funding=include_fund, now_ms=now)
+                poll = self.runtime.hub.poll_native_ticks(
+                    need_rest, include_funding=include_fund, mark_index_symbols=mark_idx_set, now_ms=now,
+                )
                 acq_info['polled_symbols'] = poll.get('updated') or []
                 if include_fund and poll.get('updated'):
                     self._last_funding_refresh_ms = now
-            # Targeted executed-bar fallback ONLY for symbols with active passive orders or bar.* metrics
-            passive_syms = self.runtime.hub.passive_bar_symbols(self.runtime.store)
-            if passive_syms:
-                need_klines = []
-                for ps in passive_syms:
-                    lb = self.runtime.hub.latest_bar(ps, '1m', closed_only=False)
-                    if lb is None or (now - int(lb['available_ms'])) > 15_000:
-                        need_klines.append(ps)
-                if need_klines and (now - self._last_kline_poll_ms) >= 5_000:
-                    kpoll = self.runtime.hub.poll_native_klines(need_klines, lane='1m', limit=3, now_ms=now)
-                    acq_info['klines_polled'] = kpoll.get('updated') or []
-                    self._last_kline_poll_ms = now
-            # Targeted L2 ONLY for open positions or active/decision_critical plans (preserves mobile data)
-            crit_syms = {p['symbol'] for p in self.runtime.store.list_positions(status='OPEN')}
+
+            # Strategy-driven multi-timeframe bar warmup & incremental refresh (1m, 5m, 15m, 1h, 4h, 1d)
+            import c05_schema as _ws1
+            for (bsym, blane), need_depth in sorted(deps['bar_requirements'].items()):
+                lane_ms = int(_ws1.LANES.get(blane, 60_000))
+                if blane != '1m':
+                    self.runtime.hub.aggregate_bars_from_1m(bsym, blane)
+                closed_bars = self.runtime.hub.bar_history(bsym, blane, closed_only=True)
+                last_poll = self._last_bar_poll_ms.get((bsym, blane), 0)
+                if len(closed_bars) < need_depth:
+                    if (now - last_poll) >= 5_000:
+                        req_lim = min(500, max(need_depth + 2, 5))
+                        kp = self.runtime.hub.poll_native_klines([bsym], lane=blane, limit=req_lim, now_ms=now)
+                        if kp.get('updated'):
+                            self._last_bar_poll_ms[(bsym, blane)] = now
+                            acq_info['bars_warmed'].append(f'{bsym}:{blane}:{req_lim}')
+                            if blane == '1m':
+                                acq_info['klines_polled'].append(bsym)
+                else:
+                    lb = self.runtime.hub.latest_bar(bsym, blane, closed_only=False)
+                    # Incremental refresh: 1m passive orders every ~15s when stale; higher TFs after new bucket boundary
+                    expected_last_closed = (now // lane_ms) * lane_ms - 1
+                    stale_1m = (blane == '1m' and (lb is None or (now - int(lb['available_ms'])) > 15_000) and (now - last_poll) >= 5_000)
+                    new_htf_bar = (blane != '1m' and (not closed_bars or int(closed_bars[-1]['ct']) < expected_last_closed) and (now - last_poll) >= 15_000)
+                    if stale_1m or new_htf_bar:
+                        kp = self.runtime.hub.poll_native_klines([bsym], lane=blane, limit=3, now_ms=now)
+                        if kp.get('updated'):
+                            self._last_bar_poll_ms[(bsym, blane)] = now
+                            acq_info['klines_polled'].append(f'{bsym}:{blane}')
+
+            # Selective OI snapshot polling ONLY when strategies request snapshot.oi_quantity / snapshot.oi_usd
+            if deps['oi_snapshot_symbols'] and (now - self._last_oi_poll_ms) >= 30_000:
+                oip = self.runtime.hub.poll_native_oi(deps['oi_snapshot_symbols'], now_ms=now)
+                if oip.get('updated'):
+                    self._last_oi_poll_ms = now
+                    acq_info['oi_polled'] = oip['updated']
+
+            # Selective OI history polling ONLY when strategies declare math.oi_change_fraction
+            for (osym, olane), o_need in sorted(deps['oi_period_requirements'].items()):
+                o_hist = self.runtime.hub.oi_period_history(osym, olane)
+                last_o = self._last_oih_poll_ms.get((osym, olane), 0)
+                o_lane_ms = int(_ws1.LANES.get(olane, 300_000))
+                if (len(o_hist) < o_need and (now - last_o) >= 15_000) or (now - last_o) >= max(60_000, o_lane_ms // 2):
+                    o_lim = min(500, max(o_need + 2, 10)) if len(o_hist) < o_need else 5
+                    ohp = self.runtime.hub.poll_native_oi_hist(osym, olane, limit=o_lim, now_ms=now)
+                    if ohp.get('ok'):
+                        self._last_oih_poll_ms[(osym, olane)] = now
+                        acq_info['oi_hist_polled'].append(f'{osym}:{olane}')
+
+            # Targeted L2 ONLY for open positions, active/decision_critical plans, or snapshot.depth_impact_bps dependencies
+            crit_syms = {p['symbol'] for p in self.runtime.store.list_positions(status='OPEN')} | set(deps['l2_symbols'])
             for p in self.runtime.store.list_plans(states=ACTIVE_PRE_ENTRY_STATES):
                 if p.get('profile_tier') in ('active', 'decision_critical'):
                     crit_syms.add(p['symbol'])
@@ -919,11 +1125,12 @@ class C05WorkerLoop:
                         self._last_l2_refresh_ms[s] = now
                         acq_info['l2_refreshed'].append(s)
 
-        # 2. Scheduled short-lived Collector V4 WAL refresh (0 MB network)
+        # 2. Scheduled short-lived Collector V4 WAL refresh across required lanes (0 MB network)
         if self.runtime.hub.collector_v4_path is not None and (now - self._last_v4_refresh_ms) >= int(self.v4_refresh_interval_s * 1000):
             for s in syms:
-                ref = self.runtime.hub.refresh_v4_symbol(s, now_ms=now)
-                if ref.get('flow') or ref.get('profile'):
+                req_v4_lanes = set(deps['v4_requirements'].get(s) or ()) | {'flow', 'profile'}
+                ref = self.runtime.hub.refresh_v4_symbol(s, lanes=sorted(req_v4_lanes), now_ms=now)
+                if any(ref.get(k) for k in ('flow', 'profile', 'benchmark', 'daily')):
                     acq_info['v4_refreshed'].append(s)
             self._last_v4_refresh_ms = now
 

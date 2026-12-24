@@ -372,6 +372,7 @@ class P06AOperationalIntegrationTests(unittest.TestCase):
 
                 # 2. Tier 2 shock via host queue -> routes ONLY to high_positive SOLUSDT, NOT low_idiosyncratic ZECUSDT!
                 t2_enq = worker.enqueue_tier2_for_host(shock_summary='BTC -3% breakdown', btc_move_bps=-300.0, eth_move_bps=-250.0, now_ms=dec + 3000)
+                t2_cl = app.store.claim_host_request(t2_enq['request_id'], claimant='openbot-host-agent', ts_ms=dec + 3200)
                 t2_sub = worker.submit_host_response(
                     t2_enq['request_id'],
                     {
@@ -379,6 +380,7 @@ class P06AOperationalIntegrationTests(unittest.TestCase):
                         'affected_dependencies': ['high_positive'],
                         'per_plan_routing': {p_beta: 'trigger_tier3_reassessment', p_idio: 'trigger_tier3_reassessment'},
                     },
+                    expected_claim_epoch=t2_cl['claim_epoch'],
                     now_ms=dec + 3500,
                 )
                 self.assertEqual(t2_sub['bulletin']['routed_tier3_plan_ids'], [p_beta])
@@ -388,8 +390,10 @@ class P06AOperationalIntegrationTests(unittest.TestCase):
 
                 # 3. Another shock occurs BEFORE host answers Tier 3 -> 6-field staleness guard flags relevance_reevaluate!
                 app.store.register_market_shock('Second leg down', detected_ms=dec + 4000)
+                t3_cl = app.store.claim_host_request(t3_reqs[0]['request_id'], claimant='openbot-host-agent', ts_ms=dec + 4200)
                 t3_sub = worker.submit_host_response(
-                    t3_reqs[0]['request_id'], {'action': 'continue', 'reason': 'stale_view'}, now_ms=dec + 4500,
+                    t3_reqs[0]['request_id'], {'action': 'continue', 'reason': 'stale_view'},
+                    expected_claim_epoch=t3_cl['claim_epoch'], now_ms=dec + 4500,
                 )
                 self.assertFalse(t3_sub['consultation_result']['result']['applied'])
                 self.assertEqual(t3_sub['consultation_result']['result']['validation']['status'], 'relevance_reevaluate')

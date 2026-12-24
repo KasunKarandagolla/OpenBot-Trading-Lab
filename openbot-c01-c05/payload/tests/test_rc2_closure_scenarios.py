@@ -786,10 +786,10 @@ class ScenarioGCrossWorkstreamIntegrationTests(unittest.TestCase):
             srv.server_close()
 
     def test_mcp_hides_basis_health_and_v4_primitives_disclosures(self):
-        # S1-04 & S2-03: basis_health hidden from tools/list, serverInfo.version == 1.4.0-rc2
+        # S1-04 & S2-03: basis_health hidden from tools/list, serverInfo.version == 1.4.0-rc3
         self.assertIn('basis_health', mcp.HIDDEN_COMPAT_TOOLS)
         mcp_src = (RUNTIME / 'c03_mcp.py').read_text(encoding='utf-8')
-        self.assertIn("'version':'1.4.0-rc2'", mcp_src)
+        self.assertIn("'version':'1.4.0-rc3'", mcp_src)
 
         # S2-02: developing_structure explicit insufficient when short, evaluated when >= 8 bars
         short_bars = [{'t': i * 60_000, 'o': 100.0, 'h': 101.0, 'l': 99.0, 'c': 100.5, 'v': 10.0} for i in range(4)]
@@ -814,12 +814,16 @@ class ScenarioGCrossWorkstreamIntegrationTests(unittest.TestCase):
         self.assertEqual(fb['delta_quote_usd_basis'], 'estimated_base_delta_times_vwap')
         self.assertEqual(fb['quote_usd_basis'], 'exact_v4_quote_units')
 
-        # S4-05: Unified funding cadence provenance
+        # S4-04 / S4-05: Aligned C03/C05 funding cadence provenance (never silently defaults omitted symbols to 8h)
         with tempfile.TemporaryDirectory() as td:
             app = rt.C05Runtime(Path(td) / 'c05.sqlite3')
             app.hub.ingest_funding_info([{'symbol': 'SOLUSDT', 'fundingIntervalHours': 4}], fetched_ms=1_800_000_000_000)
             self.assertEqual(app.hub.funding_cadence('SOLUSDT'), (4.0, 'verified_from_fundingInfo'))
-            self.assertEqual(app.hub.funding_cadence('ETHUSDT'), (8.0, 'documented_default_omitted_from_fundingInfo'))
+            self.assertEqual(app.hub.funding_cadence('ETHUSDT'), (None, 'unverified_omitted_from_fundingInfo'))
+            self.assertEqual(
+                app.hub.funding_cadence('ETHUSDT', allow_documented_exchange_default=True),
+                (8.0, 'documented_exchange_default_unverified'),
+            )
 
     def test_prepare_c04_cli_wires_live_evidence_flags_and_usage_file(self):
         # F-05 / S1-01 / S2-01 & S4-06: verify prepare-c04 CLI argument forwarding & usage telemetry helper

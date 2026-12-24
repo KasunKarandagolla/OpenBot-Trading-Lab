@@ -385,10 +385,12 @@ class DailyBandwidthLedger:
         finally:
             conn.close()
 
-    def record_bytes_buffered(self, source, bytes_rx, *, bytes_basis='measured', note='ws_buffered', ts_ms=None):
+    def record_bytes_buffered(self, source, bytes_rx, *, bytes_basis='measured', note='ws_buffered', ts_ms=None, non_blocking=False):
         """Accumulate high-frequency payload bytes (e.g. WebSocket frames) in memory without per-frame SQLite writes.
 
         Flushes in one batched WAL transaction when byte, event, or time threshold is reached.
+        When `non_blocking=True`, threshold flushes run on a lightweight background daemon thread
+        so hot WebSocket callbacks never block on SQLite I/O.
         Call `flush_buffered()` on shutdown or before reading summaries.
         """
         if source not in _LEDGER_SOURCES:
@@ -420,9 +422,37 @@ class DailyBandwidthLedger:
             ):
                 should_flush = True
         if should_flush:
-            self.flush_buffered()
+            if non_blocking:
+                self._trigger_bg_flush()
+            else:
+                self.flush_buffered()
             return True
         return False
+
+    def _trigger_bg_flush(self):
+        with self._buf_lock:
+            if getattr(self, '_bg_flushing', False):
+                return
+            self._bg_flushing = True
+
+            def _bg():
+                try:
+                    self.flush_buffered(_from_bg=True)
+                except Exception:
+                    pass
+                finally:
+                    with self._buf_lock:
+                        self._bg_flushing = False
+
+            t = threading.Thread(target=_bg, name='bw-ledger-flush', daemon=True)
+            self._bg_thread = t
+            t.start()
+
+    def _join_bg_flush(self):
+        with self._buf_lock:
+            t = getattr(self, '_bg_thread', None)
+        if t is not None and t is not threading.current_thread() and t.is_alive():
+            t.join(timeout=5.0)
 
     def unflushed_summary(self):
         with self._buf_lock:
@@ -432,8 +462,10 @@ class DailyBandwidthLedger:
                 'buffered_buckets': len(self._buf),
             }
 
-    def flush_buffered(self, *, ts_ms=None):
+    def flush_buffered(self, *, ts_ms=None, _from_bg=False):
         """Persist all buffered byte totals in a single short-lived WAL transaction."""
+        if not _from_bg:
+            self._join_bg_flush()
         with self._buf_lock:
             if not self._buf:
                 self._last_flush_mono = time.monotonic()

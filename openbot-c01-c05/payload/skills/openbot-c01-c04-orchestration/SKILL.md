@@ -2,7 +2,7 @@
 name: openbot-c01-c04-orchestration
 description: Autonomous same-agent C01–C04 research with automatic authoritative C04 publication, C05 WP2 handover, and Architecture D host consultation bridge (`execution_authorized=false`).
 ---
-# OpenBot Autonomous C01–C05 Research & Shadow Monitoring Orchestration (Architecture D, 1.4.0-rc2)
+# OpenBot Autonomous C01–C05 Research & Shadow Monitoring Orchestration (Architecture D, 1.4.0-rc3)
 
 Preserve the same Market Researcher identity across Session 1 (C01–C03) and fresh-context Session 2 (C04) via native OpenBot `start_task`. Real-money execution remains structurally disabled (`execution_authorized=false`). Legacy Basis tools and V3 `collector_admin.py sync` are permanently retired; Collector V4 is managed by the local Rust plugin (`collector_v4.sqlite3`, WAL mode).
 

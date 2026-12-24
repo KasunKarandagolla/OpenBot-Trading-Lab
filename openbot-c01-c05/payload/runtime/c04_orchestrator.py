@@ -14,7 +14,7 @@ import sys
 import time
 import uuid
 
-ORCHESTRATOR_VERSION = '1.4.0-rc2'
+ORCHESTRATOR_VERSION = '1.4.0-rc3'
 DEFAULT_RELEASE_DIR = Path(__file__).resolve().parents[1]
 DEFAULT_C04_SKILL_NAME = 'openbot-opportunity-research'
 DEFAULT_C04_SKILL_ID = 'resolve-enabled-skill-by-name-on-current-agent'
@@ -1091,17 +1091,23 @@ def recover_interrupted_c04(
     *,
     bundle_dir=None,
     release_dir=None,
+    c05_inbox_dir=None,
     allow_abort_uncommitted=False,
 ):
-    """Idempotently recover an interrupted C04 session without breaking fencing or concurrency."""
+    """Idempotently recover an interrupted C04 session, handover, inbox delivery, and lease (S1-01)."""
     cfg = _read_json_nosym(c04_config_path)
     bdir = Path(bundle_dir).resolve() if bundle_dir else (Path(cfg['output_dir']).resolve() / 'c04_offline_bundle')
     rp = bdir / 'publication_receipt.json'
     state_dir = Path(cfg['registry_path']).resolve().parent
 
-    # Path A: Receipt exists or sealed bundle was already committed -> reconcile receipt + release lease
+    # Path A: Receipt exists or sealed bundle was already committed -> reconcile receipt + handover + inbox + lease
     if rp.is_file() or (bdir / 'bundle_receipt.json').is_file():
-        rec = reconcile_publication_receipt(c04_config_path, bundle_dir=bdir, release_dir=release_dir)
+        rec = reconcile_publication_receipt(
+            c04_config_path,
+            bundle_dir=bdir,
+            release_dir=release_dir,
+            c05_inbox_dir=c05_inbox_dir,
+        )
         if rec.get('status') in ('already_present', 'recovered'):
             return rec
 

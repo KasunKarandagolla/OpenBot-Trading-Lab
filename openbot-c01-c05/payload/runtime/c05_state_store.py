@@ -23,7 +23,9 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import sqlite3
+import threading
 import time
 import uuid
 from contextlib import contextmanager
@@ -292,6 +294,7 @@ class C05StateStore:
     def __init__(self, path: Any):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._tx_local = threading.local()
         conn = sqlite3.connect(str(self.path), timeout=5.0)
         try:
             conn.execute('PRAGMA busy_timeout=5000;')
@@ -326,11 +329,39 @@ class C05StateStore:
 
     @contextmanager
     def _tx(self):
+        """Re-entrant SQLite `BEGIN IMMEDIATE` transaction with nested SAVEPOINTs.
+
+        Outer `atomic()` / `_tx()` acquires a single `BEGIN IMMEDIATE` write lock
+        and commits all nested store calls atomically (or rolls back ALL of them
+        on any failure/stale-claim rejection). Never held across network/LLM calls.
+        """
+        active = getattr(self._tx_local, 'conn', None)
+        if active is not None:
+            depth = int(getattr(self._tx_local, 'depth', 1)) + 1
+            self._tx_local.depth = depth
+            sp = f'sp_{depth}'
+            active.execute(f'SAVEPOINT {sp};')
+            try:
+                yield active
+                active.execute(f'RELEASE SAVEPOINT {sp};')
+            except BaseException:
+                try:
+                    active.execute(f'ROLLBACK TO SAVEPOINT {sp};')
+                    active.execute(f'RELEASE SAVEPOINT {sp};')
+                except sqlite3.Error:
+                    pass
+                raise
+            finally:
+                self._tx_local.depth = depth - 1
+            return
+
         conn = sqlite3.connect(str(self.path), timeout=5.0, isolation_level=None)
         conn.row_factory = sqlite3.Row
         try:
             conn.execute('PRAGMA busy_timeout=5000;')
             conn.execute('BEGIN IMMEDIATE;')
+            self._tx_local.conn = conn
+            self._tx_local.depth = 1
             yield conn
             conn.execute('COMMIT;')
         except BaseException:
@@ -340,10 +371,22 @@ class C05StateStore:
                 pass
             raise
         finally:
+            self._tx_local.conn = None
+            self._tx_local.depth = 0
             conn.close()
 
     @contextmanager
+    def atomic(self):
+        """Execute multiple store operations inside one ACID `BEGIN IMMEDIATE` transaction."""
+        with self._tx() as conn:
+            yield conn
+
+    @contextmanager
     def _ro(self):
+        active = getattr(self._tx_local, 'conn', None)
+        if active is not None:
+            yield active
+            return
         conn = sqlite3.connect(str(self.path), timeout=5.0)
         conn.row_factory = sqlite3.Row
         try:
@@ -706,9 +749,11 @@ class C05StateStore:
         updates: Dict[str, Any],
         reason: str,
         is_protective: bool = False,
+        max_cluster_risk_usd: Optional[float] = None,
         ts_ms: Optional[int] = None,
     ) -> Dict[str, Any]:
-        """In-place revision incrementing plan_revision with CAS + cumulative lineage risk enforcement."""
+        """In-place revision incrementing plan_revision with CAS, position-stop integrity,
+        cluster/conflict reservation sync, and cumulative lineage risk enforcement."""
         now = _now_ms() if ts_ms is None else int(ts_ms)
         with self._tx() as conn:
             row = conn.execute('SELECT * FROM plans WHERE plan_id=?', (plan_id,)).fetchone()
@@ -718,6 +763,12 @@ class C05StateStore:
                 raise TerminalStateError(f'cannot revise terminal plan {plan_id} ({row["state"]})')
             if row['plan_revision'] != expected_revision:
                 raise RevisionConflictError(f'expected rev {expected_revision}, actual {row["plan_revision"]}')
+            # S3-10: Explicitly reject unsupported direction changes rather than silently ignoring them!
+            if 'direction' in updates and updates['direction'] != row['direction']:
+                raise C05StateError(
+                    f'direction change ({row["direction"]!r} -> {updates["direction"]!r}) is not supported in revise_plan_in_place; '
+                    'use fork_new_plan or close/cancel instead'
+                )
             plan_obj = json.loads(row['plan_json'])
             dep_obj = json.loads(row['dependency_json'])
             for k, v in updates.items():
@@ -729,9 +780,24 @@ class C05StateStore:
                     plan_obj['market_dependency_profile'] = dep_obj
                 else:
                     plan_obj[k] = copy.deepcopy(v)
+            open_pos = conn.execute(
+                "SELECT * FROM positions WHERE plan_id=? AND status='OPEN'", (plan_id,)
+            ).fetchone()
+            # S3-09: Never allow stop_level=None or non-positive stop on an OPEN position (prevents plan/position divergence!)
+            new_stop = (plan_obj.get('stops_and_targets') or {}).get('stop_level')
+            if open_pos is not None:
+                if (
+                    new_stop is None
+                    or isinstance(new_stop, bool)
+                    or not isinstance(new_stop, (int, float))
+                    or not math.isfinite(float(new_stop))
+                    or float(new_stop) <= 0.0
+                ):
+                    raise RiskInvariantError(
+                        f'cannot clear or invalidate stop_level ({new_stop!r}) while simulated position {open_pos["position_id"]} is OPEN'
+                    )
             # Deterministically evaluate cumulative risk across the ENTIRE exposure lineage
             # (NEVER trust caller/LLM `is_protective=True` as a blanket bypass!).
-            new_stop = (plan_obj.get('stops_and_targets') or {}).get('stop_level')
             new_max_risk = float((plan_obj.get('sizing_and_costs') or {}).get('max_dollar_risk_usd') or row['owner_authorized_risk_usd'])
             before_lin = self._lineage_risk_snapshot(conn, row['exposure_lineage_id'])
             after_lin = self._lineage_risk_snapshot(
@@ -739,7 +805,7 @@ class C05StateStore:
                 row['exposure_lineage_id'],
                 override_open_plan_id=plan_id,
                 override_stop_level=float(new_stop) if new_stop is not None else None,
-                override_direction=plan_obj.get('direction') or row['direction'],
+                override_direction=row['direction'],
             )
             auth_risk = before_lin['owner_authorized_risk_usd']
             # No flag may ever inflate owner_authorized_risk_usd!
@@ -767,6 +833,42 @@ class C05StateStore:
                         f'pre-entry revision risk exceeds remaining exposure-lineage capacity: '
                         f'{round(prior_consumed + new_max_risk, 6)} > {auth_risk}'
                     )
+            # S3-10: Synchronize legitimate cluster_id / conflict_group revisions with portfolio_reservations atomically!
+            new_cluster = row['cluster_id']
+            if 'cluster_id' in updates:
+                new_cluster = updates['cluster_id']
+            elif 'cluster_ids' in updates and isinstance(updates['cluster_ids'], list):
+                new_cluster = updates['cluster_ids'][0] if updates['cluster_ids'] else None
+            new_cg = updates['conflict_group'] if 'conflict_group' in updates else row['conflict_group']
+            active_res = conn.execute(
+                "SELECT reserved_risk_usd, cluster_id, conflict_group FROM portfolio_reservations WHERE plan_id=? AND status='ACTIVE'",
+                (plan_id,),
+            ).fetchone()
+            if active_res is not None and (new_cluster != active_res['cluster_id'] or new_cg != active_res['conflict_group']):
+                if new_cg:
+                    cg_hit = conn.execute(
+                        "SELECT plan_id FROM portfolio_reservations WHERE conflict_group=? AND status='ACTIVE' AND plan_id!=?",
+                        (new_cg, plan_id),
+                    ).fetchone()
+                    if cg_hit is not None:
+                        raise RiskInvariantError(
+                            f'revised conflict_group {new_cg!r} already occupied by active plan {cg_hit["plan_id"]}'
+                        )
+                if new_cluster and max_cluster_risk_usd is not None and new_cluster != active_res['cluster_id']:
+                    cl_used = float(conn.execute(
+                        "SELECT COALESCE(SUM(reserved_risk_usd), 0.0) FROM portfolio_reservations "
+                        "WHERE cluster_id=? AND status='ACTIVE' AND plan_id!=?",
+                        (new_cluster, plan_id),
+                    ).fetchone()[0])
+                    if cl_used + float(active_res['reserved_risk_usd']) > float(max_cluster_risk_usd) + 1e-6:
+                        raise RiskInvariantError(
+                            f'revised cluster {new_cluster!r} exceeds capacity: '
+                            f'{round(cl_used + float(active_res["reserved_risk_usd"]), 6)} > {max_cluster_risk_usd}'
+                        )
+                conn.execute(
+                    "UPDATE portfolio_reservations SET cluster_id=?, conflict_group=?, updated_ms=? WHERE plan_id=? AND status='ACTIVE'",
+                    (new_cluster, new_cg, now, plan_id),
+                )
             new_rev = row['plan_revision'] + 1
             ledger = json.loads(row['decision_ledger_json'])
             ledger.append({
@@ -776,10 +878,10 @@ class C05StateStore:
                 'cumulative_risk_after_usd': after_lin['cumulative_risk_usd'],
             })
             conn.execute(
-                'UPDATE plans SET plan_revision=?, plan_json=?, dependency_json=?, decision_ledger_json=?, updated_ms=? WHERE plan_id=?',
-                (new_rev, _dumps(plan_obj), _dumps(dep_obj), _dumps(ledger[-64:]), now, plan_id),
+                'UPDATE plans SET plan_revision=?, cluster_id=?, conflict_group=?, plan_json=?, dependency_json=?, decision_ledger_json=?, updated_ms=? WHERE plan_id=?',
+                (new_rev, new_cluster, new_cg, _dumps(plan_obj), _dumps(dep_obj), _dumps(ledger[-64:]), now, plan_id),
             )
-            if new_stop is not None:
+            if new_stop is not None and open_pos is not None:
                 conn.execute("UPDATE positions SET stop_level=? WHERE plan_id=? AND status='OPEN'", (float(new_stop), plan_id))
             conn.execute(
                 'INSERT OR IGNORE INTO events(event_id,plan_id,position_id,ts_ms,event_type,epistemic_class,payload_json) '
@@ -1471,6 +1573,74 @@ class C05StateStore:
             row = conn.execute('SELECT * FROM host_requests WHERE request_id=?', (request_id,)).fetchone()
             return self._row_to_host_request(row)
 
+    def verify_active_claim(
+        self,
+        request_id: str,
+        *,
+        expected_claim_epoch: Optional[int] = None,
+        expected_claimant: Optional[str] = None,
+        now_ms: Optional[int] = None,
+        trusted_internal_override: bool = False,
+    ) -> Dict[str, Any]:
+        """Validate claim ownership, epoch, status, and deadline inside the current transaction.
+
+        Pending requests CANNOT bypass mandatory claim authorization unless
+        `trusted_internal_override=True` is explicitly provided for internal recovery.
+        """
+        now = _now_ms() if now_ms is None else int(now_ms)
+        with self._ro() as conn:
+            row = conn.execute('SELECT * FROM host_requests WHERE request_id=?', (request_id,)).fetchone()
+            if row is None:
+                return {'ok': False, 'status': 'unknown_request', 'request_id': request_id}
+            req = self._row_to_host_request(row)
+            if req['status'] not in ('pending', 'claimed'):
+                return {
+                    'ok': False, 'status': 'already_finalized', 'request_status': req['status'],
+                    'request_id': request_id, 'request': req,
+                }
+            if not trusted_internal_override:
+                if req['status'] == 'pending':
+                    return {
+                        'ok': False, 'status': 'unclaimed_request_rejected', 'request_id': request_id,
+                        'actual_claim_epoch': int(req['claim_epoch']),
+                        'reason': 'host_request must be claimed with a valid claim_epoch before submitting a response',
+                        'request': req,
+                    }
+                if expected_claim_epoch is None:
+                    return {
+                        'ok': False, 'status': 'missing_claim_epoch_rejected', 'request_id': request_id,
+                        'actual_claim_epoch': int(req['claim_epoch']),
+                        'reason': 'expected_claim_epoch is mandatory when submitting a response for a claimed request',
+                        'request': req,
+                    }
+                if int(req['claim_epoch']) != int(expected_claim_epoch):
+                    return {
+                        'ok': False, 'status': 'stale_claim_rejected', 'request_id': request_id,
+                        'expected_claim_epoch': int(expected_claim_epoch),
+                        'actual_claim_epoch': int(req['claim_epoch']),
+                        'request': req,
+                    }
+                if expected_claimant is not None and req.get('claimant') and req['claimant'] != str(expected_claimant):
+                    return {
+                        'ok': False, 'status': 'claimant_mismatch_rejected', 'request_id': request_id,
+                        'expected_claimant': str(expected_claimant), 'actual_claimant': req['claimant'],
+                        'request': req,
+                    }
+                if req.get('deadline_ms') is not None and now > int(req['deadline_ms']):
+                    return {
+                        'ok': False, 'status': 'claim_expired_rejected', 'request_id': request_id,
+                        'deadline_ms': int(req['deadline_ms']), 'now_ms': now,
+                        'request': req,
+                    }
+            elif expected_claim_epoch is not None and int(req['claim_epoch']) != int(expected_claim_epoch):
+                return {
+                    'ok': False, 'status': 'stale_claim_rejected', 'request_id': request_id,
+                    'expected_claim_epoch': int(expected_claim_epoch),
+                    'actual_claim_epoch': int(req['claim_epoch']),
+                    'request': req,
+                }
+            return {'ok': True, 'request': req}
+
     def complete_host_request(
         self,
         request_id: str,
@@ -1480,19 +1650,28 @@ class C05StateStore:
         host_meta: Optional[Dict[str, Any]] = None,
         status: str = 'completed',
         expected_claim_epoch: Optional[int] = None,
+        expected_claimant: Optional[str] = None,
         trusted_internal_override: bool = False,
         ts_ms: Optional[int] = None,
     ) -> Dict[str, Any]:
         now = _now_ms() if ts_ms is None else int(ts_ms)
         with self._tx() as conn:
-            existing = conn.execute('SELECT status, claim_epoch FROM host_requests WHERE request_id=?', (request_id,)).fetchone()
-            if existing is None:
-                raise C05StateError(f'unknown host_request: {request_id}')
-            if existing['status'] == 'claimed' and expected_claim_epoch is None and not trusted_internal_override:
-                raise C05StateError(f'expected_claim_epoch is mandatory when completing claimed host_request: {request_id}')
+            chk = self.verify_active_claim(
+                request_id,
+                expected_claim_epoch=expected_claim_epoch,
+                expected_claimant=expected_claimant,
+                now_ms=now,
+                trusted_internal_override=trusted_internal_override,
+            )
+            if not chk['ok']:
+                raise C05StateError(f"host_request fencing rejected ({chk['status']}): {request_id}")
             clauses = ["request_id=?", "status IN ('pending','claimed')"]
             params: List[Any] = [request_id]
-            if expected_claim_epoch is not None:
+            if not trusted_internal_override:
+                clauses[1] = "status='claimed'"
+                clauses.append("claim_epoch=?")
+                params.append(int(expected_claim_epoch))
+            elif expected_claim_epoch is not None:
                 clauses.append("claim_epoch=?")
                 params.append(int(expected_claim_epoch))
             cur = conn.execute(
@@ -1506,19 +1685,33 @@ class C05StateStore:
                 ],
             )
             if cur.rowcount != 1:
-                raise C05StateError(f'host_request not pending/claimed or claim_epoch mismatch: {request_id}')
+                raise C05StateError(f'host_request CAS update failed: {request_id}')
             row = conn.execute('SELECT * FROM host_requests WHERE request_id=?', (request_id,)).fetchone()
             return self._row_to_host_request(row)
 
     def fail_host_request(
         self, request_id: str, *, error: str, status: str = 'failed',
-        expected_claim_epoch: Optional[int] = None, ts_ms: Optional[int] = None,
+        expected_claim_epoch: Optional[int] = None, expected_claimant: Optional[str] = None,
+        trusted_internal_override: bool = False, ts_ms: Optional[int] = None,
     ) -> Optional[Dict[str, Any]]:
         now = _now_ms() if ts_ms is None else int(ts_ms)
         with self._tx() as conn:
+            chk = self.verify_active_claim(
+                request_id,
+                expected_claim_epoch=expected_claim_epoch,
+                expected_claimant=expected_claimant,
+                now_ms=now,
+                trusted_internal_override=trusted_internal_override,
+            )
+            if not chk['ok']:
+                return None
             clauses = ["request_id=?", "status IN ('pending','claimed')"]
             params: List[Any] = [request_id]
-            if expected_claim_epoch is not None:
+            if not trusted_internal_override:
+                clauses[1] = "status='claimed'"
+                clauses.append("claim_epoch=?")
+                params.append(int(expected_claim_epoch))
+            elif expected_claim_epoch is not None:
                 clauses.append("claim_epoch=?")
                 params.append(int(expected_claim_epoch))
             cur = conn.execute(

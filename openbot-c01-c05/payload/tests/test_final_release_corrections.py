@@ -160,7 +160,11 @@ class FinalReleaseCorrectionsTests(unittest.TestCase):
             app.hub.ingest_funding_snapshot('ETHUSDT', last_funding_rate=0.0001, mark_price=2000.0,
                                             next_funding_time_ms=dec + 3600_000, observation_ms=dec, available_ms=dec + 500)
             self.assertEqual(app.hub.funding_cadence('SOLUSDT'), (4.0, 'verified_from_fundingInfo'))
-            self.assertEqual(app.hub.funding_cadence('ETHUSDT'), (8.0, 'documented_default_omitted_from_fundingInfo'))
+            self.assertEqual(app.hub.funding_cadence('ETHUSDT'), (None, 'unverified_omitted_from_fundingInfo'))
+            self.assertEqual(
+                app.hub.funding_cadence('ETHUSDT', allow_documented_exchange_default=True),
+                (8.0, 'documented_exchange_default_unverified'),
+            )
 
             view = rt.V2MetricView(app.hub, plan_metrics={'remaining_r_ratio': 0.4})
             m_flow = {'id': 'f', 'capability': 'v4.flow_delta_fraction', 'symbol': 'BTCUSDT', 'lane': '5m', 'params': {}, 'max_age_ms': 600_000, 'required': True}
