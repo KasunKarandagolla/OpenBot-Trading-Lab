@@ -57,6 +57,15 @@ def evaluate_passive_limit_fill(
     - Touch-only WITHOUT sufficient volume evidence logs `touched_unfilled`.
     - Always discloses `queue_position_certainty: False`.
     """
+    if not isinstance(bar, dict) or bar.get('evidence_kind') == 'quote_only' or bar.get('h') is None or bar.get('l') is None:
+        return {
+            'filled': False,
+            'fill_status': 'waiting_bar_evidence',
+            'fill_price': None,
+            'fill_confidence': 'unverified_quote_only',
+            'queue_position_certainty': False,
+            'queue_disclosure': 'Quote-only update or missing executed bar evidence; passive limit order left unfilled conservatively.',
+        }
     hi = float(bar['h'])
     lo = float(bar['l'])
     vol = float(bar.get('v') or bar.get('qv') or 0.0)
@@ -316,12 +325,14 @@ class ShadowExecutionEngine:
         settlement_ts_ms: int,
         rate_pct: float,
         mark_price: float,
-        cadence_hours: float,
+        cadence_hours: Optional[float] = None,
+        cadence_source: Optional[str] = None,
         epistemic_class: str = 'hypothetical_simulated_execution',
     ) -> Dict[str, Any]:
         """Idempotently accrue cadence-matched funding while position is open.
 
         Positive funding_usd = paid cost; negative = credit received.
+        Never fabricates an assumed 8h cadence when cadence is unavailable.
         """
         event_id = f'fund:{position_id}:{settlement_ts_ms}'
         with self.store._tx() as conn:
@@ -342,9 +353,22 @@ class ShadowExecutionEngine:
                 'INSERT INTO events(event_id,plan_id,position_id,ts_ms,event_type,epistemic_class,payload_json) '
                 'VALUES(?,?,?,?,?,?,?)',
                 (event_id, pos['plan_id'], position_id, settlement_ts_ms, 'SIM_FUNDING_ACCRUAL', epistemic_class,
-                 store_mod._dumps({'rate_pct': rate_pct, 'cadence_hours': cadence_hours, 'mark_price': mark_price, 'funding_cost_usd': funding_cost_usd})),
+                 store_mod._dumps({
+                     'rate_pct': rate_pct,
+                     'cadence_hours': cadence_hours,
+                     'cadence_source': cadence_source or ('supplied' if cadence_hours is not None else 'unknown'),
+                     'mark_price': mark_price,
+                     'funding_cost_usd': funding_cost_usd,
+                 })),
             )
-            return {'status': 'accrued', 'funding_cost_usd': funding_cost_usd, 'incurred_funding_usd': new_funding, 'execution_authorized': False}
+            return {
+                'status': 'accrued',
+                'funding_cost_usd': funding_cost_usd,
+                'incurred_funding_usd': new_funding,
+                'cadence_hours': cadence_hours,
+                'cadence_source': cadence_source or ('supplied' if cadence_hours is not None else 'unknown'),
+                'execution_authorized': False,
+            }
 
     def exit_position(
         self,

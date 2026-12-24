@@ -14,7 +14,7 @@ import sys
 import time
 import uuid
 
-ORCHESTRATOR_VERSION = '1.3.2-rc3'
+ORCHESTRATOR_VERSION = '1.4.0-rc1'
 DEFAULT_RELEASE_DIR = Path(__file__).resolve().parents[1]
 DEFAULT_C04_SKILL_NAME = 'openbot-opportunity-research'
 DEFAULT_C04_SKILL_ID = 'resolve-enabled-skill-by-name-on-current-agent'
@@ -71,7 +71,7 @@ def _write_json_atomic(path, obj):
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     raw = json.dumps(obj, indent=2, ensure_ascii=False, allow_nan=False) + '\n'
-    tmp = p.with_name(f'.{uuid.uuid4().hex}.tmp')
+    tmp = p.with_name(f'.{uuid.uuid4().hex[:12]}.tmp')
     try:
         with tmp.open('x', encoding='utf-8', newline='\n') as f:
             f.write(raw)

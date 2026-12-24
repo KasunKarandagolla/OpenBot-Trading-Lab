@@ -746,7 +746,7 @@ def _write_snapshot_sqlite(
     snap_path = rdir / 'evidence_snapshot.sqlite'
     if snap_path.exists():
         raise FileExistsError(f'immutable evidence_snapshot already exists: {snap_path}')
-    tmp_path = rdir / f'.evidence_snapshot.{os.getpid()}.tmp'
+    tmp_path = rdir / f'.evsnap.{os.getpid()}.tmp'
     if tmp_path.exists():
         tmp_path.unlink()
 

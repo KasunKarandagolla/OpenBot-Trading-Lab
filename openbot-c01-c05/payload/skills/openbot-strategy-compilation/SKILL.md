@@ -3,11 +3,11 @@ name: openbot-strategy-compilation
 description: Compile authoritative C04 opportunities into individualized C05 Architecture D plans (openbot-c05-plan-v2) in configurable batches; never execute real trades.
 ---
 
-# C05 Strategy Compilation (P04 — Architecture D / Blueprint §3.1)
+# C05 Strategy Compilation & Shared Management (Architecture D, Release 1.4.0-rc1)
 
 Compile authoritative C04 opportunities (delivered via `c05_wp2_handover.json` with a stable `bundle_id`) into individualized C05 plans (`openbot-c05-plan-v2`). **Real-money execution remains structurally disabled (`execution_authorized=false`).** Legacy WP1 uniform `1+2 distinct-bar` templates, `REVIEW`-only management, and universal 8-hour tactical expiry are **retired**.
 
-> **Scope note:** Continuous Tier 1/2/3 runtime, portfolio coordinator, and realistic shadow execution lifecycle land in **P05**. P04 owns the individualized compilation contract, configurable batch compiler, and idempotent authoritative C04 → C05 handover.
+> **Architecture note:** Continuous Tier 1/2/3 shadow monitoring (`c05_worker.py` launched via `c05_monitor.cmd`), portfolio coordination, and realistic shadow execution are active under Architecture D. **Jackal** is the single intelligence agent across C01–C05 using one shared persistent C05 thread for compilation, Tier 2 shared reasoning, and Tier 3 individualized consultations (SQLite and the evidence hub remain authoritative, not chat history).
 
 ## 1. Configurable Batch Compilation
 - Compile related, correlated, or same-book C04 opportunities together (initial configurable default: **2–4 related plans per call**, grouped by cluster/book via `c05_compiler.plan_compilation_batches`).
@@ -28,7 +28,7 @@ Every `prepare` plan defines:
 3. **Liquidity-Sensitive Sizing & Honest Costs:** LLM-selected `reference_notional_usd` within owner-configured `[min_notional_usd, max_notional_usd]` bounds (zero forced `$10k`/`$25k`/`$100k` buckets), `max_dollar_risk_usd`, `order_type`, assumed maker/taker bps (`fee_source: "assumed_config"`, `verified_account_fees: null`), and cadence-matched expected funding accrual.
 4. **Revisable `market_dependency_profile`:** `btc_sensitivity`, `eth_sensitivity` (`high_positive | moderate_positive | inverse | low_idiosyncratic`), `regime_assumptions`, `shock_routing_hints`, and `dependency_revision` (revisable as correlations shift).
 5. **Structured Worker Instructions (Zero Arbitrary Code):** Reuse `c05_schema` Kleene 3-valued structured AST expressions (`confirmation_expr`, `invalidation_expr`). Never emit Python, shell, SQL, or eval strings.
-6. **Management Rules:** Concrete individualized `management_rules` (`HOLD`, `PARTIAL_EXIT`, `MOVE_PROTECTION`, `REDUCE`, `EXIT`, `REASSESS`, `TIME_STOP`)—never `REVIEW`-only.
+6. **Management Rules:** Concrete individualized `management_rules` (`HOLD`, `PARTIAL_EXIT`, `MOVE_PROTECTION`, `REDUCE`, `EXIT`, `REASSESS`, `TIME_STOP`)—never `REVIEW`-only. Automated executable rules (`PARTIAL_EXIT`, `MOVE_PROTECTION`, `REDUCE`, `EXIT`, `TIME_STOP`) **must** supply a structured Kleene 3-valued `when` AST expression; free-text `trigger` strings alone are rejected for executable actions.
 7. **Worker Autonomy, Wake Triggers & Deterministic Fallback:** Specify `worker_autonomy.authorized_actions`, `wake_triggers` with `adaptive_cooldown_ms` (**no fixed per-plan consultation caps**), and `fallback_behavior` (explicit `open_position_protective_action` + `pre_entry_rule`) for LLM outages or budget exhaustion.
 
 ## 4. Idempotency & Continuity

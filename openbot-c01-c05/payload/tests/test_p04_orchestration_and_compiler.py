@@ -88,8 +88,10 @@ def _sample_prepare_plan(bundle_id, oid, sym, decision_ms, *, style='breakout_ac
         'confirmation_expr': {'kind': 'cmp', 'metric': 'px', 'op': 'gte', 'value': '100.5'},
         'invalidation_expr': {'kind': 'cmp', 'metric': 'px', 'op': 'lt', 'value': '98'},
         'management_rules': [
-            {'id': 'tp1', 'action': 'PARTIAL_EXIT', 'fraction': 0.5, 'trigger': 'price >= 106'},
-            {'id': 'be', 'action': 'MOVE_PROTECTION', 'target': 'entry_mid', 'trigger': 'after tp1'},
+            {'id': 'tp1', 'action': 'PARTIAL_EXIT', 'fraction': 0.5, 'trigger': 'price >= 106',
+             'when': {'kind': 'cmp', 'metric': 'px', 'op': 'gte', 'value': '106'}},
+            {'id': 'be', 'action': 'MOVE_PROTECTION', 'target': 'entry_mid', 'trigger': 'after tp1',
+             'when': {'kind': 'cmp', 'metric': 'px', 'op': 'gte', 'value': '106'}},
         ],
         'worker_autonomy': {'authorized_actions': ['enter_in_region', 'partial_exit_tp1', 'move_stop_be']},
         'wake_triggers': {'conditions': ['btc_regime_shock'], 'adaptive_cooldown_ms': 300_000},

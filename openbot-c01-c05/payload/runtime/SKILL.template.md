@@ -3,7 +3,7 @@ name: openbot-integrated-market-research
 description: Perform fresh or follow-up evidence-grounded C01–C03 Binance USD-M USDT perpetual market research; acquire, understand, anticipate, discover and investigate with installed analytical resources. Research only.
 ---
 
-# Integrated Market Researcher — 1.3.2-rc3
+# Integrated Market Researcher — 1.4.0-rc1
 
 Use this skill when the owner requests fresh market research. Research only—no orders, account access, credentials, provider workarounds, or C04/C05 work. One active run at a time; coordinate acquisition through shared run tools. Use local read-only **Collector V4** (`COLLECTOR_GUIDE.md`, `0 MB` network) and native Binance feeds. **Basis is permanently retired** from active runtime dependencies.
 
@@ -26,7 +26,7 @@ Quote absolute paths in shell commands. Use native MCP when bound or `c03_tool.p
 
 4. **C03 (Discovery & Handover `v1.1`):** Read `runtime/SKILL.md`, `COMMON_RESEARCH_MISSION.md`, `SHARED_INTELLIGENCE.md`, and `C03_RESEARCH_GUIDANCE.md` once. Call `capabilities` once (cached per run/session). Discover across the full eligible `COIN` universe (`4H`/`1H`/`15M`) using `batch_measure` / `batch_measure_multi_lane`, `normalized_positioning_snapshot`, `broad_positioning_survey`, `batch_candidate_bundle` (or `targeted_positioning` + liquidity-sensitive `native_l2_depth`), `candidate_correlation_matrix`, `candidate_dossier`, `v4_primitives`, `inspect_result_table` (`slices`, `format="compact"`), `run_local_python` (`core.*`), and pinned Collector V4 `collector_market` / `collector_cards` / `collector_detail` (**Basis is retired**). Retain all nearby multi-TF causal references and `G3` hygiene. Publish `C03_RESEARCH.md` via `render_report`, emit `research/c03_out/c03_handover.json` (`v1.1`), and stage `research/intelligence_state_candidate.json` (`v2`) preserving full priority hypothesis lineage with explicit dispositions.
 
-5. **Optional Revalidation & Publication:** Use `revalidate --run-id <id> --symbols ... --authorize-public-network` only if a time-sensitive claim needs a separate post-cutoff observation. Call `finish --run-id <id>` (with `--partial`/`--degraded` if applicable) to validate `c03_handover.json`, audit hypothesis lineage, export immutable `evidence_snapshot.sqlite`, promote referenced evidence handles, and publish revision-checked `state/intelligence_state.json`.
+5. **Optional Revalidation & Publication:** Use `revalidate --run-id <id> --symbols ... --authorize-public-network` only if a time-sensitive claim needs a separate post-cutoff observation. Call `finish --run-id <id> --keep-lease-for-c04` for the combined C01–C05 workflow (or `--release-lease` for C03-only terminal work; add `--partial`/`--degraded` if applicable) to validate `c03_handover.json`, audit hypothesis lineage, export immutable `evidence_snapshot.sqlite`, promote referenced evidence handles, and publish revision-checked `state/intelligence_state.json`.
 
 ## Tool Invocation (Windows PowerShell UTF-8 Stdin — Literal `$` Safe)
 ```powershell

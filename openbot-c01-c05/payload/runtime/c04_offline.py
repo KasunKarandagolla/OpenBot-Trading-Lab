@@ -27,13 +27,14 @@ def write_bundle(dest, obj, receipt):
     dest=Path(dest).absolute()
     if dest.exists() or dest.is_symlink():raise FileExistsError(dest)
     dest.parent.mkdir(parents=True,exist_ok=True)
-    # Serialize cooperating offline writers; never remove another writer's lock.
-    lock=dest.parent/('.'+dest.name+'.offline.lock')
+    # Serialize cooperating offline writers with short Windows-safe names; never remove another writer's lock.
+    short_id=hashlib.sha256(dest.name.encode('utf-8')).hexdigest()[:8]
+    lock=dest.parent/f'.l-{short_id}.lk'
     fd=os.open(lock,os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600)
     tmp=None
     try:
         if dest.exists() or dest.is_symlink():raise FileExistsError(dest)
-        tmp=Path(tempfile.mkdtemp(prefix='.'+dest.name+'.',dir=dest.parent))
+        tmp=Path(tempfile.mkdtemp(prefix='.t-',dir=dest.parent))
         files={'c04_handover.draft.json':dump(obj),'C04_OPPORTUNITIES.draft.md':render_report(obj,receipt),'validation_receipt.json':dump(receipt)}
         for name,body in files.items():
             with (tmp/name).open('w',encoding='utf-8',newline='\n') as f:

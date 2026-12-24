@@ -2,7 +2,7 @@
 import argparse, hashlib, json, shutil, sys, tempfile
 from pathlib import Path
 
-VERSION='1.3.2-rc3'
+VERSION='1.4.0-rc1'
 HERE=Path(__file__).resolve().parent
 
 def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
@@ -51,8 +51,8 @@ def main():
             c04_dest=st/'skills'/'openbot-opportunity-research'/'SKILL.md';c04_dest.parent.mkdir(parents=True);shutil.copyfile(c04_src,c04_dest)
         for name in ('openbot-strategy-compilation',):
             dst=st/'skills'/name/'SKILL.md';dst.parent.mkdir(parents=True)
-            src=(HERE/'payload'/'skills'/name/'SKILL.md').read_text(encoding='utf-8').replace('Use the same Market Researcher identity when WP2 binds the skill.','Use the Jackal identity for offline WP1 only; authoritative WP2 is not qualified.')
-            dst.write_text(src+'\nBound release: '+release.as_posix()+'\nPython: '+Path(sys.executable).resolve().as_posix()+'\nNo live monitoring or authorization.\n',encoding='utf-8')
+            src=(HERE/'payload'/'skills'/name/'SKILL.md').read_text(encoding='utf-8')
+            dst.write_text(src+'\nBound release: '+release.as_posix()+'\nPython: '+Path(sys.executable).resolve().as_posix()+'\nSettings: '+settings.as_posix()+'\nReal-money execution: hard-locked disabled (`execution_authorized=false`).\n',encoding='utf-8')
         dst=st/'skills'/'openbot-c01-c04-orchestration'/'SKILL.md';dst.parent.mkdir(parents=True)
         dst.write_text((HERE/'ORCHESTRATION_SKILL.template.md').read_text(encoding='utf-8').replace('@PYTHON@',Path(sys.executable).resolve().as_posix()).replace('@RELEASE@',release.as_posix()).replace('@SETTINGS@',settings.as_posix()),encoding='utf-8')
         paths={f.relative_to(st).as_posix():sha(f) for f in sorted(st.rglob('*')) if f.is_file()}
@@ -70,16 +70,20 @@ def main():
         else:
             s['runs_dir']=str(root/'runs');s['state_dir']=str(root/'state')
         s['basis_private_root']=s.get('basis_private_root') or str(Path(s['runs_dir']).parent/'basis_private')
-        s['public_network_authorized']=a.authorize_public_network
-        s['c05_live_enabled']=False
-        # Authenticated specialist activation requires owner provisioning, not automatic migration of anonymous settings.
+        s['public_network_authorized']=bool(a.authorize_public_network or (previous is not None and previous.get('public_network_authorized') is True))
+        s['use_market_cache_v2']=True
+        s['collector_enabled']=True if previous is None else bool(previous.get('collector_enabled',True))
+        s['c05_shadow_enabled']=True
+        s['c05_live_enabled']=True
+        s['execution_authorized']=False
+        # Basis is permanently retired; never carry over active Basis flags.
         s['basis_enabled']=False;s['basis_routine_breadth']=False
         s['c01_c02_v131_enabled']=True
         with settings.open('x',encoding='utf-8') as f:json.dump(s,f,indent=2);f.write('\n')
     else:
         s=json.loads(settings.read_text(encoding='utf-8-sig'))
         if s.get('schema')!='openbot-research-settings-v1':raise ValueError('Existing settings schema mismatch; left unchanged')
-    if s.get('c05_live_enabled') is not False:raise ValueError('C05 live must remain disabled')
-    if s.get('c01_c02_v131_enabled') is not True:raise ValueError('v1.3.1 settings require explicit c01_c02_v131_enabled=true; existing settings left unchanged')
-    print(json.dumps({'status':'files_installed_not_registered','version':VERSION,'release':str(release),'settings':str(settings),'skill':str(release/'skills'/'openbot-integrated-market-research'/'SKILL.md'),'c04_skill':str(release/'skills'/'openbot-opportunity-research'/'SKILL.md') if (release/'skills'/'openbot-opportunity-research'/'SKILL.md').is_file() else None,'python':sys.executable,'public_network_authorized':s.get('public_network_authorized'),'runs_dir':s.get('runs_dir'),'next':'Register the generated skill using native OpenBot, then qualify and verify according to JACKAL_SELF_INSTALL_PROMPT.md. No OpenBot registry changes or network calls made.'},indent=2))
+    if s.get('execution_authorized') is True:raise ValueError('Real-money execution must remain disabled (execution_authorized=false)')
+    if s.get('c01_c02_v131_enabled') is not True:raise ValueError('v1.4.0 settings require explicit c01_c02_v131_enabled=true; existing settings left unchanged')
+    print(json.dumps({'status':'files_installed_not_registered','version':VERSION,'release':str(release),'settings':str(settings),'skill':str(release/'skills'/'openbot-integrated-market-research'/'SKILL.md'),'c04_skill':str(release/'skills'/'openbot-opportunity-research'/'SKILL.md') if (release/'skills'/'openbot-opportunity-research'/'SKILL.md').is_file() else None,'c05_skill':str(release/'skills'/'openbot-strategy-compilation'/'SKILL.md'),'orchestration_skill':str(release/'skills'/'openbot-c01-c04-orchestration'/'SKILL.md'),'c05_launcher':str(release/'runtime'/'c05_monitor.cmd'),'python':sys.executable,'public_network_authorized':s.get('public_network_authorized'),'use_market_cache_v2':s.get('use_market_cache_v2'),'c05_shadow_enabled':s.get('c05_shadow_enabled'),'execution_authorized':s.get('execution_authorized'),'runs_dir':s.get('runs_dir'),'next':'Register the generated skills in OpenBot for Jackal, install requirements.txt, configure the webhook signing secret for Jackal C05 Shared Host Wakeup, and start the Architecture D worker via c05_monitor.cmd run. No OpenBot registry changes or network calls made.'},indent=2))
 if __name__=='__main__':main()

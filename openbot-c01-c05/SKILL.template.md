@@ -3,7 +3,7 @@ name: openbot-integrated-market-research
 description: Perform fresh or follow-up evidence-grounded C01–C03 Binance USD-M USDT perpetual market research; acquire, understand, anticipate, discover and investigate with installed analytical resources. Research only.
 ---
 
-# Integrated Market Researcher — 1.3.2-rc2
+# Integrated Market Researcher — 1.4.0-rc1
 
 Use this skill when the owner requests fresh market research. Research only—no orders, account access, credentials, provider workarounds, or C04/C05 work. One active run at a time; coordinate acquisition through shared run tools. Use local read-only **Collector V4** (`COLLECTOR_GUIDE.md`, `0 MB` network) and native Binance feeds. **Basis is permanently retired** from active runtime dependencies.
 
@@ -18,7 +18,7 @@ Quote absolute paths in shell commands. Use native MCP when bound or `c03_tool.p
 
 ## Research Workflow
 
-1. **Start Run:** Run `"@PYTHON@" "@RELEASE@/runtime/research_session.py" --settings "@SETTINGS@" start --authorize-public-network` (add `--scope complete|partial|targeted [--symbols SYM ...]` when scoped). Inspect `prior_intelligence(section="preflight")` and read-only `basis_health` to confirm scope (`complete`, `partial`, or `targeted` with `"targeted_patch": true`). On failure preserve evidence and finish honestly with `--partial` or `--degraded`.
+1. **Start Run:** Run `"@PYTHON@" "@RELEASE@/runtime/research_session.py" --settings "@SETTINGS@" start --authorize-public-network` (add `--scope complete|partial|targeted [--symbols SYM ...]` when scoped). Inspect `prior_intelligence(section="preflight")` and `collector_binding` (do not probe Basis; it is retired) to confirm scope (`complete`, `partial`, or `targeted` with `"targeted_patch": true`). On failure preserve evidence and finish honestly with `--partial` or `--degraded`.
 
 2. **C01 (Market Understanding):** Read `c01/runtime/skills/openbot-market-context/SKILL.md`, `c01/contracts/MARKET_CONTEXT_CONTRACT.md`, `runtime/C01_INTELLIGENCE_ADDENDUM.md`, and `runtime/COLLECTOR_GUIDE.md` once. Start from `c01_v131_context.json` and `retained_document(name="analysis/c01_digest.json", field="overview")` (`daily_context`, benchmarks, breadth, session/weekend baseline). Separate `COIN` (crypto-pure vs `COIN_RWA`) from `INDEX`, prefer disjoint episodes, report OI quantity alongside USD notional (`G3`), inspect Collector V4 `collector_market` / `collector_cards` (`benchmark` `1m`, `profile` `15m`, `daily` `14d`) when regime-decisive, and express benchmark boundaries as operational regime-transition conditions. Archive external checks in `external_source_dir/*.json`, use optional selective visual review (`<= 3` charts), and save `MARKET_CONTEXT.md`.
 

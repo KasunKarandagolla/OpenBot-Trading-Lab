@@ -339,7 +339,7 @@ class P05AdaptiveRuntimeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             app = rt.C05Runtime(Path(td) / 'c05.sqlite3')
             ho = _handover('c04b-fk', [{'opportunity_id': 'o1', 'symbol': 'BTCUSDT', 'direction': 'long'}], dec)
-            pid = app.ingest_handover(ho, compiler_fn=lambda b: [_make_plan(b['bundle_id'], 'o1', 'BTCUSDT', dec, risk_usd=100.0)], ts_ms=dec)['plan_ids'][0]
+            pid = app.ingest_handover(ho, compiler_fn=lambda b: [_make_plan(b['bundle_id'], 'o1', 'BTCUSDT', dec, risk_usd=150.0)], ts_ms=dec)['plan_ids'][0]
             app.hub.ingest_tick('BTCUSDT', last=100.5, ts_ms=dec + 1000)
             app.step_tick(now_ms=dec + 1000)
             pos = app.store.get_open_position(pid)
@@ -353,7 +353,7 @@ class P05AdaptiveRuntimeTests(unittest.TestCase):
             with self.assertRaises(st_mod.RiskInvariantError):
                 app.store.fork_plan_with_position_continuity(pid, expected_revision=app.store.get_plan(pid)['plan_revision'], new_plan=child_bad, thesis_change_reason='pivot')
             # Valid fork transfers OPEN position atomically & marks parent SUPERSEDED (immutable!)
-            child_ok = _make_plan('c04b-fk', 'o1_v2', 'BTCUSDT', dec + 2000, risk_usd=100.0)
+            child_ok = _make_plan('c04b-fk', 'o1_v2', 'BTCUSDT', dec + 2000, risk_usd=150.0)
             forked = app.store.fork_plan_with_position_continuity(pid, expected_revision=app.store.get_plan(pid)['plan_revision'], new_plan=child_ok, thesis_change_reason='higher_tf_structure_shift', ts_ms=dec + 2000)
             self.assertEqual(forked['transferred_position_id'], pos['position_id'])
             self.assertEqual(app.store.get_plan(pid)['state'], 'SUPERSEDED')

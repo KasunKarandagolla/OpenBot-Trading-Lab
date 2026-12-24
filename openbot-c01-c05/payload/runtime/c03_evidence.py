@@ -18,7 +18,7 @@ def write_json(path,value):
     # Keep the temporary sibling independent of the potentially long destination name.
     # Exclusive create + fsync + bounded replace retries mirror the other P01 atomic
     # writers so transient Windows locks cannot corrupt or wedge shared state files.
-    path=Path(path);tmp=path.with_name('.'+uuid.uuid4().hex+'.tmp')
+    path=Path(path);tmp=path.with_name('.'+uuid.uuid4().hex[:12]+'.tmp')
     try:
         with tmp.open('x',encoding='utf-8',newline='\n') as fh:
             fh.write(json_text(value)+'\n');fh.flush();os.fsync(fh.fileno())

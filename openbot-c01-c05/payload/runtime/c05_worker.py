@@ -272,6 +272,19 @@ class C05WorkerLoop:
         except Exception as exc:
             return {'delivered': False, 'error': f'{type(exc).__name__}:{str(exc)[:120]}', 'delivery_id': did}
 
+    def _dispatch_webhook(self, req: Dict[str, Any], *, now_ms: Optional[int] = None) -> None:
+        """Send webhook nudge off the Tier 1 thread and persist delivery status for retry recovery."""
+        def _send():
+            res = self._notify_webhook(req)
+            if isinstance(res, dict):
+                self.runtime.store.record_webhook_result(
+                    req['request_id'],
+                    delivered=bool(res.get('delivered')),
+                    error=res.get('error'),
+                    ts_ms=now_ms,
+                )
+        self._executor.submit(_send)
+
     # --- Host Request Queue Producers (Non-blocking!) ---
     def enqueue_handover_for_host(self, handover_path: Any, *, c05_decision_ms: Optional[int] = None, now_ms: Optional[int] = None) -> Dict[str, Any]:
         """Enqueue a C04->C05 handover for real OpenBot host compilation (never marks consumed prematurely!)."""
@@ -299,13 +312,14 @@ class C05WorkerLoop:
             'batches': batches,
             'c05_decision_ms': dec_ms,
             'surviving_plans_summary': surviving,
+            'portfolio_risk_capacity': self.runtime.portfolio.risk_capacity_summary(),
             'execution_authorized': False,
         }
         enq = self.runtime.store.enqueue_host_request(
             kind='c05_compile', bundle_id=bid, priority='P1', packet=packet, deadline_ms=now + 600_000, ts_ms=now,
         )
         if enq['enqueued'] and self.webhook_url:
-            self._executor.submit(self._notify_webhook, enq['request'])
+            self._dispatch_webhook(enq['request'], now_ms=now)
         return {'status': 'enqueued' if enq['enqueued'] else 'already_pending', 'request_id': enq['request']['request_id'], 'bundle_id': bid, 'batch_count': len(batches), 'execution_authorized': False}
 
     def enqueue_tier2_for_host(
@@ -330,6 +344,7 @@ class C05WorkerLoop:
                 {'plan_id': p['plan_id'], 'symbol': p['symbol'], 'direction': p['direction'], 'state': p['state'], 'dependency': p['dependency']}
                 for p in active
             ],
+            'portfolio_risk_capacity': self.runtime.portfolio.risk_capacity_summary(),
             'execution_authorized': False,
         }
         enq = self.runtime.store.enqueue_host_request(
@@ -337,7 +352,7 @@ class C05WorkerLoop:
             packet=packet, deadline_ms=now + 300_000, ts_ms=now,
         )
         if enq['enqueued'] and self.webhook_url:
-            self._executor.submit(self._notify_webhook, enq['request'])
+            self._dispatch_webhook(enq['request'], now_ms=now)
         return {'status': 'enqueued', 'regime_revision': regime_rev, 'request_id': enq['request']['request_id'], 'execution_authorized': False}
 
     def enqueue_tier3_for_host(
@@ -366,7 +381,7 @@ class C05WorkerLoop:
             self.runtime.store.reconcile_consultation_budget(prep['budget_id'], billed=False)
             return {'status': 'duplicate_in_flight', 'request_id': enq['request']['request_id'], 'execution_authorized': False}
         if self.webhook_url:
-            self._executor.submit(self._notify_webhook, enq['request'])
+            self._dispatch_webhook(enq['request'], now_ms=prep['dispatched_ms'])
         return {
             'status': 'enqueued', 'request_id': enq['request']['request_id'],
             'priority': prep['priority'], 'budget_id': prep['budget_id'], 'execution_authorized': False,
@@ -675,11 +690,17 @@ class C05WorkerLoop:
                     acq_info['v4_refreshed'].append(s)
             self._last_v4_refresh_ms = now
 
-        # 3. Recover interrupted stale claims, then expire past-deadline host requests
+        # 3. Recover interrupted stale claims, retry failed webhooks for pending requests, then expire past-deadline requests
         requeued_claims = self.runtime.store.requeue_stale_claims(lease_timeout_ms=300_000, now_ms=now)
-        if requeued_claims and self.webhook_url:
+        retried_webhooks: List[str] = []
+        if self.webhook_url:
             for rq in requeued_claims:
-                self._executor.submit(self._notify_webhook, rq)
+                self._dispatch_webhook(rq, now_ms=now)
+                retried_webhooks.append(rq['request_id'])
+            for pending_rq in self.runtime.store.list_pending_webhook_retries(retry_after_ms=60_000, max_attempts=5, now_ms=now):
+                if pending_rq['request_id'] not in retried_webhooks:
+                    self._dispatch_webhook(pending_rq, now_ms=now)
+                    retried_webhooks.append(pending_rq['request_id'])
         expired_reqs = self.runtime.store.expire_stale_host_requests(now_ms=now)
         expired_fallbacks = []
         for er in expired_reqs:
@@ -729,6 +750,7 @@ class C05WorkerLoop:
             'shock_event': shock,
             'inbox_events': inbox_events,
             'requeued_claims': [r['request_id'] for r in requeued_claims],
+            'retried_webhooks': retried_webhooks,
             'expired_fallbacks': expired_fallbacks,
             'pending_bg_keys': self.pending_bg_keys(),
             'execution_authorized': False,
@@ -788,7 +810,8 @@ def render_host_prompt(req: Dict[str, Any]) -> str:
             "Return ONLY a single valid JSON object: `{\"plans\": [ ... ]}` with one individualized `openbot-c05-plan-v2` object per opportunity "
             "(dispositions: `prepare`, `monitor_only`, `suspend`, or `reject`; three independent clocks > `c05_decision_ms`; "
             "explicit `entry_policy`, `stops_and_targets`, `sizing_and_costs` with `fee_source=\"assumed_config\"` & `verified_account_fees=null`, "
-            "`market_dependency_profile`, Kleene 3-valued `metrics`/`confirmation_expr`/`invalidation_expr`/`management_rules` using canonical decimal strings without trailing `.0`, "
+            "`market_dependency_profile`, Kleene 3-valued `metrics`/`confirmation_expr`/`invalidation_expr`/`management_rules` "
+            "(every executable rule `PARTIAL_EXIT`, `MOVE_PROTECTION`, `REDUCE`, `EXIT`, `TIME_STOP` MUST include a structured `when` AST expression, never free-text `trigger` alone; use canonical decimal strings without trailing `.0`), "
             "`worker_autonomy`, `wake_triggers` with `adaptive_cooldown_ms`, `fallback_behavior`, and `execution_authorized=false`).\n\n"
             f"REQUEST_ID: {req['request_id']}\n"
             f"INPUT_PACKET_JSON:\n{json.dumps(pkt, indent=2, ensure_ascii=False)}"

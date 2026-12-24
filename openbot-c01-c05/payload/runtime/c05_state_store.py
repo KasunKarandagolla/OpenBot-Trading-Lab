@@ -202,6 +202,10 @@ CREATE TABLE IF NOT EXISTS host_requests (
     claimant TEXT,
     claim_epoch INTEGER NOT NULL DEFAULT 0,
     attempt_count INTEGER NOT NULL DEFAULT 0,
+    webhook_attempts INTEGER NOT NULL DEFAULT 0,
+    webhook_last_ms INTEGER,
+    webhook_last_error TEXT,
+    webhook_delivered_ms INTEGER,
     staleness_snapshot_json TEXT,
     packet_json TEXT NOT NULL,
     response_json TEXT,
@@ -298,6 +302,14 @@ class C05StateStore:
                 conn.execute("ALTER TABLE host_requests ADD COLUMN claim_epoch INTEGER NOT NULL DEFAULT 0")
             if 'attempt_count' not in hcols:
                 conn.execute("ALTER TABLE host_requests ADD COLUMN attempt_count INTEGER NOT NULL DEFAULT 0")
+            if 'webhook_attempts' not in hcols:
+                conn.execute("ALTER TABLE host_requests ADD COLUMN webhook_attempts INTEGER NOT NULL DEFAULT 0")
+            if 'webhook_last_ms' not in hcols:
+                conn.execute("ALTER TABLE host_requests ADD COLUMN webhook_last_ms INTEGER")
+            if 'webhook_last_error' not in hcols:
+                conn.execute("ALTER TABLE host_requests ADD COLUMN webhook_last_error TEXT")
+            if 'webhook_delivered_ms' not in hcols:
+                conn.execute("ALTER TABLE host_requests ADD COLUMN webhook_delivered_ms INTEGER")
             conn.commit()
         finally:
             conn.close()
@@ -645,33 +657,26 @@ class C05StateStore:
                     plan_obj['market_dependency_profile'] = dep_obj
                 else:
                     plan_obj[k] = copy.deepcopy(v)
-            # Enforce cumulative lineage risk invariant (never block protective reduction/exit!)
+            # Enforce cumulative risk across the ENTIRE exposure lineage (never block protective reduction/exit!)
             new_stop = (plan_obj.get('stops_and_targets') or {}).get('stop_level')
             new_max_risk = float((plan_obj.get('sizing_and_costs') or {}).get('max_dollar_risk_usd') or row['owner_authorized_risk_usd'])
             if not is_protective:
-                if new_max_risk > row['owner_authorized_risk_usd'] + 1e-6:
+                lin = self._lineage_risk_snapshot(
+                    conn,
+                    row['exposure_lineage_id'],
+                    override_open_plan_id=plan_id,
+                    override_stop_level=float(new_stop) if new_stop is not None else None,
+                    override_direction=plan_obj.get('direction') or row['direction'],
+                )
+                auth_risk = lin['owner_authorized_risk_usd']
+                if new_max_risk > auth_risk + 1e-6:
                     raise RiskInvariantError(
-                        f'discretionary revision cannot raise authorized risk ({new_max_risk} > {row["owner_authorized_risk_usd"]})'
+                        f'discretionary revision cannot raise authorized risk ({new_max_risk} > {auth_risk})'
                     )
-                open_pos = conn.execute(
-                    "SELECT * FROM positions WHERE plan_id=? AND status='OPEN'", (plan_id,)
-                ).fetchone()
-                if open_pos is not None and new_stop is not None:
-                    rem_down = compute_remaining_downside_usd(
-                        direction=open_pos['direction'],
-                        entry_price=open_pos['entry_avg_price'],
-                        qty_remaining=open_pos['qty_remaining'],
-                        stop_level=float(new_stop),
+                if lin['cumulative_risk_usd'] > auth_risk + 1e-6:
+                    raise RiskInvariantError(
+                        f'revised plan breaches cumulative lineage risk: {lin["cumulative_risk_usd"]} > {auth_risk}'
                     )
-                    cum_risk = compute_cumulative_lineage_risk(
-                        realized_loss_usd=open_pos['realized_loss_usd'],
-                        incurred_net_costs_usd=open_pos['incurred_fees_usd'] + max(0.0, open_pos['incurred_funding_usd']),
-                        remaining_modeled_downside_usd=rem_down,
-                    )
-                    if cum_risk > open_pos['owner_authorized_risk_usd'] + 1e-6:
-                        raise RiskInvariantError(
-                            f'revised stop breaches cumulative lineage risk: {cum_risk} > {open_pos["owner_authorized_risk_usd"]}'
-                        )
             new_rev = row['plan_revision'] + 1
             ledger = json.loads(row['decision_ledger_json'])
             ledger.append({'ts_ms': now, 'action': 'revise_plan', 'rev': new_rev, 'reason': reason})
@@ -727,11 +732,32 @@ class C05StateStore:
                 raise C05StateError('open simulated position must be explicitly transferred or closed before forking')
             child_id = new_plan.get('plan_id') or f'c05fork-{uuid.uuid4().hex[:16]}'
             child_risk = float((new_plan.get('sizing_and_costs') or {}).get('max_dollar_risk_usd') or parent['owner_authorized_risk_usd'])
+            child_stop = (new_plan.get('stops_and_targets') or {}).get('stop_level')
+            lin = self._lineage_risk_snapshot(
+                conn,
+                lineage_id,
+                override_open_plan_id=parent_plan_id if open_pos is not None else None,
+                override_stop_level=float(child_stop) if (open_pos is not None and child_stop is not None) else None,
+                override_direction=new_plan.get('direction', parent['direction']),
+            )
+            auth_risk = lin['owner_authorized_risk_usd']
             # Do NOT reset or inflate cumulative risk budget on a fork!
-            if child_risk > parent['owner_authorized_risk_usd'] + 1e-6:
+            if child_risk > auth_risk + 1e-6:
                 raise RiskInvariantError(
-                    f'fork cannot increase exposure-lineage authorized risk ({child_risk} > {parent["owner_authorized_risk_usd"]})'
+                    f'fork cannot increase exposure-lineage authorized risk ({child_risk} > {auth_risk})'
                 )
+            if open_pos is not None:
+                if lin['cumulative_risk_usd'] > auth_risk + 1e-6:
+                    raise RiskInvariantError(
+                        f'fork breaches cumulative lineage risk with transferred position: {lin["cumulative_risk_usd"]} > {auth_risk}'
+                    )
+            else:
+                consumed_prior = lin['realized_loss_usd'] + lin['incurred_net_costs_usd'] + lin['remaining_modeled_downside_usd']
+                if consumed_prior + child_risk > auth_risk + 1e-6:
+                    raise RiskInvariantError(
+                        f'fork risk exceeds remaining exposure-lineage capacity: '
+                        f'{round(consumed_prior + child_risk, 6)} > {auth_risk}'
+                    )
             child_state = 'SIM_POSITION_OPEN' if open_pos is not None else 'ARMED'
             child_obj = copy.deepcopy(new_plan)
             child_obj['plan_id'] = child_id
@@ -795,6 +821,117 @@ class C05StateStore:
                 'transferred_position_id': transferred_pos_id,
                 'child_state': child_state,
             }
+
+    # --- Exposure-lineage & portfolio risk summaries ---
+    def _lineage_risk_snapshot(
+        self,
+        conn: sqlite3.Connection,
+        exposure_lineage_id: str,
+        *,
+        override_open_plan_id: Optional[str] = None,
+        override_stop_level: Optional[float] = None,
+        override_direction: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Aggregate realized losses, incurred costs, and remaining downside across ALL positions in a lineage."""
+        plan_rows = conn.execute(
+            'SELECT plan_id, owner_authorized_risk_usd FROM plans WHERE exposure_lineage_id=? ORDER BY created_ms ASC',
+            (exposure_lineage_id,),
+        ).fetchall()
+        auth_risk = float(plan_rows[0]['owner_authorized_risk_usd']) if plan_rows else 0.0
+        pos_rows = conn.execute(
+            'SELECT * FROM positions WHERE exposure_lineage_id=?', (exposure_lineage_id,)
+        ).fetchall()
+        realized_loss = 0.0
+        realized_pnl = 0.0
+        incurred_fees = 0.0
+        incurred_funding_cost = 0.0
+        incurred_funding_net = 0.0
+        rem_downside = 0.0
+        open_count = 0
+        for p in pos_rows:
+            realized_loss += float(p['realized_loss_usd'])
+            realized_pnl += float(p['realized_pnl_usd'])
+            incurred_fees += float(p['incurred_fees_usd'])
+            f_val = float(p['incurred_funding_usd'])
+            incurred_funding_net += f_val
+            incurred_funding_cost += max(0.0, f_val)
+            if p['status'] == 'OPEN':
+                open_count += 1
+                stop_lv = p['stop_level']
+                direction = p['direction']
+                if override_open_plan_id is not None and p['plan_id'] == override_open_plan_id:
+                    if override_stop_level is not None:
+                        stop_lv = override_stop_level
+                    if override_direction is not None:
+                        direction = override_direction
+                rem_downside += compute_remaining_downside_usd(
+                    direction=direction,
+                    entry_price=float(p['entry_avg_price']),
+                    qty_remaining=float(p['qty_remaining']),
+                    stop_level=(float(stop_lv) if stop_lv is not None else None),
+                )
+        net_costs = round(incurred_fees + incurred_funding_cost, 6)
+        cum_risk = compute_cumulative_lineage_risk(
+            realized_loss_usd=realized_loss,
+            incurred_net_costs_usd=net_costs,
+            remaining_modeled_downside_usd=rem_downside,
+        )
+        return {
+            'exposure_lineage_id': exposure_lineage_id,
+            'owner_authorized_risk_usd': round(auth_risk, 6),
+            'position_count': len(pos_rows),
+            'open_position_count': open_count,
+            'realized_pnl_usd': round(realized_pnl, 6),
+            'realized_loss_usd': round(realized_loss, 6),
+            'incurred_fees_usd': round(incurred_fees, 6),
+            'incurred_funding_net_usd': round(incurred_funding_net, 6),
+            'incurred_net_costs_usd': net_costs,
+            'remaining_modeled_downside_usd': round(rem_downside, 6),
+            'cumulative_risk_usd': cum_risk,
+            'remaining_risk_capacity_usd': round(max(0.0, auth_risk - cum_risk), 6),
+        }
+
+    def get_lineage_risk_summary(self, exposure_lineage_id: str) -> Dict[str, Any]:
+        with self._ro() as conn:
+            return self._lineage_risk_snapshot(conn, exposure_lineage_id)
+
+    def get_portfolio_risk_summary(
+        self,
+        *,
+        max_portfolio_risk_usd: float,
+        max_cluster_risk_usd: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Snapshot active aggregate, per-cluster, and conflict-group risk capacity."""
+        with self._ro() as conn:
+            rows = conn.execute(
+                "SELECT plan_id, cluster_id, conflict_group, reserved_risk_usd FROM portfolio_reservations WHERE status='ACTIVE'"
+            ).fetchall()
+        active_total = round(sum(float(r['reserved_risk_usd']) for r in rows), 6)
+        by_cluster: Dict[str, float] = {}
+        conflicts: List[str] = []
+        for r in rows:
+            cid = r['cluster_id']
+            if cid:
+                by_cluster[cid] = round(by_cluster.get(cid, 0.0) + float(r['reserved_risk_usd']), 6)
+            if r['conflict_group'] and r['conflict_group'] not in conflicts:
+                conflicts.append(r['conflict_group'])
+        cluster_capacity = {
+            cid: {
+                'active_risk_usd': used,
+                'max_cluster_risk_usd': max_cluster_risk_usd,
+                'remaining_risk_usd': (round(max(0.0, float(max_cluster_risk_usd) - used), 6) if max_cluster_risk_usd is not None else None),
+            }
+            for cid, used in sorted(by_cluster.items())
+        }
+        return {
+            'max_portfolio_risk_usd': float(max_portfolio_risk_usd),
+            'active_portfolio_risk_usd': active_total,
+            'remaining_portfolio_risk_usd': round(max(0.0, float(max_portfolio_risk_usd) - active_total), 6),
+            'max_cluster_risk_usd': float(max_cluster_risk_usd) if max_cluster_risk_usd is not None else None,
+            'cluster_risk': cluster_capacity,
+            'active_conflict_groups': sorted(conflicts),
+            'active_reservation_count': len(rows),
+        }
 
     # --- Positions & idempotent shadow event application ---
     def get_open_position(self, plan_id: str) -> Optional[Dict[str, Any]]:
@@ -1033,6 +1170,10 @@ class C05StateStore:
             'claimant': row['claimant'],
             'claim_epoch': int(row['claim_epoch']) if 'claim_epoch' in row.keys() else 0,
             'attempt_count': int(row['attempt_count']) if 'attempt_count' in row.keys() else 0,
+            'webhook_attempts': int(row['webhook_attempts']) if 'webhook_attempts' in row.keys() else 0,
+            'webhook_last_ms': row['webhook_last_ms'] if 'webhook_last_ms' in row.keys() else None,
+            'webhook_last_error': row['webhook_last_error'] if 'webhook_last_error' in row.keys() else None,
+            'webhook_delivered_ms': row['webhook_delivered_ms'] if 'webhook_delivered_ms' in row.keys() else None,
             'staleness_snapshot': json.loads(row['staleness_snapshot_json']) if row['staleness_snapshot_json'] else None,
             'packet': json.loads(row['packet_json']),
             'response': json.loads(row['response_json']) if row['response_json'] else None,
@@ -1156,7 +1297,8 @@ class C05StateStore:
             for r in rows:
                 conn.execute(
                     "UPDATE host_requests SET status='pending', claimant=NULL, claimed_ms=NULL, "
-                    "claim_epoch=claim_epoch+1, error='requeued_stale_claim' WHERE request_id=?",
+                    "claim_epoch=claim_epoch+1, webhook_delivered_ms=NULL, webhook_attempts=0, "
+                    "error='requeued_stale_claim' WHERE request_id=?",
                     (r['request_id'],),
                 )
                 requeued.append(self._row_to_host_request(
@@ -1240,6 +1382,51 @@ class C05StateStore:
                 return None
             row = conn.execute('SELECT * FROM host_requests WHERE request_id=?', (request_id,)).fetchone()
             return self._row_to_host_request(row)
+
+    def record_webhook_result(
+        self,
+        request_id: str,
+        *,
+        delivered: bool,
+        error: Optional[str] = None,
+        ts_ms: Optional[int] = None,
+    ) -> None:
+        """Persist webhook delivery outcome so failed nudges are retried without stranding pending requests."""
+        now = _now_ms() if ts_ms is None else int(ts_ms)
+        with self._tx() as conn:
+            if delivered:
+                conn.execute(
+                    "UPDATE host_requests SET webhook_attempts=webhook_attempts+1, webhook_last_ms=?, "
+                    "webhook_delivered_ms=?, webhook_last_error=NULL WHERE request_id=?",
+                    (now, now, request_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE host_requests SET webhook_attempts=webhook_attempts+1, webhook_last_ms=?, "
+                    "webhook_last_error=? WHERE request_id=?",
+                    (now, str(error or 'delivery_failed')[:240], request_id),
+                )
+
+    def list_pending_webhook_retries(
+        self,
+        *,
+        retry_after_ms: int = 60_000,
+        max_attempts: int = 5,
+        now_ms: Optional[int] = None,
+    ) -> List[Dict[str, Any]]:
+        """List valid pending requests whose webhook nudge failed or was never delivered."""
+        now = _now_ms() if now_ms is None else int(now_ms)
+        cutoff = now - int(retry_after_ms)
+        with self._ro() as conn:
+            rows = conn.execute(
+                "SELECT * FROM host_requests WHERE status='pending' "
+                "AND webhook_delivered_ms IS NULL AND webhook_attempts < ? "
+                "AND (webhook_last_ms IS NULL OR webhook_last_ms <= ?) "
+                "AND (deadline_ms IS NULL OR deadline_ms >= ?) "
+                "ORDER BY priority ASC, created_ms ASC",
+                (int(max_attempts), cutoff, now),
+            ).fetchall()
+            return [self._row_to_host_request(r) for r in rows]
 
     def expire_stale_host_requests(self, *, now_ms: Optional[int] = None) -> List[Dict[str, Any]]:
         now = _now_ms() if now_ms is None else int(now_ms)

@@ -26,7 +26,7 @@ This is the active evidence acquisition policy for **Hosted Collector V4 + Local
 - **C02:** Frame full-universe anticipatory lenses regardless of V4 shard outages; note where V4 flow/profile observations sharpen discrimination.
 - **C03:** Reuse C01 handles; run broad independent native discovery (`4h`/`1h`/`15m`), then targeted V4 cards (including quiet/contrary controls) and `batch_candidate_bundle` for shortlisted candidates.
 - **C04:** Frozen comparative snapshots remain separate and immutable. When enabled, C04 can independently query current V4 and native evidence (`live_v4_cards`, `live_v4_primitives`, `live_price_and_bars`, `live_positioning`, `live_l2_depth`) with explicit `observation_end_ms`/`available_ms`/coverage/provenance handles. Qualified V4 `15m` profiles (`POC`/`VAH`/`VAL`/LVN; `profile` aliases to `15m`, `daily` aliases to `1d`) and cross-TF native levels may bind as authoritative references when provenance, coverage, and `available_ms <= decision_ms` hold. `benchmark` (`1m` resolution sealed in `15m` segments) and `5m` flow/focus summaries must not bind as structural `15m` boundaries. Do not mutate `collector_v4.sqlite3` from C04.
-- **C05:** Tier 1/2 reads V4 via short-lived WAL queries (implementation in P05; no live execution in P03).
+- **C05:** Tier 1/2 reads V4 via short-lived WAL queries (`SharedEvidenceHub.refresh_v4_symbol`, `0 MB` network; shadow execution only, `execution_authorized=false`).
 
 ## Bandwidth & honesty
 - Do not tune Collector V4 caps before measuring integrated 24h usage across V4 + native + LLM against the configurable `150 MB/day` target. Always label MB (`10^6`) vs. MiB (`2^20`) and leave unmeasured sources (including LLM usage without a host source) explicitly `unmeasured`/`None`.

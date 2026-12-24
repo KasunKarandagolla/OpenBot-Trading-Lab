@@ -1,3 +1,3 @@
 @echo off
-python "%~dp0c05_monitor.py" %*
+python "%~dp0c05_worker.py" %*
 exit /b %ERRORLEVEL%

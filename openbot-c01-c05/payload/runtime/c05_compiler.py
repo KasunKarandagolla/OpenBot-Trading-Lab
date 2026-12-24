@@ -34,6 +34,7 @@ ENTRY_STYLES = frozenset(('limit', 'confirmation', 'breakout_acceptance', 'retes
 ORDER_TYPES = frozenset(('limit', 'market', 'stop_limit', 'staged'))
 SENSITIVITIES = frozenset(('high_positive', 'moderate_positive', 'inverse', 'low_idiosyncratic'))
 MANAGEMENT_ACTIONS = frozenset(('HOLD', 'PARTIAL_EXIT', 'MOVE_PROTECTION', 'REDUCE', 'EXIT', 'REASSESS', 'TIME_STOP'))
+EXECUTABLE_MANAGEMENT_ACTIONS = frozenset(('PARTIAL_EXIT', 'MOVE_PROTECTION', 'REDUCE', 'EXIT', 'TIME_STOP'))
 FALLBACK_OPEN_ACTIONS = frozenset(('hold_protective_stop', 'tighten_to_breakeven', 'reduce_position', 'exit_position'))
 FALLBACK_PRE_ENTRY_ACTIONS = frozenset(('cancel_on_invalidation_or_expiry', 'hold_tier1_only', 'cancel_pre_entry'))
 V2_EXTRA_CAPABILITIES = {
@@ -419,7 +420,11 @@ def validate_plan_v2(
                     err(f'management_rules.{i}.id', 'nonempty rule id required')
                 has_when = mr.get('when') is not None
                 has_trig = isinstance(mr.get('trigger'), str) and bool(mr['trigger'].strip())
-                if not (has_when or has_trig):
+                if mr['action'] in EXECUTABLE_MANAGEMENT_ACTIONS:
+                    if not has_when:
+                        err(f'management_rules.{i}.when',
+                            f"executable action {mr['action']} requires structured Kleene 3-valued `when` AST expression (free-text `trigger` cannot be executed by worker)")
+                elif not (has_when or has_trig):
                     err(f'management_rules.{i}', 'requires executable `when` AST expression or `trigger` specification')
                 if has_when:
                     try:

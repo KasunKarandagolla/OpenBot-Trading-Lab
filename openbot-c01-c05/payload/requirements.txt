@@ -1,3 +1,4 @@
-# Live public acquisition uses requests; local neutral chart rendering uses Pillow.
+# Live public acquisition uses requests; WebSocket streaming uses websockets; local neutral chart rendering uses Pillow.
 requests>=2.32,<3
+websockets>=12,<18
 Pillow>=10,<14
