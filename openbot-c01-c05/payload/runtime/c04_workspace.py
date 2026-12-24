@@ -468,7 +468,9 @@ class C04Workspace:
                     if row0 and row0.get('bars'):bars=row0['bars']
                 if bars is None:
                     if self.snapshot is None:raise ValueError('frozen snapshot or live_price_and_bars handle required for developing_structure')
-                    bars=self.snapshot.bars(sym,a.get('lane','15m'),a.get('recent_bars') or 32)
+                    req_recent=int(a['recent_bars']) if a.get('recent_bars') is not None else 8
+                    fetch_bars=max(32, req_recent * 4)
+                    bars=self.snapshot.bars(sym,a.get('lane','15m'),fetch_bars)
                     cut=self.snapshot.cutoff
                 else:
                     cut=self.decision_ms

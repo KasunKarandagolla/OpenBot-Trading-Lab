@@ -35,6 +35,7 @@ ORDER_TYPES = frozenset(('limit', 'market', 'stop_limit', 'staged'))
 SENSITIVITIES = frozenset(('high_positive', 'moderate_positive', 'inverse', 'low_idiosyncratic'))
 MANAGEMENT_ACTIONS = frozenset(('HOLD', 'PARTIAL_EXIT', 'MOVE_PROTECTION', 'REDUCE', 'EXIT', 'REASSESS', 'TIME_STOP'))
 EXECUTABLE_MANAGEMENT_ACTIONS = frozenset(('PARTIAL_EXIT', 'MOVE_PROTECTION', 'REDUCE', 'EXIT', 'TIME_STOP'))
+STOP_POLICY_MODES = frozenset(('breakeven', 'breakeven_plus_fees', 'entry_mid'))
 FALLBACK_OPEN_ACTIONS = frozenset(('hold_protective_stop', 'tighten_to_breakeven', 'reduce_position', 'exit_position'))
 FALLBACK_PRE_ENTRY_ACTIONS = frozenset(('cancel_on_invalidation_or_expiry', 'hold_tier1_only', 'cancel_pre_entry'))
 V2_EXTRA_CAPABILITIES = {
@@ -106,8 +107,8 @@ def normalize_compiler_config(cfg: Optional[Dict[str, Any]] = None) -> Dict[str,
                   'assumed_maker_bps', 'assumed_taker_bps'):
             if k in cfg and cfg[k] is not None:
                 out[k] = cfg[k]
-    if cfg and cfg.get('execution_authorized') is True:
-        raise ValueError('hard lock violation: execution_authorized must remain false')
+    if cfg and 'execution_authorized' in cfg and cfg.get('execution_authorized') is not False:
+        raise ValueError('hard lock violation: execution_authorized must be strictly false')
     out['execution_authorized'] = False
     bmin = int(out['batch_size_min'])
     bmax = int(out['batch_size_max'])
@@ -127,6 +128,7 @@ def plan_compilation_batches(
     config: Optional[Dict[str, Any]] = None,
     shared_regime_context: Optional[Dict[str, Any]] = None,
     surviving_plans_summary: Optional[List[Dict[str, Any]]] = None,
+    portfolio_risk_capacity: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     """Group related C04 opportunities into configurable batches (default 2-4 per call).
 
@@ -180,6 +182,7 @@ def plan_compilation_batches(
                     'live_handles': list(handover.get('live_handles') or ()),
                     'regime_context': copy.deepcopy(shared_regime_context or {}),
                     'surviving_plans_summary': copy.deepcopy(surviving_plans_summary or []),
+                    'portfolio_risk_capacity': copy.deepcopy(portfolio_risk_capacity),
                 },
                 'compiler_config': cfg,
                 'execution_authorized': False,
@@ -193,6 +196,8 @@ def validate_plan_v2(
     bundle_id: str,
     decision_ms: int,
     config: Optional[Dict[str, Any]] = None,
+    has_open_position: bool = False,
+    now_ms: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Validate an individualized Architecture D (`openbot-c05-plan-v2`) strategy plan.
 
@@ -248,14 +253,18 @@ def validate_plan_v2(
         }
 
     # --- Three independent clocks (NO universal 8h expiry!) ---
+    eff_clock = max(int(decision_ms), int(now_ms)) if now_ms is not None else int(decision_ms)
     clocks = plan.get('clocks')
     if not isinstance(clocks, dict):
         err('clocks', 'required object with entry_expiry_ts, reassessment_deadline_ts, position_management_horizon_ts')
     else:
         for ck in ('entry_expiry_ts', 'reassessment_deadline_ts', 'position_management_horizon_ts'):
             cv = clocks.get(ck)
-            if type(cv) is not int or cv <= decision_ms:
-                err(f'clocks.{ck}', f'must be integer ms > decision_ms ({decision_ms})')
+            if ck == 'entry_expiry_ts' and has_open_position:
+                if type(cv) is not int or cv <= 0:
+                    err(f'clocks.{ck}', 'must be positive integer ms')
+            elif type(cv) is not int or cv <= eff_clock:
+                err(f'clocks.{ck}', f'must be integer ms > current clock ({eff_clock})')
         # Independence invariant: position_management_horizon_ts is explicitly allowed
         # to exceed entry_expiry_ts (never blindly closing an active winner on entry expiry!).
 
@@ -358,6 +367,29 @@ def validate_plan_v2(
         if et is not None:
             if not isinstance(et, dict) or not et.get('rationale'):
                 err('entry_policy.elastic_tolerance', 'must include justification rationale')
+            elif et.get('bps') is not None:
+                try:
+                    _finite_nonneg(et.get('bps'), 'entry_policy.elastic_tolerance.bps')
+                except ValueError as exc:
+                    err('entry_policy.elastic_tolerance.bps', str(exc))
+        if 'allow_elastic_repricing' in ep and type(ep['allow_elastic_repricing']) is not bool:
+            err('entry_policy.allow_elastic_repricing', 'must be strict boolean')
+        if ep.get('limit_price') is not None:
+            try:
+                lp = _finite_pos(ep['limit_price'], 'entry_policy.limit_price')
+                if isinstance(ep.get('region_low'), (int, float)) and isinstance(ep.get('region_high'), (int, float)):
+                    ebps = float((et or {}).get('bps') or 0.0) if ep.get('allow_elastic_repricing') is True else 0.0
+                    blo = float(ep['region_low']) * (1.0 - ebps / 10_000.0)
+                    bhi = float(ep['region_high']) * (1.0 + ebps / 10_000.0)
+                    if not (blo - 1e-9 <= lp <= bhi + 1e-9):
+                        err('entry_policy.limit_price', 'limit_price outside authorized entry bounds')
+            except ValueError as exc:
+                err('entry_policy.limit_price', str(exc))
+        if ep.get('stop_trigger_price') is not None:
+            try:
+                _finite_pos(ep['stop_trigger_price'], 'entry_policy.stop_trigger_price')
+            except ValueError as exc:
+                err('entry_policy.stop_trigger_price', str(exc))
         mmc = ep.get('missed_move_cancel')
         if not isinstance(mmc, dict) or not (mmc.get('max_chase_level') is not None or mmc.get('min_remaining_r_ratio') is not None):
             err('entry_policy.missed_move_cancel', 'explicit missed_move_cancel guard (max_chase_level or min_remaining_r_ratio) required')
@@ -381,6 +413,9 @@ def validate_plan_v2(
             err('sizing_and_costs.max_dollar_risk_usd', str(exc))
         if sz.get('order_type') not in ORDER_TYPES:
             err('sizing_and_costs.order_type', f'must be one of {sorted(ORDER_TYPES)}')
+        elif sz.get('order_type') == 'stop_limit' and isinstance(ep, dict):
+            if ep.get('stop_trigger_price') is None:
+                err('entry_policy.stop_trigger_price', 'stop_limit order_type requires positive entry_policy.stop_trigger_price')
         if sz.get('fee_source') != 'assumed_config':
             err('sizing_and_costs.fee_source', 'must be "assumed_config"')
         if sz.get('verified_account_fees') is not None:
@@ -435,11 +470,26 @@ def validate_plan_v2(
                     fr = mr.get('fraction')
                     if isinstance(fr, bool) or not isinstance(fr, (int, float)) or not (0 < fr <= 1):
                         err(f'management_rules.{i}.fraction', 'PARTIAL_EXIT/REDUCE requires fraction in (0, 1]')
-                if mr['action'] == 'MOVE_PROTECTION' and mr.get('new_stop_level') is not None:
-                    try:
-                        _finite_pos(mr['new_stop_level'], f'management_rules.{i}.new_stop_level')
-                    except ValueError as exc:
-                        err(f'management_rules.{i}.new_stop_level', str(exc))
+                if mr['action'] == 'MOVE_PROTECTION':
+                    has_stop_lv = mr.get('new_stop_level') is not None
+                    sp = mr.get('stop_policy')
+                    has_policy = isinstance(sp, dict) and sp.get('mode') in STOP_POLICY_MODES
+                    has_target_mode = isinstance(mr.get('target'), str) and mr['target'] in STOP_POLICY_MODES
+                    if not (has_stop_lv or has_policy or has_target_mode):
+                        err(f'management_rules.{i}',
+                            f'MOVE_PROTECTION requires positive new_stop_level or stop_policy.mode in {sorted(STOP_POLICY_MODES)}')
+                    if has_stop_lv:
+                        try:
+                            _finite_pos(mr['new_stop_level'], f'management_rules.{i}.new_stop_level')
+                        except ValueError as exc:
+                            err(f'management_rules.{i}.new_stop_level', str(exc))
+                    if sp is not None and not has_policy:
+                        err(f'management_rules.{i}.stop_policy', f'stop_policy.mode must be one of {sorted(STOP_POLICY_MODES)}')
+                    if has_policy and sp.get('offset_bps') is not None:
+                        try:
+                            _finite_nonneg(sp['offset_bps'], f'management_rules.{i}.stop_policy.offset_bps')
+                        except ValueError as exc:
+                            err(f'management_rules.{i}.stop_policy.offset_bps', str(exc))
 
     return {
         'valid': not errors,

@@ -77,6 +77,7 @@ class SharedEvidenceHub:
         self._lock = threading.RLock()
         self._live_ticks: Dict[str, Dict[str, Any]] = {}
         self._tick_history: Dict[str, List[Dict[str, Any]]] = {}
+        self._executed_bars: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
         self._v4_metrics: Dict[Tuple[str, str], Dict[str, Any]] = {}
         self._v4_history: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
         self._l2_books: Dict[str, Dict[str, Any]] = {}
@@ -107,6 +108,231 @@ class SharedEvidenceHub:
         for p in store.list_plans(states=ACTIVE_PRE_ENTRY_STATES | OPEN_POSITION_STATES):
             syms.add(p['symbol'])
         return sorted(syms)
+
+    def passive_bar_symbols(self, store: C05StateStore) -> List[str]:
+        """Targeted subset of symbols actually requiring live executed-bar (1m kline) evidence.
+
+        Never subscribes to unnecessary symbols: includes only symbols with active
+        passive (`limit`/`stop_limit`) pre-entry plans or plans declaring `bar.*`/`math.*` metrics.
+        """
+        syms: set = set()
+        for p in store.list_plans(states=ACTIVE_PRE_ENTRY_STATES | OPEN_POSITION_STATES):
+            plan = p.get('plan') or {}
+            sz = plan.get('sizing_and_costs') or {}
+            if p['state'] in ACTIVE_PRE_ENTRY_STATES and sz.get('order_type') in ('limit', 'stop_limit'):
+                syms.add(p['symbol'])
+            for m in plan.get('metrics') or ():
+                cap = str(m.get('capability') or '')
+                if cap.startswith(('bar.', 'math.')):
+                    syms.add(m.get('symbol') or p['symbol'])
+        return sorted(syms)
+
+    def ingest_bar(
+        self,
+        symbol: str,
+        lane: str = '1m',
+        *,
+        open_time_ms: int,
+        close_time_ms: int,
+        o: float,
+        h: float,
+        l: float,
+        c: float,
+        v: float = 0.0,
+        qv: float = 0.0,
+        tb: Optional[float] = None,
+        tq: Optional[float] = None,
+        trade_count: Optional[int] = None,
+        closed: bool = False,
+        observation_ms: Optional[int] = None,
+        available_ms: Optional[int] = None,
+        source_lineage: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Ingest an executed-market bar into an independent bounded per-(symbol, lane) history.
+
+        - Completely separate from quote ticks: high-frequency bookTicker churn can NEVER
+          overwrite or evict executed-bar history.
+        - Deduplicates by `open_time_ms`; never downgrades a closed bar back to developing.
+        - Enforces explicit `closed` flag and `shared_evidence.timing()` provenance.
+        """
+        o_ms = int(open_time_ms)
+        c_ms = int(close_time_ms)
+        avail = store_mod._now_ms() if available_ms is None else int(available_ms)
+        obs = (c_ms if closed else min(avail, c_ms)) if observation_ms is None else int(observation_ms)
+        tmeta = se.timing(obs, avail, decision_ms=avail, now_ms=avail)
+        bar_rec: Dict[str, Any] = {
+            'symbol': str(symbol),
+            'lane': str(lane),
+            't': o_ms,
+            'ct': c_ms,
+            'o': float(o),
+            'h': float(h),
+            'l': float(l),
+            'c': float(c),
+            'v': float(v),
+            'qv': float(qv),
+            'tb': float(tb) if tb is not None else None,
+            'tq': float(tq) if tq is not None else None,
+            'tc': int(trade_count) if trade_count is not None else None,
+            'closed': bool(closed),
+            'evidence_kind': 'executed_bar',
+            'observation_end_ms': obs,
+            'available_ms': avail,
+            'delivery_latency_ms': tmeta['delivery_latency_ms'],
+            'clock_inconsistent': tmeta['clock_inconsistent'],
+            'source_lineage': copy.deepcopy(source_lineage or {'source': 'executed_bar_input', 'symbol': symbol, 'lane': lane}),
+        }
+        key = (str(symbol), str(lane))
+        with self._lock:
+            hist = self._executed_bars.setdefault(key, [])
+            replaced = False
+            for idx, existing in enumerate(hist):
+                if existing['t'] == o_ms:
+                    # Never overwrite a closed bar with an unclosed developing snapshot or older revision
+                    if existing['closed'] and not bar_rec['closed']:
+                        return copy.deepcopy(existing)
+                    if existing['closed'] == bar_rec['closed'] and existing['available_ms'] > avail:
+                        return copy.deepcopy(existing)
+                    hist[idx] = bar_rec
+                    replaced = True
+                    break
+            if not replaced:
+                hist.append(bar_rec)
+                hist.sort(key=lambda r: r['t'])
+                if len(hist) > 64:
+                    del hist[:-64]
+        return copy.deepcopy(bar_rec)
+
+    def bar_history(self, symbol: str, lane: str = '1m', *, closed_only: bool = False) -> List[Dict[str, Any]]:
+        with self._lock:
+            rows = list(self._executed_bars.get((str(symbol), str(lane))) or ())
+        if closed_only:
+            rows = [r for r in rows if r.get('closed') is True]
+        return copy.deepcopy(rows)
+
+    def latest_bar(self, symbol: str, lane: str = '1m', *, closed_only: bool = False) -> Optional[Dict[str, Any]]:
+        rows = self.bar_history(symbol, lane, closed_only=closed_only)
+        return rows[-1] if rows else None
+
+    def bars_since(self, symbol: str, lane: str = '1m', *, since_ms: int, closed_only: bool = False) -> List[Dict[str, Any]]:
+        return [r for r in self.bar_history(symbol, lane, closed_only=closed_only) if int(r['ct']) > int(since_ms)]
+
+    def poll_native_klines(
+        self,
+        symbols: Iterable[str],
+        *,
+        lane: str = '1m',
+        limit: int = 5,
+        now_ms: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Targeted bounded native REST kline acquisition for symbols needing executed bars."""
+        if self.native_client is None:
+            return {'ok': False, 'reason': 'native_client_not_configured', 'updated': [], 'errors': []}
+        syms = sorted({str(s) for s in symbols if s})
+        updated: List[str] = []
+        errors: List[Dict[str, str]] = []
+        for sym in syms:
+            try:
+                raw = self.native_client.get(
+                    '/fapi/v1/klines', {'symbol': sym, 'interval': lane, 'limit': int(limit)}, tag=f'c05_kl_{sym}_{lane}'
+                )
+                avail = store_mod._now_ms() if now_ms is None else int(now_ms)
+                if isinstance(raw, list):
+                    for k in raw:
+                        if not isinstance(k, list) or len(k) < 11:
+                            continue
+                        ot = int(k[0])
+                        ct = int(k[6])
+                        is_closed = ct <= avail
+                        self.ingest_bar(
+                            sym, lane, open_time_ms=ot, close_time_ms=ct,
+                            o=float(k[1]), h=float(k[2]), l=float(k[3]), c=float(k[4]),
+                            v=float(k[5]), qv=float(k[7]), trade_count=int(k[8]),
+                            tb=float(k[9]), tq=float(k[10]), closed=is_closed,
+                            observation_ms=(ct if is_closed else avail), available_ms=avail,
+                            source_lineage={'source': 'binance_fapi_rest', 'path': '/fapi/v1/klines', 'lane': lane, 'symbol': sym},
+                        )
+                    updated.append(sym)
+            except Exception as exc:
+                errors.append({'symbol': sym, 'endpoint': '/fapi/v1/klines', 'error': str(exc)[:160]})
+        delta_b = self._sync_native_bandwidth(ts_ms=now_ms, note=f'c05_rest_klines_{lane}')
+        return {'ok': bool(updated) or not syms, 'updated': updated, 'errors': errors, 'bytes_recorded': delta_b}
+
+    def fetch_gap_bars(
+        self,
+        symbols: Iterable[str],
+        *,
+        last_seen_ms: int,
+        now_ms: int,
+        lane: str = '1m',
+        max_bars: int = 500,
+    ) -> Dict[str, List[Dict[str, Any]]]:
+        """Acquire missing historical bars over `[last_seen_ms, now_ms]` for offline recovery.
+
+        Reuses Collector V4 WAL rows first (0 MB network); uses bounded native `/fapi/v1/klines`
+        fallback only for uncovered symbols when `native_client` is configured.
+        """
+        out: Dict[str, List[Dict[str, Any]]] = {}
+        syms = sorted({str(s) for s in symbols if s})
+        uncovered: List[str] = []
+        # 1. Reuse retained Collector V4 WAL rows first (0 MB network)
+        if not self._v4_outage and self.collector_v4_path is not None:
+            try:
+                from collector_v4 import CollectorV4Reader
+                reader = CollectorV4Reader(self.collector_v4_path)
+                for sym in syms:
+                    v4_lane = 'benchmark' if sym in ('BTCUSDT', 'ETHUSDT') else 'flow'
+                    res = (
+                        reader.query_profiles(lane='benchmark', symbol=sym, start_ms=last_seen_ms, end_ms=now_ms, cutoff_ms=now_ms, deduplicate_boots=True, now_ms=now_ms)
+                        if v4_lane == 'benchmark'
+                        else reader.query_flow(symbol=sym, start_ms=last_seen_ms, end_ms=now_ms, cutoff_ms=now_ms, deduplicate_boots=True, now_ms=now_ms)
+                    )
+                    bars = [
+                        {
+                            't': int(r['start_ms']), 'ct': int(r['end_ms']),
+                            'o': float(r['open']), 'h': float(r['high']), 'l': float(r['low']), 'c': float(r['close']),
+                            'v': float(r['buy']) + float(r['sell']), 'qv': float(r['quote']),
+                            'closed': True, 'source': f'collector_v4_{v4_lane}',
+                        }
+                        for r in (res.get('rows') or ())
+                        if r.get('quality') not in ('missing', 'unavailable', 'quarantined')
+                    ]
+                    if bars:
+                        out[sym] = bars
+                    else:
+                        uncovered.append(sym)
+            except Exception:
+                uncovered = list(syms)
+        else:
+            uncovered = list(syms)
+
+        # 2. Bounded native REST kline fallback for uncovered symbols
+        if uncovered and self.native_client is not None:
+            for sym in uncovered:
+                try:
+                    raw = self.native_client.get(
+                        '/fapi/v1/klines',
+                        {'symbol': sym, 'interval': lane, 'startTime': int(last_seen_ms), 'endTime': int(now_ms), 'limit': min(int(max_bars), 1000)},
+                        tag=f'c05_gap_{sym}_{lane}',
+                    )
+                    bars = []
+                    if isinstance(raw, list):
+                        for k in raw:
+                            if not isinstance(k, list) or len(k) < 11:
+                                continue
+                            ct = int(k[6])
+                            if ct <= now_ms:
+                                bars.append({
+                                    't': int(k[0]), 'ct': ct,
+                                    'o': float(k[1]), 'h': float(k[2]), 'l': float(k[3]), 'c': float(k[4]),
+                                    'v': float(k[5]), 'qv': float(k[7]), 'closed': True, 'source': 'binance_fapi_rest',
+                                })
+                    if bars:
+                        out[sym] = bars
+                except Exception:
+                    pass
+            self._sync_native_bandwidth(ts_ms=now_ms, note='c05_offline_gap_recovery')
+        return out
 
     def ingest_tick(
         self,
@@ -149,8 +375,26 @@ class SharedEvidenceHub:
                 hist[-1] = rec
             elif not hist or obs > hist[-1]['observation_end_ms']:
                 hist.append(rec)
-                if len(hist) > 8:
-                    del hist[:-8]
+                if len(hist) > 32:
+                    del hist[:-32]
+        # Mirror explicit executed bars into the independent per-(symbol, lane) bar history so
+        # subsequent quote-only ticks NEVER overwrite or evict executed-bar evidence.
+        if isinstance(bar, dict) and bar.get('evidence_kind') != 'quote_only' and bar.get('h') is not None and bar.get('l') is not None:
+            b_lane = str(bar.get('lane') or '1m')
+            b_open = int(bar['t']) if bar.get('t') is not None else max(0, obs - 60_000)
+            b_close = int(bar['ct']) if bar.get('ct') is not None else obs
+            self.ingest_bar(
+                symbol, b_lane,
+                open_time_ms=b_open, close_time_ms=b_close,
+                o=float(bar.get('o', last)), h=float(bar['h']), l=float(bar['l']), c=float(bar.get('c', last)),
+                v=float(bar.get('v') or 0.0), qv=float(bar.get('qv') or 0.0),
+                tb=(float(bar['tb']) if bar.get('tb') is not None else None),
+                tq=(float(bar['tq']) if bar.get('tq') is not None else None),
+                trade_count=(int(bar['tc']) if bar.get('tc') is not None else None),
+                closed=bool(bar.get('closed', True)),
+                observation_ms=obs, available_ms=avail,
+                source_lineage=source_lineage or {'source': 'tick_attached_bar', 'symbol': symbol, 'lane': b_lane},
+            )
         return rec
 
     def ingest_l2_book(
@@ -212,12 +456,12 @@ class SharedEvidenceHub:
         return False
 
     def funding_cadence(self, symbol: str) -> Tuple[Optional[float], str]:
-        """Resolve funding cadence without assuming 8h when fundingInfo has not been retrieved."""
+        """Resolve funding cadence using unified C03/C05 provenance without blind 8h defaults."""
         with self._lock:
             if symbol in self._funding_info:
                 return (self._funding_info[symbol], 'verified_from_fundingInfo')
             if self._funding_info_fetched_ms is not None:
-                return (8.0, 'unadjusted_default_not_in_fundingInfo')
+                return (8.0, 'documented_default_omitted_from_fundingInfo')
         return (None, 'unknown_fundingInfo_not_fetched')
 
     def ingest_funding_snapshot(
@@ -388,16 +632,25 @@ class SharedEvidenceHub:
         except Exception:
             return 0
 
-    def record_ws_bytes(self, byte_count: int, *, ts_ms: Optional[int] = None, note: str = 'c05_ws_stream') -> None:
+    def record_ws_bytes(self, byte_count: int, *, ts_ms: Optional[int] = None, note: str = 'c05_ws_payload') -> None:
+        """Accumulate WebSocket UTF-8 payload bytes in memory (zero per-frame SQLite transactions)."""
         if type(byte_count) is not int or byte_count <= 0:
             return
         with self._lock:
             self._ws_bytes_total += byte_count
         if self._bw_ledger is not None:
             try:
-                self._bw_ledger.record_bytes('native', byte_count, ts_ms=ts_ms, bytes_basis='measured', note=note)
+                self._bw_ledger.record_bytes_buffered('native', byte_count, ts_ms=ts_ms, bytes_basis='measured', note=note)
             except Exception:
                 pass
+
+    def flush_bandwidth(self, *, ts_ms: Optional[int] = None) -> int:
+        if self._bw_ledger is None:
+            return 0
+        try:
+            return int(self._bw_ledger.flush_buffered(ts_ms=ts_ms))
+        except Exception:
+            return 0
 
     def poll_native_ticks(self, symbols: Iterable[str], *, include_funding: bool = False, now_ms: Optional[int] = None) -> Dict[str, Any]:
         """Targeted live native REST acquisition reusing C03BoundedClient + measured bandwidth accounting."""
@@ -628,17 +881,104 @@ class V2MetricView:
                 return None
             return {'value': str(val), 'event_ms': obs, 'available_ms': avail, 'delivery_latency_ms': tm['delivery_latency_ms']}
         if cap.startswith('bar.'):
-            tk = self.hub.latest_tick(sym)
-            bar = tk.get('bar') if (tk and isinstance(tk.get('bar'), dict)) else None
-            if bar is not None and bar.get('evidence_kind') != 'quote_only':
-                obs = int(bar.get('ct', tk.get('observation_end_ms', tk['ts_ms'])))
-                avail = int(tk.get('available_ms', obs))
+            lane = m.get('lane') or '1m'
+            bars = [
+                b for b in self.hub.bar_history(sym, lane, closed_only=True)
+                if not b.get('clock_inconsistent')
+                and int(b['available_ms']) <= t
+                and int(b['observation_end_ms']) <= t
+            ]
+            if bars:
+                bar = bars[-1]
+                obs = int(bar['observation_end_ms'])
+                avail = int(bar['available_ms'])
                 tm = se.timing(obs, avail, decision_ms=t, now_ms=t)
                 if not tm['clock_inconsistent'] and tm['eligible_at_decision'] is True and (tm['market_age_ms'] is not None and tm['market_age_ms'] <= max_age):
+                    name = cap[4:]
                     bmap = {'open': 'o', 'high': 'h', 'low': 'l', 'close': 'c', 'quote_volume': 'qv', 'base_volume': 'v', 'trade_count': 'tc'}
-                    bk = bmap.get(cap[4:])
-                    if bk and bar.get(bk) is not None:
-                        return {'value': str(bar[bk]), 'event_ms': obs, 'available_ms': avail, 'delivery_latency_ms': tm['delivery_latency_ms']}
+                    if name in bmap and bar.get(bmap[name]) is not None:
+                        return {'value': str(bar[bmap[name]]), 'event_ms': obs, 'available_ms': avail, 'delivery_latency_ms': tm['delivery_latency_ms']}
+                    if name in ('taker_buy_share', 'taker_delta'):
+                        basis = (m.get('params') or {}).get('basis', 'quote')
+                        tot_k, buy_k = ('qv', 'tq') if basis == 'quote' else ('v', 'tb')
+                        if bar.get(tot_k) is not None and bar.get(buy_k) is not None:
+                            a_v, b_v = float(bar[tot_k]), float(bar[buy_k])
+                            val = (b_v / a_v if a_v > 0 else None) if name == 'taker_buy_share' else (2.0 * b_v - a_v)
+                            if val is not None:
+                                return {'value': str(val), 'event_ms': obs, 'available_ms': avail, 'delivery_latency_ms': tm['delivery_latency_ms']}
+            if self.wp1_view is not None:
+                return self.wp1_view.metric(m, t)
+            return None
+        if cap.startswith('math.'):
+            lane = m.get('lane') or '1m'
+            params = m.get('params') or {}
+            bars = [
+                b for b in self.hub.bar_history(sym, lane, closed_only=True)
+                if not b.get('clock_inconsistent')
+                and int(b['available_ms']) <= t
+                and int(b['observation_end_ms']) <= t
+            ]
+            if bars:
+                last_b = bars[-1]
+                obs = int(last_b['observation_end_ms'])
+                avail = int(last_b['available_ms'])
+                if (t - obs) <= max_age:
+                    import c03_math as _cm
+                    import analytical_microstructure as _am
+                    n_len = int(params['length']) if params.get('length') is not None else None
+                    val = None
+                    if cap == 'math.atr' and n_len and len(bars) >= n_len + 1:
+                        r = _cm.wilder_atr(bars, n_len, cutoff_ms=obs)
+                        val = r.get('atr') if r.get('status') == 'ok' else None
+                    elif cap == 'math.range_atr_ratio' and n_len and len(bars) >= n_len + 2:
+                        r = _cm.wilder_atr(bars[:-1], n_len, cutoff_ms=int(bars[-2]['ct']))
+                        a = r.get('atr') if r.get('status') == 'ok' else None
+                        if a and a > 0:
+                            val = (float(last_b['h']) - float(last_b['l'])) / float(a)
+                    elif cap == 'math.signed_efficiency' and n_len and len(bars) >= n_len + 1:
+                        r = _cm.signed_efficiency(bars, n_len, cutoff_ms=obs)
+                        val = r.get('signed_efficiency') if r.get('status') == 'ok' else None
+                    elif cap == 'math.quote_volume_ratio' and n_len and len(bars) >= n_len + 1:
+                        qvs = [float(b['qv']) for b in bars[-(n_len + 1):] if b.get('qv') is not None]
+                        if len(qvs) == n_len + 1:
+                            import statistics as _st
+                            base_v = _st.median(qvs[:-1]) if params.get('baseline') == 'median' else _st.mean(qvs[:-1])
+                            val = (qvs[-1] / base_v) if base_v > 0 else None
+                    elif cap.startswith('math.bar_vp_') and n_len and len(bars) >= n_len:
+                        r = _am.approximate_volume_profile(
+                            bars[-n_len:], bins=int(params.get('bins', 24)),
+                            value_area_pct=float(params.get('value_area_fraction', '0.7')),
+                            cutoff_ms=obs, use_quote_volume=True,
+                        )
+                        if r.get('status') == 'bar_approximated':
+                            val = r.get(cap.rsplit('_', 1)[1])
+                    elif cap == 'math.vwap':
+                        if params.get('anchor') == 'rolling' and n_len and len(bars) >= n_len:
+                            seg = bars[-n_len:]
+                            tot_qv = sum(float(b['qv']) for b in seg)
+                            tot_v = sum(float(b['v']) for b in seg)
+                            val = (tot_qv / tot_v) if tot_v > 0 else None
+                        elif params.get('anchor') in ('daily_utc', 'weekly_utc'):
+                            r = _am.anchored_session_vwap(bars, anchor_kind=params['anchor'], cutoff_ms=obs)
+                            val = r.get('vwap') if r.get('status') == 'ok' else None
+                    if val is not None:
+                        return {'value': str(val), 'event_ms': obs, 'available_ms': avail}
+            if self.wp1_view is not None:
+                return self.wp1_view.metric(m, t)
+            return None
+        if cap == 'snapshot.depth_impact_bps':
+            l2 = self.hub.latest_l2(sym, now_ms=t, max_age_ms=max_age)
+            if l2 is not None:
+                import c04_economics as _econ
+                params = m.get('params') or {}
+                side = params.get('side', 'buy')
+                notional = float(params.get('notional_quote', '10000'))
+                sl = _econ.compute_native_l2_slippage(l2, sym, notionals_usd=(notional,), operating_size_usd=notional)
+                if sl.get('status') in ('measured', 'insufficient_depth') and sl.get('tiers'):
+                    side_obj = sl['tiers'][0]['buy' if side == 'buy' else 'sell']
+                    bps = side_obj.get('adverseSlippageBpsFromMid')
+                    if bps is not None and side_obj.get('fullyCoveredByObservedDepth'):
+                        return {'value': str(bps), 'event_ms': t, 'available_ms': t}
             if self.wp1_view is not None:
                 return self.wp1_view.metric(m, t)
             return None
@@ -694,21 +1034,20 @@ class V2MetricView:
             bk = bmap.get(key)
             if not bk:
                 return None
+            lane = m.get('lane') or '1m'
             hist = [
-                r for r in self.hub.tick_history(sym)
-                if isinstance(r.get('bar'), dict)
-                and r['bar'].get('evidence_kind') != 'quote_only'
-                and r['bar'].get(bk) is not None
-                and not r.get('clock_inconsistent')
-                and int(r['available_ms']) <= t
-                and int(r['observation_end_ms']) <= t
+                b for b in self.hub.bar_history(sym, lane, closed_only=True)
+                if b.get(bk) is not None
+                and not b.get('clock_inconsistent')
+                and int(b['available_ms']) <= t
+                and int(b['observation_end_ms']) <= t
             ]
             if len(hist) < 2:
                 return None
             prev_r, cur_r = hist[-2], hist[-1]
             if (t - int(cur_r['observation_end_ms'])) > max_age or int(prev_r['observation_end_ms']) >= int(cur_r['observation_end_ms']):
                 return None
-            a, b = Decimal(str(prev_r['bar'][bk])), Decimal(str(cur_r['bar'][bk]))
+            a, b = Decimal(str(prev_r[bk])), Decimal(str(cur_r[bk]))
             x = Decimal(level)
             return (a <= x < b) if direction == 'above' else (a >= x > b)
         return None
@@ -1088,12 +1427,13 @@ class Tier3ConsultationManager:
             return {'applied': True, 'action': 'confirm_qualitative', 'verdict': response.get('verdict'), 'execution_authorized': False}
         if action == 'revise_plan':
             updates = response.get('updates') or {}
-            # Validate merged revised plan against V2 contract before committing (no invalid ASTs/bounds/code)!
+            # Validate merged revised plan against V2 contract using CURRENT decision clock (S3-05)!
             merged_plan = copy.deepcopy(prec['plan'])
             for uk, uv in updates.items():
                 merged_plan[uk] = copy.deepcopy(uv)
+            has_open = self.store.get_open_position(plan_id) is not None
             val_res = compiler.validate_plan_v2(
-                merged_plan, bundle_id=prec['bundle_id'], decision_ms=min(now, int(prec['created_ms'])),
+                merged_plan, bundle_id=prec['bundle_id'], decision_ms=now, now_ms=now, has_open_position=has_open,
             )
             if not val_res['valid']:
                 return {
@@ -1101,8 +1441,8 @@ class Tier3ConsultationManager:
                     'validation': {'status': 'invalid_revision_contract', 'errors': val_res['errors']},
                     'execution_authorized': False,
                 }
-            # Recalculate decision-critical remaining opportunity on pre-entry revisions
-            if prec['state'] in ACTIVE_PRE_ENTRY_STATES and current_price is not None and not response.get('is_protective'):
+            # Pre-entry economic eligibility check (NEVER bypassed by LLM-supplied is_protective=True!)
+            if prec['state'] in ACTIVE_PRE_ENTRY_STATES and current_price is not None:
                 ep_m = merged_plan.get('entry_policy') or {}
                 mmc_m = ep_m.get('missed_move_cancel') or {}
                 sat_m = merged_plan.get('stops_and_targets') or {}
@@ -1120,11 +1460,12 @@ class Tier3ConsultationManager:
                         'remaining_r_ratio': rem_r,
                         'execution_authorized': False,
                     }
+            # Deterministic runtime independently evaluates risk-reduction; LLM is_protective cannot bypass!
             updated = self.store.revise_plan_in_place(
                 plan_id, expected_revision=snapshot['plan_revision'],
                 updates=updates,
                 reason=response.get('reason') or 'tier3_revision',
-                is_protective=bool(response.get('is_protective', False)),
+                is_protective=False,
                 ts_ms=now,
             )
             return {'applied': True, 'action': 'revise_plan', 'plan_revision': updated['plan_revision'], 'execution_authorized': False}
@@ -1171,8 +1512,9 @@ class Tier3ConsultationManager:
             child_bundle = raw_child.get('bundle_id') or prec['bundle_id']
             if raw_child.get('symbol') != prec['symbol']:
                 return {'applied': False, 'validation': {'status': 'invalid_fork_contract', 'errors': [{'path': 'symbol', 'message': f"fork symbol must match parent {prec['symbol']!r}"}]}, 'execution_authorized': False}
+            has_open = self.store.get_open_position(plan_id) is not None
             val_fork = compiler.validate_plan_v2(
-                raw_child, bundle_id=child_bundle, decision_ms=min(now, int(prec['created_ms'])),
+                raw_child, bundle_id=child_bundle, decision_ms=now, now_ms=now, has_open_position=has_open,
             )
             if not val_fork['valid']:
                 return {
@@ -1185,6 +1527,7 @@ class Tier3ConsultationManager:
                 new_plan=raw_child,
                 thesis_change_reason=response.get('thesis_change_reason') or 'tier3_thesis_fork',
                 open_position_action=response.get('open_position_action', 'transfer'),
+                max_cluster_risk_usd=(self.portfolio.max_cluster_risk_usd if self.portfolio is not None else None),
                 ts_ms=now,
             )
             return {'applied': True, 'action': 'fork_new_plan', 'fork': forked, 'execution_authorized': False}
@@ -1476,16 +1819,36 @@ class Tier1Worker:
                             break
                         prec = self.store.get_plan(pid) or prec
                         pos = self.store.get_open_position(pid) or pos
-                    elif act == 'MOVE_PROTECTION' and mr.get('new_stop_level') is not None:
-                        ev_key = f't1move:{pos["position_id"]}:{mr["id"]}'
-                        if self.store.record_event_idempotent(ev_key, 'MOVE_PROTECTION', plan_id=pid, position_id=pos['position_id'], payload={'new_stop': mr['new_stop_level']}, ts_ms=now):
-                            prec = self.store.revise_plan_in_place(
-                                pid, expected_revision=prec['plan_revision'],
-                                updates={'stops_and_targets': {**sat, 'stop_level': float(mr['new_stop_level'])}},
-                                reason=f'mgmt:{mr["id"]}', is_protective=True, ts_ms=now,
-                            )
-                            sat = (prec['plan'].get('stops_and_targets') or {})
-                            actions.append({'plan_id': pid, 'action': 'MOVE_PROTECTION', 'new_stop_level': mr['new_stop_level']})
+                    elif act == 'MOVE_PROTECTION':
+                        target_stop = mr.get('new_stop_level')
+                        sp = mr.get('stop_policy')
+                        if target_stop is None and sp is None and isinstance(mr.get('target'), str) and mr['target'] in compiler.STOP_POLICY_MODES:
+                            sp = {'mode': mr['target'], 'offset_bps': 0.0}
+                        if target_stop is None and isinstance(sp, dict):
+                            mode = sp.get('mode')
+                            off_bps = float(sp.get('offset_bps') or 0.0)
+                            if mode == 'breakeven':
+                                base_px = float(pos['entry_avg_price'])
+                            elif mode == 'breakeven_plus_fees':
+                                fee_pad_bps = float(sz_open.get('assumed_taker_bps', 5.0)) * 2.0 + off_bps
+                                base_px = float(pos['entry_avg_price']) * (1.0 + fee_pad_bps / 10_000.0 if pos['direction'] == 'long' else 1.0 - fee_pad_bps / 10_000.0)
+                                off_bps = 0.0
+                            elif mode == 'entry_mid':
+                                base_px = (float(ep_open.get('region_low', pos['entry_avg_price'])) + float(ep_open.get('region_high', pos['entry_avg_price']))) / 2.0
+                            else:
+                                base_px = None
+                            if base_px is not None:
+                                target_stop = round(base_px * (1.0 + off_bps / 10_000.0 if pos['direction'] == 'long' else 1.0 - off_bps / 10_000.0), 8)
+                        if target_stop is not None:
+                            ev_key = f't1move:{pos["position_id"]}:{mr["id"]}'
+                            if self.store.record_event_idempotent(ev_key, 'MOVE_PROTECTION', plan_id=pid, position_id=pos['position_id'], payload={'new_stop': float(target_stop)}, ts_ms=now):
+                                prec = self.store.revise_plan_in_place(
+                                    pid, expected_revision=prec['plan_revision'],
+                                    updates={'stops_and_targets': {**sat, 'stop_level': float(target_stop)}},
+                                    reason=f'mgmt:{mr["id"]}', is_protective=True, ts_ms=now,
+                                )
+                                sat = (prec['plan'].get('stops_and_targets') or {})
+                                actions.append({'plan_id': pid, 'action': 'MOVE_PROTECTION', 'new_stop_level': float(target_stop)})
                     elif act == 'REASSESS':
                         wake_candidates.append({'plan_id': pid, 'reason': f'mgmt_reassess:{mr["id"]}', 'episode_key': f'mgmt:{mr["id"]}'})
             if pos is None:
@@ -1516,8 +1879,8 @@ class Tier1Worker:
             elif clocks.get('reassessment_deadline_ts') and now >= clocks['reassessment_deadline_ts']:
                 wake_candidates.append({'plan_id': pid, 'reason': 'reassessment_deadline_reached', 'episode_key': 'reassess_deadline'})
 
-        # 2. Process pre-entry ARMED / CONDITION_SATISFIED / ENTRY_ELIGIBLE plans
-        for prec in self.store.list_plans(states=('ARMED', 'CONDITION_SATISFIED', 'ENTRY_ELIGIBLE')):
+        # 2. Process pre-entry ARMED / CONDITION_SATISFIED / ENTRY_ELIGIBLE / SIM_ORDER_SUBMITTED plans
+        for prec in self.store.list_plans(states=('ARMED', 'CONDITION_SATISFIED', 'ENTRY_ELIGIBLE', 'SIM_ORDER_SUBMITTED')):
             pid = prec['plan_id']
             plan = prec['plan']
             clocks = plan.get('clocks') or {}
@@ -1582,7 +1945,8 @@ class Tier1Worker:
                 prec['profile_tier'] = new_tier
             in_region = (rlo <= price <= rhi)
             conf_val = engine.eval_expr(plan.get('confirmation_expr'), metrics_map, view, now) if plan.get('confirmation_expr') else True
-            if in_region and conf_val is True:
+            # Already-submitted working passive order stays eligible for bar fill evaluation
+            if prec['state'] == 'SIM_ORDER_SUBMITTED' or (in_region and conf_val is True):
                 if prec['state'] == 'ARMED':
                     prec = self.store.transition_plan(pid, 'CONDITION_SATISFIED', expected_revision=prec['plan_revision'], reason='region_and_confirmation_met', profile_tier=new_tier, ts_ms=now)
                 if prec['state'] == 'CONDITION_SATISFIED':
@@ -1598,18 +1962,86 @@ class Tier1Worker:
                     wake_candidates.append({'plan_id': prec['plan_id'], 'reason': 'competing_entries_joint_consultation', 'episode_key': 'competing_entries'})
             else:
                 for prec in resolved['ordered']:
-                    _, price, bar = by_pid[prec['plan_id']]
+                    _, price, tick_bar = by_pid[prec['plan_id']]
                     resv = self.portfolio.try_reserve_for_entry(prec, ts_ms=now)
                     if not resv['reserved']:
                         actions.append({'plan_id': prec['plan_id'], 'action': 'entry_blocked_capacity', 'reason': resv['reason']})
                         continue
                     plan = prec['plan']
+                    ep = plan['entry_policy']
                     sz = plan.get('sizing_and_costs') or {}
                     notional = float(sz['reference_notional_usd'])
                     order_type = sz.get('order_type', 'limit')
                     stop_lv = (plan.get('stops_and_targets') or {}).get('stop_level') or (plan.get('stops_and_targets') or {}).get('invalidation_level')
                     if order_type in ('limit', 'stop_limit'):
-                        if bar is None or (isinstance(bar, dict) and bar.get('evidence_kind') == 'quote_only'):
+                        # S3-09: Working limit price stays anchored to explicit limit_price or core region,
+                        # NEVER silently worsened by elastic eligibility bounds unless allow_elastic_repricing=True!
+                        core_lim = float(ep['region_high'] if prec['direction'] == 'long' else ep['region_low'])
+                        lim_px = float(ep['limit_price']) if ep.get('limit_price') is not None else core_lim
+                        if ep.get('allow_elastic_repricing') is True and ep.get('limit_price') is None:
+                            elo, ehi = entry_region_with_elastic_bounds(plan)
+                            mmc = ep.get('missed_move_cancel') or {}
+                            cand = ehi if prec['direction'] == 'long' else elo
+                            if mmc.get('max_chase_level') is not None:
+                                cand = min(cand, float(mmc['max_chase_level'])) if prec['direction'] == 'long' else max(cand, float(mmc['max_chase_level']))
+                            lim_px = cand
+
+                        wo_key = f'working_order:{prec["plan_id"]}'
+                        wo = self.store.get_meta(wo_key) or {}
+                        # Persist working order activation timestamp on first submission
+                        if not wo.get('activated_ms'):
+                            wo = {
+                                'activated_ms': now,
+                                'order_type': order_type,
+                                'working_limit_price': lim_px,
+                                'stop_trigger_price': float(ep['stop_trigger_price']) if ep.get('stop_trigger_price') is not None else None,
+                                'stop_triggered_ms': None,
+                            }
+                            self.store.set_meta(wo_key, wo, ts_ms=now)
+                            if prec['state'] == 'ENTRY_ELIGIBLE':
+                                prec = self.store.transition_plan(
+                                    prec['plan_id'], 'SIM_ORDER_SUBMITTED',
+                                    expected_revision=prec['plan_revision'],
+                                    reason=f'passive_{order_type}_order_activated',
+                                    profile_tier='decision_critical', ts_ms=now,
+                                )
+                        else:
+                            lim_px = float(wo['working_limit_price'])
+
+                        # Candidate executed bars from independent hub bar history (never evicted by quote churn!)
+                        hub_bars = self.hub.bar_history(prec['symbol'], '1m', closed_only=False)
+                        # Only accept bars with real executed OHLC evidence (never quote_only)
+                        cand_bars = [b for b in hub_bars if b.get('evidence_kind') != 'quote_only']
+                        if not cand_bars and isinstance(tick_bar, dict) and tick_bar.get('evidence_kind') != 'quote_only':
+                            cand_bars = [tick_bar]
+
+                        # F-01: Stop-limit trigger semantics — must trigger stop_trigger_price BEFORE limit fill!
+                        effective_activation_ms = int(wo['activated_ms'])
+                        if order_type == 'stop_limit':
+                            trig_px = wo.get('stop_trigger_price')
+                            if wo.get('stop_triggered_ms') is None:
+                                triggered = False
+                                if trig_px is not None:
+                                    # Check live price OR post-activation bar reaching stop_trigger_price
+                                    if (prec['direction'] == 'long' and price >= float(trig_px)) or (prec['direction'] == 'short' and price <= float(trig_px)):
+                                        triggered = True
+                                    else:
+                                        for cb in cand_bars:
+                                            if cb.get('t') is not None and int(cb['t']) < effective_activation_ms:
+                                                continue
+                                            if (prec['direction'] == 'long' and float(cb['h']) >= float(trig_px)) or (prec['direction'] == 'short' and float(cb['l']) <= float(trig_px)):
+                                                triggered = True
+                                                break
+                                if not triggered:
+                                    self.store.release_portfolio_risk(prec['plan_id'], ts_ms=now)
+                                    actions.append({'plan_id': prec['plan_id'], 'action': 'stop_limit_waiting_trigger', 'stop_trigger_price': trig_px})
+                                    continue
+                                wo['stop_triggered_ms'] = now
+                                self.store.set_meta(wo_key, wo, ts_ms=now)
+                                actions.append({'plan_id': prec['plan_id'], 'action': 'stop_limit_triggered', 'stop_trigger_price': trig_px, 'triggered_ms': now})
+                            effective_activation_ms = int(wo['stop_triggered_ms'])
+
+                        if not cand_bars:
                             self.store.release_portfolio_risk(prec['plan_id'], ts_ms=now)
                             actions.append({
                                 'plan_id': prec['plan_id'],
@@ -1618,14 +2050,31 @@ class Tier1Worker:
                                 'fill_confidence': 'unverified_quote_only',
                             })
                             continue
-                        lim_px = float(plan['entry_policy']['region_high'] if prec['direction'] == 'long' else plan['entry_policy']['region_low'])
-                        lres = shadow_mod.evaluate_passive_limit_fill(direction=prec['direction'] or 'long', limit_price=lim_px, bar=bar)
-                        if not lres['filled']:
+
+                        # Evaluate chronologically against post-activation executed bars (ignoring pre-activation bars!)
+                        matched_bar = None
+                        lres = None
+                        last_status = 'not_reached'
+                        for cb in cand_bars:
+                            # Backward-compatible test bars without open timestamp 't' evaluate directly
+                            act_guard = effective_activation_ms if cb.get('t') is not None else None
+                            r_try = shadow_mod.evaluate_passive_limit_fill(
+                                direction=prec['direction'] or 'long', limit_price=lim_px,
+                                bar=cb, order_activated_ms=act_guard,
+                            )
+                            last_status = r_try['fill_status']
+                            if r_try['filled']:
+                                matched_bar = cb
+                                lres = r_try
+                                break
+                        if lres is None or not lres['filled']:
                             self.store.release_portfolio_risk(prec['plan_id'], ts_ms=now)
-                            actions.append({'plan_id': prec['plan_id'], 'action': lres['fill_status']})
+                            actions.append({'plan_id': prec['plan_id'], 'action': last_status, 'working_limit_price': lim_px})
                             continue
                         fill_px, is_maker, sl_model, sl_bps, f_conf = lres['fill_price'], True, 'passive_limit', 0.0, lres['fill_confidence']
                         fill_notional = notional
+                        bar_id = matched_bar.get('t') if matched_bar.get('t') is not None else now
+                        fill_event_id = f't1fill:{prec["plan_id"]}:{effective_activation_ms}:{bar_id}'
                     else:
                         mres = shadow_mod.compute_market_fill_price(
                             direction=prec['direction'] or 'long', is_entry=True, reference_price=price,
@@ -1635,8 +2084,9 @@ class Tier1Worker:
                         )
                         fill_px, is_maker, sl_model, sl_bps, f_conf = mres['fill_price'], False, mres['slippage_model'], mres['slippage_bps'], mres['fill_confidence']
                         fill_notional = round(notional * float(mres.get('filled_fraction', 1.0)), 6)
+                        fill_event_id = f't1fill:{prec["plan_id"]}:{prec["plan_revision"]}:{now}'
                     filled = self.shadow.open_or_fill_position(
-                        plan_id=prec['plan_id'], event_id=f't1fill:{prec["plan_id"]}:{now}',
+                        plan_id=prec['plan_id'], event_id=fill_event_id,
                         fill_price=fill_px, fill_notional_usd=fill_notional, target_notional_usd=notional,
                         stop_level=stop_lv, is_maker=is_maker,
                         maker_bps=float(sz.get('assumed_maker_bps', 2.0)), taker_bps=float(sz.get('assumed_taker_bps', 5.0)),
@@ -1703,6 +2153,7 @@ class C05Runtime:
             handover, config=compiler_config,
             shared_regime_context=self.store.latest_bulletin() or {},
             surviving_plans_summary=surviving,
+            portfolio_risk_capacity=self.portfolio.risk_capacity_summary(),
         )
         all_accepted: List[Dict[str, Any]] = []
         all_rejected: List[Dict[str, Any]] = []

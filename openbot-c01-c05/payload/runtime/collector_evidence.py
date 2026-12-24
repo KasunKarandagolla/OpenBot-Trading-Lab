@@ -15,12 +15,19 @@ import collector_client as wire
 SUPPORT_ONLY = 'collector_supporting_only'
 TOOLS = frozenset(('collector_market', 'collector_cards'))
 CACHE_NAME = 'jackal_market_v3.sqlite3'
+V4_CACHE_NAME = 'collector_v4.sqlite3'
 
 def cache_path(state_dir):
+    """Deterministically resolve the active collector cache, preferring a valid V4 WAL DB over legacy V3."""
     base = Path(state_dir).resolve()
     v4p = base / V4_CACHE_NAME
-    if v4p.is_file():
-        return v4p
+    if v4p.is_file() and not v4p.is_symlink():
+        try:
+            import collector_v4 as _v4
+            if _v4.detect_db_schema(v4p) == 'v4':
+                return v4p
+        except Exception:
+            pass
     return base / CACHE_NAME
 
 def _stamp(path):
@@ -205,7 +212,6 @@ def query(path,binding,scope,lane,start,end,cutoff,*,detail=False,broad=False):
 
 
 # --- Collector V4 read-only integration (WAL-safe, lossless, gap-aware) ---
-V4_CACHE_NAME = 'collector_v4.sqlite3'
 
 def v4_cache_path(state_dir):
     return Path(state_dir).resolve() / V4_CACHE_NAME

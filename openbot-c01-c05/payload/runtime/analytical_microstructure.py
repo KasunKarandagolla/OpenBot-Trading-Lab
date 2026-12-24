@@ -636,7 +636,12 @@ def flow_oi_co_movement(flow_rows, oi_rows, *, bucket_ms=None, price_rows=None):
 # --- V4-specific primitives on CollectorV4Reader cards / exact 15m ladders ---
 
 def _v4_quote_figures(card):
-    """(delta_quote_usd, quote_usd) from a V4 card's exact integer grid, or Nones."""
+    """(estimated_delta_quote_usd, exact_quote_usd) from a V4 card's integer grid, or Nones.
+
+    NOTE: `quote_usd` is exact from `quote_u / 10^(ps+qs)`.
+    `delta_quote_usd` (`delta_base * vwap_price`) is an ESTIMATE, not exact
+    executed quote-side delta, because buy/sell VWAPs can differ within a window.
+    """
     try:
         ps, qs = int(card['grid'][0]), int(card['grid'][1])
         delta_u = card['delta_units']
@@ -686,8 +691,13 @@ def v4_flow_breadth(cards, cohorts=None):
         'median_net_delta_pct': round(st.median(pcts), 4),
         'dispersion_stdev_pct': round(st.pstdev(pcts), 4) if len(pcts) > 1 else 0.0,
         'quote_weighted_net_delta_pct': round(100.0 * dq_sum / q_sum, 4) if q_sum else None,
+        'delta_quote_usd_basis': 'estimated_base_delta_times_vwap',
+        'quote_usd_basis': 'exact_v4_quote_units',
         'per_symbol_net_delta_pct': {e['symbol']: e['net_delta_pct'] for e in evaluated},
-        'limitations': ['Exact V4 executed delta fractions per symbol; unavailable cards are unevaluated, not zero flow.'],
+        'limitations': [
+            'Exact V4 executed base-unit delta fractions per symbol; unavailable cards are unevaluated, not zero flow.',
+            'Quote-weighted delta_quote_usd is estimated via delta_base * window_vwap_price (not exact executed quote-side delta); total quote_usd is exact.',
+        ],
     }
     if cohorts:
         by_sym = {e['symbol']: e for e in evaluated}
@@ -727,10 +737,15 @@ def v4_delta_displacement(card, first_open, last_close):
         'symbol': (card or {}).get('symbol'),
         'displacement_pct': displacement_pct,
         'delta_quote_usd': round(dq, 4) if dq is not None else None,
+        'delta_quote_usd_basis': 'estimated_base_delta_times_vwap',
         'quote_usd': round(q, 4) if q is not None else None,
+        'quote_usd_basis': 'exact_v4_quote_units',
         'delta_quote_per_pct_displacement': (
             round(dq / displacement_pct, 4) if dq is not None and displacement_pct != 0 else None),
-        'limitations': ['Executed delta per displacement is a measurement ratio; it does not identify intent or absorption.'],
+        'limitations': [
+            'Executed delta per displacement is a measurement ratio; it does not identify intent or absorption.',
+            'delta_quote_usd is estimated via delta_base * window_vwap_price (not exact executed quote-side delta); total quote_usd is exact.',
+        ],
     }
 
 
@@ -841,10 +856,22 @@ def developing_structure(rows, profile=None, *, cutoff_ms=None, recent_bars=None
     outputs are numbers/booleans describing the windows, not verdicts.
     """
     seg = core.closed_bars(rows, cutoff_ms)
-    if len(seg) < 8:
+    req_recent = int(recent_bars) if recent_bars is not None else None
+    if req_recent is not None and req_recent < 2:
         return {'status': 'insufficient', 'construct_type': 'developing_structure',
-                'limitations': ['At least 8 closed bars required.']}
-    n_recent = max(2, min(int(recent_bars), len(seg) - 2)) if recent_bars else max(2, len(seg) // 4)
+                'requested_recent_bars': req_recent, 'available_bars': len(seg),
+                'limitations': ['recent_bars must be >= 2.']}
+    min_prior = max(4, req_recent) if req_recent is not None else 4
+    min_required = max(8, (req_recent + min_prior) if req_recent is not None else 8)
+    if len(seg) < min_required:
+        return {
+            'status': 'insufficient', 'construct_type': 'developing_structure',
+            'requested_recent_bars': req_recent,
+            'available_bars': len(seg),
+            'required_min_bars': min_required,
+            'limitations': [f'Insufficient closed bars for valid prior comparison baseline (available={len(seg)}, required>={min_required}).'],
+        }
+    n_recent = req_recent if req_recent is not None else max(2, len(seg) // 4)
     recent, prior = seg[-n_recent:], seg[:-n_recent]
     def _range_pct(part):
         lc = float(part[-1]['c'])
@@ -859,7 +886,8 @@ def developing_structure(rows, profile=None, *, cutoff_ms=None, recent_bars=None
     last_close = float(seg[-1]['c'])
     out = {
         'status': 'ok', 'construct_type': 'developing_structure',
-        'bar_count': len(seg), 'recent_bars': len(recent),
+        'bar_count': len(seg), 'recent_bars': len(recent), 'prior_bars': len(prior),
+        'requested_recent_bars': req_recent,
         'range_recent_pct': rp, 'range_prior_pct': pp,
         'compression_ratio_recent_prior': round(rp / pp, 6) if rp is not None and pp else None,
         'net_delta_pct_recent': d_recent.get('net_delta_pct_of_measured_volume') if d_recent.get('status') == 'bar_approximated' else None,

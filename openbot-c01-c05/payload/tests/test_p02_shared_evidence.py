@@ -138,13 +138,14 @@ class PooledTransportMetaTests(unittest.TestCase):
         self.assertGreaterEqual(meta['latency_ms'], 0)
         self.assertIsNone(t.pop_response_meta())
 
-    def test_http_error_meta_has_no_bytes_claim(self):
+    def test_http_error_meta_measures_error_body_bytes(self):
         t = self._transport(status=500)
         with self.assertRaises(core.HttpStatusError):
             t('/fapi/v1/klines', {'symbol': 'BTCUSDT', 'interval': '1h', 'limit': 2})
         meta = t.pop_response_meta()
         self.assertEqual(meta['status'], 500)
-        self.assertIsNone(meta['bytes'])
+        self.assertEqual(meta['bytes'], 5)
+        self.assertTrue(meta['error_response'])
         self.assertIsNotNone(meta['latency_ms'])
 
 

@@ -361,6 +361,7 @@ class P06AOperationalIntegrationTests(unittest.TestCase):
                         _plan('c04b-host', 'o_idio', 'ZECUSDT', dec + 1000, btc_sens='low_idiosyncratic', eth_sens='low_idiosyncratic'),
                     ]},
                     host_meta={'claimant': 'openbot-host-agent', 'model': 'opencode/muse-ember-1.1-free'},
+                    expected_claim_epoch=claimed['claim_epoch'],
                     now_ms=dec + 2000,
                 )
                 self.assertEqual(c_res['status'], 'committed')

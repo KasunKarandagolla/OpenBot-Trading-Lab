@@ -14,7 +14,7 @@ import sys
 import time
 import uuid
 
-ORCHESTRATOR_VERSION = '1.4.0-rc1'
+ORCHESTRATOR_VERSION = '1.4.0-rc2'
 DEFAULT_RELEASE_DIR = Path(__file__).resolve().parents[1]
 DEFAULT_C04_SKILL_NAME = 'openbot-opportunity-research'
 DEFAULT_C04_SKILL_ID = 'resolve-enabled-skill-by-name-on-current-agent'
@@ -826,8 +826,111 @@ def stamp_operator_delivery(bundle_dir, *, delivered_ms=None, force=False):
     return rec
 
 
-def reconcile_publication_receipt(c04_config_path, *, bundle_dir=None, release_dir=None):
-    """Recover publication_receipt.json against a genuine sealed c04_offline_bundle after interrupted publish."""
+def _build_c05_handover_payload(
+    *,
+    cfg,
+    bdir,
+    draft,
+    files,
+    state_revision,
+    published_ms,
+    live_out=None,
+    live_auth=None,
+):
+    """Deterministically construct the idempotent C05 WP2 handover payload & bundle_id."""
+    bundle_identity = {
+        'c04_run_id': draft.get('c04_run_id') or cfg.get('c04_run_id') or cfg.get('run_id'),
+        'source_run_id': draft['source_run_id'],
+        'draft_sha256': files['c04_handover.draft.json'],
+        'receipt_sha256': files.get('validation_receipt.json'),
+        'state_revision': state_revision,
+    }
+    bundle_id = 'c04b-' + hashlib.sha256(
+        json.dumps(bundle_identity, sort_keys=True, separators=(',', ':')).encode('utf-8')
+    ).hexdigest()[:24]
+    c05_handover = {
+        'schema': 'openbot-c05-wp2-handover-v1',
+        'bundle_id': bundle_id,
+        'bundle_identity': bundle_identity,
+        'published_ms': int(published_ms),
+        'state_path': str(Path(cfg['registry_path']).resolve()),
+        'state_revision': state_revision,
+        'c04_run_id': draft['c04_run_id'],
+        'source_run_id': draft['source_run_id'],
+        'source_cutoff_ms': int(cfg['cutoff_ms']),
+        'decision_ms': int(cfg['decision_ms']),
+        'clock_mode': cfg.get('clock_mode', 'historical_fixed'),
+        'live_output_dir': (str(live_out) if live_out is not None else None),
+        'live_handles': list(live_auth or ()),
+        'opportunities': draft.get('opportunities') or [],
+        'book_views': draft.get('book_views'),
+        'bundle_dir': str(Path(bdir).resolve()),
+        'execution_authorized': False,
+        'preserves_surviving_c05_state': True,
+    }
+    return bundle_id, c05_handover
+
+
+def _deliver_handover_to_inbox(ho_src, bundle_id, c05_inbox_dir):
+    if c05_inbox_dir is None:
+        return Path(ho_src)
+    inbox = Path(c05_inbox_dir).resolve()
+    inbox.mkdir(parents=True, exist_ok=True)
+    dest = inbox / f'{bundle_id}.json'
+    if not dest.exists():
+        _write_json_atomic(dest, _read_json_nosym(ho_src))
+    return dest
+
+
+def _collect_live_handles_from_dir(cfg):
+    live_out = Path(cfg['live_output_dir']).resolve() if cfg.get('live_output_dir') else None
+    live_auth = []
+    if live_out is not None and live_out.is_dir():
+        idx_p = live_out / 'live_evidence_index.json'
+        if idx_p.is_file():
+            try:
+                idx_obj = _read_json_nosym(idx_p)
+                if isinstance(idx_obj, dict):
+                    live_auth = sorted(k for k, v in idx_obj.items() if isinstance(v, dict) and v.get('eligible') is True)
+            except Exception:
+                live_auth = []
+    return live_out, live_auth
+
+
+def _record_c04_usage_telemetry(cfg, usage_obj, *, stage='c04_research', run_id=None, bandwidth_ledger_path=None):
+    """Optionally persist validated host-provided LLM usage telemetry (never fabricates absent values)."""
+    if not isinstance(usage_obj, dict):
+        return None
+    led_p = Path(bandwidth_ledger_path).resolve() if bandwidth_ledger_path else (
+        Path(cfg['registry_path']).resolve().parent / 'bandwidth_ledger.sqlite3'
+    )
+    import shared_evidence as _se
+    led = _se.DailyBandwidthLedger(led_p)
+    try:
+        led.record_llm_call(
+            stage,
+            f'c04_publish:{run_id or cfg.get("run_id")}',
+            model=usage_obj.get('model'),
+            prompt_tokens=usage_obj.get('prompt_tokens'),
+            completion_tokens=usage_obj.get('completion_tokens'),
+            latency_ms=usage_obj.get('latency_ms'),
+            estimated_usd=usage_obj.get('actual_usd', usage_obj.get('estimated_usd')),
+            run_id=run_id or cfg.get('run_id'),
+            output_bytes=usage_obj.get('output_bytes'),
+        )
+        return {'recorded': True, 'ledger_path': str(led_p)}
+    finally:
+        led.close()
+
+
+def reconcile_publication_receipt(
+    c04_config_path,
+    *,
+    bundle_dir=None,
+    release_dir=None,
+    c05_inbox_dir=None,
+):
+    """Recover publication_receipt.json AND idempotent c05_wp2_handover.json + inbox delivery after interrupted publish."""
     _bind_release(release_dir)
     import intelligence_state as ist
     from c04_context import sha256
@@ -835,46 +938,91 @@ def reconcile_publication_receipt(c04_config_path, *, bundle_dir=None, release_d
     cfg = _read_json_nosym(c04_config_path)
     bdir = Path(bundle_dir).resolve() if bundle_dir else (Path(cfg['output_dir']).resolve() / 'c04_offline_bundle')
     rp = bdir / 'publication_receipt.json'
+    has_bundle_receipt = (bdir / 'bundle_receipt.json').is_file()
+
+    def _load_and_verify_bundle():
+        brec_local = _read_json_nosym(bdir / 'bundle_receipt.json')
+        if brec_local.get('status') != 'offline_draft_only' or brec_local.get('production_routable') is not False:
+            raise ValueError('unexpected bundle_receipt status')
+        files_local = brec_local.get('files')
+        if not isinstance(files_local, dict) or not isinstance(files_local.get('c04_handover.draft.json'), str) or not files_local['c04_handover.draft.json'].strip():
+            raise ValueError('bundle_receipt.json missing required c04_handover.draft.json digest')
+        for rel_name, expected_digest in files_local.items():
+            if not isinstance(rel_name, str) or not isinstance(expected_digest, str) or not expected_digest.strip():
+                raise ValueError(f'invalid bundle_receipt.json files entry: {rel_name!r}')
+            fp = (bdir / rel_name).resolve()
+            if bdir not in fp.parents or fp.is_symlink() or not fp.is_file():
+                raise ValueError(f'missing or unsafe bundle file in {bdir}: {rel_name}')
+            if sha256(fp) != expected_digest:
+                raise ValueError(f'bundle {rel_name} digest mismatch against bundle_receipt.json')
+        draft_local = _read_json_nosym((bdir / 'c04_handover.draft.json').resolve())
+        if cfg.get('run_id') and draft_local.get('source_run_id') != cfg.get('run_id'):
+            raise ValueError(f"source_run_id mismatch: draft={draft_local.get('source_run_id')!r} vs config={cfg.get('run_id')!r}")
+        return brec_local, files_local, draft_local
+
+    def _ensure_handover_and_inbox(state_rev, pub_ms, files_local, draft_local):
+        live_out, live_auth = _collect_live_handles_from_dir(cfg)
+        bid, c05_ho = _build_c05_handover_payload(
+            cfg=cfg, bdir=bdir, draft=draft_local, files=files_local,
+            state_revision=state_rev, published_ms=pub_ms,
+            live_out=live_out, live_auth=live_auth,
+        )
+        ho_path = bdir / 'c05_wp2_handover.json'
+        reconstructed_ho = False
+        if not ho_path.is_file():
+            _write_json_atomic(ho_path, c05_ho)
+            reconstructed_ho = True
+        delivered_path = _deliver_handover_to_inbox(ho_path, bid, c05_inbox_dir)
+        return {
+            'bundle_id': bid,
+            'c05_wp2_handover_path': str(ho_path),
+            'c05_handover_reconstructed': reconstructed_ho,
+            'c05_handover_delivered_path': str(delivered_path),
+        }
+
     if rp.is_file():
         existing_rec = _read_json_nosym(rp)
+        ho_info = None
         lease_reconciled = None
-        if (
-            existing_rec.get('published') is True
-            and (not cfg.get('run_id') or existing_rec.get('source_run_id') == cfg.get('run_id'))
-            and cfg.get('lease_token') is not None
-            and type(cfg.get('fencing_generation')) is int
-        ):
-            from active_research_lock import release_lease
-            try:
-                lease_reconciled = release_lease(
-                    Path(cfg['registry_path']).resolve().parent,
-                    lease_token=cfg['lease_token'],
-                    fencing_generation=cfg['fencing_generation'],
-                    run_id=cfg.get('run_id'),
-                    reason='c04_published_existing_receipt_reconciled',
-                    terminal_state='released_c04_published',
+        if existing_rec.get('published') is True and (not cfg.get('run_id') or existing_rec.get('source_run_id') == cfg.get('run_id')):
+            if has_bundle_receipt:
+                _, files_l, draft_l = _load_and_verify_bundle()
+                ho_info = _ensure_handover_and_inbox(
+                    existing_rec.get('state_revision'),
+                    int(existing_rec.get('published_ms') or int(time.time() * 1000)),
+                    files_l, draft_l,
                 )
-            except Exception as exc:
-                lease_reconciled = {'released': False, 'reason': str(exc)}
-        return {'status': 'already_present', 'receipt': existing_rec, 'lease_reconciliation': lease_reconciled}
-    brec = _read_json_nosym(bdir / 'bundle_receipt.json')
-    if brec.get('status') != 'offline_draft_only' or brec.get('production_routable') is not False:
-        raise ValueError('unexpected bundle_receipt status')
-    files = brec.get('files')
-    if not isinstance(files, dict) or not isinstance(files.get('c04_handover.draft.json'), str) or not files['c04_handover.draft.json'].strip():
-        raise ValueError('bundle_receipt.json missing required c04_handover.draft.json digest')
-    for rel_name, expected_digest in files.items():
-        if not isinstance(rel_name, str) or not isinstance(expected_digest, str) or not expected_digest.strip():
-            raise ValueError(f'invalid bundle_receipt.json files entry: {rel_name!r}')
-        fp = (bdir / rel_name).resolve()
-        if bdir not in fp.parents or fp.is_symlink() or not fp.is_file():
-            raise ValueError(f'missing or unsafe bundle file in {bdir}: {rel_name}')
-        if sha256(fp) != expected_digest:
-            raise ValueError(f'bundle {rel_name} digest mismatch against bundle_receipt.json')
-    draft_path = (bdir / 'c04_handover.draft.json').resolve()
-    draft = _read_json_nosym(draft_path)
-    if cfg.get('run_id') and draft.get('source_run_id') != cfg.get('run_id'):
-        raise ValueError(f"source_run_id mismatch: draft={draft.get('source_run_id')!r} vs config={cfg.get('run_id')!r}")
+                if not existing_rec.get('bundle_id') or not existing_rec.get('c05_wp2_handover_path'):
+                    existing_rec['bundle_id'] = ho_info['bundle_id']
+                    existing_rec['c05_wp2_handover_path'] = ho_info['c05_wp2_handover_path']
+                    existing_rec['execution_authorized'] = False
+                    _write_json_atomic(rp, existing_rec)
+            elif c05_inbox_dir is not None and (bdir / 'c05_wp2_handover.json').is_file() and existing_rec.get('bundle_id'):
+                delivered_path = _deliver_handover_to_inbox(bdir / 'c05_wp2_handover.json', existing_rec['bundle_id'], c05_inbox_dir)
+                ho_info = {'bundle_id': existing_rec['bundle_id'], 'c05_wp2_handover_path': str(bdir / 'c05_wp2_handover.json'), 'c05_handover_reconstructed': False, 'c05_handover_delivered_path': str(delivered_path)}
+            if cfg.get('lease_token') is not None and type(cfg.get('fencing_generation')) is int:
+                from active_research_lock import release_lease
+                try:
+                    lease_reconciled = release_lease(
+                        Path(cfg['registry_path']).resolve().parent,
+                        lease_token=cfg['lease_token'],
+                        fencing_generation=cfg['fencing_generation'],
+                        run_id=cfg.get('run_id'),
+                        reason='c04_published_existing_receipt_reconciled',
+                        terminal_state='released_c04_published',
+                    )
+                except Exception as exc:
+                    lease_reconciled = {'released': False, 'reason': str(exc)}
+        return {
+            'status': 'already_present',
+            'receipt': existing_rec,
+            'handover_recovery': ho_info,
+            'lease_reconciliation': lease_reconciled,
+            'execution_authorized': False,
+        }
+
+    brec, files, draft = _load_and_verify_bundle()
+
     state_obj = ist.load_intelligence_state(cfg['registry_path'])
     if not isinstance(state_obj, dict):
         return {'status': 'not_committed', 'reason': 'authoritative state missing'}
@@ -890,6 +1038,7 @@ def reconcile_publication_receipt(c04_config_path, *, bundle_dir=None, release_d
         raise ValueError('committed state_revision mismatch')
     pub_ms = int(last_pub.get('published_ms') or (state_obj.get('timestamps') or {}).get('published_ms') or int(time.time() * 1000))
     draft_completed_ms = brec.get('created_ms') or int((bdir / 'bundle_receipt.json').stat().st_mtime * 1000)
+    ho_info = _ensure_handover_and_inbox(state_obj['revision'], pub_ms, files, draft)
     reconstructed = {
         'published': True,
         'recovered_receipt': True,
@@ -907,6 +1056,9 @@ def reconcile_publication_receipt(c04_config_path, *, bundle_dir=None, release_d
         'last_complete_cutoff_ms': (state_obj.get('timestamps') or {}).get('last_complete_cutoff_ms'),
         'c04_run_id': draft['c04_run_id'],
         'source_run_id': draft['source_run_id'],
+        'bundle_id': ho_info['bundle_id'],
+        'c05_wp2_handover_path': ho_info['c05_wp2_handover_path'],
+        'execution_authorized': False,
         'production_routable': False,
     }
     _write_json_atomic(rp, reconstructed)
@@ -924,7 +1076,13 @@ def reconcile_publication_receipt(c04_config_path, *, bundle_dir=None, release_d
             )
         except Exception as exc:
             lease_reconciled = {'released': False, 'reason': str(exc)}
-    return {'status': 'recovered', 'receipt': reconstructed, 'lease_reconciliation': lease_reconciled}
+    return {
+        'status': 'recovered',
+        'receipt': reconstructed,
+        'handover_recovery': ho_info,
+        'lease_reconciliation': lease_reconciled,
+        'execution_authorized': False,
+    }
 
 
 
@@ -1013,6 +1171,10 @@ def main(argv=None):
     sp_prep.add_argument('--c04-root')
     sp_prep.add_argument('--c04-run-id')
     sp_prep.add_argument('--decision-ms', type=int)
+    sp_prep.add_argument('--clock-mode', choices=['live_advancing', 'historical_fixed'])
+    sp_prep.add_argument('--collector-v4', help='Explicit read-only Collector V4 SQLite path')
+    sp_prep.add_argument('--acquisition-ledger', help='Bounded acquisition ledger path for live C04 native checks')
+    sp_prep.add_argument('--offline', action='store_true', help='Explicitly force offline frozen-only C04 session')
     sp_prep.add_argument('--handoff-notes')
     sp_prep.add_argument('--c04-skill-id', default=DEFAULT_C04_SKILL_ID)
     sp_prep.add_argument('--no-direct-image-transport', action='store_true')
@@ -1033,6 +1195,7 @@ def main(argv=None):
     sp_rec = sub.add_parser('reconcile-receipt')
     sp_rec.add_argument('--c04-config', required=True)
     sp_rec.add_argument('--bundle-dir')
+    sp_rec.add_argument('--c05-inbox-dir')
 
     sp_adv = sub.add_parser('advance-clock')
     sp_adv.add_argument('--c04-config', required=True)
@@ -1045,6 +1208,7 @@ def main(argv=None):
     sp_auto.add_argument('--at-ms', type=int)
     sp_auto.add_argument('--c05-inbox-dir')
     sp_auto.add_argument('--c05-ledger')
+    sp_auto.add_argument('--usage-file', help='Optional host-provided LLM usage JSON')
 
     sp_c5 = sub.add_parser('consume-c05')
     sp_c5.add_argument('--handover', required=True)
@@ -1056,6 +1220,8 @@ def main(argv=None):
     elif a.cmd == 'prepare-c04':
         _bind_release(a.release_dir)
         import research_session as rs
+        import collector_evidence as _ce
+        s = None
         if a.settings:
             s = rs.settings(a.settings)
             runs_dir = a.runs_dir or s['runs_dir']
@@ -1064,6 +1230,20 @@ def main(argv=None):
             if not a.runs_dir or not a.state_dir:
                 p.error('--settings or both --runs-dir and --state-dir required')
             runs_dir, state_dir = a.runs_dir, a.state_dir
+        if a.offline:
+            live_native = False
+            v4_path = None
+            acq_ledger = None
+            eff_clock_mode = a.clock_mode or 'historical_fixed'
+        else:
+            live_native = bool(s.get('public_network_authorized', False)) if s is not None else False
+            v4_path = a.collector_v4 or (s.get('collector_v4_path') if s is not None else None)
+            if not v4_path and (s is None or s.get('collector_enabled', True) is not False):
+                cand_v4 = _ce.v4_cache_path(state_dir)
+                if cand_v4.is_file() and _ce.detect_schema(cand_v4) == 'v4':
+                    v4_path = str(cand_v4)
+            acq_ledger = a.acquisition_ledger or (str(Path(state_dir).resolve() / 'c04_acquisition_ledger.json') if live_native else None)
+            eff_clock_mode = a.clock_mode
         out = prepare_c04_session(
             runs_dir=runs_dir,
             state_dir=state_dir,
@@ -1072,9 +1252,13 @@ def main(argv=None):
             c04_run_id=a.c04_run_id,
             c04_skill_id=a.c04_skill_id,
             decision_ms=a.decision_ms,
+            clock_mode=eff_clock_mode,
             direct_image_transport_verified=not a.no_direct_image_transport,
             handoff_notes=a.handoff_notes,
             release_dir=a.release_dir,
+            live_native_enabled=live_native,
+            collector_v4_path=v4_path,
+            acquisition_ledger=acq_ledger,
         )
     elif a.cmd == 'render-c04-brief':
         print(render_c04_task_brief(a.handoff))
@@ -1092,7 +1276,9 @@ def main(argv=None):
     elif a.cmd == 'stamp-delivery':
         out = stamp_operator_delivery(a.bundle_dir, delivered_ms=a.delivered_ms)
     elif a.cmd == 'reconcile-receipt':
-        out = reconcile_publication_receipt(a.c04_config, bundle_dir=a.bundle_dir, release_dir=a.release_dir)
+        out = reconcile_publication_receipt(
+            a.c04_config, bundle_dir=a.bundle_dir, release_dir=a.release_dir, c05_inbox_dir=a.c05_inbox_dir,
+        )
     elif a.cmd == 'advance-clock':
         out = advance_live_decision_clock(a.c04_config, new_decision_ms=a.new_decision_ms)
     elif a.cmd == 'auto-publish':
@@ -1105,6 +1291,9 @@ def main(argv=None):
             c05_inbox_dir=a.c05_inbox_dir,
             c05_ledger_path=a.c05_ledger,
         )
+        if getattr(a, 'usage_file', None):
+            uobj = _read_json_nosym(a.usage_file)
+            out['usage_telemetry'] = _record_c04_usage_telemetry(_read_json_nosym(a.c04_config), uobj, run_id=out.get('c04_run_id'))
     elif a.cmd == 'consume-c05':
         out = consume_c05_handover(a.handover, ledger_path=a.ledger)
     else:

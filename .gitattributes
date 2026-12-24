@@ -14,3 +14,12 @@ evidence/external-first/session1/runtime-samples-001.json -text
 evidence/external-first/session1/oracle-results.json -text
 evidence/external-first/session5/core-qualification.json -text
 evidence/external-first/session55/causal-qualification.json -text
+
+# Deterministic line endings for openbot-c01-c05 release bundles so SHA256SUMS.txt
+# and INSTALLED_MANIFEST.json match identically across Windows, Linux, and git archive.
+openbot-c01-c05/**/*.py text eol=lf
+openbot-c01-c05/**/*.md text eol=lf
+openbot-c01-c05/**/*.json text eol=lf
+openbot-c01-c05/**/*.txt text eol=lf
+openbot-c01-c05/**/Dockerfile text eol=lf
+openbot-c01-c05/**/*.cmd text eol=crlf

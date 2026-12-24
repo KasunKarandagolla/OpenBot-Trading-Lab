@@ -25,7 +25,9 @@ from __future__ import annotations
 import datetime as _dt
 import json
 import sqlite3
+import threading
 import time
+import uuid
 from pathlib import Path
 
 import comp01_core as core
@@ -159,6 +161,8 @@ def combined_bandwidth(v4_summary=None, native_summary=None, llm_bytes=None,
     if type(daily_target_bytes) is not int or daily_target_bytes <= 0:
         raise ValueError('invalid daily_target_bytes')
     v4_rx = _measured_bytes((v4_summary or {}).get('rx_bytes'), 'v4 rx_bytes')
+    v4_tx = _measured_bytes((v4_summary or {}).get('tx_bytes'), 'v4 tx_bytes')
+    v4_total = (v4_rx + v4_tx) if (v4_rx is not None and v4_tx is not None) else (v4_rx if v4_rx is not None else v4_tx)
     native_rx = None
     if native_summary:
         native_rx = _measured_bytes(
@@ -167,7 +171,7 @@ def combined_bandwidth(v4_summary=None, native_summary=None, llm_bytes=None,
             native_rx = sum(int(v.get('bytes_rx', 0)) for v in native_summary['domains'].values())
     llm = _measured_bytes(llm_bytes, 'llm_bytes')
     est_overhead = _measured_bytes(estimated_overhead_bytes, 'estimated_overhead_bytes')
-    parts = {'collector_v4_rx_bytes': v4_rx, 'native_rx_bytes': native_rx, 'llm_bytes': llm}
+    parts = {'collector_v4_rx_bytes': v4_total, 'native_rx_bytes': native_rx, 'llm_bytes': llm}
     windows = {
         'collector_v4_rx_bytes': (v4_summary or {}).get('window_ms'),
         'native_rx_bytes': native_window_ms,
@@ -176,9 +180,15 @@ def combined_bandwidth(v4_summary=None, native_summary=None, llm_bytes=None,
     measured = {k: v for k, v in parts.items() if v is not None}
     comparable = bool(measured) and all(windows[k] == DAY_MS for k in measured)
     total = sum(measured.values())
+    headroom = (daily_target_bytes - total) if comparable else None
     return {
         **parts,
+        'collector_v4_rx_only_bytes': v4_rx,
+        'collector_v4_tx_bytes': v4_tx,
+        'collector_v4_total_bytes': v4_total,
         'bytes_basis': 'measured_only_unknown_sizes_excluded',
+        'accounting_scope': 'application_payload_and_collector_http_bodies_excluding_tls_tcp_overhead',
+        'wire_overhead_status': 'unmeasured_protocol_tls_tcp_overhead_excluded',
         'measured_payload_bytes': total,
         'estimated_overhead_bytes': est_overhead,
         'llm_usage_status': 'measured' if llm is not None else 'unavailable_from_host',
@@ -194,6 +204,9 @@ def combined_bandwidth(v4_summary=None, native_summary=None, llm_bytes=None,
         'daily_target_mb': round(daily_target_bytes / 1_000_000, 6),
         'daily_target_mib': round(daily_target_bytes / 1_048_576, 6),
         'fraction_of_target': round(total / daily_target_bytes, 6) if comparable else None,
+        'remaining_headroom_bytes': headroom,
+        'remaining_headroom_mb': round(headroom / 1_000_000, 6) if headroom is not None else None,
+        'remaining_headroom_mib': round(headroom / 1_048_576, 6) if headroom is not None else None,
         'v4_window_ms': (v4_summary or {}).get('window_ms'),
         'native_transfers': (native_summary or {}).get('transfers_total'),
         'native_latency_ms_total': (native_summary or {}).get('latency_ms_total'),
@@ -279,9 +292,20 @@ class DailyBandwidthLedger:
     caps before integrated 24h usage is measured.
     """
 
-    def __init__(self, path):
+    def __init__(self, path, *, flush_interval_s=15.0, flush_bytes_threshold=65_536, flush_events_threshold=250):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._flush_interval_s = max(1.0, float(flush_interval_s))
+        self._flush_bytes_threshold = max(1024, int(flush_bytes_threshold))
+        self._flush_events_threshold = max(1, int(flush_events_threshold))
+        self._buf_lock = threading.Lock()
+        self._buf = {}  # (source, bytes_basis, note) -> [total_bytes, event_count, max_ts_ms]
+        self._buf_bytes = 0
+        self._buf_events = 0
+        self._last_flush_mono = time.monotonic()
+        self._instance_id = uuid.uuid4().hex[:10]
+        self._flush_seq = 0
+        self.sqlite_flush_commits = 0
         conn = self._open()
         try:
             conn.executescript(
@@ -361,6 +385,109 @@ class DailyBandwidthLedger:
         finally:
             conn.close()
 
+    def record_bytes_buffered(self, source, bytes_rx, *, bytes_basis='measured', note='ws_buffered', ts_ms=None):
+        """Accumulate high-frequency payload bytes (e.g. WebSocket frames) in memory without per-frame SQLite writes.
+
+        Flushes in one batched WAL transaction when byte, event, or time threshold is reached.
+        Call `flush_buffered()` on shutdown or before reading summaries.
+        """
+        if source not in _LEDGER_SOURCES:
+            raise ValueError(f'unknown bandwidth source: {source!r}')
+        if bytes_basis not in _BYTES_BASIS:
+            raise ValueError(f'invalid bytes_basis: {bytes_basis!r}')
+        b = _measured_bytes(bytes_rx, 'bytes_rx')
+        if b is None or b == 0:
+            return False
+        ts = int(time.time() * 1000) if ts_ms is None else _ms(ts_ms, 'ts_ms')
+        key = (source, bytes_basis, str(note or 'buffered'))
+        should_flush = False
+        with self._buf_lock:
+            slot = self._buf.get(key)
+            if slot is None:
+                self._buf[key] = [b, 1, ts]
+            else:
+                slot[0] += b
+                slot[1] += 1
+                if ts > slot[2]:
+                    slot[2] = ts
+            self._buf_bytes += b
+            self._buf_events += 1
+            now_m = time.monotonic()
+            if (
+                self._buf_bytes >= self._flush_bytes_threshold
+                or self._buf_events >= self._flush_events_threshold
+                or (now_m - self._last_flush_mono) >= self._flush_interval_s
+            ):
+                should_flush = True
+        if should_flush:
+            self.flush_buffered()
+            return True
+        return False
+
+    def unflushed_summary(self):
+        with self._buf_lock:
+            return {
+                'unflushed_bytes': int(self._buf_bytes),
+                'unflushed_events': int(self._buf_events),
+                'buffered_buckets': len(self._buf),
+            }
+
+    def flush_buffered(self, *, ts_ms=None):
+        """Persist all buffered byte totals in a single short-lived WAL transaction."""
+        with self._buf_lock:
+            if not self._buf:
+                self._last_flush_mono = time.monotonic()
+                return 0
+            batch = self._buf
+            self._buf = {}
+            flushed_bytes = self._buf_bytes
+            flushed_events = self._buf_events
+            self._buf_bytes = 0
+            self._buf_events = 0
+            self._last_flush_mono = time.monotonic()
+            self._flush_seq += 1
+            seq = self._flush_seq
+        try:
+            conn = self._open()
+            try:
+                for idx, ((src, basis, note), (tot_b, ev_cnt, max_ts)) in enumerate(batch.items()):
+                    eff_ts = max_ts if ts_ms is None else _ms(ts_ms, 'ts_ms')
+                    dkey = f'buf:{self._instance_id}:{seq}:{idx}:{src}'
+                    conn.execute(
+                        """
+                        INSERT INTO bandwidth_events (ts_ms, day_utc, source, run_id, dedup_key, bytes_rx, bytes_basis, window_ms, note)
+                        VALUES (?, ?, ?, NULL, ?, ?, ?, NULL, ?)
+                        ON CONFLICT(dedup_key) DO NOTHING
+                        """,
+                        (eff_ts, _utc_day(eff_ts), src, dkey, int(tot_b), basis, f'{note} (events={ev_cnt})'),
+                    )
+                conn.commit()
+                self.sqlite_flush_commits += 1
+            finally:
+                conn.close()
+        except Exception:
+            # Re-queue cleanly on transient DB failure so bytes are never silently dropped
+            with self._buf_lock:
+                for key, (tot_b, ev_cnt, max_ts) in batch.items():
+                    slot = self._buf.get(key)
+                    if slot is None:
+                        self._buf[key] = [tot_b, ev_cnt, max_ts]
+                    else:
+                        slot[0] += tot_b
+                        slot[1] += ev_cnt
+                        slot[2] = max(slot[2], max_ts)
+                self._buf_bytes += flushed_bytes
+                self._buf_events += flushed_events
+            raise
+        return flushed_events
+
+    def close(self):
+        """Graceful shutdown flush for buffered bandwidth counters."""
+        try:
+            self.flush_buffered()
+        except Exception:
+            pass
+
     def record_run_native(self, run_id, ledger_summary, *, ts_ms=None, note=None):
         """Idempotently record a run's measured native transfer total (never double-counted)."""
         if not run_id or not isinstance(run_id, str):
@@ -415,6 +542,11 @@ class DailyBandwidthLedger:
         """
         if type(window_ms) is not int or window_ms <= 0:
             raise ValueError('invalid window_ms')
+        try:
+            self.flush_buffered(ts_ms=now_ms)
+        except Exception:
+            pass
+        unflushed = self.unflushed_summary()
         now = int(time.time() * 1000) if now_ms is None else _ms(now_ms, 'now_ms')
         since = now - window_ms
         conn = self._open()
@@ -476,6 +608,9 @@ class DailyBandwidthLedger:
         combined['window_ms'] = window_ms
         combined['since_ms'] = since
         combined['now_ms'] = now
+        combined['unflushed_bytes'] = unflushed['unflushed_bytes']
+        combined['unflushed_events'] = unflushed['unflushed_events']
+        combined['sqlite_flush_commits'] = self.sqlite_flush_commits
         combined['bytes_basis_by_source'] = basis_by_src
         combined['llm_telemetry'] = {
             'calls': int(llm_row[0] or 0),
@@ -484,4 +619,7 @@ class DailyBandwidthLedger:
             'estimated_usd_total': round(float(llm_row[3]), 8) if llm_row[5] else None,
             'errors': int(llm_row[4] or 0),
         }
+        if llm_row[6] or llm_row[7]:
+            combined['llm_usage_status'] = 'recorded_measured'
+            combined['llm_tokens_total'] = int(llm_row[1] or 0) + int(llm_row[2] or 0)
         return combined

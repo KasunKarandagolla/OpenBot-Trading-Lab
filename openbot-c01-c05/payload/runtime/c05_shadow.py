@@ -49,9 +49,14 @@ def evaluate_passive_limit_fill(
     limit_price: float,
     bar: Dict[str, Any],
     min_volume_at_level: Optional[float] = None,
+    order_activated_ms: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """Evaluate passive limit fill realism against a bar (high/low/volume).
+    """Evaluate passive limit fill realism against an executed bar (high/low/volume).
 
+    - Rejects quote-only updates or missing OHLC bar evidence.
+    - Enforces post-activation chronology when `order_activated_ms` is supplied:
+      historical bars ending at/before activation or straddling activation cannot
+      create retrospective false fills!
     - Buy limit: trade-through requires `low < limit_price`; touch-only is `low == limit_price`.
     - Sell limit: trade-through requires `high > limit_price`; touch-only is `high == limit_price`.
     - Touch-only WITHOUT sufficient volume evidence logs `touched_unfilled`.
@@ -66,6 +71,28 @@ def evaluate_passive_limit_fill(
             'queue_position_certainty': False,
             'queue_disclosure': 'Quote-only update or missing executed bar evidence; passive limit order left unfilled conservatively.',
         }
+    if order_activated_ms is not None:
+        bar_open = bar.get('t')
+        bar_close = bar.get('ct', bar.get('observation_end_ms'))
+        if bar_close is not None and int(bar_close) <= int(order_activated_ms):
+            return {
+                'filled': False,
+                'fill_status': 'pre_activation_bar_ignored',
+                'fill_price': None,
+                'fill_confidence': 'pre_activation_ineligible',
+                'queue_position_certainty': False,
+                'queue_disclosure': 'Bar closed at or before working order activation; retrospective fill prohibited.',
+            }
+        if bar_open is not None and int(bar_open) < int(order_activated_ms):
+            return {
+                'filled': False,
+                'fill_status': 'straddling_activation_bar_deferred',
+                'fill_price': None,
+                'fill_confidence': 'ambiguous_activation_overlap',
+                'queue_position_certainty': False,
+                'queue_disclosure': 'Bar opened before working order activation; cannot prove touch/trade-through occurred post-activation.',
+            }
+    is_closed = bar.get('closed', True) is not False
     hi = float(bar['h'])
     lo = float(bar['l'])
     vol = float(bar.get('v') or bar.get('qv') or 0.0)
@@ -80,7 +107,8 @@ def evaluate_passive_limit_fill(
             'filled': True,
             'fill_status': 'filled_trade_through',
             'fill_price': limit_price,
-            'fill_confidence': 'simulated_trade_through',
+            'fill_confidence': 'simulated_trade_through' if is_closed else 'simulated_trade_through_developing',
+            'bar_closed': is_closed,
             'queue_position_certainty': False,
             'queue_disclosure': 'Trade-through supports simulated fill assumption but does not establish actual queue-position certainty.',
         }
@@ -89,7 +117,8 @@ def evaluate_passive_limit_fill(
             'filled': True,
             'fill_status': 'filled_volume_evidence',
             'fill_price': limit_price,
-            'fill_confidence': 'simulated_volume_threshold',
+            'fill_confidence': 'simulated_volume_threshold' if is_closed else 'simulated_volume_threshold_developing',
+            'bar_closed': is_closed,
             'queue_position_certainty': False,
             'queue_disclosure': 'Traded volume at level supports simulated fill assumption but does not establish actual queue-position certainty.',
         }
@@ -264,6 +293,9 @@ class ShadowExecutionEngine:
             plan = conn.execute('SELECT * FROM plans WHERE plan_id=?', (plan_id,)).fetchone()
             if plan is None:
                 raise C05StateError(f'unknown plan_id: {plan_id}')
+            plan_obj = json.loads(plan['plan_json'])
+            if plan_obj.get('execution_authorized') is not False:
+                raise C05StateError('hard lock violation: execution_authorized must be strictly false')
             if plan['state'] in TERMINAL_STATES:
                 raise store_mod.TerminalStateError(f'cannot fill terminal plan {plan_id} ({plan["state"]})')
             pos = conn.execute("SELECT * FROM positions WHERE plan_id=? AND status='OPEN'", (plan_id,)).fetchone()

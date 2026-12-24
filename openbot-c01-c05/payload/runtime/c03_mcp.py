@@ -11,6 +11,7 @@ from pathlib import Path
 from c03_research import Research
 
 RETIRED_TOOLS=frozenset(('basis_specialist','basis_schema','basis_batch','basis_profile'))
+HIDDEN_COMPAT_TOOLS=frozenset(('basis_health',))
 
 O={'type':'object'}; A={'type':'array'}; S={'type':'string'}; I={'type':'integer'}; B={'type':'boolean'}
 STRINGS={'type':'array','items':S}; INTS={'type':'array','items':I}
@@ -188,9 +189,9 @@ def dispatch(research,msg):
     method=msg.get('method');params=msg.get('params') or {}
     if method=='initialize':
         requested=params.get('protocolVersion');version=requested if requested in ('2024-11-05','2025-03-26','2025-06-18') else '2025-03-26'
-        return {'protocolVersion':version,'capabilities':{'tools':{}},'serverInfo':{'name':'openbot-c03','version':'1.3.2-rc3'}}
+        return {'protocolVersion':version,'capabilities':{'tools':{}},'serverInfo':{'name':'openbot-c03','version':'1.4.0-rc2'}}
     if method=='ping':return {}
-    if method=='tools/list':return {'tools':[{'name':n,'description':d,'inputSchema':s,'input_schema':s} for n,(d,s) in TOOLS.items() if n not in RETIRED_TOOLS]}
+    if method=='tools/list':return {'tools':[{'name':n,'description':d,'inputSchema':s,'input_schema':s} for n,(d,s) in TOOLS.items() if n not in RETIRED_TOOLS and n not in HIDDEN_COMPAT_TOOLS]}
     if method=='tools/call':
         name=params.get('name');args=params.get('arguments',{})
         if name in RETIRED_TOOLS:return {'isError':True,'errorCategory':'validation','content':[{'type':'text','text':f'tool retired: {name} (Basis is permanently excluded from active dependencies)'}]}

@@ -507,7 +507,7 @@ class CollectorV4Reader:
             return part_map, {}
         for sh, boot_b, s_ms, exp_parts, present_parts in conn.execute(
             "SELECT shard, boot_id, start_ms, MAX(expected_parts), COUNT(DISTINCT part) "
-            "FROM receipts WHERE lane=? AND start_ms>=? AND start_ms<? "
+            "FROM receipts WHERE lane=? AND end_ms>? AND start_ms<? "
             "GROUP BY shard, boot_id, start_ms",
             (lane, start_ms, end_ms),
         ):
@@ -523,7 +523,7 @@ class CollectorV4Reader:
         for sh, boot_b, s_ms, part, rev, seg_id, sha_b, seal_ms, pub_ms, ing_ms, q_code, has_ot in conn.execute(
             "SELECT shard, boot_id, start_ms, part, revision, segment_id, sha256, "
             "seal_ms, publish_ms, ingest_ms, quality_code, has_off_tick "
-            "FROM receipts WHERE lane=? AND start_ms>=? AND start_ms<?",
+            "FROM receipts WHERE lane=? AND end_ms>? AND start_ms<?",
             (lane, start_ms, end_ms),
         ):
             receipt_map[(int(sh), _boot_hex(boot_b), int(s_ms), int(part), int(rev))] = {

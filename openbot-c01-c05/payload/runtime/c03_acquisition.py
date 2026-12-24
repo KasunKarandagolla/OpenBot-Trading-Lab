@@ -716,9 +716,9 @@ class PooledPublicTransport:
         """Request-local measured transfer metadata for BoundedClient (P02).
 
         Returns {'bytes': int|None, 'latency_ms': float, 'status': int|None}
-        once, then clears. Bytes are the actual received payload length;
-        error bodies are not read, so their byte count stays None (uncounted,
-        never estimated or zero-filled).
+        once, then clears. Bytes are the actual received payload length,
+        including bounded (<= 64 KiB) non-2xx HTTP error response bodies
+        (stamped with `error_response: True`).
         """
         meta = getattr(self.local, 'meta', None)
         self.local.meta = None
@@ -756,6 +756,18 @@ class PooledPublicTransport:
                     self.local.weight = int(header)
                 self.local.meta['status'] = r.status_code
                 if not 200 <= r.status_code < 300:
+                    # Measure bounded error response body bytes so failed HTTP traffic is accounted honestly (S4-04).
+                    err_bytes = 0
+                    try:
+                        for chunk in r.iter_content(16384):
+                            err_bytes += len(chunk)
+                            if err_bytes >= 65536:
+                                break
+                    except Exception:
+                        err_bytes = None
+                    if err_bytes is not None:
+                        self.local.meta['bytes'] = err_bytes
+                        self.local.meta['error_response'] = True
                     if r.status_code in (401, 403, 418, 429, 451):
                         denied = True
                         stop_reason = f'HTTP {r.status_code} on {path}'

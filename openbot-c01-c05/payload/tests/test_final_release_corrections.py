@@ -123,10 +123,11 @@ class FinalReleaseCorrectionsTests(unittest.TestCase):
             ], ts_ms=dec)['plan_ids'][0]
 
             # 1. Quote-only tick (no bar) -> MUST NOT fill as market taker!
+            # Enters SIM_ORDER_SUBMITTED and awaits post-activation executed bar evidence.
             app.hub.ingest_tick('BTCUSDT', last=100.5, bid=100.4, ask=100.6, observation_ms=dec + 1000, available_ms=dec + 1000)
             r1 = app.step_tick(now_ms=dec + 1000)
             self.assertIsNone(app.store.get_open_position(pid))
-            self.assertEqual(app.store.get_plan(pid)['state'], 'ENTRY_ELIGIBLE')
+            self.assertEqual(app.store.get_plan(pid)['state'], 'SIM_ORDER_SUBMITTED')
             self.assertTrue(any(a['action'] == 'limit_waiting_bar_evidence' for a in r1['actions']))
 
             # 2. Quote-only pseudo-bar rejected conservatively
@@ -134,9 +135,9 @@ class FinalReleaseCorrectionsTests(unittest.TestCase):
             self.assertFalse(qbar['filled'])
             self.assertEqual(qbar['fill_status'], 'waiting_bar_evidence')
 
-            # 3. Genuine executed bar trading through limit_price (101.0) fills passively as maker
+            # 3. Genuine post-activation executed bar trading through limit_price (101.0) fills passively as maker
             app.hub.ingest_tick('BTCUSDT', last=100.5, observation_ms=dec + 2000, available_ms=dec + 2000,
-                                bar={'o': 101.2, 'h': 101.5, 'l': 100.2, 'c': 100.5, 'v': 100.0})
+                                bar={'t': dec + 1200, 'ct': dec + 2000, 'o': 101.2, 'h': 101.5, 'l': 100.2, 'c': 100.5, 'v': 100.0})
             app.step_tick(now_ms=dec + 2000)
             pos = app.store.get_open_position(pid)
             self.assertIsNotNone(pos)
@@ -159,7 +160,7 @@ class FinalReleaseCorrectionsTests(unittest.TestCase):
             app.hub.ingest_funding_snapshot('ETHUSDT', last_funding_rate=0.0001, mark_price=2000.0,
                                             next_funding_time_ms=dec + 3600_000, observation_ms=dec, available_ms=dec + 500)
             self.assertEqual(app.hub.funding_cadence('SOLUSDT'), (4.0, 'verified_from_fundingInfo'))
-            self.assertEqual(app.hub.funding_cadence('ETHUSDT'), (8.0, 'unadjusted_default_not_in_fundingInfo'))
+            self.assertEqual(app.hub.funding_cadence('ETHUSDT'), (8.0, 'documented_default_omitted_from_fundingInfo'))
 
             view = rt.V2MetricView(app.hub, plan_metrics={'remaining_r_ratio': 0.4})
             m_flow = {'id': 'f', 'capability': 'v4.flow_delta_fraction', 'symbol': 'BTCUSDT', 'lane': '5m', 'params': {}, 'max_age_ms': 600_000, 'required': True}

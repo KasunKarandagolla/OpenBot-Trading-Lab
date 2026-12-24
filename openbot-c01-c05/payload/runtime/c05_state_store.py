@@ -230,7 +230,10 @@ CREATE TABLE IF NOT EXISTS handover_intake (
     state_revision INTEGER,
     status TEXT NOT NULL,
     consumed_ms INTEGER NOT NULL,
-    plan_ids_json TEXT NOT NULL
+    plan_ids_json TEXT NOT NULL,
+    attempt_count INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    updated_ms INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS runtime_meta (
@@ -310,6 +313,13 @@ class C05StateStore:
                 conn.execute("ALTER TABLE host_requests ADD COLUMN webhook_last_error TEXT")
             if 'webhook_delivered_ms' not in hcols:
                 conn.execute("ALTER TABLE host_requests ADD COLUMN webhook_delivered_ms INTEGER")
+            icols = {r[1] for r in conn.execute('PRAGMA table_info(handover_intake)').fetchall()}
+            if 'attempt_count' not in icols:
+                conn.execute("ALTER TABLE handover_intake ADD COLUMN attempt_count INTEGER NOT NULL DEFAULT 0")
+            if 'last_error' not in icols:
+                conn.execute("ALTER TABLE handover_intake ADD COLUMN last_error TEXT")
+            if 'updated_ms' not in icols:
+                conn.execute("ALTER TABLE handover_intake ADD COLUMN updated_ms INTEGER")
             conn.commit()
         finally:
             conn.close()
@@ -503,9 +513,12 @@ class C05StateStore:
                 )
                 persisted_ids.append(pid)
             conn.execute(
-                'INSERT INTO handover_intake(bundle_id,c04_run_id,state_revision,status,consumed_ms,plan_ids_json) '
-                'VALUES(?,?,?,?,?,?)',
-                (bundle_id, c04_run_id, state_revision, 'CONSUMED', now, _dumps(persisted_ids)),
+                'INSERT INTO handover_intake(bundle_id,c04_run_id,state_revision,status,consumed_ms,plan_ids_json,attempt_count,last_error,updated_ms) '
+                'VALUES(?,?,?,?,?,?,1,NULL,?) '
+                'ON CONFLICT(bundle_id) DO UPDATE SET '
+                'status=\'CONSUMED\', consumed_ms=excluded.consumed_ms, plan_ids_json=excluded.plan_ids_json, '
+                'attempt_count=attempt_count+1, last_error=NULL, updated_ms=excluded.updated_ms',
+                (bundle_id, c04_run_id, state_revision, 'CONSUMED', now, _dumps(persisted_ids), now),
             )
             return {
                 'status': 'consumed',
@@ -513,6 +526,65 @@ class C05StateStore:
                 'plan_ids': persisted_ids,
                 'execution_authorized': False,
             }
+
+    def get_handover_intake(self, bundle_id: str) -> Optional[Dict[str, Any]]:
+        with self._ro() as conn:
+            row = conn.execute('SELECT * FROM handover_intake WHERE bundle_id=?', (bundle_id,)).fetchone()
+            if row is None:
+                return None
+            return {
+                'bundle_id': row['bundle_id'],
+                'c04_run_id': row['c04_run_id'],
+                'state_revision': row['state_revision'],
+                'status': row['status'],
+                'consumed_ms': row['consumed_ms'],
+                'plan_ids': json.loads(row['plan_ids_json']),
+                'attempt_count': int(row['attempt_count']) if 'attempt_count' in row.keys() else 0,
+                'last_error': row['last_error'] if 'last_error' in row.keys() else None,
+                'updated_ms': row['updated_ms'] if 'updated_ms' in row.keys() else row['consumed_ms'],
+            }
+
+    def record_handover_failure(
+        self,
+        bundle_id: str,
+        *,
+        c04_run_id: str = 'unknown',
+        error: str,
+        max_attempts: int = 2,
+        terminal: bool = False,
+        ts_ms: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Durably track handover compilation failures and quarantine repeated/terminal failures."""
+        now = _now_ms() if ts_ms is None else int(ts_ms)
+        with self._tx() as conn:
+            cur = conn.execute('SELECT status, attempt_count FROM handover_intake WHERE bundle_id=?', (bundle_id,)).fetchone()
+            if cur is not None and cur['status'] == 'CONSUMED':
+                return {'bundle_id': bundle_id, 'status': 'CONSUMED', 'attempt_count': int(cur['attempt_count'])}
+            next_attempts = (int(cur['attempt_count']) if cur is not None else 0) + 1
+            new_status = 'FAILED_TERMINAL' if terminal else ('QUARANTINED' if next_attempts >= int(max_attempts) else 'FAILED_RETRYABLE')
+            conn.execute(
+                'INSERT INTO handover_intake(bundle_id,c04_run_id,state_revision,status,consumed_ms,plan_ids_json,attempt_count,last_error,updated_ms) '
+                'VALUES(?,?,NULL,?,?,?, ?,?,?) '
+                'ON CONFLICT(bundle_id) DO UPDATE SET '
+                'status=excluded.status, attempt_count=excluded.attempt_count, last_error=excluded.last_error, updated_ms=excluded.updated_ms',
+                (bundle_id, c04_run_id, new_status, now, '[]', next_attempts, str(error)[:500], now),
+            )
+            return {'bundle_id': bundle_id, 'status': new_status, 'attempt_count': next_attempts, 'last_error': str(error)[:500]}
+
+    def reset_handover_for_retry(self, bundle_id: str, *, ts_ms: Optional[int] = None) -> Dict[str, Any]:
+        """Explicitly authorize retry of a QUARANTINED or FAILED_TERMINAL handover bundle."""
+        now = _now_ms() if ts_ms is None else int(ts_ms)
+        with self._tx() as conn:
+            cur = conn.execute('SELECT status FROM handover_intake WHERE bundle_id=?', (bundle_id,)).fetchone()
+            if cur is None:
+                return {'bundle_id': bundle_id, 'reset': False, 'reason': 'not_found'}
+            if cur['status'] == 'CONSUMED':
+                return {'bundle_id': bundle_id, 'reset': False, 'reason': 'already_consumed'}
+            conn.execute(
+                "UPDATE handover_intake SET status='RETRY_AUTHORIZED', attempt_count=0, last_error=NULL, updated_ms=? WHERE bundle_id=?",
+                (now, bundle_id),
+            )
+            return {'bundle_id': bundle_id, 'reset': True, 'status': 'RETRY_AUTHORIZED'}
 
     # --- Plan queries & CAS transitions ---
     def _row_to_plan(self, row: sqlite3.Row) -> Dict[str, Any]:
@@ -657,29 +729,52 @@ class C05StateStore:
                     plan_obj['market_dependency_profile'] = dep_obj
                 else:
                     plan_obj[k] = copy.deepcopy(v)
-            # Enforce cumulative risk across the ENTIRE exposure lineage (never block protective reduction/exit!)
+            # Deterministically evaluate cumulative risk across the ENTIRE exposure lineage
+            # (NEVER trust caller/LLM `is_protective=True` as a blanket bypass!).
             new_stop = (plan_obj.get('stops_and_targets') or {}).get('stop_level')
             new_max_risk = float((plan_obj.get('sizing_and_costs') or {}).get('max_dollar_risk_usd') or row['owner_authorized_risk_usd'])
-            if not is_protective:
-                lin = self._lineage_risk_snapshot(
-                    conn,
-                    row['exposure_lineage_id'],
-                    override_open_plan_id=plan_id,
-                    override_stop_level=float(new_stop) if new_stop is not None else None,
-                    override_direction=plan_obj.get('direction') or row['direction'],
+            before_lin = self._lineage_risk_snapshot(conn, row['exposure_lineage_id'])
+            after_lin = self._lineage_risk_snapshot(
+                conn,
+                row['exposure_lineage_id'],
+                override_open_plan_id=plan_id,
+                override_stop_level=float(new_stop) if new_stop is not None else None,
+                override_direction=plan_obj.get('direction') or row['direction'],
+            )
+            auth_risk = before_lin['owner_authorized_risk_usd']
+            # No flag may ever inflate owner_authorized_risk_usd!
+            if new_max_risk > auth_risk + 1e-6:
+                raise RiskInvariantError(
+                    f'discretionary revision cannot raise authorized risk ({new_max_risk} > {auth_risk})'
                 )
-                auth_risk = lin['owner_authorized_risk_usd']
-                if new_max_risk > auth_risk + 1e-6:
+            has_open = before_lin['open_position_count'] > 0
+            strictly_risk_reducing = (
+                has_open
+                and after_lin['remaining_modeled_downside_usd'] < before_lin['remaining_modeled_downside_usd'] - 1e-6
+                and after_lin['cumulative_risk_usd'] < before_lin['cumulative_risk_usd'] - 1e-6
+            )
+            if after_lin['cumulative_risk_usd'] > auth_risk + 1e-6:
+                if not strictly_risk_reducing:
                     raise RiskInvariantError(
-                        f'discretionary revision cannot raise authorized risk ({new_max_risk} > {auth_risk})'
+                        f'revised plan breaches cumulative lineage risk: '
+                        f'{after_lin["cumulative_risk_usd"]} > {auth_risk} '
+                        f'(before={before_lin["cumulative_risk_usd"]}, strictly_risk_reducing={strictly_risk_reducing})'
                     )
-                if lin['cumulative_risk_usd'] > auth_risk + 1e-6:
+            if not has_open:
+                prior_consumed = before_lin['realized_loss_usd'] + before_lin['incurred_net_costs_usd']
+                if prior_consumed + new_max_risk > auth_risk + 1e-6:
                     raise RiskInvariantError(
-                        f'revised plan breaches cumulative lineage risk: {lin["cumulative_risk_usd"]} > {auth_risk}'
+                        f'pre-entry revision risk exceeds remaining exposure-lineage capacity: '
+                        f'{round(prior_consumed + new_max_risk, 6)} > {auth_risk}'
                     )
             new_rev = row['plan_revision'] + 1
             ledger = json.loads(row['decision_ledger_json'])
-            ledger.append({'ts_ms': now, 'action': 'revise_plan', 'rev': new_rev, 'reason': reason})
+            ledger.append({
+                'ts_ms': now, 'action': 'revise_plan', 'rev': new_rev, 'reason': reason,
+                'strictly_risk_reducing': strictly_risk_reducing,
+                'cumulative_risk_before_usd': before_lin['cumulative_risk_usd'],
+                'cumulative_risk_after_usd': after_lin['cumulative_risk_usd'],
+            })
             conn.execute(
                 'UPDATE plans SET plan_revision=?, plan_json=?, dependency_json=?, decision_ledger_json=?, updated_ms=? WHERE plan_id=?',
                 (new_rev, _dumps(plan_obj), _dumps(dep_obj), _dumps(ledger[-64:]), now, plan_id),
@@ -702,14 +797,15 @@ class C05StateStore:
         new_plan: Dict[str, Any],
         thesis_change_reason: str,
         open_position_action: str = 'transfer',
+        max_cluster_risk_usd: Optional[float] = None,
         ts_ms: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Fork a materially new thesis linked via parent_plan_id + exposure_lineage_id.
 
-        Preserves cumulative lineage risk (never resetting the budget on a fork)
-        and guarantees uninterrupted management of any open simulated position!
-        `open_position_action`: 'transfer' (moves OPEN position ownership to child)
-        or 'require_closed' (rejects fork if an open position still exists).
+        Preserves cumulative lineage risk (including realistic exit costs; never
+        resetting budget on a fork), atomically validates/updates cluster_id &
+        conflict_group on reservations, and guarantees uninterrupted management
+        of any open simulated position!
         """
         if not thesis_change_reason or not thesis_change_reason.strip():
             raise C05StateError('thesis_change_reason required for fork_new_plan')
@@ -733,6 +829,7 @@ class C05StateStore:
             child_id = new_plan.get('plan_id') or f'c05fork-{uuid.uuid4().hex[:16]}'
             child_risk = float((new_plan.get('sizing_and_costs') or {}).get('max_dollar_risk_usd') or parent['owner_authorized_risk_usd'])
             child_stop = (new_plan.get('stops_and_targets') or {}).get('stop_level')
+            before_lin = self._lineage_risk_snapshot(conn, lineage_id)
             lin = self._lineage_risk_snapshot(
                 conn,
                 lineage_id,
@@ -740,14 +837,18 @@ class C05StateStore:
                 override_stop_level=float(child_stop) if (open_pos is not None and child_stop is not None) else None,
                 override_direction=new_plan.get('direction', parent['direction']),
             )
-            auth_risk = lin['owner_authorized_risk_usd']
+            auth_risk = before_lin['owner_authorized_risk_usd']
             # Do NOT reset or inflate cumulative risk budget on a fork!
             if child_risk > auth_risk + 1e-6:
                 raise RiskInvariantError(
                     f'fork cannot increase exposure-lineage authorized risk ({child_risk} > {auth_risk})'
                 )
             if open_pos is not None:
-                if lin['cumulative_risk_usd'] > auth_risk + 1e-6:
+                strictly_reducing = (
+                    lin['remaining_modeled_downside_usd'] < before_lin['remaining_modeled_downside_usd'] - 1e-6
+                    and lin['cumulative_risk_usd'] < before_lin['cumulative_risk_usd'] - 1e-6
+                )
+                if lin['cumulative_risk_usd'] > auth_risk + 1e-6 and not strictly_reducing:
                     raise RiskInvariantError(
                         f'fork breaches cumulative lineage risk with transferred position: {lin["cumulative_risk_usd"]} > {auth_risk}'
                     )
@@ -758,11 +859,41 @@ class C05StateStore:
                         f'fork risk exceeds remaining exposure-lineage capacity: '
                         f'{round(consumed_prior + child_risk, 6)} > {auth_risk}'
                     )
+            # Honor & atomically validate proposed cluster_id / conflict_group changes (never silently drop!)
+            raw_cl = new_plan.get('cluster_id') if 'cluster_id' in new_plan else (
+                (new_plan.get('cluster_ids') or [None])[0] if isinstance(new_plan.get('cluster_ids'), list) else parent['cluster_id']
+            )
+            child_cluster = raw_cl if raw_cl is not None else parent['cluster_id']
+            child_conflict = new_plan['conflict_group'] if 'conflict_group' in new_plan else parent['conflict_group']
+            if open_pos is not None:
+                active_res = conn.execute(
+                    "SELECT * FROM portfolio_reservations WHERE plan_id=? AND status='ACTIVE'", (parent_plan_id,)
+                ).fetchone()
+                if child_conflict:
+                    conf_hit = conn.execute(
+                        "SELECT plan_id FROM portfolio_reservations WHERE conflict_group=? AND status='ACTIVE' AND plan_id!=?",
+                        (child_conflict, parent_plan_id),
+                    ).fetchone()
+                    if conf_hit is not None:
+                        raise RiskInvariantError(
+                            f'fork conflict_group {child_conflict!r} already active on plan {conf_hit["plan_id"]}'
+                        )
+                if active_res is not None and max_cluster_risk_usd is not None and child_cluster and child_cluster != parent['cluster_id']:
+                    cl_used = float(conn.execute(
+                        "SELECT COALESCE(SUM(reserved_risk_usd),0.0) FROM portfolio_reservations WHERE status='ACTIVE' AND cluster_id=? AND plan_id!=?",
+                        (child_cluster, parent_plan_id),
+                    ).fetchone()[0])
+                    if cl_used + float(active_res['reserved_risk_usd']) > float(max_cluster_risk_usd) + 1e-6:
+                        raise RiskInvariantError(
+                            f'fork cluster_id {child_cluster!r} risk cap exceeded: {cl_used + float(active_res["reserved_risk_usd"])} > {max_cluster_risk_usd}'
+                        )
             child_state = 'SIM_POSITION_OPEN' if open_pos is not None else 'ARMED'
             child_obj = copy.deepcopy(new_plan)
             child_obj['plan_id'] = child_id
             child_obj['parent_plan_id'] = parent_plan_id
             child_obj['exposure_lineage_id'] = lineage_id
+            child_obj['cluster_id'] = child_cluster
+            child_obj['conflict_group'] = child_conflict
             child_obj['thesis_change_reason'] = thesis_change_reason
             child_obj['execution_authorized'] = False
             conn.execute(
@@ -778,7 +909,7 @@ class C05StateStore:
                 (
                     child_id, parent['bundle_id'], parent_plan_id, lineage_id,
                     parent['symbol'], new_plan.get('direction', parent['direction']),
-                    parent['cluster_id'], parent['conflict_group'], child_state,
+                    child_cluster, child_conflict, child_state,
                     'active' if open_pos is not None else 'sentinel',
                     thesis_change_reason, parent['owner_authorized_risk_usd'],
                     parent['regime_revision_seen'], parent['cluster_revision_seen'],
@@ -790,10 +921,11 @@ class C05StateStore:
             transferred_pos_id = None
             if open_pos is not None:
                 transferred_pos_id = open_pos['position_id']
-                conn.execute('UPDATE positions SET plan_id=? WHERE position_id=?', (child_id, transferred_pos_id))
+                conn.execute('UPDATE positions SET plan_id=?, stop_level=? WHERE position_id=?',
+                             (child_id, float(child_stop) if child_stop is not None else open_pos['stop_level'], transferred_pos_id))
                 conn.execute(
-                    "UPDATE portfolio_reservations SET plan_id=?, updated_ms=? WHERE plan_id=? AND status='ACTIVE'",
-                    (child_id, now, parent_plan_id),
+                    "UPDATE portfolio_reservations SET plan_id=?, cluster_id=?, conflict_group=?, updated_ms=? WHERE plan_id=? AND status='ACTIVE'",
+                    (child_id, child_cluster, child_conflict, now, parent_plan_id),
                 )
             else:
                 conn.execute(
@@ -864,11 +996,20 @@ class C05StateStore:
                         stop_lv = override_stop_level
                     if override_direction is not None:
                         direction = override_direction
+                # Realistic estimated adverse exit cost (taker fee + adverse slippage assumption).
+                try:
+                    assump = json.loads(p['assumptions_json']) if p['assumptions_json'] else {}
+                except Exception:
+                    assump = {}
+                taker_bps = float(assump.get('taker_bps') if assump.get('taker_bps') is not None else 5.0)
+                slip_bps = max(5.0, float(assump.get('slippage_bps') or 0.0))
+                exit_cost_bps = taker_bps + slip_bps
                 rem_downside += compute_remaining_downside_usd(
                     direction=direction,
                     entry_price=float(p['entry_avg_price']),
                     qty_remaining=float(p['qty_remaining']),
                     stop_level=(float(stop_lv) if stop_lv is not None else None),
+                    est_exit_cost_bps=exit_cost_bps,
                 )
         net_costs = round(incurred_fees + incurred_funding_cost, 6)
         cum_risk = compute_cumulative_lineage_risk(
@@ -1339,10 +1480,16 @@ class C05StateStore:
         host_meta: Optional[Dict[str, Any]] = None,
         status: str = 'completed',
         expected_claim_epoch: Optional[int] = None,
+        trusted_internal_override: bool = False,
         ts_ms: Optional[int] = None,
     ) -> Dict[str, Any]:
         now = _now_ms() if ts_ms is None else int(ts_ms)
         with self._tx() as conn:
+            existing = conn.execute('SELECT status, claim_epoch FROM host_requests WHERE request_id=?', (request_id,)).fetchone()
+            if existing is None:
+                raise C05StateError(f'unknown host_request: {request_id}')
+            if existing['status'] == 'claimed' and expected_claim_epoch is None and not trusted_internal_override:
+                raise C05StateError(f'expected_claim_epoch is mandatory when completing claimed host_request: {request_id}')
             clauses = ["request_id=?", "status IN ('pending','claimed')"]
             params: List[Any] = [request_id]
             if expected_claim_epoch is not None:
@@ -1410,23 +1557,41 @@ class C05StateStore:
     def list_pending_webhook_retries(
         self,
         *,
-        retry_after_ms: int = 60_000,
-        max_attempts: int = 5,
+        retry_after_ms: int = 15_000,
+        max_backoff_ms: int = 300_000,
+        unclaimed_renudge_ms: int = 180_000,
         now_ms: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
-        """List valid pending requests whose webhook nudge failed or was never delivered."""
+        """List valid pending requests needing deadline-aware webhook retry or unclaimed re-nudge.
+
+        Continues bounded exponential backoff until delivered, claimed, cancelled, or expired
+        (never permanently stranding a valid pending consultation after a fixed attempt cap).
+        """
         now = _now_ms() if now_ms is None else int(now_ms)
-        cutoff = now - int(retry_after_ms)
         with self._ro() as conn:
             rows = conn.execute(
                 "SELECT * FROM host_requests WHERE status='pending' "
-                "AND webhook_delivered_ms IS NULL AND webhook_attempts < ? "
-                "AND (webhook_last_ms IS NULL OR webhook_last_ms <= ?) "
                 "AND (deadline_ms IS NULL OR deadline_ms >= ?) "
                 "ORDER BY priority ASC, created_ms ASC",
-                (int(max_attempts), cutoff, now),
+                (now,),
             ).fetchall()
-            return [self._row_to_host_request(r) for r in rows]
+        due: List[Dict[str, Any]] = []
+        for r in rows:
+            req = self._row_to_host_request(r)
+            att = int(req.get('webhook_attempts') or 0)
+            last_ms = req.get('webhook_last_ms')
+            deliv_ms = req.get('webhook_delivered_ms')
+            if deliv_ms is None:
+                # Failed or never sent: bounded exponential backoff
+                backoff = min(int(max_backoff_ms), int(retry_after_ms) * (2 ** min(max(0, att - 1), 6))) if att > 0 else 0
+                if last_ms is None or (now - int(last_ms)) >= backoff:
+                    due.append(req)
+            else:
+                # Delivered HTTP 2xx, yet host still has not claimed it: bounded re-nudge
+                ref_ms = int(last_ms or deliv_ms)
+                if (now - ref_ms) >= int(unclaimed_renudge_ms):
+                    due.append(req)
+        return due
 
     def expire_stale_host_requests(self, *, now_ms: Optional[int] = None) -> List[Dict[str, Any]]:
         now = _now_ms() if now_ms is None else int(now_ms)

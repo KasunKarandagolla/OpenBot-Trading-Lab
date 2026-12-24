@@ -38,6 +38,7 @@ from pathlib import Path
 import threading
 import time
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+import urllib.parse
 import urllib.request
 import uuid
 
@@ -62,26 +63,106 @@ TIER_INTERVAL_S = {
 
 TIER_RANK = {'decision_critical': 0, 'active': 1, 'developing': 2, 'sentinel': 3}
 BINANCE_FAPI_WS_BASE = 'wss://fstream.binance.com/stream?streams='
+_LOOPBACK_HOSTS = frozenset(('127.0.0.1', 'localhost', '::1'))
+
+
+def _is_loopback_webhook(url: Optional[str]) -> bool:
+    if not url:
+        return False
+    try:
+        parsed = urllib.parse.urlparse(str(url))
+        host = (parsed.hostname or '').strip().lower()
+        return host in _LOOPBACK_HOSTS
+    except Exception:
+        return False
 
 
 class BinanceBookTickerWS:
-    """Optional background daemon thread streaming Binance USD-M `@bookTicker` into SharedEvidenceHub.
+    """Optional background daemon thread streaming Binance USD-M `@bookTicker` and targeted `@kline_1m`.
 
-    Records exact received UTF-8 frame byte length into `hub.record_ws_bytes()`
-    so mobile-data accounting is 100% measured (never estimated).
+    - Subscribes to `<sym>@bookTicker` for active monitoring symbols.
+    - Subscribes to `<sym>@kline_1m` ONLY for symbols returned by `kline_symbols_fn`
+      (active passive `limit`/`stop_limit` orders or plans declaring `bar.*`/`math.*` metrics).
+    - Records UTF-8 application payload bytes via buffered memory counters (zero per-frame SQLite writes).
     """
 
-    def __init__(self, hub: rt_mod.SharedEvidenceHub, symbols_fn: Callable[[], List[str]], *, reconnect_delay_s: float = 3.0):
+    def __init__(
+        self,
+        hub: rt_mod.SharedEvidenceHub,
+        symbols_fn: Callable[[], List[str]],
+        *,
+        kline_symbols_fn: Optional[Callable[[], List[str]]] = None,
+        reconnect_delay_s: float = 3.0,
+    ):
         self.hub = hub
         self.symbols_fn = symbols_fn
+        self.kline_symbols_fn = kline_symbols_fn
         self.reconnect_delay_s = float(reconnect_delay_s)
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self.connected = False
         self.frames_received = 0
+        self.kline_frames_received = 0
         self.bytes_received = 0
+        self.reconnect_count = 0
         self.last_error: Optional[str] = None
         self._active_streams: Tuple[str, ...] = ()
+
+    def desired_streams(self) -> Tuple[str, ...]:
+        quote_syms = sorted({s.lower() for s in (self.symbols_fn() or ('btcusdt', 'ethusdt'))})
+        kline_syms = sorted({s.lower() for s in (self.kline_symbols_fn() if callable(self.kline_symbols_fn) else ())})
+        return tuple([*(f'{s}@bookTicker' for s in quote_syms), *(f'{s}@kline_1m' for s in kline_syms)])
+
+    def process_frame(self, raw: Any, *, avail_ms: Optional[int] = None) -> Dict[str, Any]:
+        """Process one raw Binance combined-stream WS frame (`bookTicker` or `kline_1m`)."""
+        ts_avail = store_mod._now_ms() if avail_ms is None else int(avail_ms)
+        raw_bytes = raw.encode('utf-8') if isinstance(raw, str) else bytes(raw)
+        self.frames_received += 1
+        self.bytes_received += len(raw_bytes)
+        msg = json.loads(raw_bytes)
+        stream = str(msg.get('stream') or '') if isinstance(msg, dict) else ''
+        data = msg.get('data') if isinstance(msg, dict) else None
+        if not isinstance(data, dict):
+            self.hub.record_ws_bytes(len(raw_bytes), ts_ms=ts_avail, note='binance_ws_payload_other')
+            return {'kind': 'ignored', 'bytes': len(raw_bytes)}
+        # Targeted @kline_1m executed-bar frame (updates independent executed-bar history!)
+        if data.get('e') == 'kline' and isinstance(data.get('k'), dict):
+            k = data['k']
+            sym = str(k.get('s') or data.get('s') or '')
+            if sym and k.get('t') is not None and k.get('T') is not None:
+                self.kline_frames_received += 1
+                self.hub.record_ws_bytes(len(raw_bytes), ts_ms=ts_avail, note='binance_ws_kline_1m_payload')
+                is_closed = bool(k.get('x'))
+                ev_ms = int(data['E']) if type(data.get('E')) is int and data['E'] > 0 else ts_avail
+                obs_ms = int(k['T']) if is_closed else min(ev_ms, int(k['T']))
+                bar = self.hub.ingest_bar(
+                    sym, str(k.get('i') or '1m'),
+                    open_time_ms=int(k['t']), close_time_ms=int(k['T']),
+                    o=float(k['o']), h=float(k['h']), l=float(k['l']), c=float(k['c']),
+                    v=float(k.get('v') or 0.0), qv=float(k.get('q') or 0.0),
+                    tb=(float(k['V']) if k.get('V') is not None else None),
+                    tq=(float(k['Q']) if k.get('Q') is not None else None),
+                    trade_count=(int(k['n']) if k.get('n') is not None else None),
+                    closed=is_closed, observation_ms=obs_ms, available_ms=ts_avail,
+                    source_lineage={'source': 'binance_fapi_ws', 'stream': stream or f'{sym.lower()}@kline_1m'},
+                )
+                return {'kind': 'kline', 'symbol': sym, 'closed': is_closed, 'bar': bar, 'bytes': len(raw_bytes)}
+        # @bookTicker quote-only frame (NEVER overwrites executed-bar history!)
+        if data.get('s') and data.get('b') and data.get('a'):
+            self.hub.record_ws_bytes(len(raw_bytes), ts_ms=ts_avail, note='binance_ws_bookTicker_payload')
+            bid = float(data['b'])
+            ask = float(data['a'])
+            mid = (bid + ask) / 2.0
+            obs = int(data['E']) if type(data.get('E')) is int and data['E'] > 0 else ts_avail
+            sym = str(data['s'])
+            self.hub.ingest_tick(
+                sym, last=mid, bid=bid, ask=ask, mark=mid,
+                observation_ms=obs, available_ms=ts_avail,
+                source_lineage={'source': 'binance_fapi_ws', 'stream': stream or f'{sym.lower()}@bookTicker'},
+            )
+            return {'kind': 'bookTicker', 'symbol': sym, 'bytes': len(raw_bytes)}
+        self.hub.record_ws_bytes(len(raw_bytes), ts_ms=ts_avail, note='binance_ws_payload_other')
+        return {'kind': 'ignored', 'bytes': len(raw_bytes)}
 
     def start(self) -> bool:
         try:
@@ -109,41 +190,27 @@ class BinanceBookTickerWS:
         import asyncio
         import websockets
 
+        first_connect = True
         while not self._stop.is_set():
-            syms = sorted({s.lower() for s in (self.symbols_fn() or ('btcusdt', 'ethusdt'))})
-            streams = tuple(f'{s}@bookTicker' for s in syms)
+            streams = self.desired_streams()
             url = BINANCE_FAPI_WS_BASE + '/'.join(streams)
             self._active_streams = streams
             try:
                 async with websockets.connect(url, open_timeout=10, ping_interval=20, ping_timeout=15) as ws:
+                    if not first_connect:
+                        self.reconnect_count += 1
+                    first_connect = False
                     self.connected = True
                     self.last_error = None
                     while not self._stop.is_set():
-                        # Reconnect cleanly if subscribed symbol set changed
-                        cur_syms = sorted({s.lower() for s in (self.symbols_fn() or ('btcusdt', 'ethusdt'))})
-                        if tuple(f'{s}@bookTicker' for s in cur_syms) != self._active_streams:
+                        # Reconnect cleanly if subscribed symbol or passive-bar stream set changed
+                        if self.desired_streams() != self._active_streams:
                             break
                         try:
                             raw = await asyncio.wait_for(ws.recv(), timeout=1.0)
                         except asyncio.TimeoutError:
                             continue
-                        avail_ms = store_mod._now_ms()
-                        raw_bytes = raw.encode('utf-8') if isinstance(raw, str) else bytes(raw)
-                        self.frames_received += 1
-                        self.bytes_received += len(raw_bytes)
-                        self.hub.record_ws_bytes(len(raw_bytes), ts_ms=avail_ms, note='binance_ws_bookTicker')
-                        msg = json.loads(raw_bytes)
-                        data = msg.get('data') if isinstance(msg, dict) else None
-                        if isinstance(data, dict) and data.get('s') and data.get('b') and data.get('a'):
-                            bid = float(data['b'])
-                            ask = float(data['a'])
-                            mid = (bid + ask) / 2.0
-                            obs = int(data['E']) if type(data.get('E')) is int and data['E'] > 0 else avail_ms
-                            self.hub.ingest_tick(
-                                str(data['s']), last=mid, bid=bid, ask=ask, mark=mid,
-                                observation_ms=obs, available_ms=avail_ms,
-                                source_lineage={'source': 'binance_fapi_ws', 'stream': f"{str(data['s']).lower()}@bookTicker"},
-                            )
+                        self.process_frame(raw)
             except Exception as exc:
                 self.connected = False
                 self.last_error = f'{type(exc).__name__}:{str(exc)[:140]}'
@@ -174,6 +241,8 @@ class C05WorkerLoop:
         shock_cooldown_ms: int = 300_000,
         webhook_url: Optional[str] = None,
         webhook_secret: Optional[str] = None,
+        allow_degraded_no_webhook: bool = False,
+        offline_gap_threshold_ms: int = 120_000,
         tier_intervals_s: Optional[Dict[str, float]] = None,
         max_bg_workers: int = 3,
     ):
@@ -188,8 +257,26 @@ class C05WorkerLoop:
         self.shock_threshold_bps = float(shock_threshold_bps)
         self.shock_window_ms = int(shock_window_ms)
         self.shock_cooldown_ms = int(shock_cooldown_ms)
-        self.webhook_url = webhook_url
-        self.webhook_secret = webhook_secret
+        self.offline_gap_threshold_ms = max(10_000, int(offline_gap_threshold_ms))
+        self.webhook_mode = 'disabled'
+        if webhook_url:
+            if not webhook_secret and not _is_loopback_webhook(webhook_url):
+                if allow_degraded_no_webhook:
+                    self.webhook_url = None
+                    self.webhook_secret = None
+                    self.webhook_mode = 'degraded_disabled_missing_secret'
+                else:
+                    raise C05StateError(
+                        'non-loopback webhook_url requires a signing secret '
+                        '(set C05_WEBHOOK_SECRET or --webhook-secret-file; unsigned remote webhooks are prohibited)'
+                    )
+            else:
+                self.webhook_url = webhook_url
+                self.webhook_secret = webhook_secret
+                self.webhook_mode = 'signed' if webhook_secret else 'loopback_test_unsigned'
+        else:
+            self.webhook_url = None
+            self.webhook_secret = None
         self.tier_intervals_s = {**TIER_INTERVAL_S, **(tier_intervals_s or {})}
 
         self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, int(max_bg_workers)), thread_name_prefix='c05-bg')
@@ -201,8 +288,13 @@ class C05WorkerLoop:
 
         self._last_v4_refresh_ms: int = 0
         self._last_l2_refresh_ms: Dict[str, int] = {}
+        self._last_kline_poll_ms: int = 0
         self._last_funding_refresh_ms: int = 0
         self._last_shock_ms: int = 0
+        self._last_ws_reconnect_seen: int = 0
+        self._startup_recovery_checked: bool = False
+        self._last_tick_now_ms: Optional[int] = None
+        self.last_recovery_summary: Optional[Dict[str, Any]] = None
         self._bench_history: Dict[str, deque] = {'BTCUSDT': deque(maxlen=600), 'ETHUSDT': deque(maxlen=600)}
         self.ticks_executed: int = 0
         self.last_tick_summary: Optional[Dict[str, Any]] = None
@@ -212,6 +304,7 @@ class C05WorkerLoop:
         if self._ws_client is not None:
             self._ws_client.stop()
         self._executor.shutdown(wait=True, cancel_futures=False)
+        self.runtime.hub.flush_bandwidth()
 
     def current_monitoring_tier(self) -> str:
         """Compute highest active monitoring tier across open positions and armed plans."""
@@ -237,9 +330,12 @@ class C05WorkerLoop:
         """
         if not self.webhook_url:
             return None
+        if not self.webhook_secret and not _is_loopback_webhook(self.webhook_url):
+            return {'delivered': False, 'error': 'unsigned_non_loopback_webhook_prohibited', 'delivery_id': delivery_id}
         ts_s = int(time.time()) if now_s is None else int(now_s)
         occ_iso = datetime.fromtimestamp(ts_s, tz=timezone.utc).isoformat(timespec='seconds').replace('+00:00', 'Z')
         did = delivery_id or f"c05-{req['request_id']}-{uuid.uuid4().hex[:8]}"
+        thread_state = self.runtime.store.get_c05_thread_state()
         body_obj = {
             'type': f"c05.{req['kind']}",
             'occurredAt': occ_iso,
@@ -252,6 +348,14 @@ class C05WorkerLoop:
                 'db_path': str(self.runtime.store.path),
                 'deadline_ms': req.get('deadline_ms'),
                 'attempt_count': int(req.get('attempt_count') or 0),
+                'shared_c05_thread': {
+                    'agent_id': thread_state.get('agent_id'),
+                    'agent_name': thread_state.get('agent_name'),
+                    'thread_id': thread_state.get('thread_id'),
+                    'thread_generation': thread_state.get('thread_generation'),
+                    'turn_count': thread_state.get('turn_count'),
+                    'needs_thread_rotation': bool(thread_state.get('needs_thread_rotation')),
+                },
                 'execution_authorized': False,
             },
         }
@@ -293,18 +397,21 @@ class C05WorkerLoop:
         if ho.get('schema') != 'openbot-c05-wp2-handover-v1' or ho.get('execution_authorized') is not False:
             raise C05StateError('invalid or unauthorized c05 handover file')
         bid = ho['bundle_id']
-        # Skip if already durably consumed in SQLite
-        with self.runtime.store._ro() as conn:
-            row = conn.execute("SELECT status FROM handover_intake WHERE bundle_id=?", (bid,)).fetchone()
-            if row is not None and row['status'] == 'CONSUMED':
-                return {'status': 'duplicate_ignored', 'bundle_id': bid, 'execution_authorized': False}
+        # Skip if already durably consumed or quarantined/terminally failed in SQLite
+        intake = self.runtime.store.get_handover_intake(bid)
+        if intake is not None and intake['status'] == 'CONSUMED':
+            return {'status': 'duplicate_ignored', 'bundle_id': bid, 'execution_authorized': False}
+        if intake is not None and intake['status'] in ('QUARANTINED', 'FAILED_TERMINAL'):
+            return {'status': 'quarantined_skipped', 'bundle_id': bid, 'intake_status': intake['status'], 'last_error': intake.get('last_error'), 'execution_authorized': False}
         surviving = [
             {'plan_id': p['plan_id'], 'symbol': p['symbol'], 'direction': p['direction'], 'state': p['state'], 'cluster_id': p['cluster_id']}
             for p in self.runtime.store.list_plans(states=ACTIVE_PRE_ENTRY_STATES | OPEN_POSITION_STATES)
         ]
+        risk_cap = self.runtime.portfolio.risk_capacity_summary()
         batches = compiler.plan_compilation_batches(
             ho, shared_regime_context=self.runtime.store.latest_bulletin() or {},
             surviving_plans_summary=surviving,
+            portfolio_risk_capacity=risk_cap,
         )
         dec_ms = max(now, int(ho['decision_ms'])) if c05_decision_ms is None else int(c05_decision_ms)
         packet = {
@@ -312,7 +419,8 @@ class C05WorkerLoop:
             'batches': batches,
             'c05_decision_ms': dec_ms,
             'surviving_plans_summary': surviving,
-            'portfolio_risk_capacity': self.runtime.portfolio.risk_capacity_summary(),
+            'portfolio_risk_capacity': risk_cap,
+            'shared_c05_thread': self.runtime.store.get_c05_thread_state(),
             'execution_authorized': False,
         }
         enq = self.runtime.store.enqueue_host_request(
@@ -345,6 +453,7 @@ class C05WorkerLoop:
                 for p in active
             ],
             'portfolio_risk_capacity': self.runtime.portfolio.risk_capacity_summary(),
+            'shared_c05_thread': self.runtime.store.get_c05_thread_state(),
             'execution_authorized': False,
         }
         enq = self.runtime.store.enqueue_host_request(
@@ -405,6 +514,15 @@ class C05WorkerLoop:
             raise C05StateError(f'unknown host_request: {request_id}')
         if req['status'] not in ('pending', 'claimed'):
             return {'status': 'already_finalized', 'request_status': req['status'], 'request_id': request_id, 'execution_authorized': False}
+        # S5-07: Mandatory claim_epoch fencing when committing against a claimed request!
+        if req['status'] == 'claimed' and expected_claim_epoch is None:
+            return {
+                'status': 'missing_claim_epoch_rejected',
+                'request_id': request_id,
+                'actual_claim_epoch': int(req['claim_epoch']),
+                'reason': 'expected_claim_epoch is mandatory when submitting a response for a claimed request',
+                'execution_authorized': False,
+            }
         if expected_claim_epoch is not None and int(req['claim_epoch']) != int(expected_claim_epoch):
             return {
                 'status': 'stale_claim_rejected',
@@ -424,7 +542,11 @@ class C05WorkerLoop:
             ho = pkt['handover']
             raw_plans = response.get('plans') if isinstance(response, dict) else response
             if not isinstance(raw_plans, list):
-                self.runtime.store.fail_host_request(request_id, error='response must contain plans list', ts_ms=now)
+                self.runtime.store.fail_host_request(request_id, error='response must contain plans list', expected_claim_epoch=expected_claim_epoch, ts_ms=now)
+                self.runtime.store.record_handover_failure(
+                    ho['bundle_id'], c04_run_id=ho.get('c04_run_id', 'unknown'),
+                    error='response must contain plans list', max_attempts=2, ts_ms=now,
+                )
                 raise C05StateError('c05_compile response must contain a plans list')
             by_oid = {}
             for p in raw_plans:
@@ -451,8 +573,16 @@ class C05WorkerLoop:
                 except Exception:
                     pass
             if res.get('status') not in ('consumed', 'duplicate_ignored'):
-                self.runtime.store.fail_host_request(request_id, error=f"compile_validation_failed:{res.get('rejected_plans')}", ts_ms=now)
-                return {'status': 'validation_failed', 'request_id': request_id, 'compile_result': res, 'execution_authorized': False}
+                err_msg = f"compile_validation_failed:{res.get('rejected_plans') or res.get('missing_dispositions')}"
+                self.runtime.store.fail_host_request(request_id, error=err_msg, expected_claim_epoch=expected_claim_epoch, ts_ms=now)
+                intake_fail = self.runtime.store.record_handover_failure(
+                    ho['bundle_id'], c04_run_id=ho.get('c04_run_id', 'unknown'),
+                    error=err_msg, max_attempts=2, ts_ms=now,
+                )
+                return {
+                    'status': 'validation_failed', 'request_id': request_id,
+                    'compile_result': res, 'handover_intake': intake_fail, 'execution_authorized': False,
+                }
             self.runtime.store.complete_host_request(
                 request_id, response=response, usage=usage, host_meta=host_meta,
                 expected_claim_epoch=expected_claim_epoch, ts_ms=now,
@@ -597,17 +727,29 @@ class C05WorkerLoop:
             bid = ho.get('bundle_id')
             if not bid:
                 continue
-            with self.runtime.store._ro() as conn:
-                row = conn.execute('SELECT status FROM handover_intake WHERE bundle_id=?', (bid,)).fetchone()
-                if row is not None and row['status'] == 'CONSUMED':
-                    continue
-            if callable(self.compiler_fn):
-                dispatched = self._dispatch_bg(
-                    f'compile:{bid}',
-                    lambda _ho=ho, _now=now_ms: self.runtime.ingest_handover(
-                        _ho, compiler_fn=self.compiler_fn, c05_decision_ms=max(_now, int(_ho['decision_ms'])), ts_ms=_now,
-                    ),
+            intake = self.runtime.store.get_handover_intake(bid)
+            if intake is not None and intake['status'] in ('CONSUMED', 'QUARANTINED', 'FAILED_TERMINAL'):
+                continue
+            if ho.get('execution_authorized') is not False:
+                self.runtime.store.record_handover_failure(
+                    bid, c04_run_id=ho.get('c04_run_id', 'unknown'),
+                    error='hard lock violation: execution_authorized must be false', terminal=True, ts_ms=now_ms,
                 )
+                events.append({'action': 'handover_quarantined', 'bundle_id': bid, 'reason': 'execution_authorized_violation'})
+                continue
+            if callable(self.compiler_fn):
+                def _run_bg_compile(_ho=ho, _now=now_ms, _bid=bid):
+                    res = self.runtime.ingest_handover(
+                        _ho, compiler_fn=self.compiler_fn, c05_decision_ms=max(_now, int(_ho['decision_ms'])), ts_ms=_now,
+                    )
+                    if res.get('status') not in ('consumed', 'duplicate_ignored'):
+                        self.runtime.store.record_handover_failure(
+                            _bid, c04_run_id=_ho.get('c04_run_id', 'unknown'),
+                            error=f"bg_compile_failed:{res.get('rejected_plans') or res.get('missing_dispositions')}",
+                            max_attempts=2, ts_ms=_now,
+                        )
+                    return res
+                dispatched = self._dispatch_bg(f'compile:{bid}', _run_bg_compile)
                 if dispatched:
                     events.append({'action': 'bg_compile_dispatched', 'bundle_id': bid})
             else:
@@ -652,13 +794,96 @@ class C05WorkerLoop:
         )
         return {'detected': True, 'mode': 'host_queue', **enq, 'btc_move_bps': btc_bps, 'eth_move_bps': eth_bps}
 
+    def recover_if_gap(
+        self,
+        *,
+        now_ms: Optional[int] = None,
+        gap_threshold_ms: Optional[int] = None,
+        bars_by_symbol: Optional[Dict[str, List[Dict[str, Any]]]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Detect meaningful offline/disconnect observation gaps on startup or reconnect and run deterministic recovery.
+
+        Acquires missing historical bars ONLY for affected active symbols + BTC/ETH (V4 first,
+        bounded native fallback), executes `recover_from_offline()` BEFORE ordinary monitoring resumes,
+        enqueues Tier 2 shock if benchmarks moved materially, and enqueues Tier 3 wakes for plans
+        whose deadlines passed offline. Idempotent and crash-recoverable.
+        """
+        now = store_mod._now_ms() if now_ms is None else int(now_ms)
+        last_seen = self.runtime.store.get_meta('last_seen_ms')
+        if last_seen is None:
+            return None
+        last_seen_i = int(last_seen)
+        thresh = int(gap_threshold_ms if gap_threshold_ms is not None else self.offline_gap_threshold_ms)
+        if (now - last_seen_i) < thresh:
+            return None
+        active_plans = self.runtime.store.list_plans(states=ACTIVE_PRE_ENTRY_STATES | OPEN_POSITION_STATES)
+        if not active_plans:
+            self.runtime.store.set_meta('last_seen_ms', now, ts_ms=now)
+            return None
+        affected_syms = sorted({p['symbol'] for p in active_plans} | {'BTCUSDT', 'ETHUSDT'})
+        if bars_by_symbol is None:
+            gap_bars = self.runtime.hub.fetch_gap_bars(affected_syms, last_seen_ms=last_seen_i, now_ms=now, lane='1m')
+        else:
+            gap_bars = dict(bars_by_symbol)
+        # Reconstruct benchmark move across the gap from available bars
+        bench_moves = {}
+        for bsym in ('BTCUSDT', 'ETHUSDT'):
+            bb = gap_bars.get(bsym) or []
+            if bb:
+                first_o = float(bb[0].get('o', bb[0].get('c', 0.0)))
+                last_c = float(bb[-1].get('c', 0.0))
+                if first_o > 0 and last_c > 0:
+                    bench_moves[bsym] = (last_c - first_o) / first_o * 10_000.0
+        max_bench_bps = max((abs(v) for v in bench_moves.values()), default=None)
+        rec = self.runtime.recover_from_offline(
+            now_ms=now,
+            bars_by_symbol=gap_bars,
+            v4_integrity_ok=not getattr(self.runtime.hub, '_v4_outage', False),
+            btc_eth_move_bps=max_bench_bps,
+            has_1m_disambiguation=bool(gap_bars) and all(
+                b.get('source') != 'collector_v4_flow'
+                and (int(b.get('T') or b.get('ct') or 0) - int(b.get('t') or 0)) <= 90_000
+                for bl in gap_bars.values() for b in bl
+            ),
+        )
+        # Enqueue Tier 2 shock if benchmarks moved materially during the offline gap
+        if rec.get('tier2_sentinel_check_recommended'):
+            self.enqueue_tier2_for_host(
+                shock_summary=f'Offline gap benchmark move: BTC {bench_moves.get("BTCUSDT", 0.0):+.1f} bps, ETH {bench_moves.get("ETHUSDT", 0.0):+.1f} bps',
+                btc_move_bps=bench_moves.get('BTCUSDT', 0.0),
+                eth_move_bps=bench_moves.get('ETHUSDT', 0.0),
+                now_ms=now,
+            )
+        # Enqueue Tier 3 wakes for surviving plans whose deadlines passed offline
+        for pid in rec.get('tier3_wake_plan_ids') or ():
+            self.enqueue_tier3_for_host(pid, reason='offline_gap_deadline_passed', episode_key=f'offline:{last_seen_i}', now_ms=now)
+        self.runtime.store.set_meta('last_recovery_summary', {
+            'last_seen_ms': last_seen_i, 'now_ms': now, 'gap_ms': rec['gap_ms'],
+            'outcomes_count': len(rec['outcomes']), 'tier2_recommended': rec['tier2_sentinel_check_recommended'],
+            'tier3_wakes': rec['tier3_wake_plan_ids'],
+        }, ts_ms=now)
+        self.last_recovery_summary = rec
+        return rec
+
     def run_once(self, *, now_ms: Optional[int] = None) -> Dict[str, Any]:
         """Execute one complete non-blocking operational cycle."""
         now = store_mod._now_ms() if now_ms is None else int(now_ms)
+
+        # 0. Automatic offline-gap recovery on startup, WS reconnect, or in-process suspend/resume jump (F-06/S5-02)
+        recovery_res = None
+        ws_reconnected = (self._ws_client is not None and self._ws_client.reconnect_count > self._last_ws_reconnect_seen)
+        clock_gap = (self._last_tick_now_ms is not None and (now - self._last_tick_now_ms) >= self.offline_gap_threshold_ms)
+        if not self._startup_recovery_checked or ws_reconnected or clock_gap:
+            self._startup_recovery_checked = True
+            if self._ws_client is not None:
+                self._last_ws_reconnect_seen = self._ws_client.reconnect_count
+            recovery_res = self.recover_if_gap(now_ms=now)
+        self._last_tick_now_ms = now
+
         syms = self.runtime.hub.subscribed_symbols(self.runtime.store)
 
-        # 1. Targeted live acquisition (native REST fallback if no fresh WS tick, + on-demand L2 for critical symbols)
-        acq_info: Dict[str, Any] = {'polled_symbols': [], 'l2_refreshed': [], 'v4_refreshed': []}
+        # 1. Targeted live acquisition (native REST fallback if no fresh WS tick, + targeted klines for passive orders + on-demand L2)
+        acq_info: Dict[str, Any] = {'polled_symbols': [], 'klines_polled': [], 'l2_refreshed': [], 'v4_refreshed': []}
         if self.enable_public_network and self.runtime.hub.native_client is not None:
             need_rest = []
             for s in syms:
@@ -671,6 +896,18 @@ class C05WorkerLoop:
                 acq_info['polled_symbols'] = poll.get('updated') or []
                 if include_fund and poll.get('updated'):
                     self._last_funding_refresh_ms = now
+            # Targeted executed-bar fallback ONLY for symbols with active passive orders or bar.* metrics
+            passive_syms = self.runtime.hub.passive_bar_symbols(self.runtime.store)
+            if passive_syms:
+                need_klines = []
+                for ps in passive_syms:
+                    lb = self.runtime.hub.latest_bar(ps, '1m', closed_only=False)
+                    if lb is None or (now - int(lb['available_ms'])) > 15_000:
+                        need_klines.append(ps)
+                if need_klines and (now - self._last_kline_poll_ms) >= 5_000:
+                    kpoll = self.runtime.hub.poll_native_klines(need_klines, lane='1m', limit=3, now_ms=now)
+                    acq_info['klines_polled'] = kpoll.get('updated') or []
+                    self._last_kline_poll_ms = now
             # Targeted L2 ONLY for open positions or active/decision_critical plans (preserves mobile data)
             crit_syms = {p['symbol'] for p in self.runtime.store.list_positions(status='OPEN')}
             for p in self.runtime.store.list_plans(states=ACTIVE_PRE_ENTRY_STATES):
@@ -690,14 +927,14 @@ class C05WorkerLoop:
                     acq_info['v4_refreshed'].append(s)
             self._last_v4_refresh_ms = now
 
-        # 3. Recover interrupted stale claims, retry failed webhooks for pending requests, then expire past-deadline requests
+        # 3. Recover interrupted stale claims, deadline-aware exponential webhook retry, then expire past-deadline requests
         requeued_claims = self.runtime.store.requeue_stale_claims(lease_timeout_ms=300_000, now_ms=now)
         retried_webhooks: List[str] = []
         if self.webhook_url:
             for rq in requeued_claims:
                 self._dispatch_webhook(rq, now_ms=now)
                 retried_webhooks.append(rq['request_id'])
-            for pending_rq in self.runtime.store.list_pending_webhook_retries(retry_after_ms=60_000, max_attempts=5, now_ms=now):
+            for pending_rq in self.runtime.store.list_pending_webhook_retries(now_ms=now):
                 if pending_rq['request_id'] not in retried_webhooks:
                     self._dispatch_webhook(pending_rq, now_ms=now)
                     retried_webhooks.append(pending_rq['request_id'])
@@ -749,10 +986,12 @@ class C05WorkerLoop:
             'dispatched_wakes': dispatched_wakes,
             'shock_event': shock,
             'inbox_events': inbox_events,
+            'offline_recovery': recovery_res,
             'requeued_claims': [r['request_id'] for r in requeued_claims],
             'retried_webhooks': retried_webhooks,
             'expired_fallbacks': expired_fallbacks,
             'pending_bg_keys': self.pending_bg_keys(),
+            'webhook_mode': self.webhook_mode,
             'execution_authorized': False,
         }
         self.last_tick_summary = summary
@@ -763,7 +1002,9 @@ class C05WorkerLoop:
         self._stop_event.clear()
         if self.enable_ws:
             self._ws_client = BinanceBookTickerWS(
-                self.runtime.hub, lambda: self.runtime.hub.subscribed_symbols(self.runtime.store),
+                self.runtime.hub,
+                lambda: self.runtime.hub.subscribed_symbols(self.runtime.store),
+                kline_symbols_fn=lambda: self.runtime.hub.passive_bar_symbols(self.runtime.store),
             )
             self._ws_client.start()
         t0 = time.monotonic()
@@ -870,6 +1111,7 @@ def _build_worker_from_args(args: argparse.Namespace) -> C05WorkerLoop:
         v4_refresh_interval_s=float(getattr(args, 'v4_refresh_s', 60.0)),
         webhook_url=getattr(args, 'webhook_url', None),
         webhook_secret=_load_webhook_secret(args),
+        allow_degraded_no_webhook=bool(getattr(args, 'allow_degraded_no_webhook', False)),
     )
 
 
@@ -888,6 +1130,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     sp_run.add_argument('--webhook-url')
     sp_run.add_argument('--webhook-secret-env', default='C05_WEBHOOK_SECRET')
     sp_run.add_argument('--webhook-secret-file')
+    sp_run.add_argument('--allow-degraded-no-webhook', action='store_true', help='Explicitly allow degraded non-autonomous mode if non-loopback webhook secret is absent')
     sp_run.add_argument('--max-ticks', type=int)
     sp_run.add_argument('--duration-s', type=float)
 
@@ -929,10 +1172,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     sp_st_th.add_argument('--rotate-reason')
     sp_st_th.add_argument('--compact-after-turns', type=int)
 
+    sp_rh = sub.add_parser('retry-handover', help='Explicitly authorize retry of a quarantined/failed handover bundle')
+    sp_rh.add_argument('--db', required=True)
+    sp_rh.add_argument('--bundle-id', required=True)
+
     sp_sub = sub.add_parser('submit-response', help='Validate and commit a host LLM JSON response')
     sp_sub.add_argument('--db', required=True)
     sp_sub.add_argument('--request-id', required=True)
     sp_sub.add_argument('--response-file', required=True)
+    sp_sub.add_argument('--usage-file', help='Optional host-provided measured usage JSON (prompt_tokens, completion_tokens, actual_tokens, actual_usd, model)')
     sp_sub.add_argument('--bandwidth-ledger')
     sp_sub.add_argument('--model')
     sp_sub.add_argument('--claimant')
@@ -980,10 +1228,19 @@ def main(argv: Optional[List[str]] = None) -> int:
                 ),
                 'execution_authorized': False,
             }
+        elif a.cmd == 'retry-handover':
+            out = {**worker.runtime.store.reset_handover_for_retry(a.bundle_id), 'execution_authorized': False}
         elif a.cmd == 'submit-response':
             resp = json.loads(Path(a.response_file).read_text(encoding='utf-8'))
-            host_meta = {'claimant': a.claimant, 'model': a.model, 'usage_source': 'unavailable_from_openbot_host'}
-            out = worker.submit_host_response(a.request_id, resp, host_meta=host_meta, expected_claim_epoch=a.claim_epoch)
+            usage_obj = json.loads(Path(a.usage_file).read_text(encoding='utf-8')) if getattr(a, 'usage_file', None) else None
+            host_meta = {
+                'claimant': a.claimant,
+                'model': a.model or (usage_obj or {}).get('model'),
+                'usage_source': 'measured_host_usage_file' if usage_obj else 'unavailable_from_openbot_host',
+            }
+            out = worker.submit_host_response(
+                a.request_id, resp, usage=usage_obj, host_meta=host_meta, expected_claim_epoch=a.claim_epoch,
+            )
         else:
             raise ValueError(f'unknown command: {a.cmd}')
         print(json.dumps(out, indent=2, ensure_ascii=False))

@@ -26,12 +26,12 @@ import intelligence_state as ist
 import market_cache as mc
 from active_research_lock import acquire_lease, verify_lease, renew_lease, release_lease, inspect_lease
 
-VERSION='1.4.0-rc1'  # Runtime version
-RELEASE_ID='1.4.0-rc1'  # Upgraded C01-C05 Architecture D release identity
+VERSION='1.4.0-rc2'  # Runtime version
+RELEASE_ID='1.4.0-rc2'  # Upgraded C01-C05 Architecture D release identity
 _ROOT_DIR=Path(__file__).resolve().parents[1]
 # Immutable install nests runtime under <root>/releases/<version>; legacy layouts differ.
 _SETTINGS_ROOT=_ROOT_DIR.parent.parent if _ROOT_DIR.parent.name=='releases' else _ROOT_DIR
-DEFAULT_SETTINGS=_SETTINGS_ROOT/'settings.1.4.0-rc1.json'
+DEFAULT_SETTINGS=_SETTINGS_ROOT/'settings.1.4.0-rc2.json'
 RUN_RE=re.compile(r'^research-[0-9]{8}T[0-9]{6}Z-[a-f0-9]{8}$')
 
 def now_ms():return int(time.time()*1000)
@@ -41,9 +41,20 @@ def config_path(run,phase):return run/'owner'/('c01_config.json' if phase=='c01'
 def update(run,**fields):
     p=state_path(run);s=read(p) if p.is_file() else {};s.update(fields,updated_ms=now_ms());write_json(p,s);return s
 
+def _use_v2_cache(s):
+    """Honor use_market_cache_v2 (defaulted to True by settings(path) on upgraded JSON configs)."""
+    return bool(s.get('use_market_cache_v2'))
+
+
 def settings(path):
     s=read(path)
     if s.get('schema')!='openbot-research-settings-v1':raise ValueError('settings schema')
+    if 'execution_authorized' in s and s.get('execution_authorized') is not False:
+        raise ValueError('hard lock violation: execution_authorized must be strictly false')
+    if 'use_market_cache_v2' not in s:
+        s['use_market_cache_v2']=True
+    elif type(s['use_market_cache_v2']) is not bool:
+        raise ValueError('explicit boolean settings: use_market_cache_v2')
     root=Path(s['runs_dir'])
     if not root.is_absolute():raise ValueError('runs_dir must be absolute')
     for k in ('public_network_authorized','basis_enabled','basis_routine_breadth','reuse_prior_histories'):
@@ -201,7 +212,7 @@ def _start_locked(s,*,run_id,scope=None,target_symbols=None,request_text='Perfor
     root=Path(s['runs_dir']).resolve();root.mkdir(parents=True,exist_ok=True)
     prior=prior_run(s)
     run=root/run_id;run.mkdir();owner=run/'owner';owner.mkdir();research=run/'research';research.mkdir();(research/'external').mkdir();out=research/'c03_out';out.mkdir();ev=run/'c01_evidence';ledger=owner/'acquisition_ledger.json'
-    use_v2=bool(s.get('use_market_cache_v2',False))
+    use_v2=_use_v2_cache(s)
     prior_state_rev=0
     update(run,schema='openbot-research-run-v2' if use_v2 else 'openbot-research-run-v1',release=RELEASE_ID,runtime_version=VERSION,run_id=run_id,status='acquiring',started_ms=now_ms(),prior=prior,requested_scope=scope,target_symbols=target_symbols,lease_token=(lease or {}).get('lease_token'),fencing_generation=(lease or {}).get('fencing_generation'))
     try:
@@ -571,7 +582,7 @@ def finish(s,run_id,partial=False,degraded=False,*,release_lease_on_finish=None,
         handover_info=None
         snapshot_manifest=None
         state_pub_info=None
-        use_v2=bool(s.get('use_market_cache_v2',False))
+        use_v2=_use_v2_cache(s)
         handover_path=out/'c03_handover.json'
         cand_state_path=research/'intelligence_state_candidate.json'
         is_complete_pub=(not partial and not degraded)
@@ -794,7 +805,7 @@ def finish(s,run_id,partial=False,degraded=False,*,release_lease_on_finish=None,
         if bw_recorded is not None:
             st=update(run,bandwidth_ledger=bw_recorded)
         if st.get('lease_token') is not None:
-            eff_release = (not bool(s.get('use_market_cache_v2', False))) if release_lease_on_finish is None else bool(release_lease_on_finish)
+            eff_release = (not _use_v2_cache(s)) if release_lease_on_finish is None else bool(release_lease_on_finish)
             if auto_prepared is not None and auto_prepared.get('status')=='prepared':
                 # prepare_c04_session already renewed the lease to c04_running.
                 pass
