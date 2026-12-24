@@ -318,12 +318,16 @@ class Research:
 
     def v4_primitives(self, op, handle=None, handles=None, symbol=None, lane='15m',
                       cohorts=None, low_volume_fraction=0.4, recent_bars=None,
-                      oi_handle=None, bucket_ms=None, first_open=None, last_close=None):
-        """Run objective V4/native analytical primitives over retained handles (zero network).
+                      oi_handle=None, bucket_ms=None, first_open=None, last_close=None,
+                      imbalance_ratio=3.0, extreme_band_pct=0.15,
+                      start_ms=None, end_ms=None, days=7, top_k=15, min_quote_usd=1_000_000.0):
+        """Run objective V4/native analytical primitives over retained handles or local V4 SQLite (zero network).
 
         Supported ops: flow_breadth, delta_displacement, poc_migration,
-        lvn_zones, developing_structure, flow_oi_co_movement. Returns
-        measurements only — never participant-intent labels.
+        lvn_zones, developing_structure, flow_oi_co_movement,
+        footprint_imbalance, extreme_price_aggression, composite_auction,
+        flow_persistence, benchmark_1m, daily_continuity, collector_discovery_scan.
+        Returns measurements only — never participant-intent labels.
         """
         import analytical_microstructure as am
         if op == 'flow_breadth':
@@ -359,6 +363,70 @@ class Research:
             if card is None:
                 raise ValueError('no matching card in handle')
             return am.lvn_zones(card.get('levels') or [], low_volume_fraction=low_volume_fraction)
+        if op == 'footprint_imbalance':
+            if not handle:
+                raise ValueError('footprint_imbalance requires handle')
+            obj = self.store.load(handle)
+            rows = obj.get('rows') or []
+            card = next((r for r in rows if not symbol or r.get('symbol') == symbol), None)
+            if card is None:
+                raise ValueError('no matching card in handle')
+            return am.v4_footprint_imbalance(card.get('levels') or [], imbalance_ratio=imbalance_ratio)
+        if op == 'extreme_price_aggression':
+            if not handle:
+                raise ValueError('extreme_price_aggression requires handle')
+            obj = self.store.load(handle)
+            rows = obj.get('rows') or []
+            card = next((r for r in rows if not symbol or r.get('symbol') == symbol), None)
+            if card is None:
+                raise ValueError('no matching card in handle')
+            return am.v4_extreme_price_aggression(
+                card.get('levels') or [],
+                extreme_band_pct=extreme_band_pct,
+                open_price=first_open if first_open is not None else card.get('first_open_display'),
+                close_price=last_close if last_close is not None else card.get('last_close_display'),
+            )
+        if op == 'composite_auction':
+            if not handles:
+                raise ValueError('composite_auction requires handles list')
+            profs = []
+            for h in handles:
+                obj = self.store.load(h)
+                for r in obj.get('rows') or []:
+                    if not symbol or r.get('symbol') == symbol:
+                        profs.append(r)
+            return am.v4_composite_auction(profs)
+        if op == 'flow_persistence':
+            if handle:
+                obj = self.store.load(handle)
+                rows = [r for r in (obj.get('rows') or []) if not symbol or r.get('symbol') == symbol]
+                return am.v4_flow_persistence(rows)
+            v4_path = getattr(self, 'collector_db', None)
+            if not v4_path or not symbol:
+                raise ValueError('flow_persistence requires handle OR (configured collector V4 db and symbol)')
+            from collector_v4 import CollectorV4Reader
+            e_ms = int(end_ms) if end_ms is not None else int(self.cutoff)
+            s_ms = int(start_ms) if start_ms is not None else max(0, e_ms - 4 * 3_600_000)
+            qres = CollectorV4Reader(v4_path).query_flow(symbol=symbol, start_ms=s_ms, end_ms=e_ms, cutoff_ms=self.cutoff)
+            return am.v4_flow_persistence(qres.get('rows') or [])
+        if op in ('benchmark_1m', 'daily_continuity', 'collector_discovery_scan'):
+            v4_path = getattr(self, 'collector_db', None)
+            if not v4_path:
+                return {'status': 'unavailable', 'reason': 'collector_v4_not_configured'}
+            from collector_v4 import CollectorV4Reader
+            reader = CollectorV4Reader(v4_path)
+            e_ms = int(end_ms) if end_ms is not None else int(self.cutoff)
+            s_ms = int(start_ms) if start_ms is not None else max(0, e_ms - 4 * 3_600_000)
+            if op == 'benchmark_1m':
+                return reader.query_benchmark_summary(start_ms=s_ms, end_ms=e_ms, cutoff_ms=self.cutoff)
+            if op == 'daily_continuity':
+                if not symbol:
+                    raise ValueError('daily_continuity requires symbol')
+                return reader.query_daily_continuity(symbol=symbol, days=days, cutoff_ms=self.cutoff)
+            return reader.scan_flow_anomalies(
+                start_ms=s_ms, end_ms=e_ms, cutoff_ms=self.cutoff,
+                top_k=top_k, min_quote_usd=min_quote_usd,
+            )
         if op == 'developing_structure':
             if not symbol:
                 raise ValueError('developing_structure requires symbol')

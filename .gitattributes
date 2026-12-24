@@ -22,4 +22,5 @@ openbot-c01-c05/**/*.md text eol=lf
 openbot-c01-c05/**/*.json text eol=lf
 openbot-c01-c05/**/*.txt text eol=lf
 openbot-c01-c05/**/Dockerfile text eol=lf
+openbot-c01-c05/**/*.ps1 text eol=lf
 openbot-c01-c05/**/*.cmd text eol=crlf

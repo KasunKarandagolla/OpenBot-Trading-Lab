@@ -2,7 +2,7 @@
 import argparse, hashlib, json, os, shutil, sys, tempfile
 from pathlib import Path
 
-VERSION='1.4.0-rc5'
+VERSION='1.4.0-rc6'
 HERE=Path(__file__).resolve().parent
 WIN_PATH_BUDGET=240
 
@@ -35,8 +35,9 @@ def _render_c05_launcher(python_exe:Path)->bytes:
         'set "PYTHONUTF8=1"',
         f'set "OPENBOT_PYTHON={py_win}"',
         'REM Single-instance PID/lockfile guard is enforced inside c05_worker.py (`run` command).',
-        'REM Exit codes: 0 = clean stop, 10 = duplicate worker blocked (do NOT restart-loop), other = recoverable crash.',
-        'REM Prefer OpenBot managed-daemon supervision with backoff (skipping exit code 10) for continuous operation.',
+        'REM Exit codes: 0 = clean stop, exit code 10 = duplicate worker blocked (do NOT restart-loop), other = recoverable crash.',
+        'REM Tiered Binance WebSocket streaming is ON by default whenever --enable-public-network is passed (pass --disable-ws to opt out).',
+        'REM Prefer per-user Windows Scheduled Task supervision via register_c05_windows_task.ps1 so the worker survives OpenBot reloads and turn exits.',
         'REM Logs rotate next to the C05 DB in logs\\c05_worker.log with immediate flush and secret redaction.',
         'if not exist "%OPENBOT_PYTHON%" (',
         '  echo [ERROR] Bound Python interpreter not found: "%OPENBOT_PYTHON%" 1>&2',
@@ -135,5 +136,5 @@ def main():
         if s.get('schema')!='openbot-research-settings-v1':raise ValueError('Existing settings schema mismatch; left unchanged')
     if s.get('execution_authorized') is not False:raise ValueError('Real-money execution must remain strictly disabled (execution_authorized=false)')
     if s.get('c01_c02_v131_enabled') is not True:raise ValueError('v1.4.0 settings require explicit c01_c02_v131_enabled=true; existing settings left unchanged')
-    print(json.dumps({'status':'files_installed_not_registered','version':VERSION,'release':str(release),'settings':str(settings),'skill':str(release/'skills'/'openbot-integrated-market-research'/'SKILL.md'),'c04_skill':str(release/'skills'/'openbot-opportunity-research'/'SKILL.md') if (release/'skills'/'openbot-opportunity-research'/'SKILL.md').is_file() else None,'c05_skill':str(release/'skills'/'openbot-strategy-compilation'/'SKILL.md'),'orchestration_skill':str(release/'skills'/'openbot-c01-c04-orchestration'/'SKILL.md'),'c05_launcher':str(release/'runtime'/'c05_monitor.cmd'),'python':str(py_exe),'public_network_authorized':s.get('public_network_authorized'),'use_market_cache_v2':s.get('use_market_cache_v2'),'collector_v4_path':s.get('collector_v4_path'),'c05_shadow_enabled':s.get('c05_shadow_enabled'),'execution_authorized':s.get('execution_authorized'),'runs_dir':s.get('runs_dir'),'next':'Register the generated skills in OpenBot for Jackal, install requirements.txt, configure the webhook signing secret for Jackal C05 Shared Host Wakeup, and start the Architecture D worker via c05_monitor.cmd run. No OpenBot registry changes or network calls made.'},indent=2))
+    print(json.dumps({'status':'files_installed_not_registered','version':VERSION,'release':str(release),'settings':str(settings),'skill':str(release/'skills'/'openbot-integrated-market-research'/'SKILL.md'),'c04_skill':str(release/'skills'/'openbot-opportunity-research'/'SKILL.md') if (release/'skills'/'openbot-opportunity-research'/'SKILL.md').is_file() else None,'c05_skill':str(release/'skills'/'openbot-strategy-compilation'/'SKILL.md'),'orchestration_skill':str(release/'skills'/'openbot-c01-c04-orchestration'/'SKILL.md'),'c05_launcher':str(release/'runtime'/'c05_monitor.cmd'),'c05_windows_task_script':str(release/'runtime'/'register_c05_windows_task.ps1'),'python':str(py_exe),'public_network_authorized':s.get('public_network_authorized'),'use_market_cache_v2':s.get('use_market_cache_v2'),'collector_v4_path':s.get('collector_v4_path'),'c05_shadow_enabled':s.get('c05_shadow_enabled'),'execution_authorized':s.get('execution_authorized'),'runs_dir':s.get('runs_dir'),'next':'Register the generated skills in OpenBot for Jackal, install requirements.txt, configure the webhook signing secret for Jackal C05 Shared Host Wakeup, and register/start the Architecture D worker via register_c05_windows_task.ps1 -Apply (or c05_monitor.cmd run). No OpenBot registry changes or network calls made.'},indent=2))
 if __name__=='__main__':main()

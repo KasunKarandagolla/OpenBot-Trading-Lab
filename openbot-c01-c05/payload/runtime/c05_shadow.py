@@ -289,6 +289,7 @@ class ShadowExecutionEngine:
         fill_confidence: str = 'l2_measured',
         queue_position_certainty: bool = False,
         epistemic_class: str = 'hypothetical_simulated_execution',
+        require_active_reservation: Optional[bool] = None,
         ts_ms: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Idempotently open or add a partial fill to a simulated position."""
@@ -322,6 +323,31 @@ class ShadowExecutionEngine:
                 raise C05StateError('hard lock violation: execution_authorized must be strictly false')
             if plan['state'] in TERMINAL_STATES:
                 raise store_mod.TerminalStateError(f'cannot fill terminal plan {plan_id} ({plan["state"]})')
+            # WP1 1.05: Enforce active portfolio reservation invariant inside the atomic fill transaction.
+            enforce_res = (
+                bool(require_active_reservation)
+                if require_active_reservation is not None
+                else (plan['state'] in ('ENTRY_ELIGIBLE', 'SIM_ORDER_SUBMITTED'))
+            )
+            if enforce_res:
+                active_res = conn.execute(
+                    "SELECT reserved_risk_usd, cluster_id, conflict_group FROM portfolio_reservations WHERE plan_id=? AND status='ACTIVE'",
+                    (plan_id,),
+                ).fetchone()
+                if active_res is None:
+                    raise store_mod.RiskInvariantError(
+                        f'cannot fill plan {plan_id} ({plan["state"]}): no ACTIVE portfolio reservation'
+                    )
+                if float(active_res['reserved_risk_usd']) <= 0.0:
+                    raise store_mod.RiskInvariantError(
+                        f'cannot fill plan {plan_id}: active reservation has non-positive risk ({active_res["reserved_risk_usd"]})'
+                    )
+                if active_res['cluster_id'] != plan['cluster_id'] or active_res['conflict_group'] != plan['conflict_group']:
+                    raise store_mod.RiskInvariantError(
+                        f'cannot fill plan {plan_id}: active reservation metadata mismatch '
+                        f'(res cluster={active_res["cluster_id"]!r}/cg={active_res["conflict_group"]!r} vs '
+                        f'plan cluster={plan["cluster_id"]!r}/cg={plan["conflict_group"]!r})'
+                    )
             pos = conn.execute("SELECT * FROM positions WHERE plan_id=? AND status='OPEN'", (plan_id,)).fetchone()
             if pos is None:
                 pos_id = f'simpos-{uuid.uuid4().hex[:16]}'

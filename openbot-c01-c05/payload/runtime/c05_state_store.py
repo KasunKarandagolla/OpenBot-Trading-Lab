@@ -70,6 +70,73 @@ EPISTEMIC_CLASSES = frozenset((
 ))
 
 
+# Canonical schema-aware nested sections shared across validation and persistence (WP1 1.01/1.02).
+NESTED_PLAN_SECTIONS: Dict[str, Tuple[str, ...]] = {
+    'entry_policy': ('elastic_tolerance', 'missed_move_cancel'),
+    'stops_and_targets': (),
+    'sizing_and_costs': (),
+    'clocks': (),
+    'market_dependency_profile': (),
+    'worker_autonomy': (),
+    'wake_triggers': (),
+    'fallback_behavior': (),
+}
+
+
+def merge_plan_updates(
+    base_plan: Dict[str, Any],
+    updates: Dict[str, Any],
+    *,
+    drop_none_keys: bool = False,
+    bump_dependency_revision: bool = False,
+) -> Dict[str, Any]:
+    """Schema-aware deep merge for C05 strategy plan mutations.
+
+    Preserves unaffected sibling fields across all 8 nested sections and known
+    nested sub-sections (`elastic_tolerance`, `missed_move_cancel`). Enforces
+    monotonic `dependency_revision = existing + 1` when `market_dependency_profile`
+    is updated and `bump_dependency_revision=True`.
+    """
+    merged = copy.deepcopy(base_plan)
+    if not isinstance(updates, dict):
+        return merged
+    for uk, uv in updates.items():
+        if uk in NESTED_PLAN_SECTIONS and isinstance(uv, dict) and isinstance(merged.get(uk), dict):
+            base_sec = copy.deepcopy(merged[uk])
+            existing_dep_rev = (
+                int(base_sec.get('dependency_revision') or 1)
+                if uk == 'market_dependency_profile' and not isinstance(base_sec.get('dependency_revision'), bool)
+                else None
+            )
+            sub_keys = set(NESTED_PLAN_SECTIONS[uk])
+            for sk, sv in uv.items():
+                if sk in sub_keys and isinstance(sv, dict) and isinstance(base_sec.get(sk), dict):
+                    sub_sec = copy.deepcopy(base_sec[sk])
+                    for ssk, ssv in sv.items():
+                        if drop_none_keys and ssv is None:
+                            sub_sec.pop(ssk, None)
+                        else:
+                            sub_sec[ssk] = copy.deepcopy(ssv)
+                    base_sec[sk] = sub_sec
+                elif drop_none_keys and sv is None:
+                    base_sec.pop(sk, None)
+                else:
+                    base_sec[sk] = copy.deepcopy(sv)
+            if uk == 'market_dependency_profile' and bump_dependency_revision:
+                base_sec['dependency_revision'] = int(existing_dep_rev or 1) + 1
+            merged[uk] = base_sec
+        elif uk == 'market_dependency_profile' and isinstance(uv, dict):
+            new_dep = copy.deepcopy(uv)
+            if bump_dependency_revision:
+                existing_dep = merged.get('market_dependency_profile') if isinstance(merged.get('market_dependency_profile'), dict) else {}
+                existing_dep_rev = int(existing_dep.get('dependency_revision') or 1) if not isinstance(existing_dep.get('dependency_revision'), bool) else 1
+                new_dep['dependency_revision'] = existing_dep_rev + 1
+            merged[uk] = new_dep
+        else:
+            merged[uk] = copy.deepcopy(uv)
+    return merged
+
+
 class C05StateError(ValueError):
     """Raised on contract, revision, continuity, risk, or terminal-state violations."""
 
@@ -622,6 +689,129 @@ class C05StateStore:
             crev_row = conn.execute('SELECT value_json FROM runtime_meta WHERE key=?', ('cluster_revisions',)).fetchone()
             crevs = json.loads(crev_row['value_json']) if crev_row else {}
             persisted_ids: List[str] = []
+            reconciliation_decisions: List[Dict[str, Any]] = []
+            # WP5 5.15/5.16: Intelligent cross-run strategy reconciliation!
+            # Never auto-supersede valid older strategies solely on symbol overlap, and NEVER
+            # supersede/orphan plans with OPEN positions. Consider thesis identity, direction,
+            # timeframe/book, conflicts, disposition, and explicit carryover directives.
+            incoming_by_symbol: Dict[str, List[Dict[str, Any]]] = {}
+            explicit_carryovers: set = set()
+            explicit_supersedes: set = set()
+            for p in plans:
+                if not isinstance(p, dict):
+                    continue
+                if p.get('carryover_plan_id'):
+                    explicit_carryovers.add(str(p['carryover_plan_id']))
+                for rpid in (p.get('retain_plan_ids') or ()):
+                    explicit_carryovers.add(str(rpid))
+                if p.get('supersedes_plan_id'):
+                    explicit_supersedes.add(str(p['supersedes_plan_id']))
+                if p.get('symbol'):
+                    incoming_by_symbol.setdefault(str(p['symbol']), []).append(p)
+
+            prior_non_terminal = conn.execute(
+                "SELECT * FROM plans WHERE bundle_id != ? AND state NOT IN ('EXPIRED_ENTRY','INVALIDATED','CANCELLED','SUPERSEDED','SIM_CLOSED')",
+                (bundle_id,),
+            ).fetchall()
+            for old_row in prior_non_terminal:
+                old_pid = old_row['plan_id']
+                old_sym = old_row['symbol']
+                inc_list = incoming_by_symbol.get(old_sym) or []
+                if not inc_list and old_pid not in explicit_supersedes:
+                    continue
+                # Rule 1: NEVER supersede a plan that owns an OPEN simulated position!
+                has_open_p = conn.execute(
+                    "SELECT position_id FROM positions WHERE plan_id=? AND status='OPEN'",
+                    (old_pid,),
+                ).fetchone()
+                if has_open_p is not None or old_row['state'] in OPEN_POSITION_STATES:
+                    reconciliation_decisions.append({
+                        'plan_id': old_pid, 'symbol': old_sym, 'decision': 'retain_open_position',
+                        'reason': 'open_position_continuity_preserved',
+                    })
+                    continue
+                # Rule 2: Explicit carryover / retain directive
+                if old_pid in explicit_carryovers:
+                    reconciliation_decisions.append({
+                        'plan_id': old_pid, 'symbol': old_sym, 'decision': 'retain_explicit_carryover',
+                        'reason': 'explicit_carryover_requested',
+                    })
+                    continue
+                try:
+                    old_plan = json.loads(old_row['plan_json'])
+                except Exception:
+                    old_plan = {}
+                old_oid = old_plan.get('opportunity_id')
+                old_book = ((old_plan.get('horizon_profile') or {}).get('book') or old_plan.get('book') or '').lower()
+                old_tf = ((old_plan.get('horizon_profile') or {}).get('structural_lane') or old_plan.get('timeframe') or '').lower()
+                old_dir = old_row['direction']
+                old_cg = old_row['conflict_group']
+
+                should_supersede = False
+                sup_reason = ''
+                if old_pid in explicit_supersedes:
+                    should_supersede = True
+                    sup_reason = f'explicit_supersedes:{bundle_id}'
+                else:
+                    for inc in inc_list:
+                        inc_disp = str(inc.get('disposition') or 'prepare').lower()
+                        inc_oid = inc.get('opportunity_id')
+                        inc_book = ((inc.get('horizon_profile') or {}).get('book') or inc.get('book') or '').lower()
+                        inc_tf = ((inc.get('horizon_profile') or {}).get('structural_lane') or inc.get('timeframe') or '').lower()
+                        inc_dir = inc.get('direction')
+                        inc_cg = inc.get('conflict_group')
+                        same_thesis = bool(old_oid and inc_oid and old_oid == inc_oid)
+                        distinct_tf_book = bool(
+                            (old_book and inc_book and old_book != inc_book)
+                            or (old_tf and inc_tf and old_tf != inc_tf)
+                        )
+                        conflict_clash = bool(old_cg and inc_cg and old_cg == inc_cg)
+                        opposing_dir = bool(old_dir in ('long', 'short') and inc_dir in ('long', 'short') and old_dir != inc_dir)
+                        if inc_disp in ('suspend', 'reject'):
+                            # New research explicitly suspends/rejects this symbol (e.g. RC5 TRUMPUSDT SUSPENDED vs RC4 MONITOR_ONLY)
+                            if same_thesis or not distinct_tf_book:
+                                should_supersede = True
+                                sup_reason = f'reconciled_by_handover:{bundle_id}:{inc_disp}'
+                                break
+                        elif same_thesis or conflict_clash or not distinct_tf_book:
+                            # Same thesis, conflicting conflict_group, or same-timeframe replacement (e.g. RC5 AAVE vs RC4 AAVE)
+                            should_supersede = True
+                            sup_reason = (
+                                f'reconciled_same_thesis:{bundle_id}'
+                                if same_thesis
+                                else (f'reconciled_conflict_group:{bundle_id}' if conflict_clash else f'reconciled_same_timeframe:{bundle_id}')
+                            )
+                            break
+                        elif opposing_dir and not inc.get('allow_coexisting_opposite_timeframe'):
+                            should_supersede = True
+                            sup_reason = f'reconciled_opposing_direction:{bundle_id}'
+                            break
+                if should_supersede:
+                    old_ledger = json.loads(old_row['decision_ledger_json'])
+                    old_ledger.append({'ts_ms': now, 'from': old_row['state'], 'to': 'SUPERSEDED', 'reason': sup_reason})
+                    conn.execute(
+                        "UPDATE plans SET state='SUPERSEDED', plan_revision=plan_revision+1, thesis_change_reason=?, decision_ledger_json=?, updated_ms=? WHERE plan_id=?",
+                        (sup_reason, _dumps(old_ledger[-64:]), now, old_pid),
+                    )
+                    conn.execute(
+                        "UPDATE portfolio_reservations SET status='RELEASED', updated_ms=? WHERE plan_id=? AND status='ACTIVE'",
+                        (now, old_pid),
+                    )
+                    self._cancel_obsolete_host_requests_unlocked(conn, old_pid, reason=sup_reason, now_ms=now)
+                    conn.execute(
+                        'INSERT OR IGNORE INTO events(event_id,plan_id,position_id,ts_ms,event_type,epistemic_class,payload_json) '
+                        'VALUES(?,?,NULL,?,?,?,?)',
+                        (f'reconcile:{bundle_id}:{old_pid}', old_pid, now, 'STATE_SUPERSEDED', 'observed_live_shadow_decision',
+                         _dumps({'from': old_row['state'], 'to': 'SUPERSEDED', 'reason': sup_reason, 'new_bundle_id': bundle_id})),
+                    )
+                    reconciliation_decisions.append({
+                        'plan_id': old_pid, 'symbol': old_sym, 'decision': 'supersede', 'reason': sup_reason,
+                    })
+                else:
+                    reconciliation_decisions.append({
+                        'plan_id': old_pid, 'symbol': old_sym, 'decision': 'retain_distinct_timeframe_thesis',
+                        'reason': 'distinct_book_or_timeframe_compatible',
+                    })
             for p in plans:
                 if p.get('execution_authorized') is not False:
                     raise C05StateError('hard lock violation: execution_authorized must be false')
@@ -674,6 +864,7 @@ class C05StateStore:
                 'status': 'consumed',
                 'bundle_id': bundle_id,
                 'plan_ids': persisted_ids,
+                'reconciliation_decisions': reconciliation_decisions,
                 'execution_authorized': False,
             }
 
@@ -893,6 +1084,38 @@ class C05StateStore:
             })
         return out
 
+    def _cancel_obsolete_host_requests_unlocked(
+        self,
+        conn: sqlite3.Connection,
+        plan_id: str,
+        *,
+        reason: str,
+        now_ms: int,
+    ) -> int:
+        """Mark active pending/claimed/response_queued tier3 requests obsolete when a plan turns terminal (WP5 5.05)."""
+        rows = conn.execute(
+            "SELECT request_id, status, budget_id, submitted_ms FROM host_requests "
+            "WHERE plan_id=? AND kind='tier3_consult' AND status IN ('pending','claimed','response_queued')",
+            (plan_id,),
+        ).fetchall()
+        cancelled = 0
+        for r in rows:
+            conn.execute(
+                "UPDATE host_requests SET status='cancelled_obsolete', completed_ms=?, error=?, apply_outcome='cancelled_obsolete' WHERE request_id=?",
+                (now_ms, f'plan_terminal:{reason}'[:200], r['request_id']),
+            )
+            if r['budget_id']:
+                # Release unbilled budget if never claimed/submitted; keep billed if LLM already ran.
+                was_billed = (r['status'] in ('claimed', 'response_queued') or r['submitted_ms'] is not None)
+                if not was_billed:
+                    conn.execute(
+                        "UPDATE consultation_budget SET status='RELEASED', actual_tokens=0, actual_usd=0.0, usage_basis='cancelled_before_dispatch' "
+                        "WHERE budget_id=? AND status='RESERVED'",
+                        (r['budget_id'],),
+                    )
+            cancelled += 1
+        return cancelled
+
     def transition_plan(
         self,
         plan_id: str,
@@ -945,6 +1168,7 @@ class C05StateStore:
                     "UPDATE portfolio_reservations SET status='RELEASED', updated_ms=? WHERE plan_id=? AND status='ACTIVE'",
                     (now, plan_id),
                 )
+                self._cancel_obsolete_host_requests_unlocked(conn, plan_id, reason=reason or new_state, now_ms=now)
             eid = event_id or f'tr:{plan_id}:{new_rev}:{new_state}'
             conn.execute(
                 'INSERT OR IGNORE INTO events(event_id,plan_id,position_id,ts_ms,event_type,epistemic_class,payload_json) '
@@ -1009,17 +1233,25 @@ class C05StateStore:
                     f'direction change ({row["direction"]!r} -> {updates["direction"]!r}) is not supported in revise_plan_in_place; '
                     'use fork_new_plan or close/cancel instead'
                 )
+            if 'execution_authorized' in updates and updates['execution_authorized'] is not False:
+                raise C05StateError('execution_authorized must remain false')
             plan_obj = json.loads(row['plan_json'])
             dep_obj = json.loads(row['dependency_json'])
-            for k, v in updates.items():
-                if k == 'execution_authorized' and v is not False:
-                    raise C05StateError('execution_authorized must remain false')
-                if k == 'market_dependency_profile' and isinstance(v, dict):
-                    dep_obj = copy.deepcopy(v)
-                    dep_obj['dependency_revision'] = int(dep_obj.get('dependency_revision', 1)) + 1
-                    plan_obj['market_dependency_profile'] = dep_obj
-                else:
-                    plan_obj[k] = copy.deepcopy(v)
+            if isinstance(dep_obj, dict) and dep_obj and not isinstance(plan_obj.get('market_dependency_profile'), dict):
+                plan_obj['market_dependency_profile'] = copy.deepcopy(dep_obj)
+            elif isinstance(dep_obj, dict) and isinstance(plan_obj.get('market_dependency_profile'), dict):
+                if 'dependency_revision' in dep_obj and 'dependency_revision' not in plan_obj['market_dependency_profile']:
+                    plan_obj['market_dependency_profile']['dependency_revision'] = dep_obj['dependency_revision']
+            plan_obj = merge_plan_updates(
+                plan_obj,
+                updates,
+                drop_none_keys=False,
+                bump_dependency_revision=('market_dependency_profile' in updates and isinstance(updates.get('market_dependency_profile'), dict)),
+            )
+            if plan_obj.get('execution_authorized') is not False:
+                raise C05StateError('execution_authorized must remain false')
+            if isinstance(plan_obj.get('market_dependency_profile'), dict):
+                dep_obj = copy.deepcopy(plan_obj['market_dependency_profile'])
             open_pos = conn.execute(
                 "SELECT * FROM positions WHERE plan_id=? AND status='OPEN'", (plan_id,)
             ).fetchone()
@@ -1084,7 +1316,16 @@ class C05StateStore:
                 "SELECT reserved_risk_usd, cluster_id, conflict_group FROM portfolio_reservations WHERE plan_id=? AND status='ACTIVE'",
                 (plan_id,),
             ).fetchone()
-            if active_res is not None and (new_cluster != active_res['cluster_id'] or new_cg != active_res['conflict_group']):
+            target_res_risk = (
+                min(float(active_res['reserved_risk_usd']), new_max_risk)
+                if (active_res is not None and open_pos is None and new_max_risk > 0.0)
+                else (float(active_res['reserved_risk_usd']) if active_res is not None else 0.0)
+            )
+            if active_res is not None and (
+                new_cluster != active_res['cluster_id']
+                or new_cg != active_res['conflict_group']
+                or abs(target_res_risk - float(active_res['reserved_risk_usd'])) > 1e-6
+            ):
                 if new_cg:
                     cg_hit = conn.execute(
                         "SELECT plan_id FROM portfolio_reservations WHERE conflict_group=? AND status='ACTIVE' AND plan_id!=?",
@@ -1100,14 +1341,14 @@ class C05StateStore:
                         "WHERE cluster_id=? AND status='ACTIVE' AND plan_id!=?",
                         (new_cluster, plan_id),
                     ).fetchone()[0])
-                    if cl_used + float(active_res['reserved_risk_usd']) > float(max_cluster_risk_usd) + 1e-6:
+                    if cl_used + target_res_risk > float(max_cluster_risk_usd) + 1e-6:
                         raise RiskInvariantError(
                             f'revised cluster {new_cluster!r} exceeds capacity: '
-                            f'{round(cl_used + float(active_res["reserved_risk_usd"]), 6)} > {max_cluster_risk_usd}'
+                            f'{round(cl_used + target_res_risk, 6)} > {max_cluster_risk_usd}'
                         )
                 conn.execute(
-                    "UPDATE portfolio_reservations SET cluster_id=?, conflict_group=?, updated_ms=? WHERE plan_id=? AND status='ACTIVE'",
-                    (new_cluster, new_cg, now, plan_id),
+                    "UPDATE portfolio_reservations SET cluster_id=?, conflict_group=?, reserved_risk_usd=?, updated_ms=? WHERE plan_id=? AND status='ACTIVE'",
+                    (new_cluster, new_cg, target_res_risk, now, plan_id),
                 )
             new_rev = row['plan_revision'] + 1
             ledger = json.loads(row['decision_ledger_json'])
@@ -1410,32 +1651,63 @@ class C05StateStore:
         max_portfolio_risk_usd: float,
         max_cluster_risk_usd: Optional[float] = None,
     ) -> Dict[str, Any]:
-        """Snapshot active aggregate, per-cluster, and conflict-group risk capacity."""
+        """Snapshot active aggregate, committed-position, working-order, per-cluster, and conflict-group risk capacity."""
         with self._ro() as conn:
             rows = conn.execute(
-                "SELECT plan_id, cluster_id, conflict_group, reserved_risk_usd FROM portfolio_reservations WHERE status='ACTIVE'"
+                """
+                SELECT r.plan_id, r.cluster_id, r.conflict_group, r.reserved_risk_usd,
+                       p.state AS plan_state,
+                       EXISTS(
+                           SELECT 1 FROM positions pos
+                           WHERE pos.plan_id = r.plan_id AND pos.status = 'OPEN'
+                       ) AS has_open_position
+                FROM portfolio_reservations r
+                LEFT JOIN plans p ON p.plan_id = r.plan_id
+                WHERE r.status = 'ACTIVE'
+                """
             ).fetchall()
-        active_total = round(sum(float(r['reserved_risk_usd']) for r in rows), 6)
-        by_cluster: Dict[str, float] = {}
+        active_total = 0.0
+        committed_total = 0.0
+        working_order_total = 0.0
+        by_cluster: Dict[str, Dict[str, float]] = {}
         conflicts: List[str] = []
         for r in rows:
+            amt = float(r['reserved_risk_usd'])
+            active_total = round(active_total + amt, 6)
+            is_committed = bool(r['has_open_position']) or (r['plan_state'] in OPEN_POSITION_STATES)
+            if is_committed:
+                committed_total = round(committed_total + amt, 6)
+            else:
+                working_order_total = round(working_order_total + amt, 6)
             cid = r['cluster_id']
             if cid:
-                by_cluster[cid] = round(by_cluster.get(cid, 0.0) + float(r['reserved_risk_usd']), 6)
+                c_ent = by_cluster.setdefault(cid, {'active': 0.0, 'committed': 0.0, 'working': 0.0})
+                c_ent['active'] = round(c_ent['active'] + amt, 6)
+                if is_committed:
+                    c_ent['committed'] = round(c_ent['committed'] + amt, 6)
+                else:
+                    c_ent['working'] = round(c_ent['working'] + amt, 6)
             if r['conflict_group'] and r['conflict_group'] not in conflicts:
                 conflicts.append(r['conflict_group'])
         cluster_capacity = {
             cid: {
-                'active_risk_usd': used,
+                'active_risk_usd': ent['active'],
+                'committed_position_risk_usd': ent['committed'],
+                'working_order_risk_usd': ent['working'],
                 'max_cluster_risk_usd': max_cluster_risk_usd,
-                'remaining_risk_usd': (round(max(0.0, float(max_cluster_risk_usd) - used), 6) if max_cluster_risk_usd is not None else None),
+                'remaining_risk_usd': (round(max(0.0, float(max_cluster_risk_usd) - ent['active']), 6) if max_cluster_risk_usd is not None else None),
+                'available_risk_usd': (round(max(0.0, float(max_cluster_risk_usd) - ent['active']), 6) if max_cluster_risk_usd is not None else None),
             }
-            for cid, used in sorted(by_cluster.items())
+            for cid, ent in sorted(by_cluster.items())
         }
+        remaining = round(max(0.0, float(max_portfolio_risk_usd) - active_total), 6)
         return {
             'max_portfolio_risk_usd': float(max_portfolio_risk_usd),
             'active_portfolio_risk_usd': active_total,
-            'remaining_portfolio_risk_usd': round(max(0.0, float(max_portfolio_risk_usd) - active_total), 6),
+            'committed_position_risk_usd': committed_total,
+            'working_order_risk_usd': working_order_total,
+            'remaining_portfolio_risk_usd': remaining,
+            'available_portfolio_risk_usd': remaining,
             'max_cluster_risk_usd': float(max_cluster_risk_usd) if max_cluster_risk_usd is not None else None,
             'cluster_risk': cluster_capacity,
             'active_conflict_groups': sorted(conflicts),
@@ -1523,7 +1795,12 @@ class C05StateStore:
                     conflict_group, reserved_risk_usd, status, updated_ms
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?)
                 ON CONFLICT(reservation_id) DO UPDATE SET
-                    reserved_risk_usd=excluded.reserved_risk_usd, status='ACTIVE', updated_ms=excluded.updated_ms
+                    exposure_lineage_id=excluded.exposure_lineage_id,
+                    cluster_id=excluded.cluster_id,
+                    conflict_group=excluded.conflict_group,
+                    reserved_risk_usd=excluded.reserved_risk_usd,
+                    status='ACTIVE',
+                    updated_ms=excluded.updated_ms
                 """,
                 (plan_id, plan_id, plan['exposure_lineage_id'], plan['symbol'], plan['cluster_id'], plan['conflict_group'], risk_usd, now),
             )

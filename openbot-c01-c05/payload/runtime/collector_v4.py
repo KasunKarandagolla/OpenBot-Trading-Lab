@@ -1215,10 +1215,50 @@ class CollectorV4Reader:
                     if card["vwap_fraction"]
                     else None
                 )
+                # WP3: Expose exact OHLC display prices so v4_delta_displacement & auction acceptance work live!
+                card["first_open_display"] = rows[0]["open_u"] / (10 ** ps)
+                card["last_close_display"] = rows[-1]["close_u"] / (10 ** ps)
+                card["high_display"] = max(r["high_u"] for r in rows) / (10 ** ps)
+                card["low_display"] = min(r["low_u"] for r in rows) / (10 ** ps)
                 if profile is not None:
-                    card["profile_prices_display"] = {
+                    prof_disp: dict[str, Any] = {
                         k: profile[k] / (10 ** ps) for k in ("poc", "vah", "val")
                     }
+                    if sorted_levels:
+                        scaled_lvls = [(p / (10 ** ps), b, s, c) for p, b, s, c in sorted_levels]
+                        vols_nz = [b + s for _, b, s, _ in scaled_lvls if (b + s) > 0]
+                        if vols_nz:
+                            mean_lv = sum(vols_nz) / len(vols_nz)
+                            prof_disp["hvns"] = [round(p, 10) for p, b, s, _ in scaled_lvls if (b + s) >= 1.5 * mean_lv][:8]
+                            prof_disp["lvns"] = [round(p, 10) for p, b, s, _ in scaled_lvls if 0 < (b + s) <= 0.4 * mean_lv][:8]
+                        try:
+                            import analytical_microstructure as _am
+                            fp_imb = _am.v4_footprint_imbalance(scaled_lvls)
+                            ext_agg = _am.v4_extreme_price_aggression(
+                                scaled_lvls,
+                                open_price=card["first_open_display"],
+                                close_price=card["last_close_display"],
+                            )
+                            if fp_imb.get("status") == "ok":
+                                card["footprint_imbalance_summary"] = {
+                                    "buy_imbalance_count": fp_imb["buy_imbalance_count"],
+                                    "sell_imbalance_count": fp_imb["sell_imbalance_count"],
+                                    "net_imbalance_count": fp_imb["net_imbalance_count"],
+                                    "stacked_buy_clusters": len(fp_imb["stacked_buy_clusters"]),
+                                    "stacked_sell_clusters": len(fp_imb["stacked_sell_clusters"]),
+                                }
+                            if ext_agg.get("status") == "ok":
+                                card["extreme_aggression_summary"] = {
+                                    "low_extreme_volume_share": ext_agg["low_extreme"]["volume_share"],
+                                    "low_extreme_delta_fraction": ext_agg["low_extreme"]["net_delta_fraction"],
+                                    "high_extreme_volume_share": ext_agg["high_extreme"]["volume_share"],
+                                    "high_extreme_delta_fraction": ext_agg["high_extreme"]["net_delta_fraction"],
+                                    "close_position_in_range": ext_agg["close_position_in_range"],
+                                    "objective_patterns": ext_agg["objective_patterns"],
+                                }
+                        except Exception:
+                            pass
+                    card["profile_prices_display"] = prof_disp
             if lineage:
                 card["proof_first"] = lineage[0]
                 card["proof_last"] = lineage[-1]
@@ -1240,6 +1280,210 @@ class CollectorV4Reader:
                     ]
             cards.append(card)
         return cards
+
+    def query_benchmark_summary(
+        self,
+        *,
+        start_ms: int,
+        end_ms: int,
+        cutoff_ms: int,
+        symbols: list[str] | None = None,
+        now_ms: int | None = None,
+    ) -> dict[str, Any]:
+        """Bounded 1m BTC/ETH benchmark lane summary (0 MB network, WP3 3.09)."""
+        syms = list(symbols or ["BTCUSDT", "ETHUSDT"])
+        step = V4_LANES["benchmark"]
+        s_al = (int(start_ms) // step) * step
+        e_al = (int(end_ms) // step) * step
+        c_al = min(int(cutoff_ms), e_al)
+        if e_al <= s_al:
+            raise CollectorV4Error("benchmark window end_ms must exceed start_ms")
+        cards = self.summarize_window(
+            scope=syms, lane="benchmark", start_ms=s_al, end_ms=e_al, cutoff_ms=c_al,
+            detail=False, broad=False, now_ms=now_ms,
+        )
+        has_eval = any(c.get("status") == "evaluated" for c in cards)
+        has_rows = any((c.get("records") or 0) > 0 for c in cards)
+        return {
+            "status": "ok" if has_eval else ("partial" if has_rows else "unavailable"),
+            "lane": "benchmark",
+            "native_resolution_ms": step,
+            "start_ms": s_al,
+            "end_ms": e_al,
+            "symbols": syms,
+            "cards": cards,
+        }
+
+    def query_daily_continuity(
+        self,
+        *,
+        symbol: str,
+        days: int = 7,
+        cutoff_ms: int | None = None,
+        now_ms: int | None = None,
+    ) -> dict[str, Any]:
+        """Multi-day auction continuity from retained V4 `daily` profiles + `daily_lineage` (WP3 3.10)."""
+        n_days = min(14, max(2, int(days)))
+        now = int(time.time() * 1000) if now_ms is None else int(now_ms)
+        cut = now if cutoff_ms is None else int(cutoff_ms)
+        end_day = (cut // DAY_MS) * DAY_MS
+        start_day = max(0, end_day - n_days * DAY_MS)
+        res = self.query_profiles(
+            lane="daily", symbol=symbol, start_ms=start_day, end_ms=end_day,
+            decode_levels=True, cutoff_ms=cut, deduplicate_boots=True, limit=n_days * 2, now_ms=now,
+        )
+        day_cards = []
+        for r in res["rows"]:
+            ps = int(r["price_scale"])
+            lvls = r.get("levels_raw") or []
+            prof = _compute_profile_summary(lvls) if (r.get("profile_available") and lvls) else None
+            day_cards.append({
+                "symbol": symbol,
+                "start_ms": r["start_ms"],
+                "end_ms": r["end_ms"],
+                "quality": r["quality"],
+                "first_open_display": r["open_u"] / (10 ** ps),
+                "high_display": r["high_u"] / (10 ** ps),
+                "low_display": r["low_u"] / (10 ** ps),
+                "last_close_display": r["close_u"] / (10 ** ps),
+                "profile_prices_display": ({k: prof[k] / (10 ** ps) for k in ("poc", "vah", "val")} if prof else None),
+                "levels": [{"price": p / (10 ** ps), "buy_u": b, "sell_u": s, "count": c} for p, b, s, c in lvls] if lvls else [],
+                "daily_lineage": r.get("daily_lineage"),
+            })
+        import analytical_microstructure as _am
+        comp = _am.v4_composite_auction(day_cards) if day_cards else {"status": "insufficient", "periods": 0}
+        return {
+            "status": "ok" if day_cards else "unavailable",
+            "symbol": symbol,
+            "days_requested": n_days,
+            "days_retained": len(day_cards),
+            "start_ms": start_day,
+            "end_ms": end_day,
+            "composite_auction": comp,
+            "daily_lineage_count": sum(1 for d in day_cards if d.get("daily_lineage")),
+            "days": [
+                {k: v for k, v in dc.items() if k != "levels"}
+                for dc in day_cards
+            ],
+        }
+
+    def scan_flow_anomalies(
+        self,
+        *,
+        start_ms: int,
+        end_ms: int,
+        cutoff_ms: int,
+        top_k: int = 15,
+        min_quote_usd: float = 1_000_000.0,
+        now_ms: int | None = None,
+    ) -> dict[str, Any]:
+        """Fast bounded read-only SQL scan across retained `flow_rows` for independent collector-driven discovery (WP3 3.11).
+
+        Single indexed SQL scan with zero `levels_blob` decoding; ranks symbols by:
+        - strongest positive/negative executed delta fraction,
+        - strongest flow-vs-price divergence (high executed delta with opposing/muted displacement),
+        - strongest participation concentration.
+        """
+        step = V4_LANES["flow"]
+        s_al = (int(start_ms) // step) * step
+        e_al = (int(end_ms) // step) * step
+        c_al = min(int(cutoff_ms), e_al)
+        if e_al <= s_al or (e_al - s_al) > 2 * DAY_MS:
+            raise CollectorV4Error("scan_flow_anomalies requires a valid window <= 48h")
+        k_lim = min(50, max(3, int(top_k)))
+        now = int(time.time() * 1000) if now_ms is None else int(now_ms)
+        with self._connect() as conn:
+            raw_rows = conn.execute(
+                """
+                SELECT symbol, start_ms, revision, price_scale, qty_scale,
+                       open_u, close_u, buy_u, sell_u, quote_u, quality_code
+                FROM flow_rows
+                WHERE start_ms >= ? AND start_ms < ? AND close_ms <= ?
+                ORDER BY symbol, start_ms, revision DESC
+                """,
+                (s_al, e_al, c_al),
+            ).fetchall()
+        # Keep highest revision per (symbol, start_ms) and aggregate per symbol in Python (exact lossless u64/u128 decode)
+        per_sym: dict[str, dict[str, Any]] = {}
+        seen_key: set[tuple[str, int]] = set()
+        for sym, st_ms, _rev, ps, qs, op_u, cl_u, b_u, s_u, q_u, qcode in raw_rows:
+            if (sym, st_ms) in seen_key:
+                continue
+            seen_key.add((sym, st_ms))
+            qual = quality_from_code(qcode)
+            if qual in ("quarantined", "missing", "evicted"):
+                continue
+            bu = decode_u128(b_u)
+            su = decode_u128(s_u)
+            qu = decode_u128(q_u)
+            ou = decode_u64(op_u)
+            cu = decode_u64(cl_u)
+            acc = per_sym.get(sym)
+            if acc is None:
+                acc = {
+                    "symbol": sym, "ps": int(ps), "qs": int(qs),
+                    "first_start": int(st_ms), "first_open_u": ou,
+                    "last_start": int(st_ms), "last_close_u": cu,
+                    "buy_u": bu, "sell_u": su, "quote_u": qu, "rows": 1,
+                }
+                per_sym[sym] = acc
+            else:
+                if int(st_ms) < acc["first_start"]:
+                    acc["first_start"] = int(st_ms)
+                    acc["first_open_u"] = ou
+                if int(st_ms) > acc["last_start"]:
+                    acc["last_start"] = int(st_ms)
+                    acc["last_close_u"] = cu
+                acc["buy_u"] += bu
+                acc["sell_u"] += su
+                acc["quote_u"] += qu
+                acc["rows"] += 1
+        expected_rows = max(1, (e_al - s_al) // step)
+        candidates = []
+        for acc in per_sym.values():
+            tot_u = acc["buy_u"] + acc["sell_u"]
+            if tot_u <= 0 or acc["first_open_u"] <= 0:
+                continue
+            ps, qs = acc["ps"], acc["qs"]
+            quote_usd = acc["quote_u"] / (10 ** (ps + qs))
+            if quote_usd < float(min_quote_usd):
+                continue
+            df = (acc["buy_u"] - acc["sell_u"]) / tot_u
+            ret_pct = 100.0 * (acc["last_close_u"] / acc["first_open_u"] - 1.0)
+            cov_ratio = min(1.0, acc["rows"] / expected_rows)
+            # Objective divergence score: opposite-sign flow vs return, or strong delta with muted move
+            div_score = abs(df) * max(0.0, 1.0 - abs(ret_pct) / 2.0) if (df * ret_pct <= 0 or abs(ret_pct) < 1.0) else 0.0
+            candidates.append({
+                "symbol": acc["symbol"],
+                "delta_fraction": round(df, 6),
+                "return_pct": round(ret_pct, 4),
+                "quote_usd": round(quote_usd, 2),
+                "coverage_ratio": round(cov_ratio, 4),
+                "rows": acc["rows"],
+                "flow_price_divergence_score": round(div_score, 6),
+            })
+        top_pos = sorted([c for c in candidates if c["delta_fraction"] > 0], key=lambda x: x["delta_fraction"], reverse=True)[:k_lim]
+        top_neg = sorted([c for c in candidates if c["delta_fraction"] < 0], key=lambda x: x["delta_fraction"])[:k_lim]
+        top_div = sorted([c for c in candidates if c["flow_price_divergence_score"] > 0], key=lambda x: x["flow_price_divergence_score"], reverse=True)[:k_lim]
+        top_vol = sorted(candidates, key=lambda x: x["quote_usd"], reverse=True)[:k_lim]
+        pos_cnt = sum(1 for c in candidates if c["delta_fraction"] > 0)
+        return {
+            "status": "ok" if candidates else "insufficient",
+            "lane": "flow",
+            "start_ms": s_al,
+            "end_ms": e_al,
+            "evaluated_symbols": len(candidates),
+            "min_quote_usd": float(min_quote_usd),
+            "universe_breadth_positive_share": round(pos_cnt / len(candidates), 6) if candidates else None,
+            "top_positive_delta": top_pos,
+            "top_negative_delta": top_neg,
+            "top_flow_price_divergence": top_div,
+            "top_participation_quote_usd": top_vol,
+            "provenance": {"source": "collector_v4_flow_rows_readonly", "scanned_at_ms": now},
+            "limitations": [
+                "Independent objective flow-anomaly scan from local Collector V4 SQLite (0 MB exchange traffic); candidates require structural/L2/regime validation.",
+            ],
+        }
 
 
 def open_v4(db_path: str | Path, **kwargs: Any) -> CollectorV4Reader:

@@ -183,7 +183,8 @@ class SharedLedger:
 
     def __init__(self, path, run_id=None, max_attempts=None, caps=None, clock=time.time,
                  *, transfer_flush_every=None, transfer_flush_bytes=None, large_transfer_flush_bytes=None,
-                 persist_transfers_immediately=False):
+                 persist_transfers_immediately=False,
+                 rolling_attempt_window_s=None, max_attempts_per_window=None, daily_max_attempts=None):
         self.path = validate_ledger_path(path).resolve()
         self.lock_path = self.path.with_name(self.path.name + '.lock')
         self.transfers_wal_path = self.path.with_name(self.path.name + '.transfers.jsonl')
@@ -192,6 +193,12 @@ class SharedLedger:
         self._flush_every = int(transfer_flush_every) if transfer_flush_every is not None else self._TRANSFER_FLUSH_EVERY
         self._flush_bytes = int(transfer_flush_bytes) if transfer_flush_bytes is not None else self._TRANSFER_FLUSH_BYTES
         self._large_flush_bytes = int(large_transfer_flush_bytes) if large_transfer_flush_bytes is not None else self._LARGE_TRANSFER_FLUSH_BYTES
+        self.rolling_attempt_window_s = float(rolling_attempt_window_s) if rolling_attempt_window_s is not None else None
+        self.max_attempts_per_window = int(max_attempts_per_window) if max_attempts_per_window is not None else None
+        self.daily_max_attempts = int(daily_max_attempts) if daily_max_attempts is not None else None
+        self.is_rolling_budget = bool(
+            self.rolling_attempt_window_s and (self.max_attempts_per_window is not None or self.daily_max_attempts is not None)
+        )
         self._thread_lock = threading.Lock()
         self._pending_lock = threading.Lock()
         self._pending_transfers = {}  # fallback in-memory map: domain -> [count, bytes, latency_ms]
@@ -230,7 +237,11 @@ class SharedLedger:
             'run_id': run_id or 'unspecified',
             'created_ms': now_ms,
             'updated_ms': now_ms,
-            'max_attempts': max_attempts,
+            'max_attempts': (None if self.is_rolling_budget else max_attempts),
+            'rolling_attempt_window_s': self.rolling_attempt_window_s,
+            'max_attempts_per_window': self.max_attempts_per_window,
+            'daily_max_attempts': self.daily_max_attempts,
+            'attempt_timestamps': [],
             'total_attempts': 0,
             'stopped': False,
             'stop_reason': None,
@@ -302,7 +313,14 @@ class SharedLedger:
                 raise ValueError('acquisition ledger run_id mismatch')
             if run_id and data.get('run_id') == 'unspecified':
                 data['run_id'] = run_id
-            if max_attempts is not None:
+            if self.is_rolling_budget:
+                # Seamless upgrade from legacy lifetime cap to renewable rolling budget (WP2 2.05).
+                data['max_attempts'] = None
+                data['rolling_attempt_window_s'] = self.rolling_attempt_window_s
+                data['max_attempts_per_window'] = self.max_attempts_per_window
+                data['daily_max_attempts'] = self.daily_max_attempts
+                data.setdefault('attempt_timestamps', [])
+            elif max_attempts is not None:
                 data['max_attempts'] = min(data['max_attempts'], max_attempts) if data.get('max_attempts') is not None else max_attempts
             for dom, cap in (caps or {}).items():
                 d = data['domains'].setdefault(dom, {
@@ -322,22 +340,62 @@ class SharedLedger:
         # Expire orphaned inflight reservations older than 120s (e.g. crashed process).
         d['inflight'] = {k: v for k, v in d['inflight'].items() if now_s - v['started_s'] <= 120}
 
+    def _prune_rolling_attempts(self, data, now_s):
+        win = float(data.get('rolling_attempt_window_s') or self.rolling_attempt_window_s or 0.0)
+        keep_span = max(win, 86400.0 if (data.get('daily_max_attempts') or self.daily_max_attempts) else 0.0)
+        if keep_span <= 0.0:
+            return []
+        raw_ts = data.get('attempt_timestamps')
+        if not isinstance(raw_ts, list):
+            raw_ts = []
+        pruned = [float(t) for t in raw_ts if isinstance(t, (int, float)) and float(t) > (now_s - keep_span)]
+        data['attempt_timestamps'] = pruned
+        return pruned
+
+    def _check_attempt_budget_unlocked(self, data, now_s, count=1):
+        if self.is_rolling_budget or data.get('rolling_attempt_window_s'):
+            pruned = self._prune_rolling_attempts(data, now_s)
+            win = float(data.get('rolling_attempt_window_s') or self.rolling_attempt_window_s or 3600.0)
+            max_win = data.get('max_attempts_per_window')
+            if max_win is None:
+                max_win = self.max_attempts_per_window
+            if max_win is not None:
+                in_win = sum(1 for t in pruned if t > (now_s - win))
+                if in_win + count > int(max_win):
+                    raise core.BudgetExhausted(
+                        f'rolling attempt budget exhausted ({in_win}/{int(max_win)} in {int(win)}s window; renews automatically)'
+                    )
+            max_day = data.get('daily_max_attempts')
+            if max_day is None:
+                max_day = self.daily_max_attempts
+            if max_day is not None:
+                in_day = sum(1 for t in pruned if t > (now_s - 86400.0))
+                if in_day + count > int(max_day):
+                    raise core.BudgetExhausted(
+                        f'rolling 24h attempt budget exhausted ({in_day}/{int(max_day)}; renews automatically)'
+                    )
+            return
+        if data.get('max_attempts') is not None and data['total_attempts'] + count > data['max_attempts']:
+            raise core.BudgetExhausted('run-level attempt budget exhausted')
+
     def check_stopped(self):
+        now_s = float(self.clock())
         with self._thread_lock, _file_lock(self.lock_path):
             data = self._read_unlocked()
             if data.get('stopped'):
                 raise core.ProviderDenied(data.get('stop_reason') or 'ledger stopped after denial')
-            if data.get('max_attempts') is not None and data['total_attempts'] >= data['max_attempts']:
-                raise core.BudgetExhausted('run-level attempt budget exhausted')
+            self._check_attempt_budget_unlocked(data, now_s, count=1)
 
     def reserve_attempt(self):
+        now_s = float(self.clock())
         with self._thread_lock, _file_lock(self.lock_path):
             data = self._read_unlocked()
             if data.get('stopped'):
                 raise core.ProviderDenied(data.get('stop_reason') or 'ledger stopped after denial')
-            if data.get('max_attempts') is not None and data['total_attempts'] >= data['max_attempts']:
-                raise core.BudgetExhausted('run-level attempt budget exhausted')
+            self._check_attempt_budget_unlocked(data, now_s, count=1)
             data['total_attempts'] += 1
+            if self.is_rolling_budget or data.get('rolling_attempt_window_s'):
+                data.setdefault('attempt_timestamps', []).append(now_s)
             self._write_unlocked(data)
 
     def try_reserve_domain(self, domain, weight, path, track_attempt=True):
@@ -1017,13 +1075,22 @@ class C03BoundedClient(core.BoundedClient):
             pass
 
     def _reserve_attempt(self, rec):
+        is_rolling = bool(self.ledger is not None and getattr(self.ledger, 'is_rolling_budget', False))
         if not super()._reserve_attempt(rec):
             return False
         if self.ledger is not None:
             try:
                 self.ledger.reserve_attempt()
-            except (core.BudgetExhausted, core.ProviderDenied):
+            except core.BudgetExhausted:
                 # Local admission was counted but no transport was dispatched.
+                # For renewable rolling budgets, do NOT permanently stop the client!
+                with self._lock:
+                    self.attempts -= 1
+                    rec['attempts'] -= 1
+                    if not is_rolling:
+                        self.stopped = True
+                raise
+            except core.ProviderDenied:
                 with self._lock:
                     self.attempts -= 1
                     rec['attempts'] -= 1
@@ -1032,10 +1099,35 @@ class C03BoundedClient(core.BoundedClient):
         return True
 
 
-def public_client(max_attempts, weight_cap, ledger_path=None, run_id=None, run_max_attempts=None, domain_caps=None, **kw):
-    ledger = SharedLedger(ledger_path, run_id=run_id, max_attempts=run_max_attempts or max_attempts, caps={**(domain_caps or {}), 'binance_fapi_weight': weight_cap}) if ledger_path else None
+def public_client(
+    max_attempts,
+    weight_cap,
+    ledger_path=None,
+    run_id=None,
+    run_max_attempts=None,
+    domain_caps=None,
+    rolling_attempt_window_s=None,
+    max_attempts_per_window=None,
+    daily_max_attempts=None,
+    **kw,
+):
+    is_rolling = bool(rolling_attempt_window_s and (max_attempts_per_window is not None or daily_max_attempts is not None))
+    ledger = (
+        SharedLedger(
+            ledger_path,
+            run_id=run_id,
+            max_attempts=(None if is_rolling else (run_max_attempts or max_attempts)),
+            caps={**(domain_caps or {}), 'binance_fapi_weight': weight_cap},
+            rolling_attempt_window_s=rolling_attempt_window_s,
+            max_attempts_per_window=max_attempts_per_window,
+            daily_max_attempts=daily_max_attempts,
+        )
+        if ledger_path
+        else None
+    )
     transport = PooledPublicTransport(weight_cap, ledger=ledger, domain_caps=domain_caps, **kw)
-    return C03BoundedClient(transport, max_attempts=max_attempts, retry_backoff_s=0.5, ledger=ledger)
+    eff_local_max = 10_000_000 if (is_rolling or max_attempts is None) else max_attempts
+    return C03BoundedClient(transport, max_attempts=eff_local_max, retry_backoff_s=0.5, ledger=ledger)
 
 
 def acquire_histories(client, symbols, lanes, cutoff_ms, history_dir, prior_history_dir=None, prior_cutoff_ms=None, depths=None, workers=4):

@@ -164,8 +164,11 @@ def _binding(b, label, symbol, expected_level, hs, reader, blockers):
         elif _obs_lane != _blane:
             raise ValueError(f'source lane unproven or mismatched: expected {b["lane"]!r} ({_blane!r}), got {observed_lane!r} ({_obs_lane!r})')
         rel, abs_ = _trusted_numeric_tolerances(field)
-        if not math.isclose(val, expected_level, rel_tol=rel, abs_tol=abs_):
-            raise ValueError('source numeric mismatch')
+        # WP4 4.07: Bounded display-rounding tolerance (1e-5 = 0.1 bps, still << 1 exchange tick)
+        # prevents false rejections on 4-decimal vs 7-decimal price bindings (e.g. 93.3228 vs 93.3227518).
+        eff_rel = max(rel, 1e-5)
+        if not math.isclose(val, expected_level, rel_tol=eff_rel, abs_tol=abs_):
+            raise ValueError(f'source numeric mismatch (bound={val}, draft={expected_level}, rel_tol={eff_rel})')
     except (KeyError, IndexError, ValueError, TypeError) as exc:
         blockers.append(f'{label}: binding failed: {exc}')
 
@@ -474,7 +477,33 @@ def _release_at_least_v13(version):
     return bool(m) and (int(m.group(1)),int(m.group(2)),int(m.group(3)))>=(1,3,0)
 
 
-def validate_draft(obj, context, *, reader=None, known_prior_ids=(), authorized_handles=(), chart_verifier=None, require_two_book=None, expected_base_state_revision=None):
+def normalize_prior_revisions(draft, prior_revisions_by_id):
+    """Deterministically bump opportunity revisions (and matching book_views.scenario_refs) above prior published revisions (WP4 4.06)."""
+    bumped = {}
+    if not isinstance(draft, dict) or not isinstance(prior_revisions_by_id, dict):
+        return bumped
+    for opp in draft.get('opportunities') or ():
+        if not isinstance(opp, dict):
+            continue
+        oid = opp.get('opportunity_id')
+        if oid in prior_revisions_by_id and type(prior_revisions_by_id[oid]) is int:
+            prev_rev = int(prior_revisions_by_id[oid])
+            cur_rev = opp.get('revision')
+            if type(cur_rev) is not int or cur_rev <= prev_rev:
+                new_rev = prev_rev + 1
+                opp['revision'] = new_rev
+                bumped[oid] = {'from': cur_rev, 'to': new_rev, 'prior_published': prev_rev}
+    if bumped and isinstance(draft.get('book_views'), dict):
+        for bk_entry in draft['book_views'].values():
+            if not isinstance(bk_entry, dict):
+                continue
+            for sr in bk_entry.get('scenario_refs') or ():
+                if isinstance(sr, dict) and sr.get('opportunity_id') in bumped:
+                    sr['revision'] = bumped[sr['opportunity_id']]['to']
+    return bumped
+
+
+def validate_draft(obj, context, *, reader=None, known_prior_ids=(), authorized_handles=(), chart_verifier=None, require_two_book=None, expected_base_state_revision=None, prior_revisions_by_id=None):
     """Returns diagnostic receipt, not permission to publish or trade.
     Preparation suitability is agent judgment. Offline output remains unroutable.
     Owner-enforced Two-Book (v1.3): when the host binds ``require_two_book``
@@ -529,6 +558,10 @@ def validate_draft(obj, context, *, reader=None, known_prior_ids=(), authorized_
         if any(x not in inherited or inherited[x]['symbol']!=symbol for x in source):raise ValueError('source opportunity identity mismatch')
         if not source:text(o.get('new_hypothesis_basis'),'new hypothesis basis')
         if type(o.get('revision')) is not int or o['revision']<1:raise ValueError('positive opportunity revision required')
+        if isinstance(prior_revisions_by_id, dict) and oid in prior_revisions_by_id:
+            prev_r = int(prior_revisions_by_id[oid])
+            if o['revision'] <= prev_r:
+                raise ValueError(f"opportunity '{oid}' revision {o['revision']} must exceed prior published revision {prev_r} (bump to {prev_r + 1})")
         hp=o.get('horizon_profile')
         if require_two_book and hp is None:raise ValueError(f'v1.3 owner-enforced Two-Book: opportunity {oid} requires horizon_profile')
         if hp is not None:

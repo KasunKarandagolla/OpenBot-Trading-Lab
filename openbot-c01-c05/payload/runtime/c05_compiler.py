@@ -49,7 +49,13 @@ V2_EXTRA_CAPABILITIES = {
     'v4.lvn_proximity_bps': {'kind': 'v4', 'params': '', 'unit': 'bps', 'enabled': True},
     'v4.delta_displacement': {'kind': 'v4', 'params': '', 'unit': 'ratio', 'enabled': True},
     'v4.flow_breadth': {'kind': 'v4', 'params': '', 'unit': 'fraction', 'enabled': True},
+    'v4.imbalance_net': {'kind': 'v4', 'params': '', 'unit': 'count', 'enabled': True},
+    'v4.low_extreme_delta_fraction': {'kind': 'v4', 'params': '', 'unit': 'fraction', 'enabled': True},
+    'v4.high_extreme_delta_fraction': {'kind': 'v4', 'params': '', 'unit': 'fraction', 'enabled': True},
     'snapshot.oi_usd': {'kind': 'snapshot', 'params': '', 'unit': 'quote', 'enabled': True},
+    'snapshot.oi_change_pct': {'kind': 'snapshot_oi', 'params': '', 'unit': 'pct', 'enabled': True},
+    'snapshot.funding_rate_bps': {'kind': 'snapshot', 'params': '', 'unit': 'bps', 'enabled': True},
+    'l2.rt_slippage_bps': {'kind': 'l2', 'params': '', 'unit': 'bps', 'enabled': True},
     'plan.remaining_r_ratio': {'kind': 'plan', 'params': '', 'unit': 'ratio', 'enabled': True},
     'plan.distance_to_entry_bps': {'kind': 'plan', 'params': '', 'unit': 'bps', 'enabled': True},
 }
@@ -90,7 +96,7 @@ def validate_v2_metric(m: Dict[str, Any], path: str) -> None:
                 raise ws1.ContractError(path + '.lane', 'invalid', f"unsupported V4 lane: {lane!r}")
             # Reject incompatible capability/lane pairs (e.g. profile metric on 5m flow-only lane).
             if lane is not None:
-                is_profile_cap = ('profile' in cap or 'lvn' in cap)
+                is_profile_cap = ('profile' in cap or 'lvn' in cap or 'imbalance' in cap or 'extreme' in cap)
                 is_bench_cap = (cap == 'v4.flow_breadth')
                 if is_profile_cap and lane not in V4_LANE_SUPPORTED_ALIASES['profile']:
                     raise ws1.ContractError(
@@ -105,7 +111,7 @@ def validate_v2_metric(m: Dict[str, Any], path: str) -> None:
             if win is not None:
                 if type(win) is not int or win <= 0:
                     raise ws1.ContractError(path + '.params.window_ms', 'invalid', 'window_ms must be positive integer ms')
-                norm = 'profile' if ('profile' in cap or 'lvn' in cap) else (
+                norm = 'profile' if ('profile' in cap or 'lvn' in cap or 'imbalance' in cap or 'extreme' in cap) else (
                     'benchmark' if lane in ('1m', 'benchmark') else ('daily' if lane in ('1d', 'daily') else 'flow')
                 )
                 step = V4_STEP_MS_BY_LANE[norm]
@@ -120,6 +126,23 @@ def validate_v2_metric(m: Dict[str, Any], path: str) -> None:
                     path + '.params.observation_mode', 'invalid',
                     "observation_mode must be 'closed', 'developing', or 'latest_eligible'",
                 )
+        elif spec['kind'] == 'snapshot_oi':
+            # snapshot.oi_change_pct: optional period lane ('5m'|'15m'|'30m'|'1h'|'4h') + window_ms or length
+            if m['lane'] is not None and m['lane'] not in ('5m', '15m', '30m', '1h', '4h', '1d'):
+                raise ws1.ContractError(path + '.lane', 'invalid', f"unsupported OI history lane: {m['lane']!r}")
+            params = m['params']
+            ws1.need(isinstance(params, dict), path + '.params', 'params must be dict')
+            if params.get('window_ms') is not None:
+                ws1.integer(params['window_ms'], path + '.params.window_ms', 300_000, 7 * 86_400_000)
+            if params.get('length') is not None:
+                ws1.integer(params['length'], path + '.params.length', 1, 200)
+        elif spec['kind'] == 'l2':
+            ws1.need(m['lane'] is None, path + '.lane', 'l2 metric lane must be null')
+            params = m['params']
+            ws1.need(isinstance(params, dict), path + '.params', 'params must be dict')
+            not_usd = params.get('notional_usd')
+            if not_usd is None or isinstance(not_usd, bool) or not isinstance(not_usd, (int, float)) or float(not_usd) <= 0:
+                raise ws1.ContractError(path + '.params.notional_usd', 'invalid', 'l2.rt_slippage_bps requires positive params.notional_usd')
         else:
             ws1.need(m['lane'] is None, path + '.lane', f"{spec['kind']} metric lane must be null")
         ws1.integer(m['max_age_ms'], path + '.max_age_ms', 1, 30 * 86400000)
@@ -674,6 +697,176 @@ def validate_plan_v2(
     }
 
 
+def render_capability_reference_card() -> str:
+    """Compact authoritative C05 compiler/runtime capability & translation card (~32 lines, WP4 4.11 / WP6 6.01)."""
+    return (
+        "EXECUTABLE CAPABILITY & TRANSLATION REFERENCE (openbot-c05-plan-v2):\n"
+        "- Live quotes (`lane: null`): `live.last`, `live.bid`, `live.ask`, `live.mark`, `live.index`, `live.spread_bps`.\n"
+        "- Closed bars (`lane: '1m'|'5m'|'15m'|'30m'|'1h'|'4h'|'1d'`): `bar.open`, `bar.high`, `bar.low`, `bar.close`, `bar.volume`, `bar.quote_volume`.\n"
+        "- Bar math (`lane` required, `params.length`): `math.atr`, `math.vwap` (`anchor`: `'daily_utc'|'weekly_utc'` or `length`), `math.range_atr_ratio`, `math.signed_efficiency`, `math.quote_volume_ratio`, `math.oi_change_fraction`.\n"
+        "- Collector V4 local WAL (0 MB network; specify explicit `lane` & `params.window_ms` multiple of lane step):\n"
+        "  * Flow (`5m` step, lanes `'5m'|'15m'|'30m'|'1h'|'4h'|'flow'`): `v4.flow_delta_fraction`, `v4.quote_volume`, `v4.delta_displacement`, `v4.flow_breadth`.\n"
+        "  * Profile/Footprint (`15m` step, lanes `'15m'|'30m'|'1h'|'4h'|'profile'`): `v4.profile_poc`, `v4.profile_vah`, `v4.profile_val`, `v4.vwap_price`, `v4.lvn_proximity_bps`, `v4.imbalance_net`, `v4.low_extreme_delta_fraction`, `v4.high_extreme_delta_fraction`.\n"
+        "- Positioning & L2 (acquired selectively ONLY when declared):\n"
+        "  * `snapshot.oi_usd` (`lane: null`), `snapshot.oi_quantity` (`lane: null`), `snapshot.oi_change_pct` (`lane: '5m'|'15m'|'1h'`, `params: {window_ms}` or `{length}`).\n"
+        "  * `snapshot.funding_rate_bps` (`lane: null`), `snapshot.funding_rate` (`lane: null`), `snapshot.funding_next_ms` (`lane: null`).\n"
+        "  * `l2.rt_slippage_bps` (`lane: null`, `params: {notional_usd}`), `snapshot.depth_impact_bps` (`lane: null`).\n"
+        "- Plan state (`lane: null`): `plan.remaining_r_ratio`, `plan.distance_to_entry_bps`.\n"
+        "- Expression AST nodes (Kleene 3-valued; canonical decimal strings without trailing `.0`): `all`, `any`, `not`, `cmp` (`gt|gte|lt|lte|eq`), `between`, `cross` (closed lane), `consecutive_bars` (`metric`, `op`, `value`, `count` in 2..16), `after` (`at_ms`).\n"
+        "- Semantic Fidelity Rules (no mandatory indicators; preserve professional discretion):\n"
+        "  1. Closed-bar discipline: when C04 specifies `observation_type: 'closed_bar'` (e.g. `1h`/`4h`), compile `bar.close` on that lane unless overriding explicitly with `semantic_override_reason`.\n"
+        "  2. Separate Entry Band vs Confirmation: `entry_policy.region_low/high` + `limit_price` govern price eligibility; NEVER duplicate `[region_low, region_high]` inside `confirmation_expr`.\n"
+        "  3. Explicit windows & requirement: thesis-defining `v4.*`/`snapshot.*`/`l2.*` gates should specify `params.window_ms` and `required: true` (or declare `confirmation_mode: 'advisory'`).\n"
+        "  4. Elastic repricing economics: enable `allow_elastic_repricing: true` only if repricing within `elastic_tolerance` remains above `min_remaining_r_ratio`.\n"
+        "  5. Individualized clocks & priority: tailor `entry_expiry_ts`, `reassessment_deadline_ts`, and `position_management_horizon_ts` per thesis; assign distinct integer `priority_rank` (1 = highest) to competing `prepare` plans.\n"
+        "  6. Adaptive authority: author `worker_autonomy` (`contradiction_reassess_ms`, `wake_on_reprice_defer: false`) and `fallback_behavior` cleanly."
+    )
+
+
+def compact_compilation_opportunity(opp: Dict[str, Any]) -> Dict[str, Any]:
+    """Selective evidence compaction for C05 compilation packets (WP6 6.02): keeps 100% of decision-critical structure while trimming verbose prose."""
+    if not isinstance(opp, dict):
+        return opp
+    out = copy.deepcopy(opp)
+    for prose_k, cap_len in (('thesis', 600), ('development', 500), ('comparison', 400), ('timing', 300), ('negative_knowledge', 350)):
+        if isinstance(out.get(prose_k), str) and len(out[prose_k]) > cap_len:
+            out[prose_k] = out[prose_k][:cap_len - 3] + '...'
+    # Drop bulky raw visual base64/chart pixel blobs if any slipped into metadata; keep handles/summaries
+    if isinstance(out.get('visual_records'), list):
+        compact_vr = []
+        for vr in out['visual_records']:
+            if isinstance(vr, dict):
+                compact_vr.append({k: v for k, v in vr.items() if k not in ('image_base64', 'raw_pixels', 'raw_bars')})
+        out['visual_records'] = compact_vr
+    return out
+
+
+def _expr_uses_capability_prefix(expr: Any, metrics_map: Dict[str, Dict[str, Any]], prefixes: Tuple[str, ...]) -> bool:
+    for mid in ws1.expr_refs(expr):
+        m = metrics_map.get(mid)
+        if isinstance(m, dict) and str(m.get('capability') or '').startswith(prefixes):
+            return True
+    return False
+
+
+def _expr_duplicates_entry_band(expr: Any, metrics_map: Dict[str, Dict[str, Any]], rlo: float, rhi: float) -> bool:
+    """Detect when confirmation_expr duplicates entry_policy [region_low, region_high] on live.last/live.mark (WP4 4.15)."""
+    if not isinstance(expr, dict) or rlo <= 0 or rhi <= 0:
+        return False
+    tol = max(1e-9, rlo * 0.0025)  # 25 bps match tolerance
+    live_bounds: Dict[str, List[Tuple[str, float]]] = {}
+
+    def _walk(node: Any) -> bool:
+        if not isinstance(node, dict):
+            return False
+        k = node.get('kind')
+        if k in ('all', 'any'):
+            return any(_walk(c) for c in (node.get('children') or ()))
+        if k == 'not':
+            return _walk(node.get('child'))
+        mid = node.get('metric')
+        m = metrics_map.get(mid) if isinstance(mid, str) else None
+        if not isinstance(m, dict) or str(m.get('capability') or '') not in ('live.last', 'live.mark', 'live.bid', 'live.ask'):
+            return False
+        if k == 'between':
+            try:
+                lo_v, hi_v = float(node['low']), float(node['high'])
+                if abs(lo_v - rlo) <= tol and abs(hi_v - rhi) <= tol:
+                    return True
+            except (KeyError, TypeError, ValueError):
+                pass
+        elif k == 'cmp' and node.get('op') in ('gte', 'gt', 'lte', 'lt'):
+            try:
+                live_bounds.setdefault(mid, []).append((str(node['op']), float(node['value'])))
+            except (KeyError, TypeError, ValueError):
+                pass
+        return False
+
+    if _walk(expr):
+        return True
+    for ops in live_bounds.values():
+        has_lo = any(op in ('gte', 'gt') and abs(v - rlo) <= tol for op, v in ops)
+        has_hi = any(op in ('lte', 'lt') and abs(v - rhi) <= tol for op, v in ops)
+        if has_lo and has_hi:
+            return True
+    return False
+
+
+def check_c04_semantic_fidelity(
+    plan: Dict[str, Any],
+    opportunity: Optional[Dict[str, Any]],
+) -> Dict[str, List[Dict[str, str]]]:
+    """Verify semantic fidelity between C04 opportunity intelligence and compiled C05 plan (WP4 4.10-4.19).
+
+    Allows professionally justified overrides via explicit `semantic_override_reason` /
+    `invalidation_override_reason` without forcing rigid templates.
+    """
+    errors: List[Dict[str, str]] = []
+    warnings: List[Dict[str, str]] = []
+    if not isinstance(plan, dict) or plan.get('disposition') in ('reject', 'suspend'):
+        return {'errors': errors, 'warnings': warnings}
+    metrics = plan.get('metrics') or []
+    metrics_map = {m['id']: m for m in metrics if isinstance(m, dict) and isinstance(m.get('id'), str)}
+    ep = plan.get('entry_policy') if isinstance(plan.get('entry_policy'), dict) else {}
+    override_reason = str(plan.get('semantic_override_reason') or plan.get('invalidation_override_reason') or '').strip()
+
+    # 1. Closed-bar invalidation fidelity (4.12): catch LINKUSDT-style closed_bar -> live.last collapse
+    if isinstance(opportunity, dict) and plan.get('invalidation_expr') is not None:
+        sid = plan.get('scenario_id')
+        sc_list = opportunity.get('scenarios') or []
+        sc = next((s for s in sc_list if isinstance(s, dict) and s.get('scenario_id') == sid), None) if sid else (sc_list[0] if len(sc_list) == 1 and isinstance(sc_list[0], dict) else None)
+        inv_c04 = (sc.get('invalidation') if isinstance(sc, dict) else None) or {}
+        if isinstance(inv_c04, dict) and inv_c04.get('observation_type') == 'closed_bar':
+            c04_lane = inv_c04.get('lane') or '1h'
+            inv_expr = plan.get('invalidation_expr')
+            uses_live = _expr_uses_capability_prefix(inv_expr, metrics_map, ('live.',))
+            uses_closed = _expr_uses_capability_prefix(inv_expr, metrics_map, ('bar.', 'math.', 'v4.'))
+            if uses_live and not uses_closed and not override_reason:
+                errors.append({
+                    'path': 'invalidation_expr',
+                    'message': (
+                        f"[closed_bar_degraded_to_live_tick] C04 invalidation specifies observation_type='closed_bar' (lane={c04_lane!r}), "
+                        "but invalidation_expr uses only live.* ticks without bar.* closed-bar checks -> "
+                        f"compile bar.close on lane {c04_lane!r} (or supply explicit `semantic_override_reason` if overriding on new evidence)"
+                    ),
+                })
+
+    # 2. Entry band conflated inside confirmation_expr (4.15): prevents WLDUSDT 139x false confirmation_contradicted blocks
+    if plan.get('disposition') == 'prepare' and plan.get('confirmation_expr') is not None:
+        rlo = ep.get('region_low')
+        rhi = ep.get('region_high')
+        if isinstance(rlo, (int, float)) and isinstance(rhi, (int, float)) and not isinstance(rlo, bool) and not isinstance(rhi, bool):
+            if _expr_duplicates_entry_band(plan['confirmation_expr'], metrics_map, float(rlo), float(rhi)) and not override_reason:
+                errors.append({
+                    'path': 'confirmation_expr',
+                    'message': (
+                        f"[entry_band_conflated_in_confirmation] confirmation_expr duplicates entry_policy price band [{rlo}, {rhi}] -> "
+                        "keep price bounds strictly in entry_policy and reserve confirmation_expr for flow/structure/regime conditions"
+                    ),
+                })
+
+    # 3. Missing window_ms on generic V4 flow metrics (4.14) & mandatory gate with required=false (4.13)
+    conf_refs = ws1.expr_refs(plan.get('confirmation_expr'))
+    conf_mode = str(ep.get('confirmation_mode') or 'mandatory').lower()
+    for m in metrics:
+        if not isinstance(m, dict):
+            continue
+        cap = str(m.get('capability') or '')
+        params = m.get('params') if isinstance(m.get('params'), dict) else {}
+        if cap == 'v4.flow_delta_fraction' and m.get('lane') in (None, 'flow') and params.get('window_ms') is None and params.get('aggregation_window_ms') is None:
+            warnings.append({
+                'path': f"metrics.{m.get('id')}.params.window_ms",
+                'message': "[v4_window_ambiguous] v4.flow_delta_fraction on generic 'flow' lane omits params.window_ms; specify explicit window_ms (e.g. 300000 or 3600000)",
+            })
+        if m.get('id') in conf_refs and conf_mode == 'mandatory' and m.get('required') is False and cap.startswith(('v4.', 'snapshot.', 'l2.')):
+            warnings.append({
+                'path': f"metrics.{m.get('id')}.required",
+                'message': f"[thesis_evidence_optional] mandatory confirmation_expr uses {cap} with required=false; set required=true or confirmation_mode='advisory'",
+            })
+
+    return {'errors': errors, 'warnings': warnings}
+
+
 def _binding_errors(prop: Dict[str, Any], opp_by_id: Dict[str, Dict[str, Any]], eligible_handles: Optional[set]) -> List[Dict[str, str]]:
     """Bind a V2 proposal to its authoritative C04 opportunity/scenario, symbol, direction & evidence."""
     errs: List[Dict[str, str]] = []
@@ -761,16 +954,20 @@ def compile_batch(
 
     for prop in proposals:
         cur = copy.deepcopy(prop)
+        opp_match = opp_by_id.get(cur.get('opportunity_id')) if isinstance(cur, dict) else None
         res = validate_plan_v2(cur, bundle_id=bundle_id, decision_ms=decision_ms, config=cfg, direction=_expected_dir(cur))
         b_errs = _binding_errors(cur, opp_by_id, elig_set)
-        all_errs = list(res['errors']) + b_errs
+        fid = check_c04_semantic_fidelity(cur, opp_match)
+        all_errs = list(res['errors']) + b_errs + list(fid['errors'])
         attempt = 0
         while all_errs and callable(repair_fn) and attempt < max_repairs:
             attempt += 1
             cur = copy.deepcopy(repair_fn(cur, all_errs, copy.deepcopy(batch)))
+            opp_match = opp_by_id.get(cur.get('opportunity_id')) if isinstance(cur, dict) else None
             res = validate_plan_v2(cur, bundle_id=bundle_id, decision_ms=decision_ms, config=cfg, direction=_expected_dir(cur))
             b_errs = _binding_errors(cur, opp_by_id, elig_set)
-            all_errs = list(res['errors']) + b_errs
+            fid = check_c04_semantic_fidelity(cur, opp_match)
+            all_errs = list(res['errors']) + b_errs + list(fid['errors'])
         pid = res.get('plan_id')
         if pid in seen:
             skipped_duplicates.append(pid)
@@ -783,9 +980,37 @@ def compile_batch(
             seen.add(pid)
             if cur.get('opportunity_id') in opp_by_id:
                 covered_opps.add(cur['opportunity_id'])
-            accepted.append({**cur, 'plan_id': pid, 'repair_attempts': attempt, 'execution_authorized': False})
+            plan_out = {**cur, 'plan_id': pid, 'repair_attempts': attempt, 'execution_authorized': False}
+            all_warns = list(res.get('warnings') or ()) + list(fid.get('warnings') or ())
+            if all_warns:
+                plan_out['compiler_warnings'] = all_warns
+            accepted.append(plan_out)
         else:
             rejected.append({'plan_id': pid, 'opportunity_id': (cur or {}).get('opportunity_id'), 'errors': all_errs, 'repair_attempts': attempt})
+    # Batch-level advisory checks: uniform clocks (4.16) & competing priority_rank (5.14)
+    batch_warnings: List[Dict[str, str]] = []
+    prep_plans = [p for p in accepted if p.get('disposition') == 'prepare']
+    if len(prep_plans) >= 3:
+        clock_sigs = [
+            (
+                int((p.get('clocks') or {}).get('entry_expiry_ts') or 0) - decision_ms,
+                int((p.get('clocks') or {}).get('reassessment_deadline_ts') or 0) - decision_ms,
+                int((p.get('clocks') or {}).get('position_management_horizon_ts') or 0) - decision_ms,
+            )
+            for p in prep_plans
+        ]
+        if len(set(clock_sigs)) == 1:
+            batch_warnings.append({
+                'code': 'uniform_strategy_clocks',
+                'message': f'All {len(prep_plans)} prepared plans share identical relative clocks; individualize horizons per thesis/timeframe.',
+            })
+    if len(prep_plans) >= 2:
+        ranks = [p.get('priority_rank') for p in prep_plans]
+        if any(type(r) is not int for r in ranks) or len(set(ranks)) != len(ranks):
+            batch_warnings.append({
+                'code': 'missing_or_duplicate_priority_rank',
+                'message': 'Competing prepare plans lack unique integer priority_rank values; assign distinct priority_rank to enable deterministic entry prioritization.',
+            })
     missing_dispositions = sorted(set(opp_by_id) - covered_opps)
     return {
         'batch_id': batch['batch_id'],
@@ -796,5 +1021,6 @@ def compile_batch(
         'missing_dispositions': missing_dispositions,
         'dispositions_complete': not missing_dispositions,
         'repaired_count': repaired_count,
+        'batch_warnings': batch_warnings,
         'execution_authorized': False,
     }

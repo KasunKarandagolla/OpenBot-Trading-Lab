@@ -211,6 +211,22 @@ def eval_expr(n,metrics,view,t,source_results=None):
     if k=="source_condition":return (source_results or {}).get(n["group"])
     m=metrics[n["metric"]]
     if k=="cross":return view.cross(m,t,n["direction"],n["level"])
+    if k=="consecutive_bars":
+        cnt=int(n["count"]);lane=m.get("lane")
+        if hasattr(view,"consecutive_bars"):
+            return view.consecutive_bars(m,t,n["op"],n["value"],cnt)
+        if lane is None or cnt<2 or lane not in LANES:return None
+        step=LANES[lane]
+        cur=view.metric(m,t)
+        if cur is None:return None
+        vals=[cur]
+        ev_ms=cur["event_ms"]
+        for i in range(1,cnt):
+            prev=view.metric(m,ev_ms-i*step)
+            if prev is None or prev["event_ms"]!=ev_ms-i*step:return None
+            vals.append(prev)
+        op_fn=OPS[n["op"]];target=Decimal(n["value"])
+        return all(op_fn(Decimal(item["value"]),target) for item in vals)
     v=view.metric(m,t)
     if v is None:return None
     x=Decimal(v["value"])

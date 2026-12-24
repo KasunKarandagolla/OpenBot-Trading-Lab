@@ -529,6 +529,25 @@ def check_plan_consistency(plan: Dict[str, Any], *, direction: Optional[str]) ->
                         + ('; only reachable at the best core-region edge' if reachable_somewhere else ''),
                         'lower min_remaining_r_ratio, move the destination further (if the thesis supports it), tighten the executable '
                         'stop, or move the executable entry - do not silently change the destination')
+                # WP4 4.17: Compile-time elastic-repricing economic viability pre-check!
+                # Catches WLDUSDT-style impossible configurations where allow_elastic_repricing=True
+                # can NEVER step in the chase direction without violating min_remaining_r_ratio.
+                if ep.get('allow_elastic_repricing') is True and ref_entry is not None and ro['status'] == 'ok' and ro['r'] >= min_r:
+                    eb = elastic_bound(plan, d)
+                    if eb is not None and sign * (eb - ref_entry) > EPS:
+                        step_1bp = ref_entry * (1.0 + sign * 0.0001)
+                        probe_px = min(eb, step_1bp) if d == 'long' else max(eb, step_1bp)
+                        ro_probe = remaining_opportunity(plan, direction=d, current_price=probe_px, entry_price_override=probe_px)
+                        ro_bound = remaining_opportunity(plan, direction=d, current_price=eb, entry_price_override=eb)
+                        if ro_probe['status'] == 'ok' and ro_probe['r'] < min_r:
+                            add('error', 'entry_policy.allow_elastic_repricing', 'elastic_reprice_violates_min_remaining_r',
+                                f"allow_elastic_repricing=true cannot step even 1 bp from {ref_entry} toward bound {eb:.8g} "
+                                f"without violating min_remaining_r_ratio {min_r} (R={ro_probe['r']:.3f})",
+                                'set allow_elastic_repricing=false, widen remaining R headroom, or lower min_remaining_r_ratio')
+                        elif ro_bound['status'] == 'ok' and ro_bound['r'] < min_r:
+                            add('warn', 'entry_policy.elastic_tolerance', 'elastic_bound_exceeds_min_remaining_r',
+                                f"full elastic bound {eb:.8g} has net remaining R={ro_bound['r']:.3f} < min_remaining_r_ratio {min_r}; "
+                                'repricing will cap earlier at the R-guard boundary')
     # RC5-F05: Modeled loss at executable stop + assumed fees + slippage + adverse expected_funding_bps
     notional, max_risk = _num(sz.get('reference_notional_usd')), _num(sz.get('max_dollar_risk_usd'))
     if notional and max_risk and ref_entry and stop['price'] is not None and sign * (ref_entry - stop['price']) > 0:

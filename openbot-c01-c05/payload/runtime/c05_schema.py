@@ -316,6 +316,11 @@ def expression(n,metrics,p,count,depth=0,allow_source=False):
             lo=decimal(n["low"],p);hi=decimal(n["high"],p);need(lo<=hi,p,"inverted bounds")
             boolean(n["inclusive_low"],p);boolean(n["inclusive_high"],p)
             need(lo!=hi or n["inclusive_low"] and n["inclusive_high"],p,"empty interval")
+    elif k=="consecutive_bars":
+        obj(n,"kind metric op value count",p)
+        need(type(n["metric"]) is str and n["metric"] in metrics,p,"undeclared metric")
+        need(metrics[n["metric"]]["lane"] is not None,p,"consecutive_bars requires a closed bar/bucket lane","unsupported_capability")
+        enum(n["op"],OPS,p);decimal(n["value"],p);integer(n["count"],p+".count",2,16)
     elif k=="after":obj(n,"kind at_ms",p);integer(n["at_ms"],p)
     elif k=="source_condition":
         need(allow_source,p,"source reference only in diagnostic wake")

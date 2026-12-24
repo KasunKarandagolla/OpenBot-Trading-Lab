@@ -432,39 +432,109 @@ class BinanceBookTickerWS:
         symbols_fn: Callable[[], List[str]],
         *,
         kline_symbols_fn: Optional[Callable[[], List[str]]] = None,
+        mark_price_symbols_fn: Optional[Callable[[], List[str]]] = None,
         reconnect_delay_s: float = 3.0,
     ):
         self.hub = hub
         self.symbols_fn = symbols_fn
         self.kline_symbols_fn = kline_symbols_fn
+        self.mark_price_symbols_fn = mark_price_symbols_fn
         self.reconnect_delay_s = float(reconnect_delay_s)
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self.connected = False
         self.frames_received = 0
         self.kline_frames_received = 0
+        self.mark_price_frames_received = 0
         self.bytes_received = 0
         self.reconnect_count = 0
+        self.dynamic_sub_updates = 0
+        self._sub_msg_id = 0
         self.last_error: Optional[str] = None
         self._active_streams: Tuple[str, ...] = ()
 
     def desired_streams(self) -> Tuple[str, ...]:
-        quote_syms = sorted({s.lower() for s in (self.symbols_fn() or ('btcusdt', 'ethusdt'))})
-        kline_syms = sorted({s.lower() for s in (self.kline_symbols_fn() if callable(self.kline_symbols_fn) else ())})
-        return tuple([*(f'{s}@bookTicker' for s in quote_syms), *(f'{s}@kline_1m' for s in kline_syms)])
+        quote_raw = self.symbols_fn() if callable(self.symbols_fn) else ()
+        mark_raw = self.mark_price_symbols_fn() if callable(self.mark_price_symbols_fn) else ()
+        quote_syms = sorted({s.lower() for s in (quote_raw or ()) if s})
+        mark_syms = sorted({s.lower() for s in (mark_raw or ()) if s and s.lower() not in quote_syms})
+        if not quote_syms and not mark_syms:
+            if callable(self.mark_price_symbols_fn):
+                mark_syms = ['btcusdt', 'ethusdt']
+            else:
+                quote_syms = ['btcusdt', 'ethusdt']
+        kline_syms = sorted({s.lower() for s in (self.kline_symbols_fn() if callable(self.kline_symbols_fn) else ()) if s})
+        return tuple([
+            *(f'{s}@bookTicker' for s in quote_syms),
+            *(f'{s}@markPrice@1s' for s in mark_syms),
+            *(f'{s}@kline_1m' for s in kline_syms),
+        ])
+
+    def build_stream_diff_commands(
+        self,
+        current_streams: Iterable[str],
+        desired_streams: Iterable[str],
+    ) -> List[Dict[str, Any]]:
+        """Build Binance combined-stream JSON SUBSCRIBE/UNSUBSCRIBE frames without tearing down the socket (WP2 2.03)."""
+        cur = set(current_streams)
+        des = set(desired_streams)
+        to_add = sorted(des - cur)
+        to_rem = sorted(cur - des)
+        cmds: List[Dict[str, Any]] = []
+        if to_add:
+            self._sub_msg_id += 1
+            cmds.append({'method': 'SUBSCRIBE', 'params': to_add, 'id': self._sub_msg_id})
+        if to_rem:
+            self._sub_msg_id += 1
+            cmds.append({'method': 'UNSUBSCRIBE', 'params': to_rem, 'id': self._sub_msg_id})
+        return cmds
 
     def process_frame(self, raw: Any, *, avail_ms: Optional[int] = None) -> Dict[str, Any]:
-        """Process one raw Binance combined-stream WS frame (`bookTicker` or `kline_1m`)."""
+        """Process one raw Binance combined-stream WS frame (`bookTicker`, `markPrice@1s`, `kline_1m`, or control ack)."""
         ts_avail = store_mod._now_ms() if avail_ms is None else int(avail_ms)
         raw_bytes = raw.encode('utf-8') if isinstance(raw, str) else bytes(raw)
         self.frames_received += 1
         self.bytes_received += len(raw_bytes)
         msg = json.loads(raw_bytes)
+        # Dynamic SUBSCRIBE/UNSUBSCRIBE control ack: {"result": null, "id": N}
+        if isinstance(msg, dict) and 'result' in msg and 'id' in msg and 'data' not in msg:
+            return {'kind': 'control_ack', 'id': msg.get('id'), 'bytes': len(raw_bytes)}
         stream = str(msg.get('stream') or '') if isinstance(msg, dict) else ''
         data = msg.get('data') if isinstance(msg, dict) else None
         if not isinstance(data, dict):
             self.hub.record_ws_bytes(len(raw_bytes), ts_ms=ts_avail, note='binance_ws_payload_other')
             return {'kind': 'ignored', 'bytes': len(raw_bytes)}
+        # Lightweight @markPrice@1s frame (updates mark, index, and funding at 0 REST cost!)
+        if data.get('e') == 'markPriceUpdate' and data.get('s') and data.get('p'):
+            sym = str(data['s'])
+            self.mark_price_frames_received += 1
+            self.hub.record_ws_bytes(len(raw_bytes), ts_ms=ts_avail, note='binance_ws_markPrice_payload')
+            mark_px = float(data['p'])
+            idx_px = float(data['i']) if data.get('i') is not None else None
+            obs = int(data['E']) if type(data.get('E')) is int and data['E'] > 0 else ts_avail
+            if data.get('r') is not None and data.get('T'):
+                try:
+                    cad_h, cad_src = self.hub.funding_cadence(sym)
+                    self.hub.ingest_funding_snapshot(
+                        sym,
+                        last_funding_rate=float(data['r']),
+                        mark_price=mark_px,
+                        index_price=idx_px,
+                        next_funding_time_ms=int(data['T']),
+                        cadence_hours=cad_h,
+                        cadence_source=cad_src,
+                        observation_ms=obs,
+                        available_ms=ts_avail,
+                    )
+                except Exception:
+                    pass
+            self.hub.ingest_tick(
+                sym, last=mark_px, mark=mark_px, index=idx_px,
+                observation_ms=obs, available_ms=ts_avail,
+                source_lineage={'source': 'binance_fapi_ws_markPrice', 'stream': stream or f'{sym.lower()}@markPrice@1s'},
+                mark_index_only=True,
+            )
+            return {'kind': 'markPrice', 'symbol': sym, 'mark': mark_px, 'index': idx_px, 'bytes': len(raw_bytes)}
         # Targeted @kline_1m executed-bar frame (updates independent executed-bar history!)
         if data.get('e') == 'kline' and isinstance(data.get('k'), dict):
             k = data['k']
@@ -543,9 +613,14 @@ class BinanceBookTickerWS:
                     self.connected = True
                     self.last_error = None
                     while not self._stop.is_set():
-                        # Reconnect cleanly if subscribed symbol or passive-bar stream set changed
-                        if self.desired_streams() != self._active_streams:
-                            break
+                        # WP2 2.03: Dynamically SUBSCRIBE/UNSUBSCRIBE over the live socket instead of reconnecting!
+                        want = self.desired_streams()
+                        if want != self._active_streams:
+                            cmds = self.build_stream_diff_commands(self._active_streams, want)
+                            for cmd in cmds:
+                                await ws.send(json.dumps(cmd, separators=(',', ':')))
+                            self._active_streams = want
+                            self.dynamic_sub_updates += 1
                         try:
                             raw = await asyncio.wait_for(ws.recv(), timeout=1.0)
                         except asyncio.TimeoutError:
@@ -576,6 +651,7 @@ class C05WorkerLoop:
         v4_refresh_interval_s: float = 60.0,
         l2_refresh_interval_s: float = 10.0,
         funding_refresh_interval_s: float = 300.0,
+        premium_index_refresh_interval_s: float = 45.0,
         shock_threshold_bps: float = 200.0,
         shock_window_ms: int = 900_000,
         shock_cooldown_ms: int = 300_000,
@@ -598,6 +674,7 @@ class C05WorkerLoop:
         self.v4_refresh_interval_s = float(v4_refresh_interval_s)
         self.l2_refresh_interval_s = float(l2_refresh_interval_s)
         self.funding_refresh_interval_s = float(funding_refresh_interval_s)
+        self.premium_index_refresh_interval_s = float(premium_index_refresh_interval_s)
         self.shock_threshold_bps = float(shock_threshold_bps)
         self.shock_window_ms = int(shock_window_ms)
         self.shock_cooldown_ms = int(shock_cooldown_ms)
@@ -667,6 +744,7 @@ class C05WorkerLoop:
         self._last_oih_poll_ms: Dict[Tuple[str, str], int] = {}
         self._last_recovery_retry_ms: int = 0
         self._last_funding_refresh_ms: int = 0
+        self._last_premium_index_ms: int = 0
         self._last_shock_ms: int = 0
         self._last_ws_reconnect_seen: int = 0
         self._startup_recovery_checked: bool = False
@@ -828,20 +906,24 @@ class C05WorkerLoop:
         self,
         *,
         shock_summary: str,
-        btc_move_bps: float,
-        eth_move_bps: float,
+        btc_move_bps: Optional[float],
+        eth_move_bps: Optional[float],
         now_ms: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Register shock at DETECTION time (bumping regime_revision immediately), then enqueue Tier 2 host request."""
         now = store_mod._now_ms() if now_ms is None else int(now_ms)
+        btc_val = round(float(btc_move_bps), 3) if btc_move_bps is not None else None
+        eth_val = round(float(eth_move_bps), 3) if eth_move_bps is not None else None
         regime_rev = self.runtime.store.register_market_shock(shock_summary, detected_ms=now)
         active = self.runtime.store.list_plans(states=ACTIVE_PRE_ENTRY_STATES | OPEN_POSITION_STATES)
         packet = {
             'regime_revision': regime_rev,
             'detected_ms': now,
             'shock_summary': shock_summary,
-            'btc_move_bps': round(float(btc_move_bps), 3),
-            'eth_move_bps': round(float(eth_move_bps), 3),
+            'btc_move_bps': btc_val,
+            'eth_move_bps': eth_val,
+            'btc_coverage_status': 'measured' if btc_val is not None else 'incomplete_coverage',
+            'eth_coverage_status': 'measured' if eth_val is not None else 'incomplete_coverage',
             'active_plans': [
                 {'plan_id': p['plan_id'], 'symbol': p['symbol'], 'direction': p['direction'], 'state': p['state'], 'dependency': p['dependency']}
                 for p in active
@@ -862,7 +944,7 @@ class C05WorkerLoop:
                     evaluation_ms=now,
                     dispatch_ms=now,
                     source_refs=[{'request_id': enq['request']['request_id'], 'kind': 'tier2_shock'}],
-                    metrics={'btc_move_bps': round(float(btc_move_bps), 3), 'eth_move_bps': round(float(eth_move_bps), 3)},
+                    metrics={'btc_move_bps': btc_val, 'eth_move_bps': eth_val},
                     extra={'regime_revision': regime_rev, 'active_plan_count': len(active)},
                 ),
                 ts_ms=now,
@@ -874,8 +956,8 @@ class C05WorkerLoop:
                 'shock_detected',
                 regime_revision=regime_rev,
                 request_id=enq['request']['request_id'],
-                btc_move_bps=round(float(btc_move_bps), 3),
-                eth_move_bps=round(float(eth_move_bps), 3),
+                btc_move_bps=btc_val,
+                eth_move_bps=eth_val,
                 active_plan_count=len(active),
             )
         if enq['enqueued'] and self.webhook_url:
@@ -1056,6 +1138,31 @@ class C05WorkerLoop:
         sup_thread_id = store_mod.extract_thread_id_from_meta(host_meta, u, response)
         out_bytes = len(json.dumps(response, ensure_ascii=False).encode('utf-8'))
 
+        # WP6 6.05/6.10: Consistent consultation latency breakdown & request provenance
+        created_ms = int(req.get('created_ms') or now)
+        claimed_ms = int(req['claimed_ms']) if req.get('claimed_ms') is not None else None
+        submitted_ms = int(req['submitted_ms']) if req.get('submitted_ms') is not None else None
+        queue_latency_ms = max(0, claimed_ms - created_ms) if claimed_ms is not None else None
+        processing_latency_ms = (
+            max(0, (submitted_ms if submitted_ms is not None else now) - claimed_ms)
+            if claimed_ms is not None
+            else None
+        )
+        application_latency_ms = max(0, now - submitted_ms) if submitted_ms is not None else 0
+        total_latency_ms = max(0, now - created_ms)
+        latency_breakdown = {
+            'queue_latency_ms': queue_latency_ms,
+            'processing_latency_ms': processing_latency_ms,
+            'application_latency_ms': application_latency_ms,
+            'total_latency_ms': total_latency_ms,
+        }
+        request_provenance = {
+            'request_id': request_id,
+            'kind': kind,
+            'claimant': claimant_arg or req.get('claimant'),
+            'thread_id': sup_thread_id or (self.runtime.store.get_c05_thread_state() or {}).get('thread_id'),
+        }
+
         # --- 1. c05_compile: validate pure CPU compilation outside tx, commit/fail atomically inside tx ---
         if kind == 'c05_compile':
             ho = pkt['handover']
@@ -1167,6 +1274,8 @@ class C05WorkerLoop:
                             'status': 'committed', 'kind': kind, 'request_id': request_id,
                             'compile_result': {**commit, 'surviving_plans_preserved': surviving_count, 'batch_count': batch_count},
                             'shared_c05_thread': thread_st,
+                            'latency_breakdown_ms': latency_breakdown,
+                            'request_provenance': request_provenance,
                             'execution_authorized': False,
                         }
             # Record LLM telemetry outside SQLite transaction (never poisons commit)
@@ -1274,6 +1383,8 @@ class C05WorkerLoop:
                 'kind': kind, 'request_id': request_id,
                 'bulletin': bulletin, 'enqueued_tier3': enqueued_t3,
                 'shared_c05_thread': thread_st,
+                'latency_breakdown_ms': latency_breakdown,
+                'request_provenance': request_provenance,
                 'execution_authorized': False,
             }
 
@@ -1645,25 +1756,38 @@ class C05WorkerLoop:
             gap_bars = dict(bars_by_symbol)
         v4_ok = not getattr(self.runtime.hub, '_v4_outage', False)
         # Reconstruct benchmark move across the gap WITH explicit interval coverage verification
-        # (never treat truncated endpoints as full-interval proof!).
+        # and local Collector V4 benchmark (1m) / flow (5m) fallback (WP2 2.13/2.14: never fake +0.0 bps!).
         import c05_shadow as _sh
-        bench_moves: Dict[str, float] = {}
+        bench_moves: Dict[str, Optional[float]] = {}
         bench_coverage: Dict[str, Dict[str, Any]] = {}
+        bench_sources: Dict[str, str] = {}
         for bsym in ('BTCUSDT', 'ETHUSDT'):
             bb = [b for b in (gap_bars.get(bsym) or ()) if _sh._is_valid_closed_recovery_bar(b, v4_integrity_ok=v4_ok)]
             bcov = _sh.assess_interval_coverage(bb, start_ms=last_seen_i, end_ms=now, v4_integrity_ok=v4_ok)
             bench_coverage[bsym] = bcov
+            mv_found: Optional[float] = None
             if bb:
                 bb_sorted = sorted(bb, key=lambda b: _sh._bar_bounds(b))
                 first_o = float(bb_sorted[0].get('o', bb_sorted[0].get('c', 0.0)))
                 last_c = float(bb_sorted[-1].get('c', 0.0))
                 if first_o > 0 and last_c > 0:
-                    # Only record full-interval shock move if endpoints cover both edges,
-                    # OR record observed move if material (>= threshold) while flagging incomplete coverage.
                     mv_bps = (last_c - first_o) / first_o * 10_000.0
                     if bcov['complete'] or abs(mv_bps) >= self.shock_threshold_bps:
-                        bench_moves[bsym] = mv_bps
-        max_bench_bps = max((abs(v) for v in bench_moves.values()), default=None)
+                        mv_found = mv_bps
+                        bench_sources[bsym] = 'gap_bars'
+            # Local V4 benchmark/flow fallback when native gap bars are missing or incomplete
+            if mv_found is None or not bcov.get('complete'):
+                v4_bm = self.runtime.hub.local_benchmark_move_bps(bsym, start_ms=last_seen_i, end_ms=now, now_ms=now)
+                if v4_bm.get('available') and v4_bm.get('move_bps') is not None:
+                    if mv_found is None or (v4_bm.get('coverage_complete') and not bcov.get('complete')):
+                        mv_found = float(v4_bm['move_bps'])
+                        bench_sources[bsym] = str(v4_bm['source'])
+                        if v4_bm.get('coverage_complete'):
+                            bcov = {**bcov, 'complete': True, 'v4_fallback_source': v4_bm['source']}
+                            bench_coverage[bsym] = bcov
+            bench_moves[bsym] = mv_found
+        numeric_moves = [abs(v) for v in bench_moves.values() if v is not None]
+        max_bench_bps = max(numeric_moves) if numeric_moves else None
         rec = self.runtime.recover_from_offline(
             now_ms=now,
             bars_by_symbol=gap_bars,
@@ -1675,10 +1799,12 @@ class C05WorkerLoop:
         # Enqueue Tier 2 shock if benchmarks moved materially or benchmark coverage was incomplete across a long gap
         if rec.get('tier2_sentinel_check_recommended'):
             cov_note = 'complete' if all(c.get('complete') for c in bench_coverage.values()) else 'incomplete_coverage'
+            btc_disp = f'{bench_moves["BTCUSDT"]:+.1f} bps' if bench_moves.get('BTCUSDT') is not None else 'unavailable (incomplete_coverage)'
+            eth_disp = f'{bench_moves["ETHUSDT"]:+.1f} bps' if bench_moves.get('ETHUSDT') is not None else 'unavailable (incomplete_coverage)'
             self.enqueue_tier2_for_host(
-                shock_summary=f'Offline gap benchmark check ({cov_note}): BTC {bench_moves.get("BTCUSDT", 0.0):+.1f} bps, ETH {bench_moves.get("ETHUSDT", 0.0):+.1f} bps',
-                btc_move_bps=bench_moves.get('BTCUSDT', 0.0),
-                eth_move_bps=bench_moves.get('ETHUSDT', 0.0),
+                shock_summary=f'Offline gap benchmark check ({cov_note}): BTC {btc_disp}, ETH {eth_disp}',
+                btc_move_bps=bench_moves.get('BTCUSDT'),
+                eth_move_bps=bench_moves.get('ETHUSDT'),
                 now_ms=now,
             )
         # Enqueue Tier 3 wakes for surviving plans whose deadlines passed offline or history remained incomplete
@@ -1777,19 +1903,39 @@ class C05WorkerLoop:
         if self.enable_public_network and self.runtime.hub.native_client is not None:
             need_rest = []
             mark_idx_set = set(deps['mark_index_symbols'])
+            # WP2 2.01: Decouple quote freshness from index/mark freshness so missing index NEVER
+            # causes redundant REST /fapi/v1/ticker/bookTicker fetches when WS quotes are fresh!
             for s in syms:
                 tk = self.runtime.hub.latest_tick(s)
-                missing_idx = (s in mark_idx_set and (tk is None or tk.get('index') is None))
-                if tk is None or missing_idx or (now - int(tk['available_ms'])) > int(self.current_tick_interval_s() * 1500):
+                if tk is None or (now - int(tk['available_ms'])) > int(self.current_tick_interval_s() * 1500):
                     need_rest.append(s)
+            include_fund = (now - self._last_funding_refresh_ms) >= int(self.funding_refresh_interval_s * 1000)
             if need_rest:
-                include_fund = (now - self._last_funding_refresh_ms) >= int(self.funding_refresh_interval_s * 1000)
                 poll = self.runtime.hub.poll_native_ticks(
                     need_rest, include_funding=include_fund, mark_index_symbols=mark_idx_set, now_ms=now,
                 )
                 acq_info['polled_symbols'] = poll.get('updated') or []
                 if include_fund and poll.get('updated'):
                     self._last_funding_refresh_ms = now
+            # Independent /fapi/v1/premiumIndex refresh ONLY for symbols with stale/missing index/mark
+            # on its own 45s timer (skips symbols already updated by @markPrice@1s or poll_native_ticks above!).
+            pm_due = (now - self._last_premium_index_ms) >= int(self.premium_index_refresh_interval_s * 1000)
+            if (mark_idx_set or include_fund) and (pm_due or include_fund):
+                need_pm = []
+                for s in sorted(mark_idx_set | ({'BTCUSDT', 'ETHUSDT'} if include_fund else set())):
+                    if s in (acq_info.get('polled_symbols') or ()):
+                        continue
+                    tk = self.runtime.hub.latest_tick(s)
+                    idx_av = tk.get('index_available_ms') if isinstance(tk, dict) else None
+                    if tk is None or tk.get('index') is None or idx_av is None or (now - int(idx_av)) >= int(self.premium_index_refresh_interval_s * 1000):
+                        need_pm.append(s)
+                if need_pm:
+                    pm_res = self.runtime.hub.poll_native_premium_index(need_pm, include_funding=include_fund, now_ms=now)
+                    acq_info['premium_index_polled'] = pm_res.get('updated') or []
+                    if pm_res.get('updated'):
+                        self._last_premium_index_ms = now
+                        if include_fund:
+                            self._last_funding_refresh_ms = now
 
             # Strategy-driven multi-timeframe bar warmup & incremental refresh (1m, 5m, 15m, 1h, 4h, 1d)
             for (bsym, blane), need_depth in sorted(deps['bar_requirements'].items()):
@@ -1840,11 +1986,9 @@ class C05WorkerLoop:
                         self._last_oih_poll_ms[(osym, olane)] = now
                         acq_info['oi_hist_polled'].append(f'{osym}:{olane}')
 
-            # Targeted L2 ONLY for open positions, active/decision_critical plans, or snapshot.depth_impact_bps dependencies
-            crit_syms = {p['symbol'] for p in self.runtime.store.list_positions(status='OPEN')} | set(deps['l2_symbols'])
-            for p in self.runtime.store.list_plans(states=ACTIVE_PRE_ENTRY_STATES):
-                if p.get('profile_tier') in ('active', 'decision_critical'):
-                    crit_syms.add(p['symbol'])
+            # WP2 2.04: Demand-driven L2 ONLY for open positions, explicit L2 metric dependencies,
+            # or active/decision_critical MARKETABLE (non-passive) orders — never unfilled passive limits!
+            crit_syms = set(deps.get('l2_marketable_symbols') or ()) | set(deps['l2_symbols'])
             for s in sorted(crit_syms):
                 if (now - self._last_l2_refresh_ms.get(s, 0)) >= int(self.l2_refresh_interval_s * 1000):
                     if self.runtime.hub.fetch_native_l2(s, limit=50, now_ms=now) is not None:
@@ -1909,6 +2053,8 @@ class C05WorkerLoop:
         # §38 / §39: log and persist compact material decision evidence for Tier 1 transitions
         if t1_actions:
             for act in t1_actions:
+                if act.get('episode_duplicate') is True:
+                    continue
                 dec_kind = dec_ev_mod.classify_tier1_action(act)
                 if dec_kind is not None:
                     try:
@@ -1990,6 +2136,14 @@ class C05WorkerLoop:
             if tier_changed or heartbeat_due:
                 self._last_health_log_ms = now_post
                 self._last_logged_tier = cur_tier
+                try:
+                    self.runtime.store.set_meta('worker_lifecycle_heartbeat', {
+                        'pid': os.getpid(), 'status': 'running', 'ts_ms': now_post,
+                        'ticks_executed': self.ticks_executed,
+                        'ws_connected': (bool(self._ws_client.connected) if self._ws_client else False),
+                    }, ts_ms=now_post)
+                except Exception:
+                    pass
                 self.logger.info(
                     'health_heartbeat',
                     tick_number=self.ticks_executed,
@@ -2028,11 +2182,48 @@ class C05WorkerLoop:
     def run_continuous(self, *, max_ticks: Optional[int] = None, duration_s: Optional[float] = None) -> Dict[str, Any]:
         """Run the adaptive continuous worker loop until stopped, `max_ticks`, or `duration_s` (bounded memory, RC5 D-13/§35)."""
         self._stop_event.clear()
+        start_now_ms = store_mod._now_ms()
+        # WP2 2.09 / WP6 6.09: Detect previous unclean worker termination from persisted heartbeat
+        prev_hb = self.runtime.store.get_meta('worker_lifecycle_heartbeat')
+        if isinstance(prev_hb, dict) and prev_hb.get('status') == 'running' and prev_hb.get('pid') != os.getpid():
+            if self.logger is not None:
+                self.logger.warning(
+                    'previous_worker_unclean_exit',
+                    previous_pid=prev_hb.get('pid'),
+                    last_heartbeat_ms=prev_hb.get('ts_ms'),
+                    unclean_gap_ms=max(0, start_now_ms - int(prev_hb.get('ts_ms') or start_now_ms)),
+                )
+        self.runtime.store.set_meta('worker_lifecycle_heartbeat', {
+            'pid': os.getpid(), 'status': 'running', 'started_ms': start_now_ms,
+            'ts_ms': start_now_ms, 'ws_enabled': self.enable_ws,
+        }, ts_ms=start_now_ms)
+        # WP5 5.07: Reconcile/expire stale host requests promptly on startup before tick 1
+        try:
+            self.runtime.store.requeue_stale_claims(lease_timeout_ms=300_000, now_ms=start_now_ms)
+            for er in self.runtime.store.expire_stale_host_requests(now_ms=start_now_ms):
+                if er.get('budget_id'):
+                    self.runtime.store.reconcile_consultation_budget(er['budget_id'], billed=(er.get('submitted_ms') is not None))
+        except Exception:
+            pass
+        # Register graceful shutdown signal handlers (including Windows SIGBREAK) when on main thread
+        prev_handlers: Dict[int, Any] = {}
+        if threading.current_thread() is threading.main_thread():
+            def _handle_stop_sig(signum, _frame):
+                self._stop_event.set()
+            for sig_name in ('SIGINT', 'SIGTERM', 'SIGBREAK'):
+                sig_obj = getattr(signal, sig_name, None)
+                if sig_obj is not None:
+                    try:
+                        prev_handlers[int(sig_obj)] = signal.getsignal(sig_obj)
+                        signal.signal(sig_obj, _handle_stop_sig)
+                    except Exception:
+                        pass
         if self.enable_ws:
             self._ws_client = BinanceBookTickerWS(
                 self.runtime.hub,
-                lambda: self.runtime.hub.subscribed_symbols(self.runtime.store),
+                lambda: self.runtime.hub.book_ticker_symbols(self.runtime.store),
                 kline_symbols_fn=lambda: self.runtime.hub.passive_bar_symbols(self.runtime.store),
+                mark_price_symbols_fn=lambda: self.runtime.hub.mark_price_symbols(self.runtime.store),
             )
             self._ws_client.start()
         t0 = time.monotonic()
@@ -2086,6 +2277,19 @@ class C05WorkerLoop:
         finally:
             if self._ws_client is not None:
                 self._ws_client.stop()
+            for sig_num, old_h in prev_handlers.items():
+                try:
+                    signal.signal(sig_num, old_h)
+                except Exception:
+                    pass
+            try:
+                end_ms = store_mod._now_ms()
+                self.runtime.store.set_meta('worker_lifecycle_heartbeat', {
+                    'pid': os.getpid(), 'status': 'stopped', 'exit_reason': exit_reason,
+                    'ts_ms': end_ms, 'ticks_executed': self.ticks_executed,
+                }, ts_ms=end_ms)
+            except Exception:
+                pass
             if self.logger is not None:
                 self.logger.info(
                     'worker_shutdown',
@@ -2099,6 +2303,10 @@ class C05WorkerLoop:
             'elapsed_s': round(time.monotonic() - t0, 3),
             'exit_reason': exit_reason,
             'ws_frames_received': self._ws_client.frames_received if self._ws_client else 0,
+            'ws_kline_frames_received': self._ws_client.kline_frames_received if self._ws_client else 0,
+            'ws_mark_price_frames_received': self._ws_client.mark_price_frames_received if self._ws_client else 0,
+            'ws_dynamic_sub_updates': self._ws_client.dynamic_sub_updates if self._ws_client else 0,
+            'ws_reconnect_count': self._ws_client.reconnect_count if self._ws_client else 0,
             'ws_bytes_received': self._ws_client.bytes_received if self._ws_client else 0,
             'ws_last_error': self._ws_client.last_error if self._ws_client else None,
             'last_tick': last_step,
@@ -2106,6 +2314,7 @@ class C05WorkerLoop:
             'runtime_status': self.runtime.status(),
             'bandwidth_24h': self.runtime.hub.shared_bandwidth_summary(),
             'budget_24h': self.runtime.store.budget_summary_24h(),
+            'fee_assumptions': {'fee_source': 'assumed_config', 'verified_account_fees': None},
             'pending_host_requests': len(self.runtime.store.list_host_requests(statuses=('pending', 'claimed', 'response_queued'))),
             'execution_authorized': False,
         }
@@ -2116,6 +2325,14 @@ def render_host_prompt(req: Dict[str, Any]) -> str:
     kind = req['kind']
     pkt = req['packet']
     if kind == 'c05_compile':
+        cap_card = compiler.render_capability_reference_card()
+        compact_pkt = copy.deepcopy(pkt)
+        if isinstance(compact_pkt, dict) and isinstance(compact_pkt.get('batches'), list):
+            for b in compact_pkt['batches']:
+                if isinstance(b, dict) and isinstance(b.get('opportunities'), list):
+                    b['opportunities'] = [compiler.compact_compilation_opportunity(o) for o in b['opportunities']]
+        elif isinstance(compact_pkt, dict) and isinstance(compact_pkt.get('opportunities'), list):
+            compact_pkt['opportunities'] = [compiler.compact_compilation_opportunity(o) for o in compact_pkt['opportunities']]
         return (
             "You are performing C05 Architecture D Strategy Compilation (`openbot-c05-plan-v2`, `execution_authorized=false`).\n"
             "Return ONLY a single valid JSON object: `{\"plans\": [ ... ]}` with one individualized `openbot-c05-plan-v2` object per opportunity "
@@ -2124,8 +2341,9 @@ def render_host_prompt(req: Dict[str, Any]) -> str:
             "`market_dependency_profile`, Kleene 3-valued `metrics`/`confirmation_expr`/`invalidation_expr`/`management_rules` "
             "(every executable rule `PARTIAL_EXIT`, `MOVE_PROTECTION`, `REDUCE`, `EXIT`, `TIME_STOP` MUST include a structured `when` AST expression, never free-text `trigger` alone; use canonical decimal strings without trailing `.0`), "
             "`worker_autonomy`, `wake_triggers` with `adaptive_cooldown_ms`, `fallback_behavior`, and `execution_authorized=false`).\n\n"
+            f"{cap_card}\n\n"
             f"REQUEST_ID: {req['request_id']}\n"
-            f"INPUT_PACKET_JSON:\n{json.dumps(pkt, indent=2, ensure_ascii=False)}"
+            f"INPUT_PACKET_JSON:\n{json.dumps(compact_pkt, separators=(',', ':'), ensure_ascii=False)}"
         )
     if kind == 'tier2_shock':
         return (
@@ -2164,8 +2382,15 @@ def _build_worker_from_args(args: argparse.Namespace) -> C05WorkerLoop:
     native_client = None
     if getattr(args, 'enable_public_network', False):
         ledger_p = Path(args.db).resolve().parent / 'c05_native_ledger.json'
+        # WP2 2.05: Renewable rolling hourly/daily REST budget replaces permanent lifetime 2000-attempt lockout!
         native_client = acq.public_client(
-            max_attempts=2000, weight_cap=600, ledger_path=ledger_p, run_id='c05-worker-live',
+            max_attempts=None,
+            weight_cap=600,
+            ledger_path=ledger_p,
+            run_id='c05-worker-live',
+            rolling_attempt_window_s=3600.0,
+            max_attempts_per_window=int(getattr(args, 'rest_hourly_budget', 300) or 300),
+            daily_max_attempts=int(getattr(args, 'rest_daily_budget', 2400) or 2400),
         )
     secret = _load_webhook_secret(args)
     logger: Optional[log_mod.C05Logger] = None
@@ -2186,11 +2411,14 @@ def _build_worker_from_args(args: argparse.Namespace) -> C05WorkerLoop:
         funding_info_cache_path=fi_arg,
         market_cache_path=mc_arg,
     )
+    pub_net = bool(getattr(args, 'enable_public_network', False))
+    # WP2 2.07: Enable WebSocket by default whenever public network is authorized unless --disable-ws is passed!
+    ws_enabled = pub_net and not bool(getattr(args, 'disable_ws', False))
     worker = C05WorkerLoop(
         runtime,
         c05_inbox_dir=getattr(args, 'c05_inbox', None),
-        enable_public_network=bool(getattr(args, 'enable_public_network', False)),
-        enable_ws=bool(getattr(args, 'enable_ws', False)),
+        enable_public_network=pub_net,
+        enable_ws=ws_enabled,
         v4_refresh_interval_s=float(getattr(args, 'v4_refresh_s', 60.0)),
         webhook_url=getattr(args, 'webhook_url', None),
         webhook_secret=secret,
@@ -2215,7 +2443,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     sp_run.add_argument('--funding-info-cache', help='Optional funding_info_cache.json path (defaults to <db_dir>/funding_info_cache.json)')
     sp_run.add_argument('--c05-inbox')
     sp_run.add_argument('--enable-public-network', action='store_true')
-    sp_run.add_argument('--enable-ws', action='store_true')
+    sp_run.add_argument('--enable-ws', action='store_true', help='Enable tiered Binance WebSocket streams (now ON by default when --enable-public-network is set)')
+    sp_run.add_argument('--disable-ws', action='store_true', help='Explicitly disable WebSocket streaming and run REST-only')
+    sp_run.add_argument('--rest-hourly-budget', type=int, default=300, help='Renewable rolling hourly REST attempt safety cap (default 300)')
+    sp_run.add_argument('--rest-daily-budget', type=int, default=2400, help='Renewable rolling 24h REST attempt safety cap (default 2400)')
     sp_run.add_argument('--v4-refresh-s', type=float, default=60.0)
     sp_run.add_argument('--webhook-url')
     sp_run.add_argument('--webhook-secret-env', default='C05_WEBHOOK_SECRET')

@@ -901,3 +901,385 @@ def developing_structure(rows, profile=None, *, cutoff_ms=None, recent_bars=None
     if profile:
         out['profile_position'] = profile_position(last_close, profile)
     return out
+
+
+# --- WP3 Derived Collector V4 Footprint, Extreme-Aggression, Composite Auction & Flow Persistence ---
+
+def _parse_v4_levels(levels):
+    """Parse V4 level tuples `(price_u, buy_u, sell_u, count)` or dicts into sorted `(price, buy, sell, count)`."""
+    parsed = []
+    for lv in levels or ():
+        try:
+            if isinstance(lv, dict):
+                price = float(lv.get('price'))
+                buy = float(lv.get('buy_u') if 'buy_u' in lv else lv.get('buy', 0.0))
+                sell = float(lv.get('sell_u') if 'sell_u' in lv else lv.get('sell', 0.0))
+                cnt = int(lv.get('count') or 0)
+            else:
+                price = float(lv[0])
+                buy = float(lv[1])
+                sell = float(lv[2])
+                cnt = int(lv[3]) if len(lv) >= 4 else 0
+        except (TypeError, ValueError, IndexError, KeyError):
+            continue
+        if price > 0 and math.isfinite(price) and math.isfinite(buy) and math.isfinite(sell) and buy >= 0 and sell >= 0:
+            parsed.append((price, buy, sell, cnt))
+    parsed.sort(key=lambda x: x[0])
+    return parsed
+
+
+def v4_footprint_imbalance(levels, *, imbalance_ratio: float = 3.0, min_level_volume_share: float = 0.005) -> dict:
+    """Objective price-level buy/sell imbalance metrics from retained V4 `levels_blob` (WP3 3.01/3.05).
+
+    Strictly describes aggregate window buy-vs-sell distribution at traded price levels;
+    does NOT claim tick-by-tick sequence or resting limit-order absorption.
+    """
+    ratio_thresh = max(1.05, float(imbalance_ratio))
+    parsed = _parse_v4_levels(levels)
+    total_vol = sum(b + s for _, b, s, _ in parsed)
+    if len(parsed) < 2 or total_vol <= 0:
+        return {
+            'status': 'insufficient',
+            'construct_type': 'v4_footprint_imbalance',
+            'epistemic_basis': 'aggregate_window_footprint_not_tick_sequence',
+            'limitations': ['At least 2 traded price levels with positive volume required.'],
+        }
+    min_lv_vol = total_vol * max(0.0, float(min_level_volume_share))
+    buy_imb_levels = []
+    sell_imb_levels = []
+    # Diagonal/horizontal level comparison on retained aggregated price levels
+    tags = []  # 'B', 'S', or None per parsed index
+    for price, buy, sell, cnt in parsed:
+        lv_vol = buy + sell
+        if lv_vol < min_lv_vol:
+            tags.append(None)
+            continue
+        if sell <= 0 and buy > 0:
+            buy_imb_levels.append({'price': price, 'buy': buy, 'sell': sell, 'ratio': None, 'one_sided': True})
+            tags.append('B')
+        elif buy <= 0 and sell > 0:
+            sell_imb_levels.append({'price': price, 'buy': buy, 'sell': sell, 'ratio': None, 'one_sided': True})
+            tags.append('S')
+        elif sell > 0 and (buy / sell) >= ratio_thresh:
+            buy_imb_levels.append({'price': price, 'buy': buy, 'sell': sell, 'ratio': round(buy / sell, 4), 'one_sided': False})
+            tags.append('B')
+        elif buy > 0 and (sell / buy) >= ratio_thresh:
+            sell_imb_levels.append({'price': price, 'buy': buy, 'sell': sell, 'ratio': round(sell / buy, 4), 'one_sided': False})
+            tags.append('S')
+        else:
+            tags.append(None)
+
+    def _stacked_runs(target_tag):
+        runs = []
+        cur = []
+        for idx, tag in enumerate(tags):
+            if tag == target_tag:
+                cur.append(parsed[idx])
+            else:
+                if len(cur) >= 2:
+                    runs.append({'price_low': cur[0][0], 'price_high': cur[-1][0], 'levels': len(cur),
+                                 'volume_share': round(sum(b + s for _, b, s, _ in cur) / total_vol, 6)})
+                cur = []
+        if len(cur) >= 2:
+            runs.append({'price_low': cur[0][0], 'price_high': cur[-1][0], 'levels': len(cur),
+                         'volume_share': round(sum(b + s for _, b, s, _ in cur) / total_vol, 6)})
+        return runs
+
+    stacked_buy = _stacked_runs('B')
+    stacked_sell = _stacked_runs('S')
+    net_delta = sum(b - s for _, b, s, _ in parsed)
+    return {
+        'status': 'ok',
+        'construct_type': 'v4_footprint_imbalance',
+        'epistemic_basis': 'aggregate_window_footprint_not_tick_sequence',
+        'imbalance_ratio_threshold': ratio_thresh,
+        'levels_analyzed': len(parsed),
+        'buy_imbalance_count': len(buy_imb_levels),
+        'sell_imbalance_count': len(sell_imb_levels),
+        'net_imbalance_count': len(buy_imb_levels) - len(sell_imb_levels),
+        'stacked_buy_clusters': stacked_buy[:6],
+        'stacked_sell_clusters': stacked_sell[:6],
+        'window_net_delta_fraction': round(net_delta / total_vol, 6),
+        'top_buy_imbalances': sorted(buy_imb_levels, key=lambda x: x['buy'], reverse=True)[:5],
+        'top_sell_imbalances': sorted(sell_imb_levels, key=lambda x: x['sell'], reverse=True)[:5],
+        'limitations': [
+            'Derived from window-aggregated per-price buy/sell totals (`levels_blob`), not tick-by-tick trade sequence.',
+            'Imbalance counts measure executed aggressor skew only; participant intent or resting-order absorption is not proven.',
+        ],
+    }
+
+
+def v4_extreme_price_aggression(
+    levels,
+    *,
+    extreme_band_pct: float = 0.15,
+    open_price: float | None = None,
+    close_price: float | None = None,
+) -> dict:
+    """Measure executed buy/sell concentration at the top & bottom price extremes of a V4 window (WP3 3.06).
+
+    Reports objective volume/delta concentration and price-close location without claiming
+    definitive absorption or exhaustion.
+    """
+    band = min(0.45, max(0.05, float(extreme_band_pct)))
+    parsed = _parse_v4_levels(levels)
+    total_vol = sum(b + s for _, b, s, _ in parsed)
+    if len(parsed) < 2 or total_vol <= 0:
+        return {
+            'status': 'insufficient',
+            'construct_type': 'v4_extreme_price_aggression',
+            'epistemic_basis': 'aggregate_window_footprint_not_tick_sequence',
+            'limitations': ['At least 2 traded price levels with positive volume required.'],
+        }
+    p_lo = parsed[0][0]
+    p_hi = parsed[-1][0]
+    span = p_hi - p_lo
+    if span <= 0:
+        return {
+            'status': 'insufficient',
+            'construct_type': 'v4_extreme_price_aggression',
+            'epistemic_basis': 'aggregate_window_footprint_not_tick_sequence',
+            'limitations': ['Zero price range across traded levels.'],
+        }
+    low_cut = p_lo + span * band
+    high_cut = p_hi - span * band
+
+    def _agg(sub):
+        b = sum(x[1] for x in sub)
+        s = sum(x[2] for x in sub)
+        tot = b + s
+        return {
+            'levels': len(sub),
+            'buy_units': round(b, 6),
+            'sell_units': round(s, 6),
+            'volume_share': round(tot / total_vol, 6) if total_vol > 0 else 0.0,
+            'net_delta_fraction': round((b - s) / tot, 6) if tot > 0 else None,
+        }
+
+    low_sub = [x for x in parsed if x[0] <= low_cut]
+    high_sub = [x for x in parsed if x[0] >= high_cut]
+    mid_sub = [x for x in parsed if low_cut < x[0] < high_cut]
+    low_stats = _agg(low_sub)
+    high_stats = _agg(high_sub)
+    mid_stats = _agg(mid_sub)
+
+    close_loc = None
+    if close_price is not None and math.isfinite(float(close_price)):
+        close_loc = round(max(0.0, min(1.0, (float(close_price) - p_lo) / span)), 6)
+
+    # Objective pattern descriptors (explicitly NOT participant-intent verdicts!)
+    observations = []
+    if low_stats['volume_share'] >= 0.20 and low_stats['net_delta_fraction'] is not None:
+        if low_stats['net_delta_fraction'] <= -0.25 and close_loc is not None and close_loc >= 0.55:
+            observations.append('heavy_low_extreme_sell_aggression_with_upper_half_close')
+        elif low_stats['net_delta_fraction'] >= 0.25 and close_loc is not None and close_loc >= 0.55:
+            observations.append('strong_low_extreme_buy_aggression_with_upper_half_close')
+    if high_stats['volume_share'] >= 0.20 and high_stats['net_delta_fraction'] is not None:
+        if high_stats['net_delta_fraction'] >= 0.25 and close_loc is not None and close_loc <= 0.45:
+            observations.append('heavy_high_extreme_buy_aggression_with_lower_half_close')
+        elif high_stats['net_delta_fraction'] <= -0.25 and close_loc is not None and close_loc <= 0.45:
+            observations.append('strong_high_extreme_sell_aggression_with_lower_half_close')
+
+    return {
+        'status': 'ok',
+        'construct_type': 'v4_extreme_price_aggression',
+        'epistemic_basis': 'aggregate_window_footprint_not_tick_sequence',
+        'price_low': p_lo,
+        'price_high': p_hi,
+        'extreme_band_pct': band,
+        'low_extreme_cutoff': round(low_cut, 10),
+        'high_extreme_cutoff': round(high_cut, 10),
+        'low_extreme': low_stats,
+        'high_extreme': high_stats,
+        'interior': mid_stats,
+        'open_price': float(open_price) if open_price is not None else None,
+        'close_price': float(close_price) if close_price is not None else None,
+        'close_position_in_range': close_loc,
+        'objective_patterns': observations,
+        'limitations': [
+            'Window-aggregated price-level concentration paired with window close location.',
+            'Candidate absorption or exhaustion requires LLM contextual interpretation; this measurement does not assert intent.',
+        ],
+    }
+
+
+def v4_composite_auction(profiles, *, value_area_pct: float = 0.70) -> dict:
+    """Build multi-window composite auction structure, VA migration, and objective acceptance/rejection (WP3 3.02-3.04)."""
+    valid_cards = [p for p in (profiles or ()) if isinstance(p, dict)]
+    if not valid_cards:
+        return {
+            'status': 'insufficient',
+            'construct_type': 'v4_composite_auction',
+            'limitations': ['No profile cards provided.'],
+        }
+    valid_cards.sort(key=lambda c: int(c.get('start_ms') or c.get('end_ms') or 0))
+    # Merge price levels across cards if present
+    merged: dict[float, list[float]] = {}
+    for c in valid_cards:
+        for price, buy, sell, cnt in _parse_v4_levels(c.get('levels') or ()):
+            acc = merged.get(price)
+            if acc is None:
+                merged[price] = [buy, sell, float(cnt)]
+            else:
+                acc[0] += buy
+                acc[1] += sell
+                acc[2] += float(cnt)
+    comp_levels = [(p, v[0], v[1], int(v[2])) for p, v in sorted(merged.items())]
+    comp_profile = None
+    comp_lvns = None
+    if comp_levels:
+        totals = [(p, b + s) for p, b, s, _ in comp_levels]
+        grand = sum(v for _, v in totals)
+        if grand > 0:
+            poc_i = max(range(len(totals)), key=lambda i: (totals[i][1], -totals[i][0]))
+            target = grand * float(value_area_pct)
+            acc_v = totals[poc_i][1]
+            lo_i = hi_i = poc_i
+            while acc_v < target and (lo_i > 0 or hi_i < len(totals) - 1):
+                lv = totals[lo_i - 1][1] if lo_i > 0 else -1.0
+                rv = totals[hi_i + 1][1] if hi_i < len(totals) - 1 else -1.0
+                if rv >= lv and hi_i < len(totals) - 1:
+                    hi_i += 1
+                    acc_v += totals[hi_i][1]
+                elif lo_i > 0:
+                    lo_i -= 1
+                    acc_v += totals[lo_i][1]
+                else:
+                    break
+            mean_v = grand / len(totals)
+            hvns = [round(p, 10) for p, v in totals if v >= 1.5 * mean_v][:8]
+            comp_profile = {
+                'poc': totals[poc_i][0],
+                'vah': totals[hi_i][0],
+                'val': totals[lo_i][0],
+                'value_area_pct_actual': round(acc_v / grand, 6),
+                'level_count': len(totals),
+                'hvns': hvns,
+            }
+            comp_lvns = lvn_zones(comp_levels)
+
+    # Period-by-period value-area overlap & objective acceptance/rejection against prior period VA
+    transitions = []
+    consec_above_prior_vah = 0
+    consec_below_prior_val = 0
+    for prev_c, cur_c in zip(valid_cards, valid_cards[1:]):
+        p_disp = prev_c.get('profile_prices_display') or prev_c
+        c_disp = cur_c.get('profile_prices_display') or cur_c
+        try:
+            p_val, p_vah, p_poc = float(p_disp['val']), float(p_disp['vah']), float(p_disp['poc'])
+            c_val, c_vah, c_poc = float(c_disp['val']), float(c_disp['vah']), float(c_disp['poc'])
+        except (KeyError, TypeError, ValueError):
+            continue
+        ov_lo = max(p_val, c_val)
+        ov_hi = min(p_vah, c_vah)
+        union_span = max(p_vah, c_vah) - min(p_val, c_val)
+        overlap_pct = round(max(0.0, ov_hi - ov_lo) / union_span, 6) if union_span > 0 else 1.0
+        c_close = cur_c.get('last_close_display') or cur_c.get('close')
+        c_hi = cur_c.get('high_display') or cur_c.get('high')
+        c_lo = cur_c.get('low_display') or cur_c.get('low')
+        acc_state = 'inside_prior_va'
+        if c_close is not None:
+            cc = float(c_close)
+            if cc > p_vah:
+                acc_state = 'accepted_above_prior_vah'
+                consec_above_prior_vah += 1
+                consec_below_prior_val = 0
+            elif cc < p_val:
+                acc_state = 'accepted_below_prior_val'
+                consec_below_prior_val += 1
+                consec_above_prior_vah = 0
+            else:
+                if c_hi is not None and float(c_hi) > p_vah:
+                    acc_state = 'tested_above_vah_closed_inside'
+                elif c_lo is not None and float(c_lo) < p_val:
+                    acc_state = 'tested_below_val_closed_inside'
+                consec_above_prior_vah = 0
+                consec_below_prior_val = 0
+        transitions.append({
+            'from_end_ms': prev_c.get('end_ms'),
+            'to_end_ms': cur_c.get('end_ms'),
+            'poc_shift_bps': round((c_poc - p_poc) / p_poc * 10_000.0, 4) if p_poc > 0 else None,
+            'va_overlap_pct': overlap_pct,
+            'auction_state': acc_state,
+        })
+
+    mig = poc_migration_velocity(valid_cards)
+    return {
+        'status': 'ok',
+        'construct_type': 'v4_composite_auction',
+        'periods': len(valid_cards),
+        'composite_profile': comp_profile,
+        'composite_lvn_zones': (comp_lvns.get('zones')[:8] if isinstance(comp_lvns, dict) and comp_lvns.get('status') == 'ok' else []),
+        'poc_migration': mig,
+        'transitions': transitions[-12:],
+        'consecutive_closes_above_prior_vah': consec_above_prior_vah,
+        'consecutive_closes_below_prior_val': consec_below_prior_val,
+        'limitations': [
+            'Composite auction metrics summarize retained V4 period profiles objectively; acceptance/rejection labels reflect closed-period price vs prior VA only.',
+        ],
+    }
+
+
+def v4_flow_persistence(rows, *, split_ratio: float = 0.5) -> dict:
+    """Measure executed flow persistence, sign streaks, and participation shift across V4 rows (WP3 3.08)."""
+    pts = []
+    for r in rows or ():
+        if not isinstance(r, dict):
+            continue
+        if r.get('quality') in ('missing', 'unavailable', 'quarantined'):
+            continue
+        buy = r.get('buy_u') if 'buy_u' in r else r.get('buy')
+        sell = r.get('sell_u') if 'sell_u' in r else r.get('sell')
+        quote = r.get('quote_u') if 'quote_u' in r else r.get('quote')
+        ts = r.get('start_ms') or r.get('end_ms') or 0
+        if buy is None or sell is None:
+            continue
+        b_f, s_f = float(buy), float(sell)
+        tot = b_f + s_f
+        if tot <= 0:
+            continue
+        pts.append((int(ts), (b_f - s_f) / tot, float(quote or 0.0), b_f - s_f, tot))
+    pts.sort(key=lambda x: x[0])
+    if len(pts) < 4:
+        return {
+            'status': 'insufficient',
+            'construct_type': 'v4_flow_persistence',
+            'rows_evaluated': len(pts),
+            'limitations': ['At least 4 valid nonzero V4 flow rows required.'],
+        }
+    deltas = [p[1] for p in pts]
+    pos_share = sum(1 for d in deltas if d > 0) / len(deltas)
+    neg_share = sum(1 for d in deltas if d < 0) / len(deltas)
+    # Current signed streak from most recent bar backward
+    last_sign = 1 if deltas[-1] > 0 else (-1 if deltas[-1] < 0 else 0)
+    streak = 0
+    if last_sign != 0:
+        for d in reversed(deltas):
+            if (d > 0 and last_sign > 0) or (d < 0 and last_sign < 0):
+                streak += 1
+            else:
+                break
+    split_idx = max(1, min(len(pts) - 1, int(round(len(pts) * float(split_ratio)))))
+    early, recent = pts[:split_idx], pts[split_idx:]
+    early_tot = sum(p[4] for p in early)
+    recent_tot = sum(p[4] for p in recent)
+    early_df = sum(p[3] for p in early) / early_tot if early_tot > 0 else None
+    recent_df = sum(p[3] for p in recent) / recent_tot if recent_tot > 0 else None
+    early_q_avg = sum(p[2] for p in early) / len(early)
+    recent_q_avg = sum(p[2] for p in recent) / len(recent)
+    part_ratio = round(recent_q_avg / early_q_avg, 4) if early_q_avg > 0 else None
+    return {
+        'status': 'ok',
+        'construct_type': 'v4_flow_persistence',
+        'rows_evaluated': len(pts),
+        'positive_bar_share': round(pos_share, 6),
+        'negative_bar_share': round(neg_share, 6),
+        'latest_sign': ('positive' if last_sign > 0 else ('negative' if last_sign < 0 else 'flat')),
+        'latest_sign_streak': streak,
+        'early_delta_fraction': round(early_df, 6) if early_df is not None else None,
+        'recent_delta_fraction': round(recent_df, 6) if recent_df is not None else None,
+        'delta_shift': round(recent_df - early_df, 6) if (early_df is not None and recent_df is not None) else None,
+        'participation_acceleration_ratio': part_ratio,
+        'limitations': ['Measures historical executed flow consistency and participation change only; not a directional forecast.'],
+    }
+

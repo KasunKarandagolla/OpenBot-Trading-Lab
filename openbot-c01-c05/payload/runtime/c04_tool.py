@@ -113,8 +113,10 @@ def _build_workspace(cfg, *, config_path=None):
     native_client = None
     if cfg.get('live_native_enabled') is True:
         import c03_acquisition as _acq
+        # WP4 4.05: Raise C04 native attempt cap default from 50 -> 120 so multi-candidate
+        # live verification (9-12 symbols) never exhausts prematurely while weight cap (600/m) still binds.
         native_client = _acq.public_client(
-            int(cfg.get('native_max_attempts', 50)),
+            int(cfg.get('native_max_attempts', 120)),
             int(cfg.get('native_weight_cap', 600)),
             ledger_path=cfg.get('acquisition_ledger'),
             run_id=cfg.get('c04_run_id') or cfg['run_id'],
@@ -505,7 +507,25 @@ def main(argv=None):
                 _read_cache_store(cfg, cache_key, a.tool, out_text)
         else:
             draft = args.get('draft', args)
+            # WP4 4.06: Deterministically reconcile opportunity revisions against prior published
+            # intelligence_state.json before validation & hashing so multi-run auto-publish never stalls on rev 1!
+            auto_bumped = {}
+            reg_src = cfg.get('registry_path') or cfg.get('pinned_registry_path')
+            if reg_src and Path(reg_src).is_file():
+                try:
+                    import c04_state as _c04st
+                    from c04_handover import normalize_prior_revisions
+                    st_obj = read_json(reg_src)
+                    c04_sec = st_obj.get(_c04st.C04_STATE_KEY) if isinstance(st_obj, dict) else None
+                    if isinstance(c04_sec, dict) and c04_sec.get('history'):
+                        prior_latest = _c04st.latest_dossiers_by_id(c04_sec)
+                        prior_revs = {oid: int(d['revision']) for oid, d in prior_latest.items() if isinstance(d, dict) and type(d.get('revision')) is int}
+                        auto_bumped = normalize_prior_revisions(draft, prior_revs)
+                except Exception:
+                    auto_bumped = {}
             receipt = ws.dispatch('validate_draft', {'draft': draft,'full_receipt':True})
+            if auto_bumped:
+                receipt['auto_bumped_revisions'] = auto_bumped
             out_root = Path(cfg['output_dir']).resolve()
             bname = a.bundle_name
             if not bname or '/' in bname or '\\' in bname or '..' in bname:
@@ -514,7 +534,7 @@ def main(argv=None):
             if dest.parent != out_root:
                 raise ValueError('bundle destination escaped bound output_dir')
             manifest = write_bundle(dest, draft, receipt)
-            out_text = dump({'bundle_dir': str(dest), 'manifest': manifest, 'validation': compact_receipt(receipt)})
+            out_text = dump({'bundle_dir': str(dest), 'manifest': manifest, 'validation': compact_receipt(receipt), 'auto_bumped_revisions': auto_bumped})
         elapsed_ms = round((time.monotonic() - t0) * 1000, 2)
         _append_trace(cfg, tool_label, False, None, elapsed_ms, len(out_text.encode('utf-8')), args, cache_hit=False)
         print(out_text, end='' if out_text.endswith('\n') else '\n')

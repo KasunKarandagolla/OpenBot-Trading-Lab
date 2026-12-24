@@ -119,15 +119,24 @@ def reference_friction(direction, slippage, *, fee_rt_bps=None, carry_cost_pct=N
     if slippage_includes_spread is not None and type(slippage_includes_spread) is not bool:
         raise ValueError('spread inclusion must be boolean or null')
     if slippage_includes_spread is True and extra_spread_bps is not None:
-        raise ValueError(
-            'would double count spread: slippage_includes_spread=true already includes half-spread from mid; '
-            'set extra_spread_bps=null when passing measured mid-referenced slippage (e.g. native_l2_depth)'
-        )
+        # WP4 4.08: Treat explicit 0 / 0.0 extra_spread_bps as semantically equivalent to null (no double counting);
+        # reject only strictly positive extra_spread_bps when spread is already included in mid-referenced slippage.
+        es_val = number(extra_spread_bps, 'extra_spread_bps', nonnegative=True)
+        if es_val > 0.0:
+            raise ValueError(
+                'would double count spread: slippage_includes_spread=true already includes half-spread from mid; '
+                'set extra_spread_bps=null (or 0.0) when passing measured mid-referenced slippage (e.g. native_l2_depth)'
+            )
+        extra_spread_bps = None
     if extra_spread_bps is not None and slippage_includes_spread is not False:
-        raise ValueError(
-            'spread semantics unknown: set slippage_includes_spread=false before supplying extra_spread_bps, '
-            'or omit extra_spread_bps when spread is already included or unverified'
-        )
+        es_val = number(extra_spread_bps, 'extra_spread_bps', nonnegative=True)
+        if es_val == 0.0 and slippage_includes_spread is None:
+            extra_spread_bps = None
+        else:
+            raise ValueError(
+                'spread semantics unknown: set slippage_includes_spread=false before supplying extra_spread_bps, '
+                'or omit extra_spread_bps when spread is already included or unverified'
+            )
     spread = (0.0 if slippage_includes_spread is True else None if extra_spread_bps is None else number(extra_spread_bps,'extra_spread_bps',nonnegative=True))
     fee = None if fee_rt_bps is None else number(fee_rt_bps,'fee_rt_bps',nonnegative=True)
     carry = None if carry_cost_pct is None else 100*number(carry_cost_pct,'carry_cost_pct')

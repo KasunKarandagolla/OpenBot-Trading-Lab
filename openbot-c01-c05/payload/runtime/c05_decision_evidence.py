@@ -19,14 +19,20 @@ MAX_EXTRA_KEYS = 16
 MATERIAL_DECISION_EVENTS = frozenset((
     'plan_armed',
     'confirmation',
+    'confirmation_contradicted',
+    'confirmation_recovered',
     'entry_eligibility',
     'order_submitted',
     'sim_fill',
+    'fill_blocked',
+    'reprice_deferred',
+    'elastic_reprice',
     'cancelled',
     'invalidated',
     'expired_entry',
     'suspended',
     'material_revision',
+    'monitor_only_promoted',
     'plan_forked',
     'consultation_triggered',
     'consultation_applied',
@@ -35,6 +41,42 @@ MATERIAL_DECISION_EVENTS = frozenset((
     'shock_detected',
     'state_transition',
 ))
+
+# Explicit action semantics map (WP1 1.08/1.09: no substring guessing!).
+ACTION_TO_DECISION_KIND: Dict[str, Optional[str]] = {
+    'SIM_FILL': 'sim_fill',
+    'PARTIAL_FILL': 'sim_fill',
+    'FILL_BLOCKED_CONFIRMATION_CONTRADICTED': 'fill_blocked',
+    'FILL_BLOCKED_AWAITING_REASSESSMENT': 'fill_blocked',
+    'CONFIRMATION_RECOVERED': 'confirmation_recovered',
+    'ELASTIC_REPRICE': 'elastic_reprice',
+    'ELASTIC_REPRICE_DEFERRED': 'reprice_deferred',
+    'INVALIDATED': 'invalidated',
+    'CANCELLED': 'cancelled',
+    'CANCELLED_MISSED_MOVE': 'cancelled',
+    'EXPIRED_ENTRY': 'expired_entry',
+    'SUSPENDED': 'suspended',
+    'PLAN_ARMED': 'plan_armed',
+    'CONDITION_SATISFIED': 'confirmation',
+    'ENTRY_ELIGIBLE': 'entry_eligibility',
+    'SIM_ORDER_SUBMITTED': 'order_submitted',
+    'STOP_LIMIT_TRIGGERED': 'order_submitted',
+    'STOP_EXIT': 'protective_action',
+    'TARGET_EXIT': 'protective_action',
+    'PARTIAL_EXIT': 'protective_action',
+    'REDUCE': 'protective_action',
+    'EXIT': 'protective_action',
+    'TIME_STOP': 'protective_action',
+    'MOVE_PROTECTION': 'protective_action',
+    'BREAKEVEN': 'protective_action',
+    'FUNDING_ACCRUED': None,
+    'NOT_REACHED': None,
+    'TOUCHED_UNFILLED': None,
+    'LIMIT_WAITING_BAR_EVIDENCE': None,
+    'STOP_LIMIT_WAITING_TRIGGER': None,
+    'ALREADY_FILLED_TARGET': None,
+    'ENTRY_BLOCKED_CAPACITY': None,
+}
 
 STATE_TO_DECISION_KIND: Dict[str, str] = {
     'ARMED': 'plan_armed',
@@ -193,31 +235,21 @@ def build_decision_evidence(
 
 
 def classify_tier1_action(action: Dict[str, Any]) -> Optional[str]:
-    """Map a `step_tick()` action dict to a material `decision_kind` (or None if non-material)."""
+    """Map a `step_tick()` action dict to a material `decision_kind` (or None if non-material).
+
+    Uses explicit action/state enum semantics (never substring matching) so
+    `FILL_BLOCKED_*` is never misclassified as `sim_fill` and
+    `ELASTIC_REPRICE_DEFERRED` is never misclassified as `material_revision`.
+    """
     if not isinstance(action, dict):
         return None
-    act = str(action.get('action') or action.get('type') or '').lower()
-    to_state = str(action.get('to') or action.get('new_state') or action.get('state') or '').upper()
+    if action.get('episode_duplicate') is True:
+        return None
+    raw_act = str(action.get('action') or action.get('type') or '').strip()
+    act_upper = raw_act.upper()
+    if act_upper in ACTION_TO_DECISION_KIND:
+        return ACTION_TO_DECISION_KIND[act_upper]
+    to_state = str(action.get('to') or action.get('new_state') or action.get('state') or '').strip().upper()
     if to_state in STATE_TO_DECISION_KIND:
         return STATE_TO_DECISION_KIND[to_state]
-    if any(k in act for k in ('fill', 'partial_fill', 'position_open')):
-        return 'sim_fill'
-    if any(k in act for k in ('stop', 'exit', 'reduce', 'protect', 'close', 'breakeven', 'move_protection')):
-        return 'protective_action'
-    if 'cancel' in act:
-        return 'cancelled'
-    if 'invalidat' in act:
-        return 'invalidated'
-    if 'expir' in act:
-        return 'expired_entry'
-    if 'confirm' in act or 'condition_satisfied' in act:
-        return 'confirmation'
-    if 'eligib' in act:
-        return 'entry_eligibility'
-    if 'order' in act or 'submit' in act:
-        return 'order_submitted'
-    if 'reprice' in act or 'revis' in act:
-        return 'material_revision'
-    if 'suspend' in act:
-        return 'suspended'
     return None
