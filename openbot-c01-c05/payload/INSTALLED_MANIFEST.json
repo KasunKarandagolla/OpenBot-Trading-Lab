@@ -142,8 +142,8 @@
       "bytes": 25992
     },
     "runtime/c03_acquisition.py": {
-      "sha256": "9de7e471135c77c1cc549e49aa292251799679420623e5cd05fd8cdc9d8db663",
-      "bytes": 48765
+      "sha256": "10fa18aa1d1aebf9a16ea13eea1724a2cce8ddf97101baa72640b9d60a314462",
+      "bytes": 48916
     },
     "runtime/c03_cli.py": {
       "sha256": "b5fe8ca6ab2c42281def045adf03a094a4cbcdcb26b4f1b8fb770b4cc177e46c",
@@ -218,8 +218,8 @@
       "bytes": 6375
     },
     "runtime/c04_orchestrator.py": {
-      "sha256": "ddcae4d2958bcf6eda88011fe4dd3325608b8ffccc7e2dfce9c565f6faf438ad",
-      "bytes": 52644
+      "sha256": "602114e548ba4dc2e0c4af64f216bc4178568a312ffe30af9e579b0a4504e8ec",
+      "bytes": 53379
     },
     "runtime/c04_projection.py": {
       "sha256": "e1cd8b4164bbf3a6e73ab57e271c95dbabd23b581ab44abbec3475a83d0820ff",
@@ -290,8 +290,8 @@
       "bytes": 7239
     },
     "runtime/c05_runtime.py": {
-      "sha256": "14830dc3dd911152d76ee8d95d642f4c4f6fe8cf26b403e0c2a993609db6e8eb",
-      "bytes": 58552
+      "sha256": "f80d319aff029216dab7664428b8df92fe0b6d04ca272a00e792185c13986506",
+      "bytes": 86284
     },
     "runtime/c05_schema.py": {
       "sha256": "0000d3ba7a5ecd17b723b2112099bb5cc6f031b2528a9c5cebed41494beddb2e",
@@ -302,12 +302,16 @@
       "bytes": 30418
     },
     "runtime/c05_state_store.py": {
-      "sha256": "f3a367fc916c46d7656d9cf5be645893fbf06238ad4adaac75972aaec438e286",
-      "bytes": 43598
+      "sha256": "c2c62b3048b1dd2b883e9283af313fc7e47e2b8d2204c86218df4cbb90cdcaeb",
+      "bytes": 56292
     },
     "runtime/c05_store.py": {
       "sha256": "68343a7c56a449c97e9974e11fce7769ce7bef98ea61e3461b2aa2c86e87c2a3",
       "bytes": 37038
+    },
+    "runtime/c05_worker.py": {
+      "sha256": "f97811091c2a12d51fe2a5b75e1847529f9a34c77f41d295b96d7cea8ea9bbfa",
+      "bytes": 45754
     },
     "runtime/chart_renderer.py": {
       "sha256": "20a0cd720f40a5042a81351428ef5bb41339c55b54771b6d43298673fd960a5e",
@@ -370,16 +374,16 @@
       "bytes": 67694
     },
     "runtime/shared_evidence.py": {
-      "sha256": "86c96dfcb254f258ac717b9883d91cda31ade742e686d6023d5d572c16a49745",
-      "bytes": 21917
+      "sha256": "f66db8bc73b3cbed8d2c145151da80a1c752011ca9abba77e5c02a1b03087768",
+      "bytes": 22087
     },
     "runtime/visual_worker.py": {
       "sha256": "4f3aa3aec829820750deecdf1529e31579d89eab82482128c875aa027202f35f",
       "bytes": 7393
     },
     "skills/openbot-c01-c04-orchestration/SKILL.md": {
-      "sha256": "76c5b3d82133dbc8ca3726b7e5526b7b0202a2498ea5fa6e301fe5eab6626f5e",
-      "bytes": 3414
+      "sha256": "4d3b711e530541300d95a600220b2ad4278f15e2fc30a5e6a30a3e789eda2b5a",
+      "bytes": 3710
     },
     "skills/openbot-integrated-market-research/SKILL.md": {
       "sha256": "de08d72da8b12cea55770f9c4b2c2844483efbb99b9c4ab222dafe27ba1d1042",
@@ -464,6 +468,10 @@
     "tests/test_p05_adaptive_runtime.py": {
       "sha256": "ccff2003f9c6f1600dd64a875307d3361e9d805b317c0d7e5c64e1cbb8f38c9e",
       "bytes": 27925
+    },
+    "tests/test_p06a_operational_integration.py": {
+      "sha256": "dc5bd533869e61a7489765cd86e2e01d385e12fc331ab553e4d9d7d33bd8f18c",
+      "bytes": 24928
     },
     "tests/test_v11.py": {
       "sha256": "f8d22c3297daa92b10da3a4046e04cecdee0e59a480477f37f7bfd2856c160f4",

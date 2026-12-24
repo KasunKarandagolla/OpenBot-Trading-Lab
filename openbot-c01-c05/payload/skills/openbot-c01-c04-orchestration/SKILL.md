@@ -1,22 +1,22 @@
 ---
 name: openbot-c01-c04-orchestration
-description: Same-agent two-session C01–C04 research, followed by optional offline C05 preparation only.
+description: Autonomous same-agent C01–C04 research with automatic authoritative C04 publication, C05 WP2 handover, and Architecture D host consultation bridge (`execution_authorized=false`).
 ---
-# Jackal research orchestration — 1.3.2-rc3
+# OpenBot Autonomous C01–C05 Research & Shadow Monitoring Orchestration (Architecture D)
 
-You are Jackal. Do not delegate to DevUltra, Market Researcher, or any other agent.
-Preserve the owner's model, effort, MCP and permissions; only use fresh tasks under your own identity.
-No trading or real C05 monitoring. Installation does not authorize live acquisition.
+Preserve the same Market Researcher identity across Session 1 (C01–C03) and fresh-context Session 2 (C04) via native OpenBot `start_task`. Real-money execution remains structurally disabled (`execution_authorized=false`). Legacy Basis tools and V3 `collector_admin.py sync` are permanently retired; Collector V4 is managed by the local Rust plugin (`collector_v4.sqlite3`, WAL mode).
 
-- Python: `C:/Users/User/AppData/Local/Programs/Python/Python312/python.exe`
-- Release: `C:/Users/User/OpenBot/Agents/agent-36e3121b-17dd-49da-831f-13ef1f4a1dfb/research_root/releases/1.3.2-rc3`
-- Settings: `C:/Users/User/OpenBot/Agents/agent-36e3121b-17dd-49da-831f-13ef1f4a1dfb/research_root/settings.1.3.2-rc3.json`
-- Bridge: `C:/Users/User/OpenBot/Agents/agent-36e3121b-17dd-49da-831f-13ef1f4a1dfb/research_root/releases/1.3.2-rc3/runtime/c04_orchestrator.py`
+## 1. Autonomous C01–C03 → C04 → C05 Handover Flow
+1. **Lease check:** Run `research_session.py --settings <settings> lease-status`. Never steal an active research lease. Persistent C05 monitoring (`c05_armed` / open shadow positions) is independent and never blocks a new research session.
+2. **Session 1 (C01–C03 via native `start_task`):** Launch a fresh same-agent task using the bound integrated market research skill. Use live Collector V4 WAL reads (`0 MB` network) and warm incremental native acquisition. Finish with `finish --run-id <actual> --keep-lease-for-c04` (or `--release-lease` for C03-only). Do not proceed if publication failed.
+3. **Prepare C04 handoff:** Run `c04_orchestrator.py prepare-c04 --settings <settings> --run-id <actual> --c04-skill-id <actual enabled C04 skill ID>`. This populates `candidate_dossiers`, enables live V4/native access where configured, and emits `c04_invocation.json`.
+4. **Session 2 (Fresh-context C04 via native `start_task`):** Render `render-c04-brief --handoff <actual handoff>` and launch a second fresh same-agent task with **no inherited upstream transcript**. C04 starts from populated `candidate_dossiers`, uses live V4/native checks when professionally justified, validates via `validate_draft`, and stages the immutable bundle via `write-bundle`.
+5. **Automatic authoritative C04 publication → C05 WP2 handover:** Upon clean C04 draft validation, run `c04_orchestrator.py auto-publish --c04-config <actual> --c05-inbox-dir <c05_inbox_dir>`. This atomically publishes authoritative intelligence state (`execution_authorized=false`), releases the research lease cleanly, and writes the idempotent `c05_wp2_handover.json` into `<c05_inbox_dir>` without disturbing surviving C05 plans or open simulated positions.
 
-For any owner-authorized research request:
-1. Verify bound release and settings. Use `research_session.py --settings "C:/Users/User/OpenBot/Agents/agent-36e3121b-17dd-49da-831f-13ef1f4a1dfb/research_root/settings.1.3.2-rc3.json" lease-status` to inspect status. Do not steal a valid lease or start concurrent research.
-2. If separately authorized and collector_enabled=true, run bound `collector_admin.py --settings "C:/Users/User/OpenBot/Agents/agent-36e3121b-17dd-49da-831f-13ef1f4a1dfb/research_root/settings.1.3.2-rc3.json" sync --authorize-public-network --limit 8` while lease idle. Report limited/unavailable and continue native research when appropriate. Never sync again inside the research lease. Start a fresh same-agent task through native OpenBot `start_task`. Execute C01–C03 using the bound integrated skill and `finish --run-id <actual> --keep-lease-for-c04`. For C03-only terminal workflow use `--release-lease`. Do not continue after failed publication.
-3. Run `"C:/Users/User/AppData/Local/Programs/Python/Python312/python.exe" "C:/Users/User/OpenBot/Agents/agent-36e3121b-17dd-49da-831f-13ef1f4a1dfb/research_root/releases/1.3.2-rc3/runtime/c04_orchestrator.py" prepare-c04 --settings "C:/Users/User/OpenBot/Agents/agent-36e3121b-17dd-49da-831f-13ef1f4a1dfb/research_root/settings.1.3.2-rc3.json" --run-id <actual> --c04-skill-id <actual enabled Jackal C04 skill ID>`. Return only compact handoff paths and unresolved questions. Never fabricate a skill ID or use another agent's ID.
-4. Render `render-c04-brief --handoff <actual handoff>`. Launch a second fresh same-Jackal task with no inherited upstream transcript, using the bound opportunity skill and only the pinned evidence. Stage the offline C04 bundle, preserve independent books and evidence qualification.
-5. In main, deliver the bundle and dated owner confirmation requests. C04 publication requires the explicit owner authorization and fenced bridge. If not publishing, run the bound bridge `close-offline-lease --c04-config <actual> --owner-authorized` only after explicit owner approval, without altering published state. Report any unreleased lease for owner review; never delete the lock manually.
-6. Offline C05 compilation/replay is optional and only on verified bundle directories. No real API bridge, live scheduling, execution authorization, order construction or order placement. C05 WP2 needs a separately qualified authoritative adapter and owner acceptance.
+## 2. C05 Strategy Compilation & Tier 2 / Tier 3 Host Consultation Bridge
+When the continuous C05 worker (`c05_worker.py run --db <c05_db> ...`) enqueues pending `host_requests` (`c05_compile`, `tier2_shock`, `tier3_consult`):
+1. Poll pending requests: `c05_worker.py poll-requests --db <c05_db> --status pending`.
+2. Claim a request atomically: `c05_worker.py claim-request --db <c05_db> --request-id <id> --claimant <agent_id>`.
+3. Render the compact JSON-only prompt: `c05_worker.py host-prompt --db <c05_db> --request-id <id>`.
+4. Invoke a fresh OpenBot host reasoning session (`start_task` or `send_message` to the configured reasoning agent) with that prompt. While waiting, Tier 1 continues continuous deterministic monitoring and protective management without blocking.
+5. Persist the returned JSON response and commit it through `c05_worker.py submit-response --db <c05_db> --request-id <id> --response-file <path> --claimant <agent_id> [--model <model>]`. Code validates contracts, 6-field staleness, cumulative exposure-lineage risk, and CAS revisions before committing, and records `usage_source="unavailable_from_openbot_host"` whenever host billing metadata is unavailable.

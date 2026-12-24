@@ -180,11 +180,35 @@ CREATE TABLE IF NOT EXISTS consultation_budget (
     actual_tokens INTEGER,
     est_usd REAL NOT NULL,
     actual_usd REAL,
+    usage_basis TEXT NOT NULL DEFAULT 'estimated_unmeasured_host',
     stage TEXT NOT NULL,
     model TEXT,
     purpose TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_budget_ts ON consultation_budget(ts_ms, status);
+
+CREATE TABLE IF NOT EXISTS host_requests (
+    request_id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    plan_id TEXT,
+    bundle_id TEXT,
+    budget_id TEXT,
+    priority TEXT NOT NULL,
+    status TEXT NOT NULL,
+    created_ms INTEGER NOT NULL,
+    claimed_ms INTEGER,
+    completed_ms INTEGER,
+    deadline_ms INTEGER,
+    claimant TEXT,
+    staleness_snapshot_json TEXT,
+    packet_json TEXT NOT NULL,
+    response_json TEXT,
+    usage_json TEXT,
+    host_meta_json TEXT,
+    error TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_host_req_status ON host_requests(status, priority, created_ms);
+CREATE INDEX IF NOT EXISTS idx_host_req_plan ON host_requests(plan_id, status);
 
 CREATE TABLE IF NOT EXISTS market_bulletins (
     regime_revision INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -263,6 +287,11 @@ class C05StateStore:
         try:
             conn.execute('PRAGMA busy_timeout=5000;')
             conn.executescript(SCHEMA_SQL)
+            # Forward-compatible migration for existing P05 SQLite files
+            cols = {r[1] for r in conn.execute('PRAGMA table_info(consultation_budget)').fetchall()}
+            if 'usage_basis' not in cols:
+                conn.execute("ALTER TABLE consultation_budget ADD COLUMN usage_basis TEXT NOT NULL DEFAULT 'estimated_unmeasured_host'")
+                conn.commit()
         finally:
             conn.close()
 
@@ -454,6 +483,18 @@ class C05StateStore:
             else:
                 rows = conn.execute('SELECT * FROM plans ORDER BY created_ms, plan_id').fetchall()
             return [self._row_to_plan(r) for r in rows]
+
+    def update_profile_tier(self, plan_id: str, new_tier: str, *, ts_ms: Optional[int] = None) -> bool:
+        """Update adaptive monitoring profile tier without bumping plan_revision."""
+        if new_tier not in PROFILE_TIERS:
+            raise C05StateError(f'unknown profile_tier: {new_tier!r}')
+        now = _now_ms() if ts_ms is None else int(ts_ms)
+        with self._tx() as conn:
+            cur = conn.execute(
+                'UPDATE plans SET profile_tier=?, updated_ms=? WHERE plan_id=? AND profile_tier!=?',
+                (new_tier, now, plan_id, new_tier),
+            )
+            return cur.rowcount == 1
 
     def transition_plan(
         self,
@@ -860,15 +901,233 @@ class C05StateStore:
         actual_tokens: Optional[int] = None,
         actual_usd: Optional[float] = None,
         billed: bool = True,
+        usage_basis: Optional[str] = None,
     ) -> None:
+        """Reconcile a budget reservation honestly.
+
+        When the OpenBot host does not expose provider token/USD billing,
+        `actual_tokens` and `actual_usd` remain NULL (never fabricated!) and
+        `usage_basis` is stamped `'estimated_unmeasured_host'`; rolling 24h
+        budget enforcement still conservatively counts `est_tokens`/`est_usd`.
+        """
         with self._tx() as conn:
             if not billed:
-                conn.execute("UPDATE consultation_budget SET status='RELEASED', actual_tokens=0, actual_usd=0.0 WHERE budget_id=?", (budget_id,))
-            else:
                 conn.execute(
-                    "UPDATE consultation_budget SET status='RECONCILED', actual_tokens=COALESCE(?, est_tokens), actual_usd=COALESCE(?, est_usd) WHERE budget_id=?",
-                    (actual_tokens, actual_usd, budget_id),
+                    "UPDATE consultation_budget SET status='RELEASED', actual_tokens=0, actual_usd=0.0, usage_basis='released_unbilled' WHERE budget_id=?",
+                    (budget_id,),
                 )
+            else:
+                basis = usage_basis or (
+                    'measured_host' if (actual_tokens is not None or actual_usd is not None) else 'estimated_unmeasured_host'
+                )
+                conn.execute(
+                    "UPDATE consultation_budget SET status='RECONCILED', actual_tokens=?, actual_usd=?, usage_basis=? WHERE budget_id=?",
+                    (actual_tokens, actual_usd, basis, budget_id),
+                )
+
+    def budget_summary_24h(self, *, now_ms: Optional[int] = None) -> Dict[str, Any]:
+        """Rolling 24h consultation budget summary separating measured vs estimated usage."""
+        now = _now_ms() if now_ms is None else int(now_ms)
+        since = now - DAY_MS
+        with self._ro() as conn:
+            rows = conn.execute(
+                "SELECT priority, status, est_tokens, actual_tokens, est_usd, actual_usd, usage_basis "
+                "FROM consultation_budget WHERE ts_ms >= ? AND status IN ('RESERVED', 'RECONCILED')",
+                (since,),
+            ).fetchall()
+        measured_tok = sum(int(r['actual_tokens']) for r in rows if r['actual_tokens'] is not None)
+        measured_usd = sum(float(r['actual_usd']) for r in rows if r['actual_usd'] is not None)
+        measured_cnt = sum(1 for r in rows if r['usage_basis'] == 'measured_host')
+        est_only_cnt = sum(1 for r in rows if r['usage_basis'] != 'measured_host')
+        effective_tok = sum(
+            int(r['actual_tokens']) if (r['status'] == 'RECONCILED' and r['actual_tokens'] is not None) else int(r['est_tokens'])
+            for r in rows
+        )
+        effective_usd = sum(
+            float(r['actual_usd']) if (r['status'] == 'RECONCILED' and r['actual_usd'] is not None) else float(r['est_usd'])
+            for r in rows
+        )
+        return {
+            'window_ms': DAY_MS,
+            'calls_24h': len(rows),
+            'measured_host_calls': measured_cnt,
+            'estimated_unmeasured_calls': est_only_cnt,
+            'measured_tokens_24h': measured_tok if measured_cnt else None,
+            'measured_usd_24h': round(measured_usd, 6) if measured_cnt else None,
+            'effective_budget_tokens_24h': effective_tok,
+            'effective_budget_usd_24h': round(effective_usd, 6),
+        }
+
+    # --- Durable OpenBot Host Request Queue (non-blocking Tier 1 <-> Host LLM bridge) ---
+    def _row_to_host_request(self, row: sqlite3.Row) -> Dict[str, Any]:
+        return {
+            'request_id': row['request_id'],
+            'kind': row['kind'],
+            'plan_id': row['plan_id'],
+            'bundle_id': row['bundle_id'],
+            'budget_id': row['budget_id'],
+            'priority': row['priority'],
+            'status': row['status'],
+            'created_ms': row['created_ms'],
+            'claimed_ms': row['claimed_ms'],
+            'completed_ms': row['completed_ms'],
+            'deadline_ms': row['deadline_ms'],
+            'claimant': row['claimant'],
+            'staleness_snapshot': json.loads(row['staleness_snapshot_json']) if row['staleness_snapshot_json'] else None,
+            'packet': json.loads(row['packet_json']),
+            'response': json.loads(row['response_json']) if row['response_json'] else None,
+            'usage': json.loads(row['usage_json']) if row['usage_json'] else None,
+            'host_meta': json.loads(row['host_meta_json']) if row['host_meta_json'] else None,
+            'error': row['error'],
+        }
+
+    def enqueue_host_request(
+        self,
+        *,
+        kind: str,
+        packet: Dict[str, Any],
+        priority: str = 'P1',
+        plan_id: Optional[str] = None,
+        bundle_id: Optional[str] = None,
+        budget_id: Optional[str] = None,
+        staleness_snapshot: Optional[Dict[str, Any]] = None,
+        deadline_ms: Optional[int] = None,
+        ts_ms: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Durably enqueue an OpenBot host LLM request without blocking Tier 1.
+
+        Deduplicates active pending/claimed requests for the same `(kind, plan_id)`
+        or `(kind, bundle_id)` so at most one individual consultation is in flight.
+        """
+        if kind not in ('c05_compile', 'tier2_shock', 'tier3_consult'):
+            raise C05StateError(f'unsupported host request kind: {kind!r}')
+        now = _now_ms() if ts_ms is None else int(ts_ms)
+        with self._tx() as conn:
+            if plan_id is not None:
+                dup = conn.execute(
+                    "SELECT * FROM host_requests WHERE kind=? AND plan_id=? AND status IN ('pending','claimed') LIMIT 1",
+                    (kind, plan_id),
+                ).fetchone()
+                if dup is not None:
+                    return {'enqueued': False, 'duplicate': True, 'request': self._row_to_host_request(dup)}
+            elif bundle_id is not None:
+                dup = conn.execute(
+                    "SELECT * FROM host_requests WHERE kind=? AND bundle_id=? AND status IN ('pending','claimed') LIMIT 1",
+                    (kind, bundle_id),
+                ).fetchone()
+                if dup is not None:
+                    return {'enqueued': False, 'duplicate': True, 'request': self._row_to_host_request(dup)}
+            req_id = f'hreq-{uuid.uuid4().hex[:16]}'
+            conn.execute(
+                """
+                INSERT INTO host_requests (
+                    request_id, kind, plan_id, bundle_id, budget_id, priority, status,
+                    created_ms, claimed_ms, completed_ms, deadline_ms, claimant,
+                    staleness_snapshot_json, packet_json, response_json, usage_json, host_meta_json, error
+                ) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, NULL, NULL, ?, NULL, ?, ?, NULL, NULL, NULL, NULL)
+                """,
+                (
+                    req_id, kind, plan_id, bundle_id, budget_id, priority, now, deadline_ms,
+                    _dumps(staleness_snapshot) if staleness_snapshot is not None else None,
+                    _dumps(packet),
+                ),
+            )
+            row = conn.execute('SELECT * FROM host_requests WHERE request_id=?', (req_id,)).fetchone()
+            return {'enqueued': True, 'duplicate': False, 'request': self._row_to_host_request(row)}
+
+    def get_host_request(self, request_id: str) -> Optional[Dict[str, Any]]:
+        with self._ro() as conn:
+            row = conn.execute('SELECT * FROM host_requests WHERE request_id=?', (request_id,)).fetchone()
+            return self._row_to_host_request(row) if row else None
+
+    def list_host_requests(
+        self, *, statuses: Optional[Iterable[str]] = None, kind: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        with self._ro() as conn:
+            clauses = []
+            params: List[Any] = []
+            if statuses:
+                st = list(statuses)
+                clauses.append(f"status IN ({','.join('?' for _ in st)})")
+                params.extend(st)
+            if kind:
+                clauses.append('kind=?')
+                params.append(kind)
+            where = (' WHERE ' + ' AND '.join(clauses)) if clauses else ''
+            rows = conn.execute(
+                f'SELECT * FROM host_requests{where} ORDER BY priority ASC, created_ms ASC',
+                params,
+            ).fetchall()
+            return [self._row_to_host_request(r) for r in rows]
+
+    def claim_host_request(self, request_id: str, *, claimant: str, ts_ms: Optional[int] = None) -> Optional[Dict[str, Any]]:
+        now = _now_ms() if ts_ms is None else int(ts_ms)
+        with self._tx() as conn:
+            cur = conn.execute(
+                "UPDATE host_requests SET status='claimed', claimed_ms=?, claimant=? WHERE request_id=? AND status='pending'",
+                (now, str(claimant), request_id),
+            )
+            if cur.rowcount != 1:
+                return None
+            row = conn.execute('SELECT * FROM host_requests WHERE request_id=?', (request_id,)).fetchone()
+            return self._row_to_host_request(row)
+
+    def complete_host_request(
+        self,
+        request_id: str,
+        *,
+        response: Dict[str, Any],
+        usage: Optional[Dict[str, Any]] = None,
+        host_meta: Optional[Dict[str, Any]] = None,
+        status: str = 'completed',
+        ts_ms: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        now = _now_ms() if ts_ms is None else int(ts_ms)
+        with self._tx() as conn:
+            cur = conn.execute(
+                "UPDATE host_requests SET status=?, completed_ms=?, response_json=?, usage_json=?, host_meta_json=? "
+                "WHERE request_id=? AND status IN ('pending','claimed')",
+                (
+                    status, now, _dumps(response),
+                    _dumps(usage) if usage is not None else None,
+                    _dumps(host_meta) if host_meta is not None else None,
+                    request_id,
+                ),
+            )
+            if cur.rowcount != 1:
+                raise C05StateError(f'host_request not pending/claimed: {request_id}')
+            row = conn.execute('SELECT * FROM host_requests WHERE request_id=?', (request_id,)).fetchone()
+            return self._row_to_host_request(row)
+
+    def fail_host_request(
+        self, request_id: str, *, error: str, status: str = 'failed', ts_ms: Optional[int] = None
+    ) -> Optional[Dict[str, Any]]:
+        now = _now_ms() if ts_ms is None else int(ts_ms)
+        with self._tx() as conn:
+            cur = conn.execute(
+                "UPDATE host_requests SET status=?, completed_ms=?, error=? WHERE request_id=? AND status IN ('pending','claimed')",
+                (status, now, str(error)[:500], request_id),
+            )
+            if cur.rowcount != 1:
+                return None
+            row = conn.execute('SELECT * FROM host_requests WHERE request_id=?', (request_id,)).fetchone()
+            return self._row_to_host_request(row)
+
+    def expire_stale_host_requests(self, *, now_ms: Optional[int] = None) -> List[Dict[str, Any]]:
+        now = _now_ms() if now_ms is None else int(now_ms)
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT * FROM host_requests WHERE status IN ('pending','claimed') AND deadline_ms IS NOT NULL AND deadline_ms < ?",
+                (now,),
+            ).fetchall()
+            expired = []
+            for r in rows:
+                conn.execute(
+                    "UPDATE host_requests SET status='expired', completed_ms=?, error='deadline_expired' WHERE request_id=?",
+                    (now, r['request_id']),
+                )
+                expired.append(self._row_to_host_request(conn.execute('SELECT * FROM host_requests WHERE request_id=?', (r['request_id'],)).fetchone()))
+            return expired
 
     # --- Tier 2 Market Shock Detection & Bulletins ---
     def register_market_shock(self, shock_summary: str, *, detected_ms: Optional[int] = None) -> int:

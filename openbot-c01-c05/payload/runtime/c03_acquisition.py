@@ -23,6 +23,7 @@ ENDPOINT_DOMAIN = {
     '/fapi/v1/exchangeInfo': 'binance_fapi_weight',
     '/fapi/v1/klines': 'binance_fapi_weight',
     '/fapi/v1/ticker/24hr': 'binance_fapi_weight',
+    '/fapi/v1/ticker/bookTicker': 'binance_fapi_weight',
     '/fapi/v1/premiumIndex': 'binance_fapi_weight',
     '/fapi/v1/openInterest': 'binance_fapi_weight',
     '/fapi/v1/depth': 'binance_fapi_weight',
@@ -71,6 +72,8 @@ def request_weight(path, params):
         return 40
     if path == '/fapi/v1/ticker/24hr':
         return 1 if 'symbol' in params else 40
+    if path == '/fapi/v1/ticker/bookTicker':
+        return 2 if 'symbol' in params else 5
     if path == '/fapi/v1/premiumIndex':
         return 1 if 'symbol' in params else 10
     if path == '/fapi/v1/depth':

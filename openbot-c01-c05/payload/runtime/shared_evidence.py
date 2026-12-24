@@ -426,7 +426,9 @@ class DailyBandwidthLedger:
                 """
                 SELECT COUNT(*), SUM(COALESCE(prompt_tokens, 0)), SUM(COALESCE(completion_tokens, 0)),
                        SUM(COALESCE(estimated_usd, 0.0)), SUM(CASE WHEN error IS NOT NULL THEN 1 ELSE 0 END),
-                       SUM(CASE WHEN estimated_usd IS NOT NULL THEN 1 ELSE 0 END)
+                       SUM(CASE WHEN estimated_usd IS NOT NULL THEN 1 ELSE 0 END),
+                       SUM(CASE WHEN prompt_tokens IS NOT NULL THEN 1 ELSE 0 END),
+                       SUM(CASE WHEN completion_tokens IS NOT NULL THEN 1 ELSE 0 END)
                 FROM llm_telemetry
                 WHERE ts_ms >= ? AND ts_ms <= ?
                 """,
@@ -470,8 +472,8 @@ class DailyBandwidthLedger:
         combined['bytes_basis_by_source'] = basis_by_src
         combined['llm_telemetry'] = {
             'calls': int(llm_row[0] or 0),
-            'prompt_tokens_total': int(llm_row[1]) if llm_row[0] else None,
-            'completion_tokens_total': int(llm_row[2]) if llm_row[0] else None,
+            'prompt_tokens_total': int(llm_row[1]) if llm_row[6] else None,
+            'completion_tokens_total': int(llm_row[2]) if llm_row[7] else None,
             'estimated_usd_total': round(float(llm_row[3]), 8) if llm_row[5] else None,
             'errors': int(llm_row[4] or 0),
         }

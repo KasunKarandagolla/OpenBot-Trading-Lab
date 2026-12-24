@@ -450,11 +450,17 @@ def render_c04_task_brief(handoff_path):
     ]
     unres_lines = [f'- {q}' for q in (ii.get('unresolved_questions') or ())[:16]]
     notes_block = f"\nHandoff notes: {ii['handoff_notes']}\n" if ii.get('handoff_notes') else ''
+    bnds = h.get('boundaries') or {}
+    live_mode_line = (
+        '- Live Collector V4 and/or native public evidence checks are enabled for professionally justified post-cutoff investigation via `c04_tool.py` while keeping frozen comparative snapshots immutable.'
+        if (bnds.get('public_network_enabled') or bnds.get('collector_v4_enabled'))
+        else '- Historical/offline boundary active: work strictly from pinned frozen snapshots and compact candidate dossiers without live network calls.'
+    )
     return (
         f"Execute Component 04 (Opportunity Research) in this fresh analytical session using your installed "
         f"`{h['c04_skill_name']}` skill (`{h['c04_skill_id']}`).\n"
         f"Do NOT inherit or search the upstream C01-C03 conversation transcript; work strictly from the bound config, "
-        f"compact inherited intelligence below, and `c04_tool.py`.\n\n"
+        f"populated `candidate_dossiers` ({len(h.get('candidate_dossiers') or ())} prepared), compact inherited intelligence below, and `c04_tool.py`.\n\n"
         f"## Owner-Bound Configuration & Identifiers\n"
         f"- Python: `{h['python_executable']}`\n"
         f"- Bound CLI: `{h['c04_tool_cli']}`\n"
@@ -462,7 +468,7 @@ def render_c04_task_brief(handoff_path):
         f"- Handoff JSON: `{h['c04_dir']}/c04_handoff.json`\n"
         f"- c04_run_id: `{h['c04_run_id']}`\n"
         f"- source_run_id: `{h['source_run_id']}` (cutoff_ms={h['source_cutoff_ms']})\n"
-        f"- decision_ms: `{h['decision_ms']}`\n"
+        f"- decision_ms: `{h['decision_ms']}` (clock_mode={h.get('clock_mode', 'live_advancing')})\n"
         f"- base_state_revision: `{h['base_state_revision']}`\n"
         f"- output_dir: `{h['output_dir']}`\n"
         f"- chart_dir: `{h['chart_dir']}`\n\n"
@@ -472,10 +478,10 @@ def render_c04_task_brief(handoff_path):
         + ('\n'.join(unres_lines) if unres_lines else '- None recorded')
         + notes_block
         + '\n## Boundaries & Deliverable\n'
-        + '- Read `c04_tool.py` `capabilities` and `context` first, retrieve reports/candidates/artifacts selectively, inspect rendered charts directly when warranted, validate with `validate_draft`, and stage immutable offline output via `write-bundle`.\n'
-        + '- Offline draft remains `production_routable: false`; do not attempt state publication, live network calls, or execution.\n'
-        + '- When attaching deliverables from `C:/Users/User/AppData/Local/OpenBotMarketResearch`, copy them into your workspace or the OpenBot shared directory first.\n'
-        + '- Return compact paths (`bundle_dir`, `bundle_receipt.json`, `validation_receipt.json`), preparation summary, and dated owner confirmation requests.'
+        + '- Read `c04_tool.py` `capabilities` and `context` first, leverage populated `candidate_dossiers` (drill into raw artifacts only for anomalies), inspect rendered charts directly when warranted, validate with `validate_draft`, and stage immutable output via `write-bundle`.\n'
+        + live_mode_line + '\n'
+        + '- Real-money execution remains structurally disabled (`execution_authorized: false`). Upon clean validation, the orchestrator automatically publishes the authoritative C04 bundle (`auto-publish`), releases research ownership, and delivers the idempotent C05 WP2 handover without interrupting surviving C05 monitoring.\n'
+        + '- Return compact paths (`bundle_dir`, `bundle_receipt.json`, `validation_receipt.json`), preparation summary, and any unresolved material risks.'
     )
 
 

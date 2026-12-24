@@ -30,6 +30,8 @@ Single lightweight local runtime combining:
 from __future__ import annotations
 
 import copy
+import json
+import threading
 import time
 import uuid
 from decimal import Decimal
@@ -40,6 +42,7 @@ import c05_compiler as compiler
 import c05_engine as engine
 import c05_shadow as shadow_mod
 import c05_state_store as store_mod
+import shared_evidence as se
 from c05_state_store import (
     ACTIVE_PRE_ENTRY_STATES,
     C05StateError,
@@ -53,7 +56,12 @@ from c05_state_store import (
 
 
 class SharedEvidenceHub:
-    """Shared short-lived WAL V4 + native/WS observation hub across research & monitoring."""
+    """Shared short-lived WAL V4 + native/WS observation hub across research & monitoring.
+
+    Preserves explicit observation_end_ms (exchange/window end), available_ms (local
+    receipt), delivery_latency_ms, market_age_ms, clock_inconsistent, decision-time
+    eligibility, and source_lineage throughout C05 via `shared_evidence.timing()`.
+    """
 
     def __init__(
         self,
@@ -65,42 +73,154 @@ class SharedEvidenceHub:
         self.collector_v4_path = Path(collector_v4_path).resolve() if collector_v4_path else None
         self.native_client = native_client
         self.bandwidth_ledger_path = Path(bandwidth_ledger_path).resolve() if bandwidth_ledger_path else None
+        self._bw_ledger = se.DailyBandwidthLedger(self.bandwidth_ledger_path) if self.bandwidth_ledger_path else None
+        self._lock = threading.RLock()
         self._live_ticks: Dict[str, Dict[str, Any]] = {}
         self._v4_metrics: Dict[Tuple[str, str], Dict[str, Any]] = {}
         self._l2_books: Dict[str, Dict[str, Any]] = {}
+        self._funding_state: Dict[str, Dict[str, Any]] = {}
         self._extra_symbols: set = set()
         self._v4_outage: bool = False
+        self._last_native_bytes_recorded: int = 0
+        self._ws_bytes_total: int = 0
+
+    @property
+    def bandwidth_ledger(self) -> Optional[se.DailyBandwidthLedger]:
+        return self._bw_ledger
 
     def set_v4_outage(self, outage: bool) -> None:
-        self._v4_outage = bool(outage)
+        with self._lock:
+            self._v4_outage = bool(outage)
 
     def add_dependency_symbol(self, symbol: str) -> None:
         """Permit selective acquisition of extra dependency symbols beyond active plans + BTC/ETH."""
-        self._extra_symbols.add(str(symbol))
+        with self._lock:
+            self._extra_symbols.add(str(symbol))
 
     def subscribed_symbols(self, store: C05StateStore) -> List[str]:
-        syms = {'BTCUSDT', 'ETHUSDT'} | set(self._extra_symbols)
+        with self._lock:
+            syms = {'BTCUSDT', 'ETHUSDT'} | set(self._extra_symbols)
         for p in store.list_plans(states=ACTIVE_PRE_ENTRY_STATES | OPEN_POSITION_STATES):
             syms.add(p['symbol'])
         return sorted(syms)
 
-    def ingest_tick(self, symbol: str, *, last: float, bid: Optional[float] = None, ask: Optional[float] = None,
-                    mark: Optional[float] = None, ts_ms: Optional[int] = None, bar: Optional[Dict[str, Any]] = None) -> None:
-        now = store_mod._now_ms() if ts_ms is None else int(ts_ms)
-        self._live_ticks[symbol] = {
-            'symbol': symbol, 'last': float(last), 'bid': float(bid if bid is not None else last),
-            'ask': float(ask if ask is not None else last), 'mark': float(mark if mark is not None else last),
-            'ts_ms': now, 'bar': copy.deepcopy(bar) if bar else None,
+    def ingest_tick(
+        self,
+        symbol: str,
+        *,
+        last: float,
+        bid: Optional[float] = None,
+        ask: Optional[float] = None,
+        mark: Optional[float] = None,
+        ts_ms: Optional[int] = None,
+        observation_ms: Optional[int] = None,
+        available_ms: Optional[int] = None,
+        source_lineage: Optional[Dict[str, Any]] = None,
+        bar: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Ingest a live tick preserving separate exchange observation_ms and local available_ms."""
+        base_now = store_mod._now_ms() if ts_ms is None else int(ts_ms)
+        obs = base_now if observation_ms is None else int(observation_ms)
+        avail = (max(base_now, obs) if available_ms is None else int(available_ms))
+        tmeta = se.timing(obs, avail, decision_ms=avail, now_ms=avail)
+        rec = {
+            'symbol': symbol,
+            'last': float(last),
+            'bid': float(bid if bid is not None else last),
+            'ask': float(ask if ask is not None else last),
+            'mark': float(mark if mark is not None else last),
+            'ts_ms': obs,
+            'observation_end_ms': obs,
+            'available_ms': avail,
+            'delivery_latency_ms': tmeta['delivery_latency_ms'],
+            'clock_inconsistent': tmeta['clock_inconsistent'],
+            'source_lineage': copy.deepcopy(source_lineage or {'source': 'live_tick_input', 'symbol': symbol}),
+            'bar': copy.deepcopy(bar) if bar else None,
         }
+        with self._lock:
+            self._live_ticks[symbol] = rec
+        return rec
 
-    def ingest_l2_book(self, symbol: str, book: Dict[str, Any]) -> None:
-        self._l2_books[symbol] = copy.deepcopy(book)
+    def ingest_l2_book(
+        self,
+        symbol: str,
+        book: Dict[str, Any],
+        *,
+        observation_ms: Optional[int] = None,
+        available_ms: Optional[int] = None,
+        source_lineage: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        now = store_mod._now_ms()
+        ev = book.get('E', book.get('T')) if isinstance(book, dict) else None
+        obs = int(observation_ms) if observation_ms is not None else (int(ev) if type(ev) is int and ev > 0 else now)
+        avail = int(available_ms) if available_ms is not None else now
+        tmeta = se.timing(obs, avail, decision_ms=avail, now_ms=avail)
+        with self._lock:
+            self._l2_books[symbol] = {
+                'book': copy.deepcopy(book),
+                'observation_end_ms': obs,
+                'available_ms': avail,
+                'delivery_latency_ms': tmeta['delivery_latency_ms'],
+                'clock_inconsistent': tmeta['clock_inconsistent'],
+                'source_lineage': copy.deepcopy(source_lineage or {'source': 'native_public_orderbook', 'symbol': symbol}),
+            }
 
-    def ingest_v4_metrics(self, symbol: str, lane: str, values: Dict[str, Any], *, available_ms: int, quality: str = 'complete') -> None:
-        self._v4_metrics[(symbol, lane)] = {
-            'symbol': symbol, 'lane': lane, 'values': copy.deepcopy(values),
-            'available_ms': int(available_ms), 'quality': quality,
-        }
+    def ingest_funding_snapshot(
+        self,
+        symbol: str,
+        *,
+        last_funding_rate: float,
+        mark_price: float,
+        next_funding_time_ms: int,
+        cadence_hours: float = 8.0,
+        observation_ms: Optional[int] = None,
+        available_ms: Optional[int] = None,
+    ) -> None:
+        now = store_mod._now_ms()
+        obs = now if observation_ms is None else int(observation_ms)
+        avail = now if available_ms is None else int(available_ms)
+        with self._lock:
+            self._funding_state[symbol] = {
+                'symbol': symbol,
+                'rate_pct': float(last_funding_rate) * 100.0,
+                'mark_price': float(mark_price),
+                'next_funding_time_ms': int(next_funding_time_ms),
+                'cadence_hours': float(cadence_hours),
+                'observation_end_ms': obs,
+                'available_ms': avail,
+            }
+
+    def latest_funding(self, symbol: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            f = self._funding_state.get(symbol)
+            return copy.deepcopy(f) if f else None
+
+    def ingest_v4_metrics(
+        self,
+        symbol: str,
+        lane: str,
+        values: Dict[str, Any],
+        *,
+        available_ms: int,
+        observation_end_ms: Optional[int] = None,
+        quality: str = 'complete',
+        source_lineage: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        obs = int(available_ms) if observation_end_ms is None else int(observation_end_ms)
+        avail = int(available_ms)
+        tmeta = se.timing(obs, avail, decision_ms=avail, now_ms=avail)
+        with self._lock:
+            self._v4_metrics[(symbol, lane)] = {
+                'symbol': symbol,
+                'lane': lane,
+                'values': copy.deepcopy(values),
+                'observation_end_ms': obs,
+                'available_ms': avail,
+                'delivery_latency_ms': tmeta['delivery_latency_ms'],
+                'clock_inconsistent': tmeta['clock_inconsistent'],
+                'quality': quality,
+                'source_lineage': copy.deepcopy(source_lineage or {'source': 'collector_v4', 'symbol': symbol, 'lane': lane}),
+            }
 
     _V4_LANE_MS = {'benchmark': 60_000, 'flow': 300_000, 'profile': 900_000, 'daily': 86_400_000}
 
@@ -108,8 +228,10 @@ class SharedEvidenceHub:
         self, symbol: str, lane: str, start_ms: int, end_ms: int, cutoff_ms: Optional[int] = None, *, now_ms: Optional[int] = None
     ) -> Optional[Dict[str, Any]]:
         """Short-lived WAL read from CollectorV4Reader (0 MB network; graceful on outage)."""
-        if self._v4_outage or self.collector_v4_path is None:
-            return None
+        with self._lock:
+            if self._v4_outage or self.collector_v4_path is None:
+                return None
+            v4_path = self.collector_v4_path
         step = self._V4_LANE_MS.get(lane, 300_000)
         cut_raw = end_ms if cutoff_ms is None else min(end_ms, cutoff_ms)
         aligned_end = (int(cut_raw) // step) * step
@@ -118,7 +240,7 @@ class SharedEvidenceHub:
             aligned_start = aligned_end - step
         try:
             from collector_v4 import CollectorV4Reader
-            cards = CollectorV4Reader(self.collector_v4_path).summarize_window(
+            cards = CollectorV4Reader(v4_path).summarize_window(
                 scope=[symbol], lane=lane, start_ms=aligned_start, end_ms=aligned_end,
                 cutoff_ms=aligned_end, now_ms=now_ms,
             )
@@ -130,49 +252,236 @@ class SharedEvidenceHub:
         """Populate hub V4 flow + profile metrics directly from live Collector V4 WAL cards."""
         now = store_mod._now_ms() if now_ms is None else int(now_ms)
         out: Dict[str, Any] = {'symbol': symbol, 'flow': None, 'profile': None}
-        if self._v4_outage or self.collector_v4_path is None:
-            return out
+        with self._lock:
+            if self._v4_outage or self.collector_v4_path is None:
+                return out
         fc = self.read_v4_live_card(symbol, 'flow', now - window_ms, now, now, now_ms=now)
+        if not (fc and fc.get('status') == 'evaluated' and fc.get('availability_known')):
+            step_f = self._V4_LANE_MS['flow']
+            fc = self.read_v4_live_card(symbol, 'flow', now - window_ms - step_f, now - step_f, now - step_f, now_ms=now)
         if fc and fc.get('status') == 'evaluated' and fc.get('availability_known'):
             df = fc.get('delta_fraction')
             df_val = (float(df[0]) / float(df[1])) if (isinstance(df, (list, tuple)) and len(df) == 2 and df[1]) else None
             avail = int(fc['availability_ms'])
+            obs_end = int(fc.get('observation_end_ms') or fc.get('end_ms') or avail)
             vals = {}
             if df_val is not None:
                 vals['flow_delta_fraction'] = round(df_val, 8)
-            self.ingest_v4_metrics(symbol, 'flow', vals, available_ms=avail, quality=str(fc.get('quality') or 'unknown'))
-            out['flow'] = {'available_ms': avail, 'quality': fc.get('quality'), 'values': vals}
+            lineage = {
+                'source': 'collector_v4', 'lane': 'flow', 'symbol': symbol,
+                'proof_sha256': fc.get('proof_sha256'), 'gaps_in_window': fc.get('gaps_in_window'),
+                'availability_basis': fc.get('availability_basis'), 'shard_health': fc.get('shard_health'),
+            }
+            self.ingest_v4_metrics(
+                symbol, 'flow', vals, available_ms=avail, observation_end_ms=obs_end,
+                quality=str(fc.get('quality') or 'unknown'), source_lineage=lineage,
+            )
+            out['flow'] = {'observation_end_ms': obs_end, 'available_ms': avail, 'quality': fc.get('quality'), 'values': vals, 'source_lineage': lineage}
         pc = self.read_v4_live_card(symbol, 'profile', now - window_ms, now, now, now_ms=now)
+        if not (pc and pc.get('status') == 'evaluated' and pc.get('availability_known')):
+            step_p = self._V4_LANE_MS['profile']
+            pc = self.read_v4_live_card(symbol, 'profile', now - window_ms - step_p, now - step_p, now - step_p, now_ms=now)
         if pc and pc.get('status') == 'evaluated' and pc.get('availability_known'):
             ppd = pc.get('profile_prices_display') or {}
             avail = int(pc['availability_ms'])
+            obs_end = int(pc.get('observation_end_ms') or pc.get('end_ms') or avail)
             vals = {}
             for k_src, k_dst in (('poc', 'profile_poc'), ('vah', 'profile_vah'), ('val', 'profile_val')):
                 if ppd.get(k_src) is not None:
                     vals[k_dst] = float(ppd[k_src])
-            self.ingest_v4_metrics(symbol, 'profile', vals, available_ms=avail, quality=str(pc.get('quality') or 'unknown'))
-            out['profile'] = {'available_ms': avail, 'quality': pc.get('quality'), 'values': vals}
+            lineage = {
+                'source': 'collector_v4', 'lane': 'profile', 'symbol': symbol,
+                'proof_sha256': pc.get('proof_sha256'), 'gaps_in_window': pc.get('gaps_in_window'),
+                'availability_basis': pc.get('availability_basis'), 'shard_health': pc.get('shard_health'),
+            }
+            self.ingest_v4_metrics(
+                symbol, 'profile', vals, available_ms=avail, observation_end_ms=obs_end,
+                quality=str(pc.get('quality') or 'unknown'), source_lineage=lineage,
+            )
+            out['profile'] = {'observation_end_ms': obs_end, 'available_ms': avail, 'quality': pc.get('quality'), 'values': vals, 'source_lineage': lineage}
+        return out
+
+    def _sync_native_bandwidth(self, *, ts_ms: Optional[int] = None, note: str = 'c05_native_poll') -> int:
+        """Record incremental measured bytes from native_client into DailyBandwidthLedger."""
+        if self.native_client is None or self._bw_ledger is None:
+            return 0
+        try:
+            stats = self.native_client.stats() if callable(getattr(self.native_client, 'stats', None)) else {}
+            cur_bytes = int(stats.get('response_bytes') or stats.get('bytes_rx_total') or 0)
+            with self._lock:
+                delta = cur_bytes - self._last_native_bytes_recorded
+                if delta <= 0:
+                    return 0
+                self._last_native_bytes_recorded = cur_bytes
+            self._bw_ledger.record_bytes('native', delta, ts_ms=ts_ms, bytes_basis='measured', note=note)
+            return delta
+        except Exception:
+            return 0
+
+    def record_ws_bytes(self, byte_count: int, *, ts_ms: Optional[int] = None, note: str = 'c05_ws_stream') -> None:
+        if type(byte_count) is not int or byte_count <= 0:
+            return
+        with self._lock:
+            self._ws_bytes_total += byte_count
+        if self._bw_ledger is not None:
+            try:
+                self._bw_ledger.record_bytes('native', byte_count, ts_ms=ts_ms, bytes_basis='measured', note=note)
+            except Exception:
+                pass
+
+    def poll_native_ticks(self, symbols: Iterable[str], *, include_funding: bool = False, now_ms: Optional[int] = None) -> Dict[str, Any]:
+        """Targeted live native REST acquisition reusing C03BoundedClient + measured bandwidth accounting."""
+        if self.native_client is None:
+            return {'ok': False, 'reason': 'native_client_not_configured', 'updated': [], 'errors': []}
+        syms = sorted({str(s) for s in symbols if s})
+        updated: List[str] = []
+        errors: List[Dict[str, str]] = []
+        for sym in syms:
+            try:
+                raw = self.native_client.get('/fapi/v1/ticker/bookTicker', {'symbol': sym}, tag=f'c05_bt_{sym}')
+                avail = store_mod._now_ms() if now_ms is None else int(now_ms)
+                bid = float(raw['bidPrice'])
+                ask = float(raw['askPrice'])
+                mid = (bid + ask) / 2.0
+                obs = int(raw['time']) if type(raw.get('time')) is int and raw['time'] > 0 else avail
+                mark = mid
+                if include_funding:
+                    try:
+                        pm = self.native_client.get('/fapi/v1/premiumIndex', {'symbol': sym}, tag=f'c05_pm_{sym}')
+                        mark = float(pm.get('markPrice', mid))
+                        pm_obs = int(pm['time']) if type(pm.get('time')) is int and pm['time'] > 0 else avail
+                        if pm.get('lastFundingRate') is not None and pm.get('nextFundingTime'):
+                            self.ingest_funding_snapshot(
+                                sym,
+                                last_funding_rate=float(pm['lastFundingRate']),
+                                mark_price=mark,
+                                next_funding_time_ms=int(pm['nextFundingTime']),
+                                observation_ms=pm_obs,
+                                available_ms=avail,
+                            )
+                    except Exception as exc:
+                        errors.append({'symbol': sym, 'endpoint': '/fapi/v1/premiumIndex', 'error': str(exc)[:160]})
+                self.ingest_tick(
+                    sym, last=mid, bid=bid, ask=ask, mark=mark,
+                    observation_ms=obs, available_ms=avail,
+                    source_lineage={'source': 'binance_fapi_rest', 'path': '/fapi/v1/ticker/bookTicker', 'symbol': sym},
+                )
+                updated.append(sym)
+            except Exception as exc:
+                errors.append({'symbol': sym, 'endpoint': '/fapi/v1/ticker/bookTicker', 'error': str(exc)[:160]})
+        delta_b = self._sync_native_bandwidth(ts_ms=now_ms, note='c05_rest_tick_poll')
+        return {'ok': bool(updated) or not syms, 'updated': updated, 'errors': errors, 'bytes_recorded': delta_b}
+
+    def fetch_native_l2(self, symbol: str, *, limit: int = 50, now_ms: Optional[int] = None) -> Optional[Dict[str, Any]]:
+        """On-demand L2 orderbook snapshot via existing C03BoundedClient (preserving mobile data)."""
+        if self.native_client is None:
+            return None
+        try:
+            book = self.native_client.get('/fapi/v1/depth', {'symbol': symbol, 'limit': int(limit)}, tag=f'c05_l2_{symbol}')
+            avail = store_mod._now_ms() if now_ms is None else int(now_ms)
+            ev = book.get('E', book.get('T')) if isinstance(book, dict) else None
+            obs = int(ev) if type(ev) is int and ev > 0 else avail
+            self.ingest_l2_book(
+                symbol, book, observation_ms=obs, available_ms=avail,
+                source_lineage={'source': 'binance_fapi_rest', 'path': '/fapi/v1/depth', 'limit': int(limit), 'symbol': symbol},
+            )
+            self._sync_native_bandwidth(ts_ms=avail, note=f'c05_l2_{symbol}')
+            return book
+        except Exception:
+            return None
+
+    def shared_bandwidth_summary(self, *, now_ms: Optional[int] = None, daily_target_bytes: int = se.DEFAULT_DAILY_TARGET_BYTES) -> Dict[str, Any]:
+        """Combined rolling 24h bandwidth across Collector V4 + native REST/WS + LLM telemetry."""
+        now = store_mod._now_ms() if now_ms is None else int(now_ms)
+        self._sync_native_bandwidth(ts_ms=now, note='c05_bandwidth_sync')
+        v4_sum = None
+        if self.collector_v4_path is not None:
+            try:
+                from collector_v4 import CollectorV4Reader
+                v4_sum = CollectorV4Reader(self.collector_v4_path).bandwidth_summary(window_ms=se.DAY_MS, now_ms=now)
+            except Exception:
+                v4_sum = None
+        if self._bw_ledger is not None:
+            return self._bw_ledger.rolling_summary(
+                window_ms=se.DAY_MS, now_ms=now, v4_summary=v4_sum, daily_target_bytes=daily_target_bytes,
+            )
+        native_stats = self.native_client.stats() if (self.native_client and callable(getattr(self.native_client, 'stats', None))) else None
+        return se.combined_bandwidth(v4_summary=v4_sum, native_summary=native_stats, daily_target_bytes=daily_target_bytes)
+
+    def evidence_freshness(self, symbol: str, *, now_ms: Optional[int] = None, decision_ms: Optional[int] = None) -> Dict[str, Any]:
+        """Full temporal provenance & eligibility snapshot for a symbol across tick, L2, and V4 lanes."""
+        now = store_mod._now_ms() if now_ms is None else int(now_ms)
+        dec = now if decision_ms is None else int(decision_ms)
+        with self._lock:
+            tk = copy.deepcopy(self._live_ticks.get(symbol))
+            l2 = copy.deepcopy(self._l2_books.get(symbol))
+            v4_flow = copy.deepcopy(self._v4_metrics.get((symbol, 'flow')))
+            v4_prof = copy.deepcopy(self._v4_metrics.get((symbol, 'profile')))
+        out: Dict[str, Any] = {'symbol': symbol, 'now_ms': now, 'decision_ms': dec}
+        if tk:
+            out['tick'] = {
+                **se.timing(tk['observation_end_ms'], tk['available_ms'], decision_ms=dec, now_ms=now),
+                'source_lineage': tk.get('source_lineage'),
+            }
+        else:
+            out['tick'] = None
+        if l2:
+            out['l2'] = {
+                **se.timing(l2['observation_end_ms'], l2['available_ms'], decision_ms=dec, now_ms=now),
+                'source_lineage': l2.get('source_lineage'),
+            }
+        else:
+            out['l2'] = None
+        for lname, rec in (('v4_flow', v4_flow), ('v4_profile', v4_prof)):
+            if rec:
+                out[lname] = {
+                    **se.timing(rec['observation_end_ms'], rec['available_ms'], decision_ms=dec, now_ms=now),
+                    'quality': rec.get('quality'),
+                    'source_lineage': rec.get('source_lineage'),
+                }
+            else:
+                out[lname] = None
         return out
 
     def latest_tick(self, symbol: str) -> Optional[Dict[str, Any]]:
-        return self._live_ticks.get(symbol)
+        with self._lock:
+            tk = self._live_ticks.get(symbol)
+            return copy.deepcopy(tk) if tk else None
 
-    def latest_l2(self, symbol: str) -> Optional[Dict[str, Any]]:
-        return self._l2_books.get(symbol)
+    def latest_l2(self, symbol: str, *, now_ms: Optional[int] = None, max_age_ms: Optional[int] = None) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            rec = self._l2_books.get(symbol)
+            if rec is None:
+                return None
+            rec = copy.deepcopy(rec)
+        if now_ms is not None and max_age_ms is not None:
+            tmeta = se.timing(rec['observation_end_ms'], rec['available_ms'], decision_ms=now_ms, now_ms=now_ms)
+            if tmeta['clock_inconsistent'] or tmeta['eligible_at_decision'] is not True:
+                return None
+            if tmeta['market_age_ms'] is None or tmeta['market_age_ms'] > max_age_ms:
+                return None
+        return rec['book']
 
     def latest_v4(self, symbol: str, lane: Optional[str]) -> Optional[Dict[str, Any]]:
-        if self._v4_outage:
+        with self._lock:
+            if self._v4_outage:
+                return None
+            if lane is not None and (symbol, lane) in self._v4_metrics:
+                return copy.deepcopy(self._v4_metrics[(symbol, lane)])
+            for (s, _l), val in self._v4_metrics.items():
+                if s == symbol:
+                    return copy.deepcopy(val)
             return None
-        if lane is not None and (symbol, lane) in self._v4_metrics:
-            return self._v4_metrics[(symbol, lane)]
-        for (s, _l), val in self._v4_metrics.items():
-            if s == symbol:
-                return val
-        return None
 
 
 class V2MetricView:
-    """Kleene 3-valued view compatible with `c05_engine.eval_expr` for live, V4, and plan metrics."""
+    """Kleene 3-valued view compatible with `c05_engine.eval_expr` for live, V4, and plan metrics.
+
+    Enforces `shared_evidence.timing()` temporal integrity:
+    - Clock-inconsistent observations (availability before observation or future obs) -> Unknown (None).
+    - Evidence not yet available at decision time (`available_ms > t`) -> Unknown (None).
+    - Newly received OLD data (`market_age_ms = t - observation_end_ms > max_age_ms`) -> Unknown (None).
+    """
 
     def __init__(self, hub: SharedEvidenceHub, *, plan_metrics: Optional[Dict[str, float]] = None, wp1_view: Optional[engine.View] = None):
         self.hub = hub
@@ -185,7 +494,14 @@ class V2MetricView:
         max_age = int(m['max_age_ms'])
         if cap.startswith('live.'):
             tk = self.hub.latest_tick(sym)
-            if tk is None or (t - tk['ts_ms']) > max_age or tk['ts_ms'] > t:
+            if tk is None:
+                return None
+            obs = int(tk.get('observation_end_ms', tk['ts_ms']))
+            avail = int(tk.get('available_ms', tk['ts_ms']))
+            tm = se.timing(obs, avail, decision_ms=t, now_ms=t)
+            if tm['clock_inconsistent'] or tm['eligible_at_decision'] is not True:
+                return None
+            if tm['market_age_ms'] is None or tm['market_age_ms'] > max_age:
                 return None
             field = cap.split('.', 1)[1]
             if field == 'spread_bps':
@@ -195,18 +511,23 @@ class V2MetricView:
                 val = tk.get(field)
             if val is None:
                 return None
-            return {'value': str(val), 'event_ms': tk['ts_ms']}
+            return {'value': str(val), 'event_ms': obs, 'available_ms': avail, 'delivery_latency_ms': tm['delivery_latency_ms']}
         if cap.startswith('v4.'):
             rec = self.hub.latest_v4(sym, m.get('lane'))
             if rec is None or rec.get('quality') in ('partial', 'missing', 'unknown', 'stale', 'evicted', 'unavailable'):
                 return None
-            if (t - rec['available_ms']) > max_age or rec['available_ms'] > t:
+            obs = int(rec.get('observation_end_ms', rec['available_ms']))
+            avail = int(rec['available_ms'])
+            tm = se.timing(obs, avail, decision_ms=t, now_ms=t)
+            if tm['clock_inconsistent'] or tm['eligible_at_decision'] is not True:
+                return None
+            if tm['market_age_ms'] is None or tm['market_age_ms'] > max_age:
                 return None
             key = cap.split('.', 1)[1]
             val = rec['values'].get(key)
             if val is None:
                 return None
-            return {'value': str(val), 'event_ms': rec['available_ms']}
+            return {'value': str(val), 'event_ms': obs, 'available_ms': avail, 'delivery_latency_ms': tm['delivery_latency_ms']}
         if cap.startswith('plan.'):
             key = cap.split('.', 1)[1]
             val = self.plan_metrics.get(key)
@@ -548,15 +869,77 @@ class Tier3ConsultationManager:
         if action == 'continue':
             return {'applied': True, 'action': 'continue', 'plan_revision': prec['plan_revision'], 'execution_authorized': False}
         if action == 'confirm_qualitative':
+            # Recalculate decision-critical remaining opportunity before applying delayed pre-entry confirmation!
+            if prec['state'] in ACTIVE_PRE_ENTRY_STATES and current_price is not None:
+                ep = prec['plan'].get('entry_policy') or {}
+                mmc = ep.get('missed_move_cancel') or {}
+                sat = prec['plan'].get('stops_and_targets') or {}
+                sz = prec['plan'].get('sizing_and_costs') or {}
+                rt_bps = float(sz.get('assumed_taker_bps', 5.0)) * 2.0
+                rem_r = compute_dynamic_remaining_r(
+                    direction=prec['direction'] or 'long', current_price=current_price,
+                    invalidation_level=sat.get('invalidation_level'),
+                    target_level=(sat.get('target_levels') or [None])[0],
+                    round_trip_cost_bps=rt_bps,
+                )
+                chase_hit = (
+                    mmc.get('max_chase_level') is not None
+                    and ((current_price > float(mmc['max_chase_level'])) if prec['direction'] == 'long' else (current_price < float(mmc['max_chase_level'])))
+                )
+                rem_hit = (
+                    mmc.get('min_remaining_r_ratio') is not None
+                    and rem_r is not None
+                    and rem_r < float(mmc['min_remaining_r_ratio'])
+                )
+                if chase_hit or rem_hit:
+                    return {
+                        'applied': False,
+                        'validation': {'status': 'hard_incompatible', 'hard_reasons': ['remaining_opportunity_eroded_during_latency'], 'relevance_reasons': []},
+                        'remaining_r_ratio': rem_r,
+                        'execution_authorized': False,
+                    }
             self.store.record_event_idempotent(
                 f't3conf:{plan_id}:{prec["plan_revision"]}:{now}', 'QUALITATIVE_CONFIRMED',
                 plan_id=plan_id, payload={'verdict': response.get('verdict'), 'reason': response.get('reason')}, ts_ms=now,
             )
             return {'applied': True, 'action': 'confirm_qualitative', 'verdict': response.get('verdict'), 'execution_authorized': False}
         if action == 'revise_plan':
+            updates = response.get('updates') or {}
+            # Validate merged revised plan against V2 contract before committing (no invalid ASTs/bounds/code)!
+            merged_plan = copy.deepcopy(prec['plan'])
+            for uk, uv in updates.items():
+                merged_plan[uk] = copy.deepcopy(uv)
+            val_res = compiler.validate_plan_v2(
+                merged_plan, bundle_id=prec['bundle_id'], decision_ms=min(now, int(prec['created_ms'])),
+            )
+            if not val_res['valid']:
+                return {
+                    'applied': False,
+                    'validation': {'status': 'invalid_revision_contract', 'errors': val_res['errors']},
+                    'execution_authorized': False,
+                }
+            # Recalculate decision-critical remaining opportunity on pre-entry revisions
+            if prec['state'] in ACTIVE_PRE_ENTRY_STATES and current_price is not None and not response.get('is_protective'):
+                ep_m = merged_plan.get('entry_policy') or {}
+                mmc_m = ep_m.get('missed_move_cancel') or {}
+                sat_m = merged_plan.get('stops_and_targets') or {}
+                sz_m = merged_plan.get('sizing_and_costs') or {}
+                rem_r = compute_dynamic_remaining_r(
+                    direction=prec['direction'] or 'long', current_price=current_price,
+                    invalidation_level=sat_m.get('invalidation_level'),
+                    target_level=(sat_m.get('target_levels') or [None])[0],
+                    round_trip_cost_bps=float(sz_m.get('assumed_taker_bps', 5.0)) * 2.0,
+                )
+                if mmc_m.get('min_remaining_r_ratio') is not None and rem_r is not None and rem_r < float(mmc_m['min_remaining_r_ratio']):
+                    return {
+                        'applied': False,
+                        'validation': {'status': 'hard_incompatible', 'hard_reasons': ['revised_remaining_r_below_guard'], 'relevance_reasons': []},
+                        'remaining_r_ratio': rem_r,
+                        'execution_authorized': False,
+                    }
             updated = self.store.revise_plan_in_place(
                 plan_id, expected_revision=snapshot['plan_revision'],
-                updates=response.get('updates') or {},
+                updates=updates,
                 reason=response.get('reason') or 'tier3_revision',
                 is_protective=bool(response.get('is_protective', False)),
                 ts_ms=now,
@@ -609,6 +992,113 @@ class Tier3ConsultationManager:
             return {'applied': True, 'action': 'fork_new_plan', 'fork': forked, 'execution_authorized': False}
         raise C05StateError(f'unhandled action: {action}')
 
+    def prepare_async_consultation(
+        self,
+        plan_id: str,
+        *,
+        reason: str,
+        episode_key: str,
+        est_tokens: int = 2000,
+        est_usd: float = 0.02,
+        now_ms: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Reserve budget, snapshot 6 staleness fields, and build a non-blocking host packet.
+
+        Shared by both background-thread consultations AND durable SQLite `host_requests`
+        so Tier 1 deterministic monitoring NEVER blocks waiting on an LLM call.
+        """
+        now = store_mod._now_ms() if now_ms is None else int(now_ms)
+        prec = self.store.get_plan(plan_id)
+        if prec is None or prec['state'] in TERMINAL_STATES:
+            return {'ready': False, 'status': 'skipped_terminal_or_missing', 'execution_authorized': False}
+        tk = self.hub.latest_tick(prec['symbol'])
+        price = tk['last'] if tk else None
+        throttled, why = self.should_throttle_wake(prec, episode_key=episode_key, price=price, now_ms=now)
+        if throttled:
+            return {'ready': False, 'status': 'throttled', 'reason': why, 'execution_authorized': False}
+        prio = self._priority_for(prec, reason)
+        resv = self.store.reserve_consultation_budget(
+            priority=prio, plan_id=plan_id, est_tokens=est_tokens, est_usd=est_usd,
+            max_tokens_24h=self.max_tokens_24h, max_usd_24h=self.max_usd_24h,
+            p0_reserve_fraction=self.p0_reserve_fraction, stage='tier3', purpose=reason, ts_ms=now,
+        )
+        if not resv['approved']:
+            fb = self._execute_fallback(prec, price=price, reason=resv['reason'], now_ms=now)
+            return {'ready': False, 'status': 'budget_fallback', 'budget': resv, 'fallback': fb, 'execution_authorized': False}
+        fresh = self.hub.evidence_freshness(prec['symbol'], now_ms=now, decision_ms=now)
+        tk_ok = bool(fresh.get('tick') and fresh['tick'].get('eligible_at_decision') is True and not fresh['tick'].get('clock_inconsistent'))
+        snap = self.snapshot_6_fields(prec, price=price, data_freshness_ok=tk_ok, now_ms=now)
+        packet = {
+            'plan_id': plan_id, 'plan_revision': prec['plan_revision'], 'state': prec['state'],
+            'plan': prec['plan'], 'position': self.store.get_open_position(plan_id),
+            'decision_ledger': prec['decision_ledger'][-8:], 'wake_reason': reason,
+            'episode_key': episode_key,
+            'live_tick': tk, 'evidence_freshness': fresh,
+            'latest_bulletin': self.store.latest_bulletin(),
+            'staleness_snapshot': snap, 'priority': prio,
+            'execution_authorized': False,
+        }
+        return {
+            'ready': True, 'plan_id': plan_id, 'priority': prio, 'budget_id': resv['budget_id'],
+            'snapshot': snap, 'packet': packet, 'price_at_dispatch': price, 'dispatched_ms': now,
+            'episode_key': episode_key, 'reason': reason, 'execution_authorized': False,
+        }
+
+    def commit_async_consultation(
+        self,
+        *,
+        plan_id: str,
+        budget_id: Optional[str],
+        snapshot: Dict[str, Any],
+        response: Dict[str, Any],
+        episode_key: str = 'async_host',
+        reason: str = 'tier3_async',
+        priority: str = 'P1',
+        dispatched_ms: Optional[int] = None,
+        price_at_dispatch: Optional[float] = None,
+        latency_ms: Optional[float] = None,
+        model: Optional[str] = None,
+        now_ms: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Reconcile budget honestly, log LLM telemetry, validate 6-field staleness, and commit response."""
+        now = store_mod._now_ms() if now_ms is None else int(now_ms)
+        prec = self.store.get_plan(plan_id)
+        if prec is None:
+            raise C05StateError(f'unknown plan_id: {plan_id}')
+        # Honest usage accounting: keep None when host does not expose provider token/USD billing!
+        act_tok = response.get('actual_tokens') if isinstance(response, dict) else None
+        act_usd = response.get('actual_usd') if isinstance(response, dict) else None
+        prompt_tok = response.get('prompt_tokens') if isinstance(response, dict) else None
+        comp_tok = response.get('completion_tokens') if isinstance(response, dict) else None
+        usage_basis = 'measured_host' if (act_tok is not None or act_usd is not None) else 'estimated_unmeasured_host'
+        if budget_id:
+            self.store.reconcile_consultation_budget(
+                budget_id, actual_tokens=act_tok, actual_usd=act_usd, billed=True, usage_basis=usage_basis,
+            )
+        if self.hub.bandwidth_ledger is not None:
+            try:
+                out_b = len(json.dumps(response, ensure_ascii=False).encode('utf-8')) if isinstance(response, dict) else None
+                self.hub.bandwidth_ledger.record_llm_call(
+                    'c05_tier3', reason, model=(model or (response.get('model') if isinstance(response, dict) else None)),
+                    prompt_tokens=prompt_tok, completion_tokens=comp_tok,
+                    latency_ms=latency_ms, estimated_usd=act_usd, run_id=plan_id, output_bytes=out_b, ts_ms=now,
+                )
+            except Exception:
+                pass
+        self._last_wake_by_plan[plan_id] = (dispatched_ms or now, price_at_dispatch, episode_key)
+        tk_after = self.hub.latest_tick(prec['symbol'])
+        px_after = tk_after['last'] if tk_after else price_at_dispatch
+        fresh_after = self.hub.evidence_freshness(prec['symbol'], now_ms=now, decision_ms=now)
+        tk_ok = bool(fresh_after.get('tick') and fresh_after['tick'].get('eligible_at_decision') is True and not fresh_after['tick'].get('clock_inconsistent'))
+        now_after = int(response.get('responded_ms', now)) if isinstance(response, dict) else now
+        applied = self.apply_response(
+            plan_id, snapshot=snapshot, response=response, current_price=px_after, data_freshness_ok=tk_ok, now_ms=now_after,
+        )
+        return {
+            'status': 'completed', 'priority': priority, 'budget_id': budget_id,
+            'usage_basis': usage_basis, 'result': applied, 'execution_authorized': False,
+        }
+
     def consult(
         self,
         plan_id: str,
@@ -620,55 +1110,41 @@ class Tier3ConsultationManager:
         now_ms: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Full budgeted Tier-3 consultation lifecycle with anti-thrashing and deterministic fallback."""
-        now = store_mod._now_ms() if now_ms is None else int(now_ms)
-        prec = self.store.get_plan(plan_id)
-        if prec is None or prec['state'] in TERMINAL_STATES:
-            return {'status': 'skipped_terminal_or_missing', 'execution_authorized': False}
-        tk = self.hub.latest_tick(prec['symbol'])
-        price = tk['last'] if tk else None
-        throttled, why = self.should_throttle_wake(prec, episode_key=episode_key, price=price, now_ms=now)
-        if throttled:
-            return {'status': 'throttled', 'reason': why, 'execution_authorized': False}
-        prio = self._priority_for(prec, reason)
-        resv = self.store.reserve_consultation_budget(
-            priority=prio, plan_id=plan_id, est_tokens=est_tokens, est_usd=est_usd,
-            max_tokens_24h=self.max_tokens_24h, max_usd_24h=self.max_usd_24h,
-            p0_reserve_fraction=self.p0_reserve_fraction, stage='tier3', purpose=reason, ts_ms=now,
+        prep = self.prepare_async_consultation(
+            plan_id, reason=reason, episode_key=episode_key, est_tokens=est_tokens, est_usd=est_usd, now_ms=now_ms,
         )
-        if not resv['approved']:
-            # Execute strategy-authored deterministic fallback on budget exhaustion!
-            fb = self._execute_fallback(prec, price=price, reason=resv['reason'], now_ms=now)
-            return {'status': 'budget_fallback', 'budget': resv, 'fallback': fb, 'execution_authorized': False}
+        if not prep.get('ready'):
+            return prep
+        now = prep['dispatched_ms']
+        prec = self.store.get_plan(plan_id)
+        price = prep['price_at_dispatch']
         if not callable(self.tier3_llm_fn):
-            self.store.reconcile_consultation_budget(resv['budget_id'], billed=False)
+            self.store.reconcile_consultation_budget(prep['budget_id'], billed=False)
             fb = self._execute_fallback(prec, price=price, reason='llm_unavailable', now_ms=now)
             return {'status': 'llm_unavailable_fallback', 'fallback': fb, 'execution_authorized': False}
 
-        snap = self.snapshot_6_fields(prec, price=price, data_freshness_ok=(tk is not None), now_ms=now)
-        self._in_flight[plan_id] = resv['budget_id']
+        self._in_flight[plan_id] = prep['budget_id']
+        t0 = time.perf_counter()
         try:
-            packet = {
-                'plan_id': plan_id, 'plan_revision': prec['plan_revision'], 'state': prec['state'],
-                'plan': prec['plan'], 'position': self.store.get_open_position(plan_id),
-                'decision_ledger': prec['decision_ledger'][-8:], 'wake_reason': reason,
-                'live_tick': tk, 'latest_bulletin': self.store.latest_bulletin(),
-                'staleness_snapshot': snap, 'priority': prio,
-            }
-            resp = self.tier3_llm_fn(packet)
-            self.store.reconcile_consultation_budget(
-                resv['budget_id'],
-                actual_tokens=resp.get('actual_tokens', est_tokens) if isinstance(resp, dict) else est_tokens,
-                actual_usd=resp.get('actual_usd', est_usd) if isinstance(resp, dict) else est_usd,
-                billed=True,
+            resp = self.tier3_llm_fn(prep['packet'])
+            lat_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+            return self.commit_async_consultation(
+                plan_id=plan_id, budget_id=prep['budget_id'], snapshot=prep['snapshot'], response=resp,
+                episode_key=episode_key, reason=reason, priority=prep['priority'],
+                dispatched_ms=now, price_at_dispatch=price, latency_ms=lat_ms, now_ms=now,
             )
-            self._last_wake_by_plan[plan_id] = (now, price, episode_key)
-            tk_after = self.hub.latest_tick(prec['symbol'])
-            px_after = tk_after['last'] if tk_after else price
-            now_after = int(resp.get('responded_ms', now)) if isinstance(resp, dict) else now
-            applied = self.apply_response(plan_id, snapshot=snap, response=resp, current_price=px_after, data_freshness_ok=(tk_after is not None), now_ms=now_after)
-            return {'status': 'completed', 'priority': prio, 'budget_id': resv['budget_id'], 'result': applied, 'execution_authorized': False}
         except Exception as exc:
-            self.store.reconcile_consultation_budget(resv['budget_id'], actual_tokens=est_tokens, actual_usd=est_usd, billed=True)
+            self.store.reconcile_consultation_budget(
+                prep['budget_id'], actual_tokens=None, actual_usd=None, billed=True, usage_basis='estimated_unmeasured_host',
+            )
+            if self.hub.bandwidth_ledger is not None:
+                try:
+                    self.hub.bandwidth_ledger.record_llm_call(
+                        'c05_tier3', reason, latency_ms=round((time.perf_counter() - t0) * 1000.0, 3),
+                        run_id=plan_id, error=f'{type(exc).__name__}:{str(exc)[:120]}', ts_ms=now,
+                    )
+                except Exception:
+                    pass
             fb = self._execute_fallback(prec, price=price, reason=f'llm_error:{type(exc).__name__}', now_ms=now)
             return {'status': 'llm_error_fallback', 'error': str(exc)[:200], 'fallback': fb, 'execution_authorized': False}
         finally:
@@ -730,13 +1206,28 @@ class Tier1Worker:
             clocks = plan.get('clocks') or {}
             sat = plan.get('stops_and_targets') or {}
             stop_lv = pos.get('stop_level') or sat.get('stop_level') or sat.get('invalidation_level')
-            # Deterministic protective stop check
+            # Cadence-matched funding settlement accrual while position is OPEN
+            fund = self.hub.latest_funding(prec['symbol'])
+            if fund is not None and fund.get('next_funding_time_ms') and now >= int(fund['next_funding_time_ms']):
+                if pos.get('last_funding_ms') is None or int(fund['next_funding_time_ms']) > int(pos['last_funding_ms']):
+                    fres = self.shadow.accrue_funding(
+                        position_id=pos['position_id'],
+                        settlement_ts_ms=int(fund['next_funding_time_ms']),
+                        rate_pct=float(fund['rate_pct']),
+                        mark_price=float(fund['mark_price']),
+                        cadence_hours=float(fund.get('cadence_hours', 8.0)),
+                    )
+                    if fres.get('status') == 'accrued':
+                        actions.append({'plan_id': pid, 'action': 'funding_accrued', 'result': fres})
+            # Deterministic protective stop check (uses fresh L2 <= 15s else explicit synthetic_fallback)
             if stop_lv is not None:
                 hit_stop = (price <= float(stop_lv)) if pos['direction'] == 'long' else (price >= float(stop_lv))
                 if hit_stop:
                     fill = shadow_mod.compute_market_fill_price(
                         direction=pos['direction'], is_entry=False, reference_price=price,
-                        notional_usd=pos['qty_remaining'] * price, l2_book=self.hub.latest_l2(prec['symbol']), symbol=prec['symbol'],
+                        notional_usd=pos['qty_remaining'] * price,
+                        l2_book=self.hub.latest_l2(prec['symbol'], now_ms=now, max_age_ms=15_000),
+                        symbol=prec['symbol'],
                     )
                     res = self.shadow.exit_position(
                         position_id=pos['position_id'], event_id=f't1stop:{pos["position_id"]}:{now}',
@@ -757,7 +1248,9 @@ class Tier1Worker:
                         frac = 1.0 if act in ('EXIT', 'TIME_STOP') else float(mr.get('fraction', 0.5))
                         fill = shadow_mod.compute_market_fill_price(
                             direction=pos['direction'], is_entry=False, reference_price=price,
-                            notional_usd=pos['qty_remaining'] * frac * price, l2_book=self.hub.latest_l2(prec['symbol']), symbol=prec['symbol'],
+                            notional_usd=pos['qty_remaining'] * frac * price,
+                            l2_book=self.hub.latest_l2(prec['symbol'], now_ms=now, max_age_ms=15_000),
+                            symbol=prec['symbol'],
                         )
                         res = self.shadow.exit_position(
                             position_id=pos['position_id'], event_id=f't1mgmt:{pos["position_id"]}:{mr["id"]}',
@@ -766,6 +1259,7 @@ class Tier1Worker:
                         )
                         actions.append({'plan_id': pid, 'action': act, 'rule_id': mr['id'], 'result': res})
                         if res['status'] == 'closed':
+                            pos = None
                             break
                         prec = self.store.get_plan(pid) or prec
                         pos = self.store.get_open_position(pid) or pos
@@ -781,6 +1275,27 @@ class Tier1Worker:
                             actions.append({'plan_id': pid, 'action': 'MOVE_PROTECTION', 'new_stop_level': mr['new_stop_level']})
                     elif act == 'REASSESS':
                         wake_candidates.append({'plan_id': pid, 'reason': f'mgmt_reassess:{mr["id"]}', 'episode_key': f'mgmt:{mr["id"]}'})
+            if pos is None:
+                continue
+            # Final destination target check if open position reached final target_levels[-1]
+            t_levels = sat.get('target_levels') or []
+            if t_levels:
+                final_tgt = float(t_levels[-1])
+                hit_tgt = (price >= final_tgt) if pos['direction'] == 'long' else (price <= final_tgt)
+                if hit_tgt:
+                    fill = shadow_mod.compute_market_fill_price(
+                        direction=pos['direction'], is_entry=False, reference_price=price,
+                        notional_usd=pos['qty_remaining'] * price,
+                        l2_book=self.hub.latest_l2(prec['symbol'], now_ms=now, max_age_ms=15_000),
+                        symbol=prec['symbol'],
+                    )
+                    res = self.shadow.exit_position(
+                        position_id=pos['position_id'], event_id=f't1tgt:{pos["position_id"]}:{now}',
+                        exit_price=fill['fill_price'], fraction=1.0, reason='tier1_final_target',
+                        slippage_model=fill['slippage_model'], slippage_bps=fill['slippage_bps'], ts_ms=now,
+                    )
+                    actions.append({'plan_id': pid, 'action': 'target_exit', 'result': res})
+                    continue
             # Independent position_management_horizon_ts / reassessment_deadline_ts checks
             # NOTE: entry_expiry_ts NEVER closes an active open position!
             if clocks.get('position_management_horizon_ts') and now >= clocks['position_management_horizon_ts']:
@@ -847,8 +1362,11 @@ class Tier1Worker:
             if wakes.get('trigger_expr') is not None and engine.eval_expr(wakes['trigger_expr'], metrics_map, view, now) is True:
                 wake_candidates.append({'plan_id': pid, 'reason': 'authored_wake_expr', 'episode_key': 'wake_expr'})
 
-            # Dynamic monitoring profile update
+            # Dynamic monitoring profile update (persisted without burning plan_revision!)
             new_tier = compute_profile_tier(prec['direction'] or 'long', price, rlo, rhi, has_open_position=False)
+            if new_tier != prec['profile_tier']:
+                self.store.update_profile_tier(pid, new_tier, ts_ms=now)
+                prec['profile_tier'] = new_tier
             in_region = (rlo <= price <= rhi)
             conf_val = engine.eval_expr(plan.get('confirmation_expr'), metrics_map, view, now) if plan.get('confirmation_expr') else True
             if in_region and conf_val is True:
@@ -889,7 +1407,9 @@ class Tier1Worker:
                     else:
                         mres = shadow_mod.compute_market_fill_price(
                             direction=prec['direction'] or 'long', is_entry=True, reference_price=price,
-                            notional_usd=notional, l2_book=self.hub.latest_l2(prec['symbol']), symbol=prec['symbol'],
+                            notional_usd=notional,
+                            l2_book=self.hub.latest_l2(prec['symbol'], now_ms=now, max_age_ms=15_000),
+                            symbol=prec['symbol'],
                         )
                         fill_px, is_maker, sl_model, sl_bps, f_conf = mres['fill_price'], False, mres['slippage_model'], mres['slippage_bps'], mres['fill_confidence']
                         fill_notional = round(notional * float(mres.get('filled_fraction', 1.0)), 6)
