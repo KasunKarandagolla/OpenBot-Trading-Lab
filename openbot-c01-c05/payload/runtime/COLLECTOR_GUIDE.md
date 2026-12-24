@@ -1,100 +1,32 @@
-# Native executed-market intelligence — operational selection policy (RC3)
+# Native Executed-Market Intelligence — Collector V4 Policy (P03)
 
-This is the active, provider-neutral evidence acquisition policy. Supersedes older
-provider-first language. Preserve C01–C05 methodology and native independence.
-No data provider is a hard dependency for a complete native research attempt.
-An unresolvable specialist-required inference stays unresolved.
+This is the active evidence acquisition policy for **Hosted Collector V4 + Local Rust Plugin V1** (`collector-plugin.exe`, `collector_v4.sqlite3`). **Basis is permanently retired** from active runtime dependencies and tools (read-only `basis_detail` remains for archived historical artifacts only). No single data source is a hard dependency for a complete native research attempt; an unresolvable specialist-required claim stays unresolved.
 
 ## Actual tools and ownership
-- Native Binance remains primary for closed candles, live quote/depth/slippage,
-  indicative and settled funding, OI and contract metadata. Native exact
-  quote/base anchored VWAP can be sufficient without requesting trade data.
-- Collector is a preferred **supporting** source of executed Binance USD-M
-  aggregate-trade flow and auction information when its window fits. It is NOT
-  independent of Binance, does not measure L2, OI, liquidations, funding, actor
-  identity or spot/cross-venue flow. Basis remains an optional gap-specific
-  specialist (historical, missing high resolution, multi-venue, confirmation).
-  No automatic provider fallback or second copy of the same data. Prefer proven
-  qualified facts over newly acquired incomplete facts; never lower G1.
-- Owner-only `collector_admin.py --settings <bound-settings> status` is read-only;
-  `sync --authorize-public-network --limit 8` imports one bounded batch from
-  both HTTPS endpoints into state/jackal_market_v3.sqlite3. Requires explicit
-  collector_enabled=true, public_network_authorized=true and network flag.
-  Env-only four JACKAL_COLLECTOR_* values in vault; no tokens in configs.
-  Sync before research, or while lease idle on an owner-approved deterministic
-  schedule, not during an active research lease. No scheduler auto-installed.
-  If limited, repeat bounded sync on owner-approved budget or retain gaps;
-  no continuous LLM polling. Full catch-up may need multiple invocations.
-- Run start pins local file generation, manifest and receipt digest. C01/C03
-  use the same run config binding; if file changes or is busy, queries fail
-  unavailable, existing run handles remain frozen. No multi-GB per-run copy.
-  Only live_closed verified receipt contexts enable new cache queries. Offline
-  C04 consumes frozen result handles, not a later cache lookup.
-- `collector_market(start_ms,end_ms,symbols?)` broad 5m summaries (max one day),
-  full authorized native universe by default, unassigned/missing remain explicit.
-  `collector_cards(symbols,lane,start_ms,end_ms,detail=false)` up to 16 symbols,
-  single lane/window. Lanes: flow 5m; profile 15m (can contain pressure fragments);
-  benchmark 1m BTC/ETH; focus 1m prospectively leased; daily closed UTC day.
-  `detail=true` one symbol, full observed ladder/CVD/receipt proof retained;
-  `collector_detail(handle,field,offset,limit)` pages levels, cvd or proof.
-  `render_executed_flow` supports detailed card, observed price ladder only
-  (highest 80 observed levels displayed if truncated, full raw handle retained).
-  Numerical display conversion is not new precision. Reuse current-run handles
-  across C01/C03; no raw arrays in ordinary LLM context. For broad queries use
-  inspect_result_table selected columns, slices, distributions, join_results
-  on compatible same-window observations. Broad summaries do not replace C03
-  independent 4h/1h/15m native discovery.
-- Owner-only `focus-qualification --authorize-public-network SHARD SYMBOL ... --ttl 900`
-  is explicit prospective qualification with idle lease, max 8/shard, max 7200s,
-  replacement of current list; starts next minute. C05 WP1 cannot invoke live
-  focus, sync, Basis, orders, or watch loops; describe possible WP2 needs only.
-  Never run standalone client mutation directly during a research run.
+- **Native Binance** remains primary for closed candles, live quote/depth/slippage (`native_l2_depth`), indicative and settled funding (`fundingInfo` cadence), OI, and contract metadata.
+- **Collector V4** (`collector_v4.sqlite3`, WAL mode, `0 MB` extra OpenBot network cost) is the active local executed Binance USD-M aggregate-trade source across four retained lanes:
+  - `benchmark` (`1m`, BTC/ETH, default retention `3d`),
+  - `flow` (`5m`, broad universe, default retention `7d`),
+  - `profile` (`15m`, exact price-ladder volume profiles, default retention `3d`),
+  - `daily` (`14d` daily rollups).
+  - `focus` lane remains **disabled** unless separately justified and qualified.
+- Access `collector_v4.sqlite3` strictly via short-lived read-only WAL transactions (`collector_v4.py` / `CollectorV4Reader`) or `collector-plugin` read-only CLI (`status --integrity`, `coverage`, `range --format jsonl`). **Legacy V3 `collector_admin.py` refuses V4 databases** (exit 2) — never run V3 sync or DELETE-journal mutations against V4.
+- `collector_market(start_ms, end_ms, symbols?)`: broad `5m` executed-flow summaries (default full authorized native universe; unassigned/missing remain explicit).
+- `collector_cards(symbols, lane, start_ms, end_ms, detail=false)`: up to 16 symbols on a single lane/window. `detail=true` selects one symbol with full observed exact ladder/CVD/receipt proof retained on disk; `collector_detail(handle, field, offset, limit)` pages levels, CVD, or proof. `render_executed_flow` renders a detailed single-window ladder (highest 80 observed levels displayed if truncated; full handle retained).
+- Use `collector_reconcile(handle, lane)` for aligned retained `15m`/`1h`/`4h` native-window total base/quote and taker-buy base diagnostics.
 
-## Interpret and qualify
-UTC aligned half-open [start,end) with end <= cutoff+1. Use explicit session,
-swing or event anchor; don't combine lanes, overlapping intervals, boots or
-grids. A collector summary has raw integer units (grid=[price_scale,qty_scale,
-tick_units]); price/10^price_scale, base volume/10^qty_scale, quote by both.
-delta_fraction is a numerator/denominator, not percent. VWAP fraction in scaled
-price units; display price is divided by price scale. CVD is window-relative;
-without complete coverage it is partial, not a zero-filled measure. Volume
-profile uses base volume, 70% occupied-bin expansion with deterministic lower
-tie; not interchangeable with different quote-volume/bucketing conventions.
-Single-window footprint does not show intrabar sequence or resting liquidity.
-Chronological CVD comes from records/fragments (not individual trade timing).
-Absorption/exhaustion are hypotheses based on effort vs price progress and
-structure, never proof of passive/hidden orders. Keep OI quantity/notional and
-funding cadence semantics separate. BTC/ETH deserve richer investigation when
-regime-relevant, not fixed quotas; altcoin windows depend on question.
+## Temporal integrity, provenance & shard health
+- UTC aligned half-open windows `[start, end)` with `end <= cutoff + 1`. Keep raw integer scales lossless (Rust plugin stores big integers as minimal-length blobs decoded by `collector_v4.py`).
+- Every V4 response carries `observation_end_ms`, `available_ms`, `coverage_intervals`, `gaps`, and `shard_health`. Availability basis is explicit: receipt timestamps or daily-lineage `built_ms` establish real availability; window-end fallback without receipt/lineage stays `availability_known=False` / `eligible_at_decision=None`.
+- Missing windows are tagged `missing`/`partial`—never coerced to zero volume or zero flow. During a single-shard outage, label affected symbols explicitly (e.g., `v4_unavailable_native_only`) and evaluate native evidence fairly without penalizing unavailable V4 coverage.
+- **No intent labels from code:** Objective primitives (`v4_flow_breadth`, `v4_delta_displacement`, `poc_migration_velocity`, `lvn_zones`, `developing_structure`, `flow_oi_co_movement`) return measurements only; interpreting absorption, liquidation, or participant intent belongs to the Market Researcher.
 
-Every collector artifact and collector-dependent derivative is explicitly
-quarantined as collector_supporting_only; observed_contiguous_not_reconciled
-is NOT complete_reconciled. Partial/missing remain distinct per row; compare
-against native closed-klines independently in qualification. Use collector_reconcile(handle,lane) for aligned retained 15m/1h/4h native-window total base/quote and taker-buy base diagnostics. No automatic
-promotion even if selected totals happen to agree; no taker-buy quote or independent per-price proof. No synthetic native/Basis
-alias or override to bypass the existing strict C04/G1 validator. Keep native
-authoritative evidence separate from collector diagnostics when publishing
-boundaries or scenario conditions. If a joined table/dossier contains collector
-dependencies it is supporting only in this release. Use native handles for
-authoritative exact_checks; C04 artifact_unqualified for diagnostic handles.
-No direct collector C05 rule/metric binding, live C05, or new route.
+## Cross-component usage
+- **C01:** Read broad `5m` flow breadth, benchmark `1m`/`15m` cards, and `14d` daily session value migration; express benchmark boundaries as operational regime-transition conditions.
+- **C02:** Frame full-universe anticipatory lenses regardless of V4 shard outages; note where V4 flow/profile observations sharpen discrimination.
+- **C03:** Reuse C01 handles; run broad independent native discovery (`4h`/`1h`/`15m`), then targeted V4 cards (including quiet/contrary controls) and `batch_candidate_bundle` for shortlisted candidates.
+- **C04:** Qualified V4 `15m` profiles (`POC`/`VAH`/`VAL`/LVN; `profile`/`benchmark` alias to `15m`, `daily` aliases to `1d`) and cross-TF native levels may bind as authoritative references when provenance, coverage, and `available_ms <= decision_ms` hold. `5m` flow/focus summaries remain supporting flow observations. Do not mutate `collector_v4.sqlite3` from C04.
+- **C05:** Tier 1/2 reads V4 via short-lived WAL queries (implementation in P05; no live execution in P03).
 
-C01: read 5m market distribution and benchmark minute/profile cards when useful.
-C02: prioritize full market hypotheses regardless of provider failure.
-C03: reuse C01 handles; broad independent discovery, then targeted cards on
-decisive episodes, including quiet/contrary controls. Pass only pertinent
-collector handles to candidate_dossier; cite them in report and specialist_review.
-Record gap, reason and whether Basis adds genuinely different qualified evidence.
-C04: inspect frozen diagnostic cards, use native slippage/funding and G1
-qualified boundaries; never call remote collectors or move cutoff.
-C05: offline proposal/replay only. Preserve original predicates and explicit
-unknowns; no readiness based on a collector diagnostic.
-
-Storage maxima and limitations are in COLLECTOR_V3_CONTRACT.md; availability
-depends on actual observed coverage, age/cap evictions, clock and boot. Cached
-read proofs are hashes and matching segment receipt candidates; not proof of
-exchange completeness. Daily rows derived locally; underlying source segments
-may age out. If Jackal offline beyond collector retention, history can be lost.
-If one endpoint goes down, sync may stop; no unsupported single-shard failover
-claim. Native C01–C04 continues; never hide missing shard. Production-routable
-false. Full host test and 24h actual Northflank retrieval acceptance required.
+## Bandwidth & honesty
+- Do not tune Collector V4 caps before measuring integrated 24h usage across V4 + native + LLM against the configurable `150 MB/day` target. Always label MB (`10^6`) vs. MiB (`2^20`) and leave unmeasured sources (including LLM usage without a host source) explicitly `unmeasured`/`None`.

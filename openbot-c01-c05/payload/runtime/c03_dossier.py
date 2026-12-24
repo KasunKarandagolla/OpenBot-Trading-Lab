@@ -188,6 +188,48 @@ def evaluate_pre_publication_reassessment(
 
 
 DOSSIER_SCHEMA = 'openbot-c03-candidate-dossier-v1'
+PACKET_SCHEMA = 'openbot-c04-candidate-packet-v1'
+
+
+def handover_candidate_packet(item, tier, cutoff_ms):
+    """Compact per-candidate packet synthesized from a validated handover item.
+
+    Used when a priority/reserve candidate has no evidence-qualified
+    candidate_dossier artifact: C04 still starts from complete structured
+    context (thesis, cross-TF references, liquidity/positioning summary,
+    rivals, dependency links, handle pointers) instead of an empty
+    candidate_dossiers list, and drills into handles only for anomalies.
+    The packet is explicitly NOT evidence-qualified measurement content.
+    """
+    if not isinstance(item, dict):
+        raise ValueError('handover item must be an object')
+    return {
+        'schema': PACKET_SCHEMA,
+        'packet_kind': 'handover_packet_not_evidence_qualified',
+        'opportunity_id': item.get('opportunity_id'),
+        'symbol': item.get('symbol'),
+        'horizon': item.get('horizon'),
+        'inherited_tier': tier,
+        'conditional_direction': item.get('conditional_direction'),
+        'thesis': item.get('thesis'),
+        'origin_and_stage': item.get('origin_and_stage'),
+        'cross_tf_references': list(item.get('nearby_references') or ()),
+        'liquidity_positioning_summary': item.get('liquidity_positioning_summary') or {},
+        'rivals': list(item.get('competing_interpretations') or ()),
+        'reconsideration_conditions': list(item.get('reconsideration_conditions') or ()),
+        'remaining_consequential_question': item.get('remaining_consequential_question'),
+        'dependency_links': list(item.get('dependency_links') or ()),
+        'cluster_ids': list(item.get('cluster_ids') or ()),
+        'evidence_handles': list(item.get('evidence_handles') or ()),
+        'dossier_handles': list(item.get('dossier_handles') or ()),
+        'cutoff_ms': cutoff_ms,
+        'qualified': False,
+        'limitations': [
+            'Synthesized from the validated C03 handover item at C04 preparation; '
+            'not an evidence-qualified candidate_dossier artifact. Measurements '
+            'must be read from evidence_handles (eligible artifacts only).'
+        ],
+    }
 
 
 def qualify_candidate_dossiers(handover, artifact_loader, *, expected_cutoff_ms):

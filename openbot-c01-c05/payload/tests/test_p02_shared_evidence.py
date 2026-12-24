@@ -48,7 +48,7 @@ class DedupTests(unittest.TestCase):
     def test_closed_anchored_request_deduped_once(self):
         t = MetaTransport()
         c = core.BoundedClient(t, max_attempts=10)
-        p = {'symbol': 'BTCUSDT', 'interval': '1h', 'limit': 2, 'endTime': 999}
+        p = {'symbol': 'BTCUSDT', 'interval': '1h', 'limit': 2, 'endTime': 3599999}
         a = c.get('/fapi/v1/klines', p)
         a.append({'mutated': True})
         b = c.get('/fapi/v1/klines', dict(p))
@@ -74,8 +74,8 @@ class DedupTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             ledger = acq.SharedLedger(Path(td) / 'ledger.json', run_id='p02', max_attempts=10)
             c = acq.C03BoundedClient(t, max_attempts=10, ledger=ledger)
-            c.get('/fapi/v1/klines', {'symbol': 'BTCUSDT', 'interval': '1h', 'limit': 2, 'endTime': 999})
-            c.get('/fapi/v1/klines', {'symbol': 'BTCUSDT', 'interval': '1h', 'limit': 2, 'endTime': 999})  # dedup hit: no transfer
+            c.get('/fapi/v1/klines', {'symbol': 'BTCUSDT', 'interval': '1h', 'limit': 2, 'endTime': 3599999})
+            c.get('/fapi/v1/klines', {'symbol': 'BTCUSDT', 'interval': '1h', 'limit': 2, 'endTime': 3599999})  # dedup hit: no transfer
             s = ledger.summary()
             self.assertEqual(s['bytes_rx_total'], 123)
             self.assertEqual(s['transfers_total'], 1)
@@ -285,7 +285,7 @@ class ClosureDedupTests(unittest.TestCase):
     def test_dedup_hit_reports_original_retrieved_ms(self):
         t = MetaTransport()
         c = core.BoundedClient(t, max_attempts=10)
-        p = {'symbol': 'BTCUSDT', 'interval': '1h', 'limit': 2, 'endTime': 999}
+        p = {'symbol': 'BTCUSDT', 'interval': '1h', 'limit': 2, 'endTime': 3599999}
         c.get('/fapi/v1/klines', p)
         self.assertIsNone(c.pop_cache_meta())  # a fetch, not a hit
         c.get('/fapi/v1/klines', dict(p))
@@ -305,7 +305,7 @@ class ClosureDedupTests(unittest.TestCase):
 
         t = SlowTransport()
         c = core.BoundedClient(t, max_attempts=10)
-        p = {'symbol': 'BTCUSDT', 'interval': '1h', 'limit': 2, 'endTime': 999}
+        p = {'symbol': 'BTCUSDT', 'interval': '1h', 'limit': 2, 'endTime': 3599999}
         results = []
         threads = [threading.Thread(target=lambda: results.append(c.get('/fapi/v1/klines', dict(p))))
                    for _ in range(4)]

@@ -2,548 +2,552 @@
   "version": "1.3.2-rc3",
   "files": {
     "c01/contracts/MARKET_CONTEXT_CONTRACT.md": {
-      "sha256": "8319c8613f088231dfe8caadbeade70359ce91575f6981712d510614e956887f",
-      "bytes": 4196
+      "sha256": "60e2528024d5204477869bfb22fb8c7061a96894010e516293e9b9371e645922",
+      "bytes": 4229
     },
     "c01/knowledge/01_MASTER_INTELLIGENCE.md": {
-      "sha256": "8d2939fe59778f21eefdfdb978bcb6e9d7157d13a15c09a201b97e9f74920dac",
-      "bytes": 22315
+      "sha256": "b7f5272e06c36d927465ead7cb52921c9a1fe5f113c7efff3c31d3ed92237f12",
+      "bytes": 22513
     },
     "c01/knowledge/05_CRITICAL_ASSESSMENT.md": {
-      "sha256": "1e2e432dab32ab08e0a0153ed6630cc85544e4efad789dfef39b5b09c1ec098d",
-      "bytes": 12386
+      "sha256": "2f330ee06a70a66b82d7565c8d2bba1e185f43be8b04d49e57c60a811c29ce86",
+      "bytes": 12445
     },
     "c01/runtime/computational_core/README.md": {
-      "sha256": "bce3bbac920cc36f7f1dec53683de241a37b60b0ff63b203838d607f4af01ab5",
-      "bytes": 10610
+      "sha256": "a3abe6d2b579da53131a6efedf5cbffd2dafcff0d16c9c7d617c7efdb8411e0c",
+      "bytes": 10703
     },
     "c01/runtime/skills/openbot-market-context/SKILL.md": {
-      "sha256": "8ca03c2e209eb95e08be4305e333e8effce56f807d8a2b9bfa5bcf4a93428335",
-      "bytes": 18585
+      "sha256": "8ecc4fd75e51d007cfa4f8fb75f1c697881ef4778d6a89694bd64c98de52e54c",
+      "bytes": 18655
     },
     "c01/verification/PROVIDER_SEMANTICS.md": {
-      "sha256": "d4ecf30ca2a39c6920eb2cff29a36605eeec0dacb1f21788728eaca05f874a42",
-      "bytes": 1722
+      "sha256": "682eb75b68a5b2b7615fa18d93e98978d47a9b6b36ba24d5934fa1416bddd609",
+      "bytes": 1731
     },
     "requirements.txt": {
-      "sha256": "1cdd56b452b0ab1113abed4084f42848fc575a2d9b36cde53ab4e57ec1471ed8",
-      "bytes": 117
+      "sha256": "f6e5975e01097b471ccca3e4c4c3c8602a505bddc2e313cec1ac25dd8cdc4c79",
+      "bytes": 120
     },
     "runtime/BASIS_SPECIALIST_GUIDE.md": {
-      "sha256": "4610c4b8493e8e7804c29670058ff5cefbd4613b4952270742feae3df6cb7424",
-      "bytes": 6613
+      "sha256": "b242c89cef4cfa5fb2c0b583c868cee2107d2e5cd74336a9832ae5ed65438205",
+      "bytes": 6637
     },
     "runtime/C01_INTELLIGENCE_ADDENDUM.md": {
-      "sha256": "4e230841abd165843ab56f5f4aab2b789e2f7b6aebbdb690cb82c59b4e96f019",
-      "bytes": 3220
+      "sha256": "81e6b3a4d39f73d8577cc9b8889035734c9f9db56825d8630df7d1e9b976e063",
+      "bytes": 4219
     },
     "runtime/C02_GUIDANCE.md": {
-      "sha256": "9543d9116a4cbcec7f1f99e077c19da6952665dedcb9d11cbf5503d474c421fa",
-      "bytes": 2112
+      "sha256": "4636715cb06695d9055c6bfe809392128e4c6ebe91a52fb279d5b39e20d25210",
+      "bytes": 2858
     },
     "runtime/C03_RESEARCH_GUIDANCE.md": {
-      "sha256": "3fc384ca0ea86913ab589a36d91dfc02095f56944129b856d81960f0e98a466a",
-      "bytes": 6246
+      "sha256": "a700bfe914f640b3398d137b8d1e35b8dcb6595b1a88d6c172e5dec851e9da93",
+      "bytes": 7663
     },
     "runtime/C03_TRANSLATION_EXAMPLES.md": {
-      "sha256": "dc4de01325c116bad37188bf3e74f0bdf6e38ad3092416545f4508e631519231",
-      "bytes": 2536
+      "sha256": "1dea99ef645ba9a670211441e215934fe58813f3d2a467ef666ab9b44ea4e018",
+      "bytes": 2547
     },
     "runtime/C04_DRAFT_CONTRACT.md": {
-      "sha256": "36238d0dd4cc98494b4780019ede1c6cb13bacc963254663574605cc7867493f",
-      "bytes": 11514
+      "sha256": "7dda7b91f5d7c23b0b93ae262a67fe880fde6ead80f3cb6f658bcc59ae813291",
+      "bytes": 12406
     },
     "runtime/C04_REASONING_EXAMPLES.md": {
-      "sha256": "a18d398024f7599c8e22664166b3c434dffa720d456b17d793922f159d9fd280",
-      "bytes": 4488
+      "sha256": "6df2de86d3bcffb2be5c7295a7fdecb3107ce4a88e19028a703e6d996886e352",
+      "bytes": 4508
     },
     "runtime/C04_RESEARCH_GUIDANCE.md": {
-      "sha256": "f30e044d3bc5677c0dfb3f9360221ce246a4e8d88dea53bdaf094f54f2104a4e",
-      "bytes": 8071
+      "sha256": "dc05424645818c588c5070a923700e1a5592f7f8ade09a400add48cdb823e95e",
+      "bytes": 9202
     },
     "runtime/COLLECTOR_GUIDE.md": {
-      "sha256": "69ef7ccf4d51f99e86e1ee43121517122bb8613f52f7f256a8699388093dd823",
-      "bytes": 7289
+      "sha256": "8b97beea9fcff772378e180f42494fe56be9b39ce6de483c0f2ae1983e5f1d93",
+      "bytes": 4846
     },
     "runtime/COLLECTOR_V3_CONTRACT.md": {
-      "sha256": "56e62a622d8e9d8e2ebe4bb6645ec3410a0c9e017a99c42fe59d14e1cbc0a4cc",
-      "bytes": 13554
+      "sha256": "74efd55fe32254abcf611e4a81d1081947657646fc961d2375249fe45a77df5d",
+      "bytes": 13757
     },
     "runtime/COMMON_RESEARCH_MISSION.md": {
-      "sha256": "278def7457ca061ce2392bea00cdfdb9e987ca2b08f2ef8bdddd075803623a34",
-      "bytes": 1538
+      "sha256": "f6a5aa28e94b1190276cd74ee3bc355026dbb32c92446dc599ce4066e4aee523",
+      "bytes": 1542
     },
     "runtime/Dockerfile": {
-      "sha256": "f381391dddf22cefdefa4317b09e83bedb78880ce60c3e9125ba15ec590106f4",
-      "bytes": 284
+      "sha256": "488c6bbc67fc03a05b3d68782c13d2593d08e4aa3586db84ad53dc98537a001f",
+      "bytes": 291
     },
     "runtime/METHOD_LENSES.md": {
-      "sha256": "dfa340578671462afe4136317c1830813e9335879c7c28e74bf74c92733340c1",
-      "bytes": 3790
+      "sha256": "a9d104d10765a3740f62f23de26eb085f4961bb429e025ad8eaafc106c0a4bf0",
+      "bytes": 3810
     },
     "runtime/REASONING_EXAMPLES.md": {
-      "sha256": "08fa6ed81f61cf17789c9d86391a0fb5f0dba9dab4f33e0e86f4808faae7c952",
-      "bytes": 4294
+      "sha256": "2c800cfbdad5dffcbc5c10cc18bd1ff4adeaeb1da16e3011851f6ec9dd6cf908",
+      "bytes": 4314
     },
     "runtime/SHARED_INTELLIGENCE.md": {
-      "sha256": "8c5aa2c15c3b87b9c8784ead7212b417124f1210511fe10492232ab51ce1ea8f",
-      "bytes": 7480
+      "sha256": "8a8b7cc0d6cc3590880f5adc6fd87f970c8a939116d47fc6c4241873d4f1a016",
+      "bytes": 7526
     },
     "runtime/SKILL.md": {
-      "sha256": "61760791976210f899d594fbbe5b00f318da848543b650529cc89ac8bf48992f",
-      "bytes": 5364
+      "sha256": "821b33be88d35959fe89bfd7efc97162b021c696642690ced67137d040d629f8",
+      "bytes": 5398
     },
     "runtime/SKILL.template.md": {
-      "sha256": "b019813fb3c5da57b9f0804f10e6d912e749ef8a9fe36c4fc180398b0837ae86",
-      "bytes": 4986
+      "sha256": "78d823e74fde7eae786a508ce52d78b1d11d07a329cd9da99bc7c9d7a99d6f58",
+      "bytes": 5028
     },
     "runtime/VISUAL_ANALYST_SKILL.md": {
-      "sha256": "e90064d8bbd6d094d1e1f2e4a5f08ebe239b5a886f0a7bf01d2e3e8e7b984c45",
-      "bytes": 4870
+      "sha256": "09492fdd65bac867490a351b8b34365ef429b44cb47cbb8058f4908bfbbf783c",
+      "bytes": 5144
     },
     "runtime/active_research_lock.py": {
-      "sha256": "f4c62800851c2c966d0cbaf4a80e7243363b1189c7b39ff3dcd37b9bea793963",
-      "bytes": 26000
+      "sha256": "b552617691fbd395a16f18301cea5ff7bd5d04dcd0b3b69e4f2bcd0be5194560",
+      "bytes": 26636
     },
     "runtime/analytical_microstructure.py": {
-      "sha256": "2c9c9a3085209c6a751d9f93dcdfa3f251d74fdd11d9e2796f9dd5dcd0c7e4d0",
-      "bytes": 24973
+      "sha256": "760e16a4bfa8f7d9007d26a6c9dbf1c95956cf6c072b121d4f935466ced8abbd",
+      "bytes": 38590
     },
     "runtime/basis_accounted.py": {
-      "sha256": "efebd0d724171a514c203875c0372767278dce98d7ec4f0297330055685c8dad",
-      "bytes": 1089
+      "sha256": "e0c002ba55d46655274d3321c69d885358757974e943e6336c8d4d3c3854fc66",
+      "bytes": 1110
     },
     "runtime/basis_mcp_min.py": {
-      "sha256": "a94441725f595429a5ddcad2fe399420d6837d6305e65c05641b12d6491befc7",
-      "bytes": 6302
+      "sha256": "29a52ae7c375b52c859f68798630ba95095862e9b32cd38beaa584840ec90f36",
+      "bytes": 6458
     },
     "runtime/basis_qualified_catalogue.json": {
-      "sha256": "aafeeb877c5f792c9a6042287ce0ef52a075271054d5a0d2688d07ef5abf1bc0",
-      "bytes": 28078
+      "sha256": "2875f1440d67d4ba8ee7d2a1ec2f3e1a43da9f3ec470698cdea06553c40c716a",
+      "bytes": 29111
     },
     "runtime/basis_specialist.py": {
-      "sha256": "9f5692d233ffbc4daa206a0805ea7c137c5ff90111e17eabdcb99b6b0401bbf5",
-      "bytes": 65174
+      "sha256": "62deaf479335a05850bc7cfe2a6c104c7ed5af972a505ec4fa64c02f2655e6f5",
+      "bytes": 66233
     },
     "runtime/c01_c02_context.py": {
-      "sha256": "3c611710d67289b547835bf12b4d7a17cd276b4b18e03db059d1030bb2d5fac5",
-      "bytes": 47415
+      "sha256": "6d218d608d099482e12403097cbf83348dc1476f9189d7c9001869ed2c83c337",
+      "bytes": 48150
     },
     "runtime/c01_digest.py": {
-      "sha256": "4b2b3a0abf04393b886af41c9843f32fa25f69bd786755037b61652b36af0b42",
-      "bytes": 7336
+      "sha256": "3c151a74fc4dde52c7c579733470e3932760be3d32dbc645bc746bc83b3f6b9d",
+      "bytes": 7413
     },
     "runtime/c01_routine.py": {
-      "sha256": "c2d203ed9e342f9a4f775a4de077dfd169c3432ea5d5db4d9023c0515501afc0",
-      "bytes": 22303
+      "sha256": "81ab12a6f48b91b7305e1ed4bb5a2338d075764bd73da8837ebdee921323c83d",
+      "bytes": 22726
     },
     "runtime/c01_routine_v2.py": {
-      "sha256": "60e87bc28e916f8b647484aecea61665dc3056e500a3561c22d2c4218c12430f",
-      "bytes": 25507
+      "sha256": "ec63b63bf816e57bf2eb97a4aeb8b81123b066b9decd41f472dd9559f9cc0883",
+      "bytes": 25992
     },
     "runtime/c03_acquisition.py": {
-      "sha256": "7e44ef5e20cf5ba98642b909240cd9962ad0a3452461f0025ee08a0ded363f23",
-      "bytes": 47094
+      "sha256": "9de7e471135c77c1cc549e49aa292251799679420623e5cd05fd8cdc9d8db663",
+      "bytes": 48765
     },
     "runtime/c03_cli.py": {
-      "sha256": "a55f93b7a1c1c188fb9a4847806691852990994d0dd82fe8a2c3eab718a4ae68",
-      "bytes": 6896
+      "sha256": "b5fe8ca6ab2c42281def045adf03a094a4cbcdcb26b4f1b8fb770b4cc177e46c",
+      "bytes": 6973
     },
     "runtime/c03_dossier.py": {
-      "sha256": "838a5252496b5c13d3dcafb2f4489b00942510d3f09410d24ab79e557d5f4010",
-      "bytes": 19535
+      "sha256": "4422636b15471e0a1cd877f656b1dc99e874949e95d008fbef636325954904c5",
+      "bytes": 22197
     },
     "runtime/c03_evidence.py": {
-      "sha256": "dc700535eb7ae5539702dd92742fb65c20cf3ed1998721d27927337fc1cbda36",
-      "bytes": 22145
+      "sha256": "df26573fda37c584332dc2239451b2245822fa588c8797fae12150863b46a5d6",
+      "bytes": 22505
     },
     "runtime/c03_math.py": {
-      "sha256": "f5d913cba677c378d4c68c132a31382b0ba4b8ff8ecbff98ea90720e39f1e893",
-      "bytes": 14805
+      "sha256": "0a24eeda4826b4b6a6076655a4b7051540dcad02cdef357bbc62d68610530552",
+      "bytes": 15043
     },
     "runtime/c03_mcp.py": {
-      "sha256": "9383a53a54b7891caef5ed5a226785dc5d0ce5fc3c6feafddaf97242be645d10",
-      "bytes": 22173
+      "sha256": "42b3588af00a60383ce0cdcdebdcb1de71ef7635f7ff616e2520fd862a1cd7d1",
+      "bytes": 26458
     },
     "runtime/c03_research.py": {
-      "sha256": "629309d2a934ab758f3dc79a0a91e387c5633465b880bdf0cee4ff7c579a3183",
-      "bytes": 144364
+      "sha256": "0b82611be8e1dc4829b0990f66fee8f65a97bf9f2135c0978d75d18249e611ec",
+      "bytes": 148417
     },
     "runtime/c03_retained.py": {
-      "sha256": "95eb98d033bdd000ea9be7006dfdfb9ef9a75a78c63145f4f1b5412315eb78ad",
-      "bytes": 14816
+      "sha256": "2728321945b2afaf93f6c7cc003854b3859cddacda64270e23e86e9a53f0e52d",
+      "bytes": 15047
     },
     "runtime/c03_sandbox.py": {
-      "sha256": "8c0d6e9045eb814333582b4a21b395f06216e9acad3803c407d0ee97e001d9b9",
-      "bytes": 2664
+      "sha256": "96787739ca5c0a0591a1d5ff5ffa333275d6e21e4b5a3f32ad3b3a38b842f031",
+      "bytes": 2703
     },
     "runtime/c03_tool.py": {
-      "sha256": "ff3373201294e48de80cb977e37783834d26dfa80b78213e21cbc65cf5c27e85",
-      "bytes": 4642
+      "sha256": "b784229570c48a0ce19fe6b4fcf6e4b1bdfcf30ce9fb66cfee12a00cf0f98d26",
+      "bytes": 6772
     },
     "runtime/c03_worker.py": {
-      "sha256": "3fa27f1fc5f15f55a0537bc3c599af849d052adae76cd4ab942686361af52c3d",
-      "bytes": 6453
+      "sha256": "d08b4955a703059945d647374d066833d24732b381a18e9253cd0147dd11c6a3",
+      "bytes": 6566
     },
     "runtime/c04_conditions.py": {
-      "sha256": "9751a555fd9eb080c9a561de22808ec685076b5ef52228236cffa47526e14ef5",
-      "bytes": 19366
+      "sha256": "75612e87931c649781812ed97dd0b294aea9db69a61b43510539e1fa75667943",
+      "bytes": 19743
     },
     "runtime/c04_consumer.py": {
-      "sha256": "1bc8aad3f95f50a2a80ffb5ec6100fcc68c1e68b8418d7a56d7cc3773986dd42",
-      "bytes": 14799
+      "sha256": "d513fdc36c89a892789fafeba643303541e397cb1f7972707adaccb33382f529",
+      "bytes": 15046
     },
     "runtime/c04_context.py": {
-      "sha256": "d80f9fdda501d22721f9c2ef9aebedf69af5b019d1161e87d7052423cbac68fc",
-      "bytes": 17450
+      "sha256": "5650fe8654f18bf5610d278f043ce38d56192b7c3a97abce6bf97048e0543fdb",
+      "bytes": 18078
     },
     "runtime/c04_diagnostics.py": {
-      "sha256": "868076545aca6bcbb82b074c5e81e3b0e5157040e202e6c3e6edf337d0744bd9",
-      "bytes": 2871
+      "sha256": "b5410803b781e17c1afc5d3e0175a4e5bfa9fe70f765990e38835c8b7a433a0e",
+      "bytes": 2912
     },
     "runtime/c04_economics.py": {
-      "sha256": "7a0db8f2ee35a46c4b4f72f87e2a7025b90ec509fdc564dcda13f0228aabe11d",
-      "bytes": 18320
+      "sha256": "073f11254ac3507b6c9ee7eda405d60654facf575244ef8ca13a2450eb9478ce",
+      "bytes": 19743
     },
     "runtime/c04_frozen.py": {
-      "sha256": "87e9a1774cf770d85c238e2ee0f3a24c37916d58229e435d5762e40b0cc93712",
-      "bytes": 9047
+      "sha256": "99bd58c9a5644f11aac43fca678ef778d63d213fc03f3bdf08182333c95a03d8",
+      "bytes": 11173
     },
     "runtime/c04_handover.py": {
-      "sha256": "fe25fbf8e9d2430e4c13b76c53d0f0d8e775c0685f63c8ec3ec2d8d309b9246c",
-      "bytes": 48004
+      "sha256": "2bc3a5ee8aae2be9db4165fad139144273bbd54d75a37f9ed1c70cba69189afb",
+      "bytes": 49306
     },
     "runtime/c04_offline.py": {
-      "sha256": "f24d2f0204dc60a181fd4a2f02deadba8d98bea8893272fb16845806fb6d0b6b",
-      "bytes": 6279
+      "sha256": "fc82d37975a206195e1091ebe611fc8cebf8060386f27da5219369a5f7ccd675",
+      "bytes": 6375
     },
     "runtime/c04_orchestrator.py": {
-      "sha256": "d9194be802b26c9e8ccd172f81e3c004b8ed32b07326f6f8844fe91773460d4a",
-      "bytes": 39002
+      "sha256": "b4033bfe2866064a17bcc3f417f87cc03638e48c9fcba4b86ea676d65d84eca2",
+      "bytes": 40776
     },
     "runtime/c04_projection.py": {
-      "sha256": "98960bc2724f80e5d6458b4bb1072994fd69821e71b69bb66a0ba7872774f1ae",
-      "bytes": 3675
+      "sha256": "e1cd8b4164bbf3a6e73ab57e271c95dbabd23b581ab44abbec3475a83d0820ff",
+      "bytes": 3740
     },
     "runtime/c04_refresh.py": {
-      "sha256": "c46f1ed713c37c4b144f55847bd336c44b620ff70c88f747dbc7a4c66f1d36b3",
-      "bytes": 27609
+      "sha256": "1a9f6da50b9b8f41dd2dfc290968c8023f083f5adf6665b2cd877496f949ba3c",
+      "bytes": 28140
     },
     "runtime/c04_retention.py": {
-      "sha256": "623947f1913d4040622f1b27b27fe5b2e99b62f77688176aa95923dfd0e3b6a0",
-      "bytes": 5106
+      "sha256": "8fea719fbc173118885dc77949078c97d8247debedeebcd87a5850d8d4e0ec93",
+      "bytes": 5174
     },
     "runtime/c04_scenario_state.py": {
-      "sha256": "4f6c5d9d40d262e1a480d6226b30866107b6f991c9bffcc05c36e85637e2a1f4",
-      "bytes": 4054
+      "sha256": "0ddcb228c18121e0d98cf4884b4ba457a6a4b05061bc51a1e3b60497c1d4e250",
+      "bytes": 4114
     },
     "runtime/c04_state.py": {
-      "sha256": "14e8761ff4c95f93e492471d88b596e298f699cb112ee30f7c7fee2fb3750f28",
-      "bytes": 27008
+      "sha256": "fc9607d3a65d5161b11b4af3143f7da75926e91569122817fccc731b1cf8ef8f",
+      "bytes": 27557
     },
     "runtime/c04_state_preview.py": {
-      "sha256": "81db79420274ad83b3f7d2e1e0cda826ad0dfca099d83d8d034cbcc955fee20c",
-      "bytes": 3052
+      "sha256": "764ddb44e8c82899e885779b9f3bbfdc3b1704c61093e4cf32c559f4fe01bde3",
+      "bytes": 3106
     },
     "runtime/c04_tool.py": {
-      "sha256": "2aa666e1d9c51f3c727e6940ec926441fe884efd383da3fa87d6268fce27e71f",
-      "bytes": 10721
+      "sha256": "3ee074f36ec9fda083d3adaf390f4d4090dcd944bd75be7d3938e9127e480c1a",
+      "bytes": 11049
     },
     "runtime/c04_tool_schema.py": {
-      "sha256": "bd1899f524f1a2be84987e7d9c21357d0d0df8f7036a437bc04980ff55fdd73d",
-      "bytes": 3926
+      "sha256": "a4912fe0c9c981e503d4865619c4d6db08084b4213b9e0c707b7314bc49adfd6",
+      "bytes": 3973
     },
     "runtime/c04_visual_receipts.py": {
-      "sha256": "83370377aac81abebeec1384c77864363909fe7e46a931a60c8b8ee7f38c6d62",
-      "bytes": 4292
+      "sha256": "bd0ff48c319793f31a8a3747af82003ca08ff8ea93fbc50988457f27d0fa6381",
+      "bytes": 4358
     },
     "runtime/c04_workspace.py": {
-      "sha256": "81d66f8bbb0426f5510e9a783da68d6f1e85f7ba287668e0efecc61579ca2dcd",
-      "bytes": 10238
+      "sha256": "30868c9ff058154373b0f3af5555d4765d12159e90fc00fd0f34aeb32e365171",
+      "bytes": 10360
     },
     "runtime/c05_basis.py": {
-      "sha256": "8b757d194b4c4da5e5de7a2b0d59800b6698de4261bcc250d58fb1e135d6e905",
-      "bytes": 7718
+      "sha256": "ed4b1e3a8939cf61ae6067833a939249c33fc855f7a1f5d801243069aa959801",
+      "bytes": 7832
     },
     "runtime/c05_engine.py": {
-      "sha256": "85765929009a1ec2a2a38088a9a32f8460416c0a93ef54d8e0cb02d3ce3432f8",
-      "bytes": 46711
+      "sha256": "84c8c73bb8790395bb85882aa76b38c70384761a8ae63b83b38b54c53d76f669",
+      "bytes": 47360
     },
     "runtime/c05_evidence_bridge.py": {
-      "sha256": "662f0ca180a3e905effb1b125fcf0b633a3e3529719b79b3f1b6e7f8712ddcd7",
-      "bytes": 27296
+      "sha256": "5302455327f16e783c5cb54d86c3d492bf19063a9a6043212b2c69c16f71e903",
+      "bytes": 27955
     },
     "runtime/c05_monitor.cmd": {
-      "sha256": "6bc4a4d8c0711d95bbf4e1f5f0a64b4f6f70d215402395295bd4e11183645375",
-      "bytes": 63
+      "sha256": "5bff77944667b3bf4b2943bc0714e6d883c572e807b9febc18517641d4556a84",
+      "bytes": 66
     },
     "runtime/c05_monitor.py": {
-      "sha256": "0296f13fc718bf63ff5fd6845b727cbed008b56c11f5dbe0dc473b1185b4eb8a",
-      "bytes": 14305
+      "sha256": "bc86efb7297f4689f24909fe01de739f1510a401b10806d305ecace131a28a75",
+      "bytes": 14512
     },
     "runtime/c05_replay.py": {
-      "sha256": "02520c954697d4763a76724b4678e5e126451185824deb5d566270592a74696a",
-      "bytes": 7151
+      "sha256": "1d87950a52aca2392c38db6c8acdf69c0608ffa481a84752d0fbf3133f64de6d",
+      "bytes": 7239
     },
     "runtime/c05_schema.py": {
-      "sha256": "aa06cca9049c26960e483feb6995cd9a68e81a72fe03c9d1442cd73cf07b5e1e",
-      "bytes": 49467
+      "sha256": "0000d3ba7a5ecd17b723b2112099bb5cc6f031b2528a9c5cebed41494beddb2e",
+      "bytes": 50163
     },
     "runtime/c05_store.py": {
-      "sha256": "a693d22c2e7cb965ea0a829b6b830d24ebb31b44575fdbfd9159a589cc6c3079",
-      "bytes": 36594
+      "sha256": "68343a7c56a449c97e9974e11fce7769ce7bef98ea61e3461b2aa2c86e87c2a3",
+      "bytes": 37038
     },
     "runtime/chart_renderer.py": {
-      "sha256": "dd809f53c40480f85f2ae8d83001ec5eb0bbceaa4fa4382802ec5679ec887bdf",
-      "bytes": 35322
+      "sha256": "20a0cd720f40a5042a81351428ef5bb41339c55b54771b6d43298673fd960a5e",
+      "bytes": 36127
     },
     "runtime/collector_admin.py": {
-      "sha256": "6084f3b034f1a773cef5d24227da0c91a84167d1f82dedac6c6a1618c4cdf3e2",
-      "bytes": 4246
+      "sha256": "a937ba536db89e80c4339c9c24f02698e5a01dc6a0536dab5e56dd12c13f6944",
+      "bytes": 4302
     },
     "runtime/collector_client.py": {
-      "sha256": "967a3fff4b4e847c0b2a3894d705334c434ec038ef2c12d952beb767f6f48223",
-      "bytes": 18741
+      "sha256": "4a26fe42c934a283bb5997f80650587998685f4cf374111e431ac3b850bf8bd4",
+      "bytes": 18999
     },
     "runtime/collector_evidence.py": {
-      "sha256": "bdec304a46f5865cc10ec7576b4e7775668c4d542e19d718ded2e49d41f77d60",
-      "bytes": 12178
+      "sha256": "c4440248dca1ec58d07c640b914464699f4b449f2e60f5d6f91c7582f6644645",
+      "bytes": 12418
     },
     "runtime/collector_v4.py": {
-      "sha256": "240877ce99141858a4d50f20676edaf5db88808cf9b9ce4c95e3a0a75db3350a",
-      "bytes": 52946
+      "sha256": "8356b17936db1a629be0ddd8a80db687ea06d7dd8613961679d93c309d0de8f0",
+      "bytes": 55163
     },
     "runtime/comp01_acquire.py": {
-      "sha256": "7e01f4f25d161b6cc9f3fb5dafc3079e4899c448aa8843502f882e6aa5797d57",
-      "bytes": 16914
+      "sha256": "650223dc1ee86e4de469c9b4517823ee11d52b5cf9414476f9f014570430e90b",
+      "bytes": 17286
     },
     "runtime/comp01_core.py": {
-      "sha256": "fd903208b4bc4f4b9f0ff689d559d0a8941191c4473c6cc91144cbbc28930b43",
-      "bytes": 70334
+      "sha256": "aa62b7103ecb9a724a8293228575caca491fc9baa8593fd73a74067b8640d2b6",
+      "bytes": 73237
     },
     "runtime/diagnose_basis.py": {
-      "sha256": "c2c1cfdcae8b5864261a2ba3ff7178d856c7ec71ee3743584b9d9a082c5732c5",
-      "bytes": 2069
+      "sha256": "773a3c6ec9a05bf1c65c5f4e84a892516ccc890147709daa2ebecca3a0dd94fa",
+      "bytes": 2108
     },
     "runtime/handover.py": {
-      "sha256": "f81e8eede29db64a6c491fa07efeaabedeb4f78958f7c90399e6348b18306379",
-      "bytes": 28757
+      "sha256": "9fa25d3f6f6b9196c568d83bd313cb68a673ce117433e276501c8c21b428dc6e",
+      "bytes": 29269
     },
     "runtime/intelligence_state.py": {
-      "sha256": "2d7b481f22e5422447b886b46ddd4bf3ae3b58dcc4f125eb765472fb03386ca3",
-      "bytes": 67271
+      "sha256": "8acdce08e4a806945f72a0bf1ceb62651d3ba57999e8a6fce97ccf43a52e37bd",
+      "bytes": 68641
     },
     "runtime/lane_migration.py": {
-      "sha256": "2a5074b4052fc4dc03ec4efdf7eea3e2ed04315f67ae6460ed6fc14594631224",
-      "bytes": 11876
+      "sha256": "9588c13515ffd049c67b90b593d8ecc9e3a4e462119cc0d34c3c3bf1d6555a77",
+      "bytes": 12164
     },
     "runtime/market_cache.py": {
-      "sha256": "0f0ee285d3b28075ee932fa6b9e83111a5032d148bfaa04a205a122903efcce6",
-      "bytes": 56647
+      "sha256": "c9f32986a398b89ea8171f82bad888e9bb200d4ddbb3ee2c307d1e55db3333e2",
+      "bytes": 57857
     },
     "runtime/preflight.py": {
-      "sha256": "ba5d5da55b744db3f7b7d2e87b32c7b60be5388c5d8c4ceff282fb4e7f8cc444",
-      "bytes": 16296
+      "sha256": "1882fd2ee0ffd177a71df2b5cf60423f853d394a3876d71ae2eb10dd4ff518ca",
+      "bytes": 16635
     },
     "runtime/profile_segments.py": {
-      "sha256": "210ae6ca41ffc8197d7e7c046861ddd7c90ce12bce3d46a311d208d943ca154c",
-      "bytes": 19403
+      "sha256": "2155b482655195fe55f594730ef11074cdae64ccc618a87dab6ad0471e8cc073",
+      "bytes": 19819
     },
     "runtime/research_session.py": {
-      "sha256": "e4eeb60b69bf8f14ed4b18bb1a2dc8a74891a91dc4402004c50fd9b617685f6c",
-      "bytes": 63317
+      "sha256": "bacbbc1d5d6160560e90f96b2ebf5d4d5a5abec1442eb3aeb9b3e4634aa61487",
+      "bytes": 66402
     },
     "runtime/shared_evidence.py": {
-      "sha256": "f66ea3622d709f5b58fd21bd6a09ab81f2ec32586bc88da6506728b48e031355",
-      "bytes": 11606
+      "sha256": "86c96dfcb254f258ac717b9883d91cda31ade742e686d6023d5d572c16a49745",
+      "bytes": 21917
     },
     "runtime/visual_worker.py": {
-      "sha256": "8bb7962d19e857e75860069b0c86af80535e7ad13a791fb5bbb3e54876bb2159",
-      "bytes": 7229
+      "sha256": "4f3aa3aec829820750deecdf1529e31579d89eab82482128c875aa027202f35f",
+      "bytes": 7393
     },
     "skills/openbot-c01-c04-orchestration/SKILL.md": {
-      "sha256": "6fda517b38e3af62f87fe7fff1a131236513e31aee49ad1400be7f1dab3e6f1f",
-      "bytes": 3392
+      "sha256": "76c5b3d82133dbc8ca3726b7e5526b7b0202a2498ea5fa6e301fe5eab6626f5e",
+      "bytes": 3414
     },
     "skills/openbot-integrated-market-research/SKILL.md": {
-      "sha256": "e8613c2c3d3e7e944fc2eed0d4b8acd30580f5797a2f4494a3cfe192930f2f13",
-      "bytes": 5934
+      "sha256": "de08d72da8b12cea55770f9c4b2c2844483efbb99b9c4ab222dafe27ba1d1042",
+      "bytes": 6322
     },
     "skills/openbot-opportunity-research/SKILL.md": {
-      "sha256": "2653f8551184c65628bfef3ded4adf08abeaca34d177a8300e8e612a2a575f70",
-      "bytes": 5875
+      "sha256": "b6f9c6bd5f3225aaf2fb00e604dcc999cb7f20648b2a57974824df52ca7c0449",
+      "bytes": 6652
     },
     "skills/openbot-strategy-compilation/SKILL.md": {
-      "sha256": "135f3e93ec0c1e401865ac260ec59a2c8e71cdbeaa65732589ddb3c4799c127e",
-      "bytes": 8397
+      "sha256": "8810ac9356bc905eda92de028989d28c65fd1fd0771baea83399ad40a5c12319",
+      "bytes": 8510
     },
     "skills/openbot-visual-structure-analyst/SKILL.md": {
-      "sha256": "e90064d8bbd6d094d1e1f2e4a5f08ebe239b5a886f0a7bf01d2e3e8e7b984c45",
-      "bytes": 4870
+      "sha256": "09492fdd65bac867490a351b8b34365ef429b44cb47cbb8058f4908bfbbf783c",
+      "bytes": 5144
     },
     "tests/fixtures/basis_replay.json": {
-      "sha256": "d70622b5b51e89508bbb30ca31a1ed2b23864c1cb3e37364170d341c949fcd40",
-      "bytes": 77472
+      "sha256": "08b75bf542fe29cd9d8edc72c43db101d02f4d975c485bf60911d5bbe6ac321a",
+      "bytes": 79441
     },
     "tests/qualify_worker.py": {
-      "sha256": "8b4a461fc341eab24d0c142af163203e42207ff564c962b72fba70917aa912e4",
-      "bytes": 2939
+      "sha256": "a8474b6edce1703dc1150b53bb9df9603dadbfc9117fc72595c34133cfcc292b",
+      "bytes": 2987
     },
     "tests/test_c03.py": {
-      "sha256": "78a8d7858a0c898a066678c4050098204f114bf20cfb13de48d3ffab007552fc",
-      "bytes": 16096
+      "sha256": "9041ff3950525da6aef9fbc477cc8be10bc32e435811a31c3975ef8f9fa3289f",
+      "bytes": 16276
     },
     "tests/test_c04_offline.py": {
-      "sha256": "07843b6f6e2f6be41ffe9ab01bfaae8877831b13e5f152a8e100f65ae083a464",
-      "bytes": 29458
+      "sha256": "e3048dd6451570fb80eb44dfeac4a32122c3e41a6ca13bf969dd2127b922ae93",
+      "bytes": 29804
     },
     "tests/test_c04_rc2_lifecycle.py": {
-      "sha256": "5372f5a74deb5c3641a1717a847f0d2b3bb5f0401e9c1437f9425ddcbf12018a",
-      "bytes": 15448
+      "sha256": "a2aa9179d111f8b752116421594b1532faf8870009cd481a8bbe03fcf0f6f950",
+      "bytes": 15664
     },
     "tests/test_c04_session02_host.py": {
-      "sha256": "5ea93e8761fc70bd35e179f505533948f4f6132b5d15276d136667e75a1f76bd",
-      "bytes": 38136
+      "sha256": "e70af46e26712ed921a4abea980cdfa68e205bc39817bea70ec740b9d5312a0f",
+      "bytes": 38849
     },
     "tests/test_c04_session02_portable.py": {
-      "sha256": "d3a2a2191005c5e1677b581b4f89d2f05474ae9e31a2f95ded97561bebc9d036",
-      "bytes": 9483
+      "sha256": "1ec181bbb96ebf2967c882cf81b2baff55f39feb0be7e5e343f60f4034637b6e",
+      "bytes": 9586
     },
     "tests/test_c05_closure.py": {
-      "sha256": "d09f0878aeefa55a07e83f19d3e30a78d35f4c646f53aa8865c46ac240096a58",
-      "bytes": 14815
+      "sha256": "86125f1dd1fe9026d610b6cdabc09e1bb07e5f15a1fd08cd60f0b7cf9b9bd123",
+      "bytes": 15021
     },
     "tests/test_c05_monitor.py": {
-      "sha256": "2b954594f9a574e18679df0010d2390aa4352f679b6ca987dd1e15ec93575fa0",
-      "bytes": 5176
+      "sha256": "3de299d8b72dc7fa9e673d2992089513600b4c226332ee64c6d98c6765899394",
+      "bytes": 5271
     },
     "tests/test_c05_wp1.py": {
-      "sha256": "6586e1b742eaf6f35e2b4062a35d7f32f7d369c064991e15157bb678f8b50e93",
-      "bytes": 33082
+      "sha256": "4d88de691d1f02cb28006a20b914fb26fa5ebe0e729d6734fd85ed50adefa2f4",
+      "bytes": 33526
     },
     "tests/test_collector_v4_adapter.py": {
-      "sha256": "cda2edd622207a838c8989c737caaff4f224e052e4d27778f7da12f09e9ccddc",
-      "bytes": 19979
+      "sha256": "b452030193dfa844c99b0ea5b78c284f876dc90730c11529ad3f30fb6233ff0a",
+      "bytes": 20379
     },
     "tests/test_p01_foundation.py": {
-      "sha256": "6a1c64a5b6c61dc605121cefe301650e54983e9d302e553e4684e0f88596f771",
-      "bytes": 12100
+      "sha256": "542047954a9f1907aab326462e69699a757f19ab6a99e9ef6f980fe09c397f83",
+      "bytes": 12364
     },
     "tests/test_p02_shared_evidence.py": {
-      "sha256": "4f3cb752c0f2d10a20b05a05e1ae126e7997a8c012ccc1babeec30bf138d4592",
-      "bytes": 20699
+      "sha256": "fc5830953505a56f52d22dd0745ffcb1447a977fd347f21c42d6c78441f1d982",
+      "bytes": 20719
+    },
+    "tests/test_p03_intelligence_and_tools.py": {
+      "sha256": "38a5f682380eb8fdf39c769ed0dc7b43c93281378a8293f0c1cd2fef9631c31e",
+      "bytes": 20126
     },
     "tests/test_v11.py": {
-      "sha256": "2524d72722a9717866bcd888f24719cb3e1bf0d7974a2976561aeb7bc6f48b96",
-      "bytes": 14048
+      "sha256": "f8d22c3297daa92b10da3a4046e04cecdee0e59a480477f37f7bfd2856c160f4",
+      "bytes": 14188
     },
     "tests/test_v112_integration.py": {
-      "sha256": "31f729a79cb141c11a18fbc549487471387580d3e861f73bb7717024cfa18a16",
-      "bytes": 10605
+      "sha256": "3c13ffcb9b735cce0b4f0a89042e22944d0930458883c2c67d9f7943329e4a2c",
+      "bytes": 10804
     },
     "tests/test_v113_corrections.py": {
-      "sha256": "50406499203ea2df9389ea3414e34e155cac0663e63fe8a902fe9bc6def8e254",
-      "bytes": 5206
+      "sha256": "e823b6c0dc8beda0aa93c01e474cd01214e30005c21f7e71b2fb4844599709c6",
+      "bytes": 5279
     },
     "tests/test_v114_release.py": {
-      "sha256": "c229e59cb2a27ca819b8f849c92dd1c9038ed46413374473af6e2a38ba429ec1",
-      "bytes": 12744
+      "sha256": "0e1eb33939d50aa8d577d46806eac46bb37ea361775dab0704e6dbcb7dffd277",
+      "bytes": 12884
     },
     "tests/test_v115_release.py": {
-      "sha256": "ccdcece9cba9a99b25734c55aef217c0e47d83325f62ea8a0f153a2108df13b0",
-      "bytes": 8508
+      "sha256": "1e67aebc7b8d93c8c025e4366a3c9807f197fc57462057fcbf5d69cb644762d1",
+      "bytes": 8588
     },
     "tests/test_v116_specialist.py": {
-      "sha256": "bf4da19dbba7283ec5432ba75ac040bfa32d168021f3bd4c23d89028fa3a4996",
-      "bytes": 13860
+      "sha256": "a5dd60fabfa8e9dcc4036e90338d30002ab8e1955a36f99ceb6a023dd0052784",
+      "bytes": 14010
     },
     "tests/test_v117_rc31.py": {
-      "sha256": "aea6891050c7fe3f932531653d31d961baa7b30e2142ea84b6f99cd04f2fe956",
-      "bytes": 21769
+      "sha256": "318b5161412ed7326ebc8557357d5ebde1d912c67162a57a86df17ebc19410b7",
+      "bytes": 22130
     },
     "tests/test_v118_ws1_reliability.py": {
-      "sha256": "28e3a24744709fadd2ecc33307767b534d3bcbdd547eeeef248795c1a529f5bd",
-      "bytes": 17309
+      "sha256": "8792eb2db16a5b42526eaf1f8ad65fa2c232b94924909db4ff699907d160ce41",
+      "bytes": 17628
     },
     "tests/test_v118_ws2_cache.py": {
-      "sha256": "7b4185d51feb7cdfbbe824d2628447acda0eba4b81ed0bf995c08c0d685e2e38",
-      "bytes": 16649
+      "sha256": "053d2a72faff16822a16c95adcf427a6fa681a77e66f0f1ad65ea9f5eaa851ee",
+      "bytes": 16933
     },
     "tests/test_v118_ws3_specialist_visual.py": {
-      "sha256": "d937b1028c98e656a49609d1e040aeafd7c7d54277c9f1e7b2319fb3a6139fdb",
-      "bytes": 11591
+      "sha256": "d2fac7fd9cb5195adccb8f43d01ce713453b3af8b8ac7e6bcaef4f9850f1c2d5",
+      "bytes": 11802
     },
     "tests/test_v118_ws4_state_preflight.py": {
-      "sha256": "196720bfdd2aee2f148f0755456f32fa9cc7160a7d2c6005703b16db76e93188",
-      "bytes": 17177
+      "sha256": "c74213aa1b3027e246c2e858353a82847b7b87fdc6cc5d79fe861b588108bddd",
+      "bytes": 17468
     },
     "tests/test_v119_review_corrections.py": {
-      "sha256": "d58d1d7def28071591680966c012b333b4cf78943888978e71557fbeed902403",
-      "bytes": 39381
+      "sha256": "b40ef707209dc8ebf1b504978af0edc89e416a1505a3c7dbfe8fd9e070a388da",
+      "bytes": 39947
     },
     "tests/test_v120_phase1_enhancement.py": {
-      "sha256": "1bb017477a91fe6ff5915917123688c87ca09b4ae1c44eee1128e63f228c49bb",
-      "bytes": 49607
+      "sha256": "e48a1125b87401833326b7ad0db6d2ab578dac21d85244cbc5e8e51d95f6a3e7",
+      "bytes": 50446
     },
     "tests/test_v131_c01_c02_upgrade.py": {
-      "sha256": "e6c48c8648c7af377a9b5498590758d7bad4bf9671f4a2e234513105886027c8",
-      "bytes": 19681
+      "sha256": "2341d7bc712d80de3017370ad5928d6cd968f6ca5050d984e971e73708db98b5",
+      "bytes": 19944
     },
     "tests/test_v132_c01_to_c05_integration.py": {
-      "sha256": "fe8e5d11286f20318e871b24a404ac327132dbac0212906e76ba7fd144815c45",
-      "bytes": 21196
+      "sha256": "f9cd8f0425c4d96f851ef4c590d9a79edb839370d1a5c85c9bbcb617a9267781",
+      "bytes": 21667
     },
     "tests/test_v132_chaos_resilience.py": {
-      "sha256": "ea3c2469b0629eb3648b1cd7e79a2886a045c794977ebee80fd84a990f676294",
-      "bytes": 23468
+      "sha256": "84fe5319b91048e713d0ccd20b8194cd1cf61c95461da5ef5ffd7b1e84d7273e",
+      "bytes": 23857
     },
     "tests/test_v132_evidence_intelligence.py": {
-      "sha256": "34f2d7d110cd603a57331c2a5756f03a7ad4d2d720f03d4540774b8eb5f68a43",
-      "bytes": 39469
+      "sha256": "037ccff117251d896140fb9a042273facd615df37364f4af659e9646f80be5ac",
+      "bytes": 40110
     },
     "tests/test_v132_jackal_review_closure.py": {
-      "sha256": "85d1b7388615b96897967b6843103386791d156ef03d6a59809336dbf514ac2e",
-      "bytes": 5254
+      "sha256": "aacfdf19f32c5b7437791aba650c5892f401e6d7a71744f8b4cba48cc7c76ea3",
+      "bytes": 5329
     },
     "tests/test_v132_rc2_host_closure.py": {
-      "sha256": "6b2a69f6ba3a344ddc50808d53eab7eb62f7b462d59847b782dcf79fa7d017be",
-      "bytes": 7994
+      "sha256": "9856fdcdc6fce08ee424120b89fd501b8cf2847d58d3ed02daf585127519b279",
+      "bytes": 8147
     },
     "tests/test_v13_adversarial_audit.py": {
-      "sha256": "5781f25e5b2ebf5ba61b47971eb2322cbb03b7b656ab02c1aae8e2233602e885",
-      "bytes": 48060
+      "sha256": "2af98f2fb0cc9ddad34937a4faf291bf02d20dfcb51e25d178ac7c75f524f461",
+      "bytes": 48942
     },
     "tests/test_v13_wp1_foundation.py": {
-      "sha256": "f1f8976b73db9c2f168938027edd822d1ff20e798bb58e9d4136447bb20a7555",
-      "bytes": 21684
+      "sha256": "79461eaa9ea32ace42ee3ecc311dce631641725025274cc1caadeb04b634377c",
+      "bytes": 22081
     },
     "tests/test_v13_wp2_analytical.py": {
-      "sha256": "3ef5d07c9de9c5b878208b84d2405dcc9a008fde7bb3f6fec9b6ab11d71f5e1d",
-      "bytes": 9171
+      "sha256": "5859a464eeab0f02b034989b1acf6b429fed50ea42164edc95112c90fc435654",
+      "bytes": 9358
     },
     "tests/test_v13_wp3_intelligence.py": {
-      "sha256": "0df56825a7a15072f794a2c69c9e8d2cc36feb4f7388735ed923932b1a74c2de",
-      "bytes": 2032
+      "sha256": "0e4c3c88c31d2c66e1d807176865fc0e3ba6a8c43b26dce1aa3470c1cd1a000e",
+      "bytes": 2084
     },
     "tests/verify_c01_archive.py": {
-      "sha256": "1c826818c32b73d772fe4672f9171d25941430383215a177007babefba532eb5",
-      "bytes": 7852
+      "sha256": "4632a3d518258b094e7a361c50fd1338d94880173d010ca546aa4bb1707476b7",
+      "bytes": 7927
     },
     "tests/verify_retained.py": {
-      "sha256": "eb30e1894555466787eeeb6d8ff82e398cad6c671bd12578f25fc0128f96aaa7",
-      "bytes": 3019
+      "sha256": "560d4b70be8b1023e0dd49ff71a98a30764f99af903c016eb7d5aef5a6b247ed",
+      "bytes": 3067
     },
     "tests/verify_t01_corrections.py": {
-      "sha256": "2b4e2a8ab00eda1995cc849bd2e226ca999efe564d0f3c2a7e868c874f31e473",
-      "bytes": 4355
+      "sha256": "fc0f8aa8fb3a1ea4e400040fc426efc07d2fe7711e8715fd7eccbdc78418c9c8",
+      "bytes": 4400
     },
     "tests/verify_t02_presentation.py": {
-      "sha256": "3572032f1dbec25644733da5a5c1f3370b99edc55bb6ce4ca1c8064f755f557b",
-      "bytes": 4328
+      "sha256": "a56d6f98a2056ee55e6ce3c8cb31d70555a62cab450cdc4db7e6be77d09e3fd8",
+      "bytes": 4364
     },
     "tools/forward_calibration.py": {
-      "sha256": "f19020af3ee3dbb177f5257659856be53e9ec47a970ccb1cf88ebfadbe274383",
-      "bytes": 12857
+      "sha256": "9074a7b6e9856a5dbd171e777a22b8ceaec1699ab6258a142aa6b16632545a4a",
+      "bytes": 13190
     }
   }
 }

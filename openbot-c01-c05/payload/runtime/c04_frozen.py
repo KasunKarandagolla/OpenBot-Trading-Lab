@@ -2,9 +2,12 @@
 Never accesses mutable market cache, network, or writes to frozen run artifacts.
 The owner supplies a trusted manifest/root; an optional pinned SHA is recommended.
 """
+import hashlib
 import json
+import os
 import sqlite3
 import re
+import uuid
 from pathlib import Path
 from c04_context import read_json,sha256,_file
 from market_cache import SNAPSHOT_SCHEMA_VERSION,MANIFEST_SCHEMA_VERSION
@@ -14,8 +17,12 @@ from analytical_microstructure import anchored_session_vwap, approximate_volume_
 
 
 class FrozenSnapshot:
-    def __init__(self, run_dir, *, expected_run_id, expected_cutoff_ms, expected_sha256=None):
+    def __init__(self, run_dir, *, expected_run_id, expected_cutoff_ms, expected_sha256=None, cache_dir=None):
         self.root=Path(run_dir).resolve()
+        # Optional shared read-only feature cache (C04 output area, never the
+        # frozen run dir). Entries are keyed by snapshot digest + exact
+        # request, so a hit is only served for the identical sealed snapshot.
+        self.cache_dir=Path(cache_dir).resolve() if cache_dir else None
         m=read_json(_file(self.root,'run_manifest.json'))
         if m.get('schema')!=MANIFEST_SCHEMA_VERSION or m.get('run_id')!=expected_run_id or m.get('cutoff_ms')!=expected_cutoff_ms:
             raise ValueError('snapshot manifest identity mismatch')
@@ -35,6 +42,29 @@ class FrozenSnapshot:
             count,future=self.db.execute('SELECT count(*),coalesce(sum(close_time_ms>?),0) FROM klines',(self.cutoff,)).fetchone()
             if future or count!=info['kline_rows']:raise ValueError('snapshot row count/future bar mismatch')
         except BaseException:self.db.close();raise
+    def _cache_key(self,op,**kw):
+        raw=json.dumps({'snapshot':self.digest,'op':op,**kw},sort_keys=True,ensure_ascii=False).encode()
+        return hashlib.sha256(raw).hexdigest()
+    def _cache_get(self,key):
+        if self.cache_dir is None:return None
+        p=self.cache_dir/(key+'.json')
+        try:
+            obj=json.loads(p.read_text(encoding='utf-8'))
+        except (OSError,ValueError):
+            return None
+        if not isinstance(obj,dict) or obj.get('snapshot_sha256')!=self.digest or not isinstance(obj.get('result'),dict):
+            return None
+        return obj['result']
+    def _cache_put(self,key,result):
+        if self.cache_dir is None:return
+        try:
+            self.cache_dir.mkdir(parents=True,exist_ok=True)
+            tmp=self.cache_dir/f'.{uuid.uuid4().hex[:12]}.tmp'
+            with tmp.open('x',encoding='utf-8',newline='\n') as f:
+                f.write(json.dumps({'snapshot_sha256':self.digest,'result':result},ensure_ascii=False,allow_nan=False)+'\n');f.flush();os.fsync(f.fileno())
+            tmp.replace(self.cache_dir/(key+'.json'))
+        except (OSError,ValueError,TypeError):
+            pass
     def close(self):self.db.close()
     def __enter__(self):return self
     def __exit__(self,*args):self.close()
@@ -53,10 +83,14 @@ class FrozenSnapshot:
         if result and core._window_error(result,expected_step=core.IV_MS[lane]):raise ValueError('noncontiguous reassessment window in frozen snapshot')
         return result
     def measures(self,symbol,lane,limit=96):
+        _key=self._cache_key('measures',symbol=symbol,lane=lane,limit=limit)
+        _hit=self._cache_get(_key)
+        if _hit is not None:return _hit
         rows=self.bars(symbol,lane,limit)
-        return {'run_id':self.run_id,'cutoff_ms':self.cutoff,'snapshot_sha256':self.digest,'symbol':symbol,'lane':lane,'bars':len(rows),'last_close_ms':rows[-1]['ct'],'last_close':rows[-1]['c'],
+        result={'run_id':self.run_id,'cutoff_ms':self.cutoff,'snapshot_sha256':self.digest,'symbol':symbol,'lane':lane,'bars':len(rows),'last_close_ms':rows[-1]['ct'],'last_close':rows[-1]['c'],
                 'wilder_atr':cm.wilder_atr(rows,14,self.cutoff),'signed_efficiency':cm.signed_efficiency(rows,16,self.cutoff),'strict_swings':cm.strict_swings_causal(rows,3,self.cutoff),
                 'note':'Measured on requested frozen window; not full C03 metric parity or selection.'}
+        self._cache_put(_key,result);return result
     def _oi_series(self,symbol,lane):
         if lane not in ('1h','4h'): return None,None
         row=self.db.execute("SELECT payload_json FROM kv_evidence WHERE kind='positioning' AND key=?",(f'oihist_{symbol}_{lane}',)).fetchone()
@@ -71,8 +105,11 @@ class FrozenSnapshot:
     def microstructure(self,symbol,lane,limit=None,*,vp_bins=24,delta_window=32):
         default_limits={'15m':672,'1h':168,'4h':42,'1d':30}
         eff_limit=default_limits.get(lane,168) if limit is None else int(limit)
+        _key=self._cache_key('microstructure',symbol=symbol,lane=lane,limit=eff_limit,vp_bins=vp_bins,delta_window=delta_window)
+        _hit=self._cache_get(_key)
+        if _hit is not None:return _hit
         rows=self.bars(symbol,lane,eff_limit,max_limit=672)
-        return {
+        result={
             'run_id':self.run_id,'cutoff_ms':self.cutoff,'snapshot_sha256':self.digest,
             'symbol':symbol,'lane':lane,'bars':len(rows),'last_close_ms':rows[-1]['ct'],
             'anchored_vwap_daily':anchored_session_vwap(rows,anchor_kind='daily_utc',cutoff_ms=self.cutoff),
@@ -80,6 +117,7 @@ class FrozenSnapshot:
             'approx_volume_profile':approximate_volume_profile(rows,bins=vp_bins,cutoff_ms=self.cutoff),
             'taker_delta_proxy':candle_taker_delta_proxy(rows,window_bars=delta_window,cutoff_ms=self.cutoff),
         }
+        self._cache_put(_key,result);return result
 
     def chart(self,symbol,lane,output,limit=96,*,include_oi=True,include_approx_overlays=True):
         from chart_renderer import render_market_chart

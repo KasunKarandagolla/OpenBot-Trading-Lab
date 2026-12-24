@@ -556,12 +556,14 @@ def _series_time(r):
     return None
 
 
-def flow_oi_co_movement(flow_rows, oi_rows, *, bucket_ms=None):
+def flow_oi_co_movement(flow_rows, oi_rows, *, bucket_ms=None, price_rows=None):
     """Signed delta alongside base-OI change on aligned timestamps.
 
     Flow rows: {t|timestamp|start_ms, delta_quote|delta}. OI rows:
-    {timestamp|t, sumOpenInterest|open_interest|oi}. Exact alignment
-    unless bucket_ms floors both series to the same bucket.
+    {timestamp|t, sumOpenInterest|open_interest|oi}. Optional price rows
+    {t|timestamp|start_ms, c|close} add first->last price change over the
+    aligned window. Exact alignment unless bucket_ms floors all series
+    to the same bucket.
     """
     def key(t):
         return (t // bucket_ms) * bucket_ms if bucket_ms else t
@@ -598,6 +600,24 @@ def flow_oi_co_movement(flow_rows, oi_rows, *, bucket_ms=None):
     oi_change_pct = None
     if o_series[0] > 0:
         oi_change_pct = round(100.0 * (o_series[-1] / o_series[0] - 1.0), 6)
+    price_change_pct = None
+    price_first = price_last = None
+    if price_rows:
+        prices = {}
+        for r in price_rows:
+            t = _series_time(r)
+            v = r.get('c', r.get('close'))
+            if t is None or v is None:
+                continue
+            try:
+                prices[key(t)] = float(v)
+            except (TypeError, ValueError):
+                continue
+        p_common = [t for t in common if t in prices]
+        if len(p_common) >= 2 and prices[p_common[0]] > 0:
+            price_first = prices[p_common[0]]
+            price_last = prices[p_common[-1]]
+            price_change_pct = round(100.0 * (price_last / price_first - 1.0), 6)
     return {
         'status': 'ok', 'construct_type': 'flow_oi_co_movement',
         'aligned_points': len(common),
@@ -605,7 +625,251 @@ def flow_oi_co_movement(flow_rows, oi_rows, *, bucket_ms=None):
         'sum_delta_quote': round(sum(d_series), 6),
         'oi_first': o_series[0], 'oi_last': o_series[-1],
         'oi_change_pct': oi_change_pct,
+        'price_first': price_first, 'price_last': price_last,
+        'price_change_pct': price_change_pct,
         'pearson_delta_oi': corr,
         'bucket_ms': bucket_ms,
         'limitations': ['Co-movement measurements only; correlation does not identify positioning intent or causality.'],
     }
+
+
+# --- V4-specific primitives on CollectorV4Reader cards / exact 15m ladders ---
+
+def _v4_quote_figures(card):
+    """(delta_quote_usd, quote_usd) from a V4 card's exact integer grid, or Nones."""
+    try:
+        ps, qs = int(card['grid'][0]), int(card['grid'][1])
+        delta_u = card['delta_units']
+        quote_u = card['vwap_fraction'][0]
+        total_u = card['vwap_fraction'][1]
+        if total_u <= 0:
+            return None, None
+        vwap_price = float(card.get('vwap_price_display') or (quote_u / total_u / (10 ** ps)))
+        return delta_u / (10 ** qs) * vwap_price, quote_u / (10 ** (ps + qs))
+    except (KeyError, TypeError, ValueError, IndexError, ZeroDivisionError):
+        return None, None
+
+
+def v4_flow_breadth(cards, cohorts=None):
+    """Executed-flow breadth/dispersion across V4 cards (exact delta fractions).
+
+    Cards with no retained records or zero total are unevaluated, never
+    zero flow. Cohort quote weighting uses each card's own exact grid.
+    """
+    evaluated, unevaluated = [], []
+    for card in cards or []:
+        if not isinstance(card, dict):
+            continue
+        frac = card.get('delta_fraction')
+        if card.get('quality') == 'unavailable' or not frac or not frac[1]:
+            unevaluated.append(card.get('symbol'))
+            continue
+        pct = 100.0 * float(frac[0]) / float(frac[1])
+        dq, q = _v4_quote_figures(card)
+        evaluated.append({'symbol': card.get('symbol'), 'net_delta_pct': round(pct, 6),
+                          'delta_quote_usd': dq, 'quote_usd': q})
+    if not evaluated:
+        return {'status': 'insufficient', 'construct_type': 'v4_flow_breadth',
+                'evaluated_symbols': 0, 'unevaluated_symbols': unevaluated,
+                'limitations': ['No V4 card had retained executed flow with nonzero total.']}
+    pcts = [e['net_delta_pct'] for e in evaluated]
+    dq_sum = sum(e['delta_quote_usd'] for e in evaluated if e['delta_quote_usd'] is not None)
+    q_sum = sum(e['quote_usd'] for e in evaluated if e['quote_usd'] is not None)
+    out = {
+        'status': 'ok', 'construct_type': 'v4_flow_breadth',
+        'evaluated_symbols': len(evaluated), 'unevaluated_symbols': unevaluated,
+        'positive_delta_symbols': sum(1 for p in pcts if p > 0),
+        'negative_delta_symbols': sum(1 for p in pcts if p < 0),
+        'flat_delta_symbols': sum(1 for p in pcts if p == 0),
+        'breadth_positive_share': round(sum(1 for p in pcts if p > 0) / len(pcts), 6),
+        'mean_net_delta_pct': round(st.mean(pcts), 4),
+        'median_net_delta_pct': round(st.median(pcts), 4),
+        'dispersion_stdev_pct': round(st.pstdev(pcts), 4) if len(pcts) > 1 else 0.0,
+        'quote_weighted_net_delta_pct': round(100.0 * dq_sum / q_sum, 4) if q_sum else None,
+        'per_symbol_net_delta_pct': {e['symbol']: e['net_delta_pct'] for e in evaluated},
+        'limitations': ['Exact V4 executed delta fractions per symbol; unavailable cards are unevaluated, not zero flow.'],
+    }
+    if cohorts:
+        by_sym = {e['symbol']: e for e in evaluated}
+        cohort_out = {}
+        for name, syms in cohorts.items():
+            members = [by_sym[s] for s in syms if s in by_sym]
+            if not members:
+                cohort_out[name] = {'evaluated_symbols': 0}
+                continue
+            cp = [m['net_delta_pct'] for m in members]
+            cdq = sum(m['delta_quote_usd'] for m in members if m['delta_quote_usd'] is not None)
+            cq = sum(m['quote_usd'] for m in members if m['quote_usd'] is not None)
+            cohort_out[name] = {
+                'evaluated_symbols': len(members),
+                'breadth_positive_share': round(sum(1 for p in cp if p > 0) / len(cp), 6),
+                'mean_net_delta_pct': round(st.mean(cp), 4),
+                'quote_weighted_net_delta_pct': round(100.0 * cdq / cq, 4) if cq else None,
+            }
+        out['cohorts'] = cohort_out
+    return out
+
+
+def v4_delta_displacement(card, first_open, last_close):
+    """Net executed delta (USD) per unit of price displacement for one V4 card."""
+    try:
+        fo, lc = float(first_open), float(last_close)
+    except (TypeError, ValueError):
+        return {'status': 'invalid', 'construct_type': 'v4_delta_displacement',
+                'limitations': ['Invalid first/last prices.']}
+    if fo <= 0 or not math.isfinite(fo + lc):
+        return {'status': 'invalid', 'construct_type': 'v4_delta_displacement',
+                'limitations': ['Invalid first/last prices.']}
+    displacement_pct = round(100.0 * (lc / fo - 1.0), 6)
+    dq, q = _v4_quote_figures(card or {})
+    return {
+        'status': 'ok', 'construct_type': 'v4_delta_displacement',
+        'symbol': (card or {}).get('symbol'),
+        'displacement_pct': displacement_pct,
+        'delta_quote_usd': round(dq, 4) if dq is not None else None,
+        'quote_usd': round(q, 4) if q is not None else None,
+        'delta_quote_per_pct_displacement': (
+            round(dq / displacement_pct, 4) if dq is not None and displacement_pct != 0 else None),
+        'limitations': ['Executed delta per displacement is a measurement ratio; it does not identify intent or absorption.'],
+    }
+
+
+def poc_migration_velocity(profiles):
+    """POC migration in bps/hour between consecutive timestamped profiles."""
+    pts = []
+    for p in profiles or []:
+        if not isinstance(p, dict):
+            continue
+        ts = next((p[k] for k in ('end_ms', 'ts_ms', 'to_close_ms', 'checked_ms') if type(p.get(k)) is int), None)
+        poc = p.get('poc')
+        disp = p.get('profile_prices_display') or {}
+        if poc is None and isinstance(disp, dict):
+            poc = disp.get('poc')
+        try:
+            poc_f = float(poc)
+        except (TypeError, ValueError):
+            continue
+        if ts is not None and poc_f > 0 and math.isfinite(poc_f):
+            pts.append((ts, poc_f))
+    pts.sort()
+    if len(pts) < 2:
+        return {'status': 'insufficient', 'construct_type': 'poc_migration_velocity',
+                'points': len(pts),
+                'limitations': ['At least 2 timestamped positive-POC profiles required.']}
+    rates = []
+    for (t1, p1), (t2, p2) in zip(pts, pts[1:]):
+        hours = (t2 - t1) / 3_600_000.0
+        rates.append({
+            'from_ms': t1, 'to_ms': t2,
+            'shift_bps': round((p2 - p1) / p1 * 10000.0, 4),
+            'bps_per_hour': round(((p2 - p1) / p1 * 10000.0) / hours, 4) if hours > 0 else None,
+        })
+    total_hours = (pts[-1][0] - pts[0][0]) / 3_600_000.0
+    return {
+        'status': 'ok', 'construct_type': 'poc_migration_velocity',
+        'points': len(pts),
+        'overall_shift_bps': round((pts[-1][1] - pts[0][1]) / pts[0][1] * 10000.0, 4),
+        'overall_bps_per_hour': round(((pts[-1][1] - pts[0][1]) / pts[0][1] * 10000.0) / total_hours, 4) if total_hours > 0 else None,
+        'intervals': rates,
+        'limitations': ['POC migration velocity is a measurement; direction of travel is factual, intent is not inferred.'],
+    }
+
+
+def lvn_zones(levels, *, low_volume_fraction=0.4):
+    """Low-volume-density zones from exact V4 profile ladder levels.
+
+    Levels: dicts {price, buy_u, sell_u} (V4 detail cards) or
+    {price, volume}, or (price, buy, sell[, count]) tuples. A level is
+    low-volume when 0 < volume <= low_volume_fraction * mean(nonzero
+    level volumes) — the same stated definition as the bar profile.
+    """
+    parsed = []
+    for lv in levels or []:
+        try:
+            if isinstance(lv, dict):
+                price = float(lv.get('price'))
+                if 'buy_u' in lv or 'sell_u' in lv:
+                    vol = float(lv.get('buy_u') or 0) + float(lv.get('sell_u') or 0)
+                else:
+                    vol = float(lv.get('volume'))
+            else:
+                price = float(lv[0])
+                vol = float(lv[1]) + float(lv[2]) if len(lv) >= 3 else float(lv[1])
+        except (TypeError, ValueError, IndexError, KeyError):
+            continue
+        if price > 0 and math.isfinite(price) and math.isfinite(vol) and vol >= 0:
+            parsed.append((price, vol))
+    parsed.sort()
+    nonzero = [v for _, v in parsed if v > 0]
+    if len(parsed) < 3 or not nonzero:
+        return {'status': 'insufficient', 'construct_type': 'lvn_zones',
+                'limitations': ['At least 3 ladder levels with traded volume required.']}
+    mean_v = sum(nonzero) / len(nonzero)
+    threshold = float(low_volume_fraction) * mean_v
+    total_v = sum(nonzero)
+    zones = []
+    run = []
+    def _flush(run):
+        if run:
+            zones.append({
+                'price_low': run[0][0], 'price_high': run[-1][0],
+                'levels': len(run),
+                'volume_share': round(sum(v for _, v in run) / total_v, 6) if total_v else None,
+            })
+    for price, vol in parsed:
+        if 0 < vol <= threshold:
+            run.append((price, vol))
+        else:
+            _flush(run); run = []
+    _flush(run)
+    return {
+        'status': 'ok', 'construct_type': 'lvn_zones',
+        'levels': len(parsed), 'mean_level_volume': round(mean_v, 6),
+        'low_volume_threshold': round(threshold, 6),
+        'low_volume_fraction': float(low_volume_fraction),
+        'zones': zones,
+        'limitations': ['LVN zones are historical low-traded-volume price areas from the exact ladder; they are not resting order-book liquidity.'],
+    }
+
+
+def developing_structure(rows, profile=None, *, cutoff_ms=None, recent_bars=None):
+    """Compression + executed-delta change near value edges (measurements).
+
+    Compares the most recent quarter of closed bars with the prior bars:
+    traded range, taker-delta proxy in each segment, and the last close
+    relative to the prior segment range and the supplied profile. All
+    outputs are numbers/booleans describing the windows, not verdicts.
+    """
+    seg = core.closed_bars(rows, cutoff_ms)
+    if len(seg) < 8:
+        return {'status': 'insufficient', 'construct_type': 'developing_structure',
+                'limitations': ['At least 8 closed bars required.']}
+    n_recent = max(2, min(int(recent_bars), len(seg) - 2)) if recent_bars else max(2, len(seg) // 4)
+    recent, prior = seg[-n_recent:], seg[:-n_recent]
+    def _range_pct(part):
+        lc = float(part[-1]['c'])
+        if lc <= 0:
+            return None
+        return round(100.0 * (max(float(r['h']) for r in part) - min(float(r['l']) for r in part)) / lc, 6)
+    rp, pp = _range_pct(recent), _range_pct(prior)
+    d_recent = candle_taker_delta_proxy(recent, window_bars=len(recent))
+    d_prior = candle_taker_delta_proxy(prior, window_bars=len(prior))
+    prior_high = max(float(r['h']) for r in prior)
+    prior_low = min(float(r['l']) for r in prior)
+    last_close = float(seg[-1]['c'])
+    out = {
+        'status': 'ok', 'construct_type': 'developing_structure',
+        'bar_count': len(seg), 'recent_bars': len(recent),
+        'range_recent_pct': rp, 'range_prior_pct': pp,
+        'compression_ratio_recent_prior': round(rp / pp, 6) if rp is not None and pp else None,
+        'net_delta_pct_recent': d_recent.get('net_delta_pct_of_measured_volume') if d_recent.get('status') == 'bar_approximated' else None,
+        'net_delta_pct_prior': d_prior.get('net_delta_pct_of_measured_volume') if d_prior.get('status') == 'bar_approximated' else None,
+        'last_close': last_close,
+        'above_prior_range_high': last_close > prior_high,
+        'below_prior_range_low': last_close < prior_low,
+        'inside_prior_range': prior_low <= last_close <= prior_high,
+        'limitations': ['Window-relative compression/delta measurements only; no intent, absorption or breakout verdict is asserted.'],
+    }
+    if profile:
+        out['profile_position'] = profile_position(last_close, profile)
+    return out

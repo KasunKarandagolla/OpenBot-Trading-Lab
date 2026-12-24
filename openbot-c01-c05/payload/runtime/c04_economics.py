@@ -65,6 +65,24 @@ def geometry(direction, entry_low, entry_high, invalidation, references):
     return out
 
 
+def settlements_for_horizon(horizon_ms, cadence_hours):
+    """Funding settlement count bounds for a holding horizon (cadence-matched).
+
+    Phase within the cadence interval is generally unknown, so the count
+    is a range: floor(horizon/cadence) full intervals always elapse, and
+    at most one extra settlement can fall inside the horizon.
+    """
+    if type(horizon_ms) is not int or horizon_ms < 0:
+        raise ValueError('nonnegative integer horizon_ms required')
+    cadence = number(cadence_hours, 'cadence_hours', positive=True)
+    cadence_ms = cadence * 3600_000.0
+    full = int(horizon_ms // cadence_ms)
+    return {'horizon_ms': horizon_ms, 'cadence_hours': cadence,
+            'settlements_min': full, 'settlements_max': full + (1 if horizon_ms % cadence_ms else 0),
+            'settlements_expected': round(horizon_ms / cadence_ms, 6),
+            'basis': 'cadence_bounds_phase_unknown_not_forecast'}
+
+
 def carry_sensitivity(direction, rate_pct, cadence_hours, settlements):
     """Positive cost = paid; negative cost = received. No rate forecast.
     Settlement count must be explicitly supplied; duration alone does not determine it.
@@ -154,6 +172,8 @@ def reference_friction(direction, slippage, *, fee_rt_bps=None, carry_cost_pct=N
     }
     return {'status': status, 'notional_usd':size, 'entry_slippage_bps':entry_sl,
             'exit_slippage_bps':exit_sl,'fee_assumption_bps_rt':fee,
+            'fee_source':('assumed_config' if fee is not None else None),
+            'verified_account_fees':None,
             'additional_spread_assumption_bps':spread,'carry_sensitivity_bps':carry,
             'total_sensitivity_bps':total_bps,
             'total_sensitivity_pct':(total_bps/100.0 if total_bps is not None else None),

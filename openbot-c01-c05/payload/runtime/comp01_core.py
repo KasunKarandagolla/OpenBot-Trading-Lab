@@ -1391,11 +1391,22 @@ class BoundedClient:
         self._meta_local.cache_meta = None
         return meta
 
+    def last_retrieved_ms(self):
+        """Exact ms timestamp stored for the last dedup-eligible fetch/hit on this thread."""
+        return getattr(self._meta_local, 'last_retrieved_ms', None)
+
+    _KLINE_STEP_MS = {'1m': 60000, '3m': 180000, '5m': 300000, '15m': 900000,
+                      '30m': 1800000, '1h': 3600000, '2h': 7200000, '4h': 14400000,
+                      '6h': 21600000, '12h': 43200000, '1d': 86400000}
+
     def _dedup_eligible(self, path, params):
         # Closed anchored windows only: endTime present AND already in the
         # past. A future endTime can still return the forming bar; memoizing
         # it would serve that stale forming snapshot for the client's whole
-        # lifetime and hide the closed-bar/corrected version.
+        # lifetime and hide the closed-bar/corrected version. For klines the
+        # endTime must also align to a bar close boundary ((end+1) % step==0):
+        # a mid-bar endTime fetched while that bar was forming would otherwise
+        # memoize the forming values of the bar straddling endTime.
         if path not in self._DEDUP_PATHS or not params or 'endTime' not in params:
             return False
         v = params['endTime']
@@ -1405,7 +1416,13 @@ class BoundedClient:
             end_ms = int(v)
         else:
             return False
-        return end_ms < int(time.time() * 1000)
+        if end_ms >= int(time.time() * 1000):
+            return False
+        if path in ('/fapi/v1/klines', '/api/v3/klines'):
+            step = self._KLINE_STEP_MS.get(params.get('interval'))
+            if step is None or (end_ms + 1) % step != 0:
+                return False
+        return True
 
     def stats(self):
         with self._cache_lock:
@@ -1467,12 +1484,14 @@ class BoundedClient:
         # unanchored or future-anchored requests may include the forming
         # bar and must always be fetched fresh.
         self._meta_local.cache_meta = None
+        self._meta_local.last_retrieved_ms = None
         key = self._cache_key(path, params) if self._dedup_eligible(path, params) else None
         if key is None:
             return self._fetch(path, params, tag)
 
         def _hit(entry):
             resp, retrieved_ms = entry
+            self._meta_local.last_retrieved_ms = retrieved_ms
             self._meta_local.cache_meta = {
                 'path': path, 'retrieved_ms': retrieved_ms,
                 'cache_hit': True, 'hit_ms': int(time.time() * 1000),
@@ -1492,8 +1511,10 @@ class BoundedClient:
                     self._stats["dedup_hits"] += 1
                     return _hit(cached)
             res = self._fetch(path, params, tag)
+            _retrieved_ms = int(time.time() * 1000)
+            self._meta_local.last_retrieved_ms = _retrieved_ms
             with self._cache_lock:
-                self._response_cache[key] = (copy.deepcopy(res), int(time.time() * 1000))
+                self._response_cache[key] = (copy.deepcopy(res), _retrieved_ms)
             return res
 
     def _fetch(self, path, params=None, tag=""):

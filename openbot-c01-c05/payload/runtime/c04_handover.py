@@ -109,11 +109,19 @@ def _extract_symbol_and_lane(artifact, trail, parts):
     return sym, lane
 
 
+# CollectorV4 lane names and their bar-grid equivalents. V4 profile/
+# benchmark rows are exact 15m ladders; daily rollups are 1d. A C04
+# reference may bind either spelling, but the source lane must still
+# resolve to the same grid lane (flow/focus 5m is not a structural lane).
+_V4_LANE_ALIASES = {'profile': '15m', 'benchmark': '15m', 'daily': '1d'}
+
+
 def _binding(b, label, symbol, expected_level, hs, reader, blockers):
     if not isinstance(b, dict) or set(b) != {'handle_id', 'field', 'symbol', 'lane'}:
         raise ValueError(f'{label}: exact binding fields required')
     h = b['handle_id']; field = text(b['field'], label + ' field')
-    if h not in hs or b['symbol'] != symbol or (b['lane'] is not None and b['lane'] not in LANES):
+    _blane = _V4_LANE_ALIASES.get(b['lane'], b['lane']) if isinstance(b.get('lane'), str) else b.get('lane')
+    if h not in hs or b['symbol'] != symbol or (b['lane'] is not None and _blane not in LANES):
         raise ValueError(f'{label}: binding identity mismatch')
     # Only simple exact paths, not Python, shell, expression or JSONPath execution.
     if not re.fullmatch(r'[A-Za-z0-9_.:-]+', field) or '..' in field:
@@ -135,10 +143,11 @@ def _binding(b, label, symbol, expected_level, hs, reader, blockers):
         observed_symbol, observed_lane = _extract_symbol_and_lane(artifact, trail, parts)
         if observed_symbol != symbol:
             raise ValueError('source symbol unproven or mismatched')
+        _obs_lane = _V4_LANE_ALIASES.get(str(observed_lane).lower(), str(observed_lane).lower()) if observed_lane is not None else None
         if b['lane'] is None:
             if observed_lane is not None:
                 raise ValueError(f'source carries bar lane {observed_lane!r}; binding lane cannot be null')
-        elif str(observed_lane).lower() != b['lane']:
+        elif _obs_lane != _blane:
             raise ValueError(f'source lane unproven or mismatched: expected {b["lane"]!r}, got {observed_lane!r}')
         rel, abs_ = _trusted_numeric_tolerances(field)
         if not math.isclose(val, expected_level, rel_tol=rel, abs_tol=abs_):

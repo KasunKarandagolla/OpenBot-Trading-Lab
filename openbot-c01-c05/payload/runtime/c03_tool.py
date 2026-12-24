@@ -6,7 +6,7 @@ import sys
 import time
 
 from c03_evidence import write_json
-from c03_mcp import TOOLS, dispatch, sanitize_error_message
+from c03_mcp import RETIRED_TOOLS, TOOLS, dispatch, sanitize_error_message
 from c03_research import Research
 
 
@@ -25,7 +25,7 @@ def main():
     if hasattr(sys.stdout,'reconfigure'):sys.stdout.reconfigure(encoding='utf-8')
 
     if a.cmd == 'list-tools':
-        print(json.dumps([{'name': n, 'description': d, 'inputSchema': s} for n, (d, s) in TOOLS.items()], indent=2))
+        print(json.dumps([{'name': n, 'description': d, 'inputSchema': s, 'input_schema': s} for n, (d, s) in TOOLS.items() if n not in RETIRED_TOOLS], indent=2))
         return
 
     if a.args_stdin:
@@ -39,8 +39,42 @@ def main():
     cfg = json.loads(Path(a.config).read_text(encoding='utf-8-sig'))
     r = Research(cfg)
     t0 = time.monotonic()
+    cap_cache_hit = False
     try:
-        res = dispatch(r, {'method': 'tools/call', 'params': {'name': a.tool, 'arguments': args}})
+        out_dir = Path(cfg['output_dir']).resolve()
+        cap_cache_path = out_dir / 'capabilities_cache.json'
+        res = None
+        if a.tool == 'capabilities' and not args:
+            cap_key = {
+                'run_id': r.run_id,
+                'cutoff_ms': r.cutoff,
+                'manifest_sha256': getattr(getattr(r, 'evidence', None), 'manifest_sha', None),
+                'native_enabled': bool(r.native),
+                'collector_enabled': bool(cfg.get('collector_enabled')),
+                'novel_python_enabled': bool(r.runner.available),
+                'position_manifest_sha': r.position_manifest_sha,
+                'positioning_keys': len(r.position_entries),
+                'document_keys': len(r.document_entries),
+            }
+            if cap_cache_path.is_file():
+                try:
+                    cached = json.loads(cap_cache_path.read_text(encoding='utf-8'))
+                    if cached.get('cache_key') == cap_key and isinstance(cached.get('payload'), dict):
+                        payload = dict(cached['payload'], capabilities_cached=True)
+                        res = {'content': [{'type': 'text', 'text': json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(',', ':'))}]}
+                        cap_cache_hit = True
+                except (OSError, ValueError, TypeError):
+                    res = None
+            if res is None:
+                res = dispatch(r, {'method': 'tools/call', 'params': {'name': a.tool, 'arguments': args}})
+                if not res.get('isError'):
+                    try:
+                        payload = json.loads(res['content'][0]['text'])
+                        write_json(cap_cache_path, {'cache_key': cap_key, 'payload': payload})
+                    except (OSError, ValueError, TypeError):
+                        pass
+        else:
+            res = dispatch(r, {'method': 'tools/call', 'params': {'name': a.tool, 'arguments': args}})
         elapsed_ms = round((time.monotonic() - t0) * 1000, 2)
         is_err = bool(res.get('isError'))
         text = res['content'][0]['text']
@@ -81,6 +115,7 @@ def main():
                 'error_msg': err_msg,
                 'elapsed_ms': elapsed_ms,
                 'output_bytes': len(text.encode('utf-8')),
+                'cache_hit': cap_cache_hit,
                 'is_duplicate_query': dup_of_ts_ms is not None,
                 'duplicate_of_ts_ms': dup_of_ts_ms,
             }, ensure_ascii=False) + '\n')

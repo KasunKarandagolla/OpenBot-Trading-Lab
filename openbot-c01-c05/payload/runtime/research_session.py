@@ -470,6 +470,36 @@ def observe_published(s,run_id,symbols,lanes=None,depth=None,authorized=False):
     cfg=read(config_path(run,'c03'));e=Evidence(cfg['manifest'],receipt=cfg['acquisition_receipt'],expected_run_id=run_id);e.scope(symbols)
     return _run_scoped_observation(run,run_id,cfg,e,symbols,lanes,depth,post_publication=True)
 
+def _maybe_auto_prepare_c04(s,run_id):
+    """Opt-in Session1->2 automation (settings auto_prepare_c04_session).
+
+    Runs prepare_c04_session immediately after durable C03 publication so
+    C04 starts without an operator-triggered stall. Never raises: a
+    preparation failure is reported in run state and publication stands.
+    """
+    try:
+        from c04_orchestrator import prepare_c04_session
+        res=prepare_c04_session(runs_dir=s['runs_dir'],state_dir=_state_dir(s),run_id=run_id,release_dir=s.get('c04_release_dir'))
+        return {'status':'prepared','c04_dir':res.get('c04_dir'),'c04_handoff_path':res.get('c04_handoff_path'),
+                'candidate_dossier_count':res.get('candidate_dossier_count'),
+                'candidate_dossier_synthesis':res.get('candidate_dossier_synthesis')}
+    except Exception as exc:
+        return {'status':'failed','error':f'{type(exc).__name__}: {exc}'[:300]}
+
+def _maybe_record_bandwidth(s,run_id,out):
+    """Best-effort recording of this run's measured native bytes in the daily SQLite ledger."""
+    try:
+        rep_ev=out/'report_evidence.json'
+        if not rep_ev.is_file():return None
+        ledger_sum=(read(rep_ev) or {}).get('ledger_summary')
+        if not isinstance(ledger_sum,dict):return None
+        from shared_evidence import DailyBandwidthLedger
+        bw_path=Path(s.get('bandwidth_ledger_path') or (_state_dir(s)/'bandwidth_ledger.sqlite3'))
+        DailyBandwidthLedger(bw_path).record_run_native(run_id,ledger_sum)
+        return {'status':'recorded','path':str(bw_path),'bytes_rx_total':ledger_sum.get('bytes_rx_total')}
+    except Exception as exc:
+        return {'status':'failed','error':f'{type(exc).__name__}: {exc}'[:240]}
+
 def finish(s,run_id,partial=False,degraded=False,*,release_lease_on_finish=None):
     run=run_dir(s,run_id);owner=run/'owner';research=run/'research'
     with acq._file_lock(owner/'lifecycle.lock',timeout_s=120):
@@ -733,9 +763,19 @@ def finish(s,run_id,partial=False,degraded=False,*,release_lease_on_finish=None)
                 state_pub_info={'revision':published['revision'],'publication_status':published['publication_status'],'scope_executed':published['scope_executed'],'last_complete_cutoff_ms':published['timestamps'].get('last_complete_cutoff_ms'),'evidence_promotion':promo_summary,'hypothesis_lineage_audit':lineage_audit}
         status='published_degraded' if degraded else ('published_partial' if partial else 'published')
         st=update(run,status=status,finished_ms=now_ms(),report_sha256=digest(report),report_evidence_sha256=digest(out/'report_evidence.json'),report=str(report),observations=observations,handover=handover_info,run_manifest='run_manifest.json' if (snapshot_manifest or (run/'run_manifest.json').is_file()) else None,intelligence_state=state_pub_info,limitations_note='Publication integrity only; prose accuracy, capability scope and market relevance require evaluation.')
+        auto_prepared=None
+        if s.get('auto_prepare_c04_session') is True:
+            auto_prepared=_maybe_auto_prepare_c04(s,run_id)
+            st=update(run,c04_auto_prepare=auto_prepared)
+        bw_recorded=_maybe_record_bandwidth(s,run_id,out)
+        if bw_recorded is not None:
+            st=update(run,bandwidth_ledger=bw_recorded)
         if st.get('lease_token') is not None:
             eff_release = (not bool(s.get('use_market_cache_v2', False))) if release_lease_on_finish is None else bool(release_lease_on_finish)
-            if eff_release:
+            if auto_prepared is not None and auto_prepared.get('status')=='prepared':
+                # prepare_c04_session already renewed the lease to c04_running.
+                pass
+            elif eff_release:
                 release_lease(_state_dir(s),lease_token=st['lease_token'],fencing_generation=st.get('fencing_generation'),run_id=run_id,reason='c03_finished_no_c04')
             else:
                 # C03 publication is an intermediate milestone; keep lease active while C04 is pending.

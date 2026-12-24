@@ -90,11 +90,13 @@ def _build_workspace(cfg):
         reader = EvidenceReader(reg.get('evidence_registry', reg), cfg['runs_root'], decision_ms)
     snapshot = None
     if cfg.get('snapshot_dir'):
+        _out = cfg.get('output_dir')
         snapshot = FrozenSnapshot(
             cfg['snapshot_dir'],
             expected_run_id=cfg['run_id'],
             expected_cutoff_ms=int(cfg['cutoff_ms']),
             expected_sha256=cfg.get('snapshot_sha256'),
+            cache_dir=(str(Path(_out) / 'feature_cache') if _out else None),
         )
     _rv = cfg.get('release_version')
     _rtb = cfg.get('require_two_book', False)

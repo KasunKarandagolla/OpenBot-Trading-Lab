@@ -250,8 +250,13 @@ def prepare(root, *, reader=None, expected_run_id=None, expected_cutoff_ms=None,
             rec.update(inherited_tier=tier,inherited_rationale=item.get('priority_rationale') if tier=='priority' else item.get('reserve_rationale') or item.get('reason') or item.get('rationale'))
             rec['liquidity_status']={k:v.get('status') for k,v in item['liquidity_positioning_summary'].items() if isinstance(v,dict)}
             rec['nearby_reference_count']=len(item['nearby_references'])
-            # v1.3 dossier consumption: surface only declared dossiers, with host qualification status.
+            # v1.3 dossier consumption: surface declared dossiers with host
+            # qualification status; otherwise emit one compact handover
+            # packet so candidate_dossiers is never silently empty.
             rec['candidate_dossiers']=[]
+            if not rec.get('dossier_handles'):
+                from c03_dossier import handover_candidate_packet
+                rec['candidate_dossiers'].append(handover_candidate_packet(item,tier,obj['cutoff_ms']))
             for _h in rec.get('dossier_handles') or []:
                 _meta={'handle':_h,'eligible':False,'qualified':False}
                 if reader is not None:

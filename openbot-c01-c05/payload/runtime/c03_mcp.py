@@ -4,10 +4,13 @@ Usage: python c03_mcp.py --config /operator/run.json
 import argparse
 import inspect
 import json
+import math
 import re
 import sys
 from pathlib import Path
 from c03_research import Research
+
+RETIRED_TOOLS=frozenset(('basis_specialist','basis_schema','basis_batch','basis_profile'))
 
 O={'type':'object'}; A={'type':'array'}; S={'type':'string'}; I={'type':'integer'}; B={'type':'boolean'}
 STRINGS={'type':'array','items':S}; INTS={'type':'array','items':I}
@@ -44,6 +47,12 @@ TOOL_EXAMPLES={
     'batch_positioning':'{"kind":"oi","period":"4h","limit":16}',
     'history':'{"symbol":"BTCUSDT","lane":"1h","limit":24,"market":"futures"}',
     'snapshot_table':'{"kind":"ticker24h","symbols":["BTCUSDT","ETHUSDT"]}',
+    'native_l2_depth':'{"symbol":"BTCUSDT","limit":100,"notionals_usd":[10000,100000],"operating_size_usd":25000}',
+    'targeted_positioning':'{"symbols":["BTCUSDT","ETHUSDT"],"period":"4h","limit":48,"fetch":true}',
+    'collector_cards':'{"symbols":["BTCUSDT"],"lane":"profile","start_ms":1734825600000,"end_ms":1734829200000,"detail":false}',
+    'collector_market':'{"start_ms":1734825600000,"end_ms":1734829200000,"symbols":["BTCUSDT","ETHUSDT"]}',
+    'candidate_dossier':'{"symbol":"BTCUSDT","lane":"1h","vp_bins":24,"delta_window":32}',
+    'batch_candidate_bundle':'{"symbols":["BTCUSDT","ETHUSDT"],"period":"4h","positioning_limit":48,"include_l2":true,"notionals_usd":[10000,100000],"collector_lane":"profile","collector_start_ms":1734825600000,"collector_end_ms":1734829200000}',
 }
 
 def schema(required,properties):return {'type':'object','properties':properties,'required':required,'additionalProperties':False}
@@ -89,6 +98,7 @@ TOOLS={
 'record_visual_adjudication':('Record validated C2 disagreement adjudication bound to retained numerical handles.',schema(['topic','c1_observation','numerical_checks','verdict','handles'],{'topic':S,'c1_observation':S,'numerical_checks':A,'verdict':{'type':'string','enum':['confirmed','refuted_by_exact_math','preserved_as_unresolved_tension']},'handles':STRINGS,'notes':S})),
 'basis_health':('Read-only Basis route health snapshot (quota remaining, cooldown, endpoint breaker state); never probes network or exposes secrets.',schema([],{})),
 'native_l2_depth':('Fetch public Binance USD-M Futures L2 orderbook depth and compute qualified multi-tier slippage (operating size + $10k + $100k) with live_observed_ms provenance.',schema(['symbol'],{'symbol':S,'limit':I,'notionals_usd':{'type':'array','items':{'type':'number'}},'operating_size_usd':{'type':'number'}})),
+'batch_candidate_bundle':('Batched multi-symbol candidate bundle: combines targeted positioning, per-symbol native L2 depth curves, and optional Collector V4 cards in one compact round-trip with handle pointers.',schema(['symbols'],{'symbols':STRINGS,'period':S,'positioning_limit':I,'fetch_positioning':B,'include_l2':B,'l2_limit':I,'notionals_usd':{'type':'array','items':{'type':'number'}},'operating_size_usd':{'type':'number'},'collector_lane':S,'collector_start_ms':I,'collector_end_ms':I,'collector_detail':B})),
 'normalized_positioning_snapshot':('Normalize retained premium_all and funding_info snapshots; preserves rateType and keeps omitted fundingInfo cadence strictly null/unverified.',schema([],{'symbols':STRINGS})),
 'broad_positioning_survey':('Cost-controlled broad native positioning survey across authorized universe using cheap snapshots without claiming full-universe OI recall.',schema([],{'symbols':STRINGS})),
 'targeted_positioning':('Combine normalized native premium/funding_info snapshot with targeted openInterestHist and settled fundingRate retrieval for investigated symbols.',schema(['symbols'],{'symbols':STRINGS,'period':S,'limit':I,'fetch':B})),
@@ -101,6 +111,46 @@ TOOLS={
 
 class ValidationError(ValueError):
     """Schema/argument validation error raised before executing tool logic."""
+
+
+def _coerce_finite_number(val, field, hint):
+    """Coerce unambiguous int/float/plain-numeric strings to float; reject bools/NaN/Inf."""
+    if type(val) is bool:
+        raise ValidationError(f'invalid numeric item in {field}: got bool {val!r} (expected finite number).{hint}')
+    if isinstance(val, (int, float)):
+        out = float(val)
+    elif isinstance(val, str):
+        cleaned = val.strip().replace(',', '')
+        if not re.fullmatch(r'[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?', cleaned):
+            raise ValidationError(f'invalid numeric item in {field}: got string {val!r} (expected plain finite number like 10000).{hint}')
+        out = float(cleaned)
+    else:
+        raise ValidationError(f'invalid numeric item in {field}: got {type(val).__name__} {val!r} (expected finite number).{hint}')
+    if not math.isfinite(out):
+        raise ValidationError(f'invalid numeric item in {field}: must be finite.{hint}')
+    return out
+
+
+def coerce_args(tool_name, args):
+    """Cleanly coerce unambiguous CLI/PowerShell numeric encodings without hiding bad inputs."""
+    if not isinstance(args, dict):
+        return args
+    hint = f" Example: {TOOL_EXAMPLES[tool_name]}" if tool_name in TOOL_EXAMPLES else ''
+    out = dict(args)
+    if tool_name in ('native_l2_depth', 'batch_candidate_bundle'):
+        if 'notionals_usd' in out and out['notionals_usd'] is not None:
+            raw = out['notionals_usd']
+            if isinstance(raw, str):
+                try:
+                    raw = json.loads(raw)
+                except ValueError as exc:
+                    raise ValidationError(f'invalid argument type: notionals_usd got unparseable string (expected JSON array of numbers).{hint}') from exc
+            if not isinstance(raw, list):
+                raise ValidationError(f'invalid argument type: notionals_usd got {type(raw).__name__} (expected array of numbers).{hint}')
+            out['notionals_usd'] = [_coerce_finite_number(x, 'notionals_usd', hint) for x in raw]
+        if 'operating_size_usd' in out and isinstance(out['operating_size_usd'], str):
+            out['operating_size_usd'] = _coerce_finite_number(out['operating_size_usd'], 'operating_size_usd', hint)
+    return out
 
 
 def validate_args(spec,args,tool_name=None):
@@ -118,12 +168,15 @@ def validate_args(spec,args,tool_name=None):
         s=spec['properties'][k]
         if 'anyOf' in s:
             if not any((type(v) in types[sub['type']] if isinstance(types[sub['type']],tuple) else type(v) is types[sub['type']]) for sub in s['anyOf']):
-                raise ValidationError(f"invalid argument type: {k} (expected {[sub['type'] for sub in s['anyOf']]}).{hint}")
+                raise ValidationError(f"invalid argument type: {k} got {type(v).__name__} (expected {[sub['type'] for sub in s['anyOf']]}).{hint}")
             continue
         typ=types[s['type']]
-        if (type(v) not in typ if isinstance(typ,tuple) else type(v) is not typ):raise ValidationError(f'invalid argument type: {k} (expected {s["type"]}).{hint}')
+        if (type(v) not in typ if isinstance(typ,tuple) else type(v) is not typ):raise ValidationError(f'invalid argument type: {k} got {type(v).__name__} (expected {s["type"]}).{hint}')
         if 'enum' in s and v not in s['enum']:raise ValidationError(f"invalid enum: {k}={v!r}; expected {s['enum']}.{hint}")
-        if typ is list and s.get('items',{}).get('type') in types and any(type(i) is not types[s['items']['type']] for i in v):raise ValidationError(f'invalid array items: {k}.{hint}')
+        if typ is list and s.get('items',{}).get('type') in types:
+            item_t=types[s['items']['type']]
+            bad=[(idx,type(i).__name__) for idx,i in enumerate(v) if (type(i) not in item_t if isinstance(item_t,tuple) else type(i) is not item_t)]
+            if bad:raise ValidationError(f"invalid array items in {k} (expected {s['items']['type']}; bad={bad[:4]}).{hint}")
 
 
 RECOVERABLE_EXC=(ValueError,RuntimeError,KeyError,LookupError,OSError,TimeoutError)
@@ -135,12 +188,13 @@ def dispatch(research,msg):
         requested=params.get('protocolVersion');version=requested if requested in ('2024-11-05','2025-03-26','2025-06-18') else '2025-03-26'
         return {'protocolVersion':version,'capabilities':{'tools':{}},'serverInfo':{'name':'openbot-c03','version':'1.3.2-rc3'}}
     if method=='ping':return {}
-    RETIRED_TOOLS=frozenset(('basis_specialist','basis_schema','basis_batch','basis_profile'))
-    if method=='tools/list':return {'tools':[{'name':n,'description':d,'inputSchema':s} for n,(d,s) in TOOLS.items() if n not in RETIRED_TOOLS]}
+    if method=='tools/list':return {'tools':[{'name':n,'description':d,'inputSchema':s,'input_schema':s} for n,(d,s) in TOOLS.items() if n not in RETIRED_TOOLS]}
     if method=='tools/call':
         name=params.get('name');args=params.get('arguments',{})
+        if name in RETIRED_TOOLS:return {'isError':True,'errorCategory':'validation','content':[{'type':'text','text':f'tool retired: {name} (Basis is permanently excluded from active dependencies)'}]}
         if name not in TOOLS:return {'isError':True,'errorCategory':'validation','content':[{'type':'text','text':'unknown tool'}]}
         try:
+            args=coerce_args(name,args)
             validate_args(TOOLS[name][1],args,tool_name=name)
         except ValidationError as exc:
             return {'isError':True,'errorCategory':'validation','content':[{'type':'text','text':sanitize_error_message(f'ValidationError: {exc}',max_len=1000)}]}

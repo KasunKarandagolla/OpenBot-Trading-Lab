@@ -282,9 +282,11 @@ def prepare_c04_session(
     else:
         txt = None
 
-    # Transfer only explicitly declared, pinned and qualified candidate dossiers.
+    # Transfer explicitly declared, pinned and qualified candidate dossiers;
+    # candidates without one still get a compact synthesized packet (never
+    # an empty candidate_dossiers list while candidates exist).
     from c04_context import EvidenceReader
-    from c03_dossier import qualify_candidate_dossiers
+    from c03_dossier import qualify_candidate_dossiers, handover_candidate_packet
     reader=EvidenceReader(state_obj.get('evidence_registry',{}),runs_root,dec_ms)
     candidate_dossiers=[]
     for tier in ('priority','reserve'):
@@ -293,11 +295,21 @@ def prepare_c04_session(
                 if not reader.inspect(h).get('eligible'):continue
                 single={tier:[dict(item,dossier_handles=[h])]}
                 candidate_dossiers.extend(qualify_candidate_dossiers(single,reader.artifact,expected_cutoff_ms=cutoff_ms))
+    _qualified_oids={d.get('opportunity_id') for d in candidate_dossiers}
+    _packet_oids=[]
+    for tier in ('priority','reserve'):
+        for item in norm_handover.get(tier) or []:
+            if item.get('opportunity_id') not in _qualified_oids:
+                candidate_dossiers.append(handover_candidate_packet(item,tier,cutoff_ms))
+                _packet_oids.append(item.get('opportunity_id'))
+    dossier_synthesis={'qualified_dossiers':len(_qualified_oids),'handover_packets':len(_packet_oids),
+                       'packet_opportunity_ids':_packet_oids}
 
     handoff_obj = {
         'schema': HANDOFF_SCHEMA,
         'c04_run_id': c04_run_id,
         'candidate_dossiers': candidate_dossiers,
+        'candidate_dossier_synthesis': dossier_synthesis,
         'c04_config_path': str(config_path),
         'c04_dir': str(c04_dir),
         'chart_dir': str(chart_dir),
@@ -356,6 +368,8 @@ def prepare_c04_session(
         'c04_skill_name': c04_skill_name,
         'c04_skill_id': c04_skill_id,
         'candidate_count': len(candidates),
+        'candidate_dossier_count': len(candidate_dossiers),
+        'candidate_dossier_synthesis': dossier_synthesis,
         'unresolved_question_count': len(unresolved),
     }
 

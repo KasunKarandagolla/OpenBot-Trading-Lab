@@ -12,16 +12,19 @@ V4 collector and from native acquisition:
 All byte counts here are measured values only. Unknown sizes stay None
 and are excluded from totals rather than estimated or zero-filled.
 
-Integration status (P02 closure): these are shared utilities. Active
-runtime wiring is limited to positioning() timing in c03_acquisition and
-the BoundedClient/SharedLedger transfer accounting; per-stage consumers
-(C01-C05 intelligence) are deferred to P03/P05. LLM telemetry stays
-explicitly unavailable (llm_bytes=None) until actual host usage data can
-be obtained - no host source exists in this repository today.
+Integration status (P03): active wiring covers positioning() timing in
+c03_acquisition, BoundedClient/SharedLedger transfer accounting, V4 card
+coverage/provenance in collector_v4, and DailyBandwidthLedger recording in
+research_session.finish(). LLM telemetry (llm_bytes / token costs) stays
+explicitly unavailable (None) until actual host usage data can be obtained -
+no host source exists in this repository today. C05 Tier 1/2/3 consumers
+remain deferred to P05.
 """
 from __future__ import annotations
 
+import datetime as _dt
 import json
+import sqlite3
 import time
 from pathlib import Path
 
@@ -250,3 +253,226 @@ class ToolTelemetry:
             'latency_ms_max': max(lat) if lat else None,
             'by_stage': by_stage,
         }
+
+
+_LEDGER_SOURCES = frozenset(('collector_v4', 'native', 'llm'))
+_BYTES_BASIS = frozenset(('measured', 'estimated', 'unmeasured'))
+
+
+def _utc_day(ts_ms):
+    return _dt.datetime.fromtimestamp(ts_ms / 1000.0, tz=_dt.timezone.utc).strftime('%Y-%m-%d')
+
+
+class DailyBandwidthLedger:
+    """Short-lived WAL SQLite ledger for daily bandwidth & LLM telemetry.
+
+    Tracks Collector V4, native REST/WS, and LLM traffic without double-counting
+    overlapping runs/snapshots. Keeps measured, estimated, and unmeasured bytes
+    strictly distinct; never coerces unknown sizes to zero or tunes collector
+    caps before integrated 24h usage is measured.
+    """
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        conn = self._open()
+        try:
+            conn.executescript(
+                """
+                PRAGMA journal_mode=WAL;
+                CREATE TABLE IF NOT EXISTS bandwidth_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts_ms INTEGER NOT NULL,
+                    day_utc TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    run_id TEXT,
+                    dedup_key TEXT UNIQUE,
+                    bytes_rx INTEGER,
+                    bytes_basis TEXT NOT NULL,
+                    window_ms INTEGER,
+                    note TEXT
+                );
+                CREATE INDEX IF NOT EXISTS idx_bw_ts_source ON bandwidth_events(ts_ms, source);
+                CREATE INDEX IF NOT EXISTS idx_bw_day_source ON bandwidth_events(day_utc, source);
+                CREATE TABLE IF NOT EXISTS llm_telemetry (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts_ms INTEGER NOT NULL,
+                    stage TEXT NOT NULL,
+                    model TEXT,
+                    prompt_tokens INTEGER,
+                    completion_tokens INTEGER,
+                    latency_ms REAL,
+                    estimated_usd REAL,
+                    call_purpose TEXT NOT NULL,
+                    run_id TEXT,
+                    output_bytes INTEGER,
+                    cache_hit INTEGER NOT NULL DEFAULT 0,
+                    error TEXT
+                );
+                CREATE INDEX IF NOT EXISTS idx_llm_ts_stage ON llm_telemetry(ts_ms, stage);
+                """
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _open(self):
+        conn = sqlite3.connect(str(self.path), timeout=5.0)
+        conn.execute('PRAGMA busy_timeout=5000;')
+        return conn
+
+    def record_bytes(self, source, bytes_rx, *, run_id=None, ts_ms=None,
+                     bytes_basis='measured', window_ms=None, dedup_key=None, note=None):
+        if source not in _LEDGER_SOURCES:
+            raise ValueError(f'unknown bandwidth source: {source!r}')
+        if bytes_basis not in _BYTES_BASIS:
+            raise ValueError(f'invalid bytes_basis: {bytes_basis!r}')
+        if bytes_rx is None:
+            if bytes_basis != 'unmeasured':
+                raise ValueError('bytes_rx=None requires bytes_basis="unmeasured"')
+        else:
+            bytes_rx = _measured_bytes(bytes_rx, 'bytes_rx')
+        ts = int(time.time() * 1000) if ts_ms is None else _ms(ts_ms, 'ts_ms')
+        win = _ms(window_ms, 'window_ms')
+        conn = self._open()
+        try:
+            conn.execute(
+                """
+                INSERT INTO bandwidth_events (ts_ms, day_utc, source, run_id, dedup_key, bytes_rx, bytes_basis, window_ms, note)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(dedup_key) DO UPDATE SET
+                    ts_ms=excluded.ts_ms,
+                    day_utc=excluded.day_utc,
+                    bytes_rx=excluded.bytes_rx,
+                    bytes_basis=excluded.bytes_basis,
+                    window_ms=excluded.window_ms,
+                    note=excluded.note
+                """,
+                (ts, _utc_day(ts), source, run_id, dedup_key, bytes_rx, bytes_basis, win, note),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def record_run_native(self, run_id, ledger_summary, *, ts_ms=None, note=None):
+        """Idempotently record a run's measured native transfer total (never double-counted)."""
+        if not run_id or not isinstance(run_id, str):
+            raise ValueError('run_id required')
+        rx = (ledger_summary or {}).get('bytes_rx_total')
+        basis = 'measured' if rx is not None else 'unmeasured'
+        self.record_bytes(
+            'native', rx, run_id=run_id, ts_ms=ts_ms, bytes_basis=basis,
+            dedup_key=f'native_run:{run_id}',
+            note=note or 'research_run_ledger_summary',
+        )
+
+    def record_llm_call(self, stage, call_purpose, *, model=None, prompt_tokens=None,
+                        completion_tokens=None, latency_ms=None, estimated_usd=None,
+                        run_id=None, output_bytes=None, cache_hit=False, error=None, ts_ms=None):
+        for name, val in (('prompt_tokens', prompt_tokens), ('completion_tokens', completion_tokens),
+                          ('output_bytes', output_bytes)):
+            if val is not None and (type(val) is not int or val < 0):
+                raise ValueError(f'invalid {name}')
+        for name, val in (('latency_ms', latency_ms), ('estimated_usd', estimated_usd)):
+            if val is not None and (isinstance(val, bool) or not isinstance(val, (int, float)) or val < 0):
+                raise ValueError(f'invalid {name}')
+        ts = int(time.time() * 1000) if ts_ms is None else _ms(ts_ms, 'ts_ms')
+        conn = self._open()
+        try:
+            conn.execute(
+                """
+                INSERT INTO llm_telemetry (
+                    ts_ms, stage, model, prompt_tokens, completion_tokens,
+                    latency_ms, estimated_usd, call_purpose, run_id, output_bytes, cache_hit, error
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    ts, str(stage), model, prompt_tokens, completion_tokens,
+                    float(latency_ms) if latency_ms is not None else None,
+                    float(estimated_usd) if estimated_usd is not None else None,
+                    str(call_purpose), run_id, output_bytes, 1 if cache_hit else 0,
+                    str(error) if error else None,
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def rolling_summary(self, *, window_ms=DAY_MS, now_ms=None, v4_summary=None,
+                        daily_target_bytes=DEFAULT_DAILY_TARGET_BYTES):
+        """Rolling window summary combining SQLite rows and optional live V4 summary.
+
+        If `v4_summary` is provided, it supersedes stored `collector_v4` rows so
+        overlapping traffic is never double-counted. Units are always labelled
+        in both MB (10^6) and MiB (2^20).
+        """
+        if type(window_ms) is not int or window_ms <= 0:
+            raise ValueError('invalid window_ms')
+        now = int(time.time() * 1000) if now_ms is None else _ms(now_ms, 'now_ms')
+        since = now - window_ms
+        conn = self._open()
+        try:
+            rows = conn.execute(
+                """
+                SELECT source, bytes_basis, COUNT(*), SUM(CASE WHEN bytes_rx IS NOT NULL THEN bytes_rx ELSE 0 END),
+                       SUM(CASE WHEN bytes_rx IS NOT NULL THEN 1 ELSE 0 END)
+                FROM bandwidth_events
+                WHERE ts_ms >= ? AND ts_ms <= ?
+                GROUP BY source, bytes_basis
+                """,
+                (since, now),
+            ).fetchall()
+            llm_row = conn.execute(
+                """
+                SELECT COUNT(*), SUM(COALESCE(prompt_tokens, 0)), SUM(COALESCE(completion_tokens, 0)),
+                       SUM(COALESCE(estimated_usd, 0.0)), SUM(CASE WHEN error IS NOT NULL THEN 1 ELSE 0 END),
+                       SUM(CASE WHEN estimated_usd IS NOT NULL THEN 1 ELSE 0 END)
+                FROM llm_telemetry
+                WHERE ts_ms >= ? AND ts_ms <= ?
+                """,
+                (since, now),
+            ).fetchone()
+        finally:
+            conn.close()
+
+        measured_by_src = {}
+        basis_by_src = {}
+        for src, basis, _cnt, total_b, non_null_cnt in rows:
+            if basis == 'measured' and non_null_cnt > 0:
+                measured_by_src[src] = measured_by_src.get(src, 0) + int(total_b)
+                basis_by_src[src] = 'measured'
+            elif src not in basis_by_src:
+                basis_by_src[src] = basis
+
+        # Live v4_summary supersedes stored collector_v4 rows (no double-count).
+        v4_obj = None
+        if v4_summary is not None:
+            v4_obj = dict(v4_summary)
+        elif 'collector_v4' in measured_by_src:
+            v4_obj = {'rx_bytes': measured_by_src['collector_v4'], 'window_ms': window_ms}
+        native_obj = {'bytes_rx_total': measured_by_src['native']} if 'native' in measured_by_src else None
+        llm_bytes = measured_by_src.get('llm')
+        combined = combined_bandwidth(
+            v4_summary=v4_obj,
+            native_summary=native_obj,
+            llm_bytes=llm_bytes,
+            daily_target_bytes=daily_target_bytes,
+            native_window_ms=(window_ms if native_obj is not None else None),
+            llm_window_ms=(window_ms if llm_bytes is not None else None),
+        )
+        if v4_summary is not None and v4_summary.get('rx_bytes') is not None:
+            basis_by_src['collector_v4'] = 'measured'
+        for src in _LEDGER_SOURCES:
+            basis_by_src.setdefault(src, 'unmeasured')
+        combined['window_ms'] = window_ms
+        combined['since_ms'] = since
+        combined['now_ms'] = now
+        combined['bytes_basis_by_source'] = basis_by_src
+        combined['llm_telemetry'] = {
+            'calls': int(llm_row[0] or 0),
+            'prompt_tokens_total': int(llm_row[1]) if llm_row[0] else None,
+            'completion_tokens_total': int(llm_row[2]) if llm_row[0] else None,
+            'estimated_usd_total': round(float(llm_row[3]), 8) if llm_row[5] else None,
+            'errors': int(llm_row[4] or 0),
+        }
+        return combined

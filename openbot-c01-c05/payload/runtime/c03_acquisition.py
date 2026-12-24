@@ -919,6 +919,19 @@ POSITIONING_ENDPOINTS = {
 }
 
 
+def positioning_watermark(rows, kind):
+    """Last observation timestamp in retained positioning rows, or None.
+
+    Used as the delta-fetch start (inclusive, so the overlap row is
+    re-fetched and merge conflict detection still applies).
+    """
+    if kind not in POSITIONING_ENDPOINTS or not rows:
+        return None
+    key = POSITIONING_ENDPOINTS[kind][1]
+    stamps = [int(r[key]) for r in rows if isinstance(r, dict) and type(r.get(key)) is int]
+    return max(stamps) if stamps else None
+
+
 def positioning(client, symbol, kind, cutoff_ms, limit=100, period=None, start_ms=None):
     """Explicit read-only positioning histories or live OI snapshot at cutoff."""
     if not valid_symbol(symbol):
@@ -968,7 +981,8 @@ def positioning(client, symbol, kind, cutoff_ms, limit=100, period=None, start_m
     # A dedup hit must carry the ORIGINAL fetch time as availability, not
     # the hit time; eligibility is judged at the original availability.
     _cache_meta = client.pop_cache_meta() if callable(getattr(client, 'pop_cache_meta', None)) else None
-    _retrieved = int(_cache_meta['retrieved_ms']) if _cache_meta else _now
+    _last_ret = client.last_retrieved_ms() if callable(getattr(client, 'last_retrieved_ms', None)) else None
+    _retrieved = int(_cache_meta['retrieved_ms']) if _cache_meta else (int(_last_ret) if _last_ret is not None else _now)
     _obs_end = max((int(r[key]) for r in rows), default=None)
     return {
         'kind': kind, 'symbol': symbol, 'source': 'Binance USD-M public REST', 'path': path, 'params': params,

@@ -1030,6 +1030,8 @@ class CollectorV4Reader:
                 reason = "no_retained_v4_records_for_window"
                 if owner_by_symbol and sym not in owner_by_symbol:
                     reason = "symbol_not_in_collector_manifest"
+                _owner = owner_by_symbol.get(sym) if owner_by_symbol else None
+                _oshard = _owner["shard"] if _owner else None
                 cards.append({
                     "symbol": sym,
                     "status": "unavailable",
@@ -1050,6 +1052,11 @@ class CollectorV4Reader:
                     "schema_version": SCHEMA_VERSION_V4,
                     "source_class": "collector_v4_binance_usdm_aggtrade",
                     "production_routable": False,
+                    "observation_end_ms": end_ms,
+                    "availability_ms": None,
+                    "coverage_intervals": [i for i in cov["intervals"] if _oshard is None or i["shard"] == _oshard],
+                    "gaps": [g for g in cov["gaps"] if _oshard is not None and g["shard"] == _oshard],
+                    "shard_health": ({str(_oshard): cov["shard_health"][str(_oshard)]} if _oshard is not None and str(_oshard) in cov["shard_health"] else dict(cov["shard_health"])),
                 })
                 continue
 
@@ -1168,6 +1175,11 @@ class CollectorV4Reader:
                 "available_ms_max": avail_max,
                 "retrieved_after_cutoff": retrieved_after,
                 "freshness_ms": freshness_min,
+                "observation_end_ms": end_ms,
+                "availability_ms": avail_max,
+                "coverage_intervals": [i for i in cov["intervals"] if i["shard"] in shards_seen],
+                "gaps": sh_gaps,
+                "shard_health": {str(s): cov["shard_health"][str(s)] for s in shards_seen if str(s) in cov["shard_health"]},
                 "source_reported_ms": m0["updated_ms"] if m0 else None,
                 "source_phase": (m0["body"].get("phase") if m0 else None),
                 "source_class": "collector_v4_binance_usdm_aggtrade",
