@@ -26,7 +26,7 @@ import shared_evidence as se
 
 def _plan(bundle_id, oid, sym, dec, *, direction='long', order_type='limit',
           region_low=100.0, region_high=101.0, inv_level=98.0, stop_level=98.0,
-          target_level=110.0, risk_usd=100.0, notional_usd=5000.0, mgmt=None,
+          target_level=110.0, risk_usd=100.0, notional_usd=2500.0, mgmt=None,
           metrics=None, conf=None, cluster_id='CL_A', conflict_group=None,
           disposition='prepare', max_chase_level=None, limit_price=None):
     mets = metrics or [

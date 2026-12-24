@@ -37,7 +37,7 @@ import shared_evidence as se
 
 def _plan(bundle_id, oid, sym, dec, *, direction='long', order_type='limit',
           region_low=100.0, region_high=101.0, inv_level=98.0, stop_level=98.0,
-          target_level=110.0, risk_usd=100.0, notional_usd=5000.0, mgmt=None,
+          target_level=110.0, risk_usd=100.0, notional_usd=2500.0, mgmt=None,
           metrics=None, conf=None, cluster_id='CL_A', conflict_group=None,
           elastic_bps=0.0, allow_elastic_repricing=False, limit_price=None,
           stop_trigger_price=None, btc_sens='high_positive', eth_sens='moderate_positive',
@@ -336,7 +336,7 @@ class ScenarioCRiskClocksStopPolicyAndForkTests(unittest.TestCase):
 
             pid = app.ingest_handover(ho, compiler_fn=lambda b: [
                 _plan(b['bundle_id'], 'o1', 'BTCUSDT', dec, order_type='market',
-                      risk_usd=120.0, notional_usd=5000.0, stop_level=98.0, inv_level=98.0, cluster_id='CL_A',
+                      risk_usd=120.0, notional_usd=2500.0, stop_level=98.0, inv_level=98.0, cluster_id='CL_A',
                       mgmt=[
                           {'id': 'be_move', 'action': 'MOVE_PROTECTION',
                            'stop_policy': {'mode': 'breakeven_plus_fees', 'offset_bps': 2.0},
@@ -537,9 +537,9 @@ class ScenarioELaptopOffRecoveryTests(unittest.TestCase):
                 ], dec)
                 pids = app.ingest_handover(ho, compiler_fn=lambda b: [
                     {**_plan(b['bundle_id'], 'o_btc', 'BTCUSDT', dec, order_type='market',
-                             region_low=50000.0, region_high=50500.0, inv_level=47000.0, stop_level=47000.0, target_level=55000.0), 'priority_rank': 1},
+                             region_low=50000.0, region_high=50500.0, inv_level=47000.0, stop_level=47000.0, target_level=55000.0, notional_usd=1200.0), 'priority_rank': 1},
                     {**_plan(b['bundle_id'], 'o_sol', 'SOLUSDT', dec, order_type='market',
-                             region_low=100.0, region_high=101.0, inv_level=97.0, stop_level=97.0, target_level=112.0), 'priority_rank': 2},
+                             region_low=100.0, region_high=101.0, inv_level=97.0, stop_level=97.0, target_level=112.0, notional_usd=2000.0), 'priority_rank': 2},
                 ], ts_ms=dec)['plan_ids']
                 p_btc, p_sol = pids
 
@@ -786,10 +786,10 @@ class ScenarioGCrossWorkstreamIntegrationTests(unittest.TestCase):
             srv.server_close()
 
     def test_mcp_hides_basis_health_and_v4_primitives_disclosures(self):
-        # S1-04 & S2-03: basis_health hidden from tools/list, serverInfo.version == 1.4.0-rc4
+        # S1-04 & S2-03: basis_health hidden from tools/list, serverInfo.version == 1.4.0-rc5
         self.assertIn('basis_health', mcp.HIDDEN_COMPAT_TOOLS)
         mcp_src = (RUNTIME / 'c03_mcp.py').read_text(encoding='utf-8')
-        self.assertIn("'version':'1.4.0-rc4'", mcp_src)
+        self.assertIn("'version':'1.4.0-rc5'", mcp_src)
 
         # S2-02: developing_structure explicit insufficient when short, evaluated when >= 8 bars
         short_bars = [{'t': i * 60_000, 'o': 100.0, 'h': 101.0, 'l': 99.0, 'c': 100.5, 'v': 10.0} for i in range(4)]
@@ -856,7 +856,8 @@ class ScenarioGCrossWorkstreamIntegrationTests(unittest.TestCase):
             self.assertTrue(captured['live_native_enabled'])
             self.assertEqual(captured['collector_v4_path'], str(root / 'v4.sqlite3'))
             self.assertIsNone(captured['clock_mode'])
-            self.assertTrue(captured['acquisition_ledger'])
+            # RC5 D-08/§4: CLI prepare-c04 defers ledger binding to prepare_c04_session so each run gets its own JSON ledger.
+            self.assertIsNone(captured['acquisition_ledger'])
 
             # S4-06: Optional usage file records supplied telemetry into DailyBandwidthLedger without fabricating
             bw_path = root / 'bw.sqlite3'

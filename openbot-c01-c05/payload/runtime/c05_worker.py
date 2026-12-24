@@ -35,6 +35,9 @@ import hmac
 import json
 import os
 from pathlib import Path
+import signal
+import socket
+import sys
 import threading
 import time
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
@@ -44,6 +47,8 @@ import uuid
 
 import c03_acquisition as acq
 import c05_compiler as compiler
+import c05_decision_evidence as dec_ev_mod
+import c05_logging as log_mod
 import c05_runtime as rt_mod
 import c05_state_store as store_mod
 import shared_evidence as se
@@ -53,6 +58,239 @@ from c05_state_store import (
     OPEN_POSITION_STATES,
     TERMINAL_STATES,
 )
+
+EXIT_DUPLICATE_WORKER = 10
+_STILL_ACTIVE_WIN32 = 259
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_STALE_CORRUPT_LOCK_GRACE_MS = 5_000
+
+
+class WorkerAlreadyRunningError(C05StateError):
+    """Raised when another live C05 worker already holds the single-instance lock."""
+
+    def __init__(self, message: str, *, owner: Optional[Dict[str, Any]] = None):
+        super().__init__(message)
+        self.owner = owner or {}
+
+
+def _get_process_create_time(pid: int) -> Optional[float]:
+    """Best-effort OS process start time (Unix seconds) to detect PID reuse safely."""
+    if not isinstance(pid, int) or pid <= 0:
+        return None
+    if os.name == 'nt':
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+            handle = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            if not handle:
+                return None
+            try:
+                ct = wintypes.FILETIME()
+                et = wintypes.FILETIME()
+                kt = wintypes.FILETIME()
+                ut = wintypes.FILETIME()
+                ok = kernel32.GetProcessTimes(
+                    handle, ctypes.byref(ct), ctypes.byref(et), ctypes.byref(kt), ctypes.byref(ut)
+                )
+                if not ok:
+                    return None
+                ticks = (int(ct.dwHighDateTime) << 32) | int(ct.dwLowDateTime)
+                # Windows FILETIME epoch is 1601-01-01 UTC in 100ns intervals
+                return round((ticks - 116_444_736_000_000_000) / 10_000_000.0, 3)
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return None
+    try:
+        stat_path = Path(f'/proc/{pid}/stat')
+        if stat_path.is_file():
+            raw = stat_path.read_text(encoding='utf-8', errors='replace')
+            rp = raw.rfind(')')
+            if rp > 0:
+                fields = raw[rp + 2:].split()
+                if len(fields) > 19:
+                    return float(fields[19])
+    except Exception:
+        pass
+    return None
+
+
+def _is_pid_alive(pid: int) -> bool:
+    """Cross-platform Windows-safe PID liveness check."""
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    if pid == os.getpid():
+        return True
+    if os.name == 'nt':
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+            handle = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            if not handle:
+                err = ctypes.get_last_error()
+                # ERROR_ACCESS_DENIED (5) means process exists under another token
+                return err == 5
+            try:
+                exit_code = wintypes.DWORD()
+                if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return True
+                return int(exit_code.value) == _STILL_ACTIVE_WIN32
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return False
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+class WorkerInstanceLock:
+    """Atomic single-instance PID/lockfile guard with safe stale-lock recovery (RC5 §36).
+
+    Guards against duplicate workers AND recycled OS PIDs (comparing process
+    creation time when both recorded and current OS values are available).
+    """
+
+    def __init__(self, lock_path: Any, *, db_path: Optional[Any] = None, logger: Optional[log_mod.C05Logger] = None):
+        self.lock_path = Path(lock_path).resolve()
+        self.db_path = str(Path(db_path).resolve()) if db_path is not None else None
+        self.logger = logger
+        self._pid = os.getpid()
+        self._token = uuid.uuid4().hex
+        self._acquired = False
+        self.recovered_stale_owner: Optional[Dict[str, Any]] = None
+
+    @staticmethod
+    def default_path_for_db(db_path: Any) -> Path:
+        p = Path(db_path).resolve()
+        return p.parent / f'{p.name}.worker.lock'
+
+    def _read_owner(self) -> Tuple[Optional[Dict[str, Any]], bool]:
+        try:
+            raw = self.lock_path.read_text(encoding='utf-8')
+            data = json.loads(raw)
+            return (data if isinstance(data, dict) else None), True
+        except FileNotFoundError:
+            return None, False
+        except Exception:
+            return None, True
+
+    def _is_owner_stale(self, owner: Optional[Dict[str, Any]], *, file_exists: bool) -> Tuple[bool, str]:
+        if not file_exists:
+            return True, 'missing'
+        if not owner:
+            try:
+                age_ms = (time.time() - self.lock_path.stat().st_mtime) * 1000.0
+            except OSError:
+                return True, 'unreadable_gone'
+            if age_ms >= _STALE_CORRUPT_LOCK_GRACE_MS:
+                return True, 'corrupt_or_empty_stale'
+            return False, 'initializing'
+        pid = owner.get('pid')
+        if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+            return True, 'invalid_pid'
+        if not _is_pid_alive(pid):
+            return True, 'dead_pid'
+        rec_ct = owner.get('create_time')
+        cur_ct = _get_process_create_time(pid)
+        if isinstance(rec_ct, (int, float)) and isinstance(cur_ct, (int, float)):
+            # OS PID reuse check: materially different start times prove stale lock
+            if abs(float(cur_ct) - float(rec_ct)) > 2.0:
+                return True, 'pid_reused_create_time_mismatch'
+        return False, 'alive'
+
+    def acquire(self) -> Dict[str, Any]:
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            'pid': self._pid,
+            'token': self._token,
+            'started_ms': store_mod._now_ms(),
+            'create_time': _get_process_create_time(self._pid),
+            'hostname': socket.gethostname(),
+            'db_path': self.db_path,
+        }
+        body = json.dumps(payload, separators=(',', ':'), ensure_ascii=False).encode('utf-8')
+        for attempt in range(4):
+            try:
+                fd = os.open(str(self.lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                try:
+                    os.write(fd, body)
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                self._acquired = True
+                if self.logger is not None:
+                    self.logger.info(
+                        'lock_acquired',
+                        lock_path=str(self.lock_path),
+                        pid=self._pid,
+                        recovered_stale=bool(self.recovered_stale_owner),
+                    )
+                return payload
+            except FileExistsError:
+                owner, exists = self._read_owner()
+                stale, reason = self._is_owner_stale(owner, file_exists=exists)
+                if not stale:
+                    if self.logger is not None:
+                        self.logger.warning(
+                            'lock_duplicate_blocked',
+                            lock_path=str(self.lock_path),
+                            owner_pid=(owner or {}).get('pid'),
+                            reason=reason,
+                        )
+                    raise WorkerAlreadyRunningError(
+                        f'C05 worker already running (lock={self.lock_path}, pid={(owner or {}).get("pid")}, reason={reason})',
+                        owner=owner,
+                    )
+                # Safe stale recovery: unlink and retry exclusive creation
+                self.recovered_stale_owner = {**(owner or {}), 'stale_reason': reason}
+                if self.logger is not None:
+                    self.logger.warning(
+                        'stale_lock_recovered',
+                        lock_path=str(self.lock_path),
+                        stale_pid=(owner or {}).get('pid'),
+                        stale_reason=reason,
+                    )
+                try:
+                    self.lock_path.unlink(missing_ok=True)
+                except OSError:
+                    if attempt == 3:
+                        raise WorkerAlreadyRunningError(
+                            f'Failed to clear stale lockfile {self.lock_path}', owner=owner
+                        )
+                time.sleep(0.05)
+        raise WorkerAlreadyRunningError(f'Could not acquire worker lockfile {self.lock_path}')
+
+    def release(self) -> None:
+        if not self._acquired:
+            return
+        try:
+            owner, exists = self._read_owner()
+            if exists and isinstance(owner, dict) and owner.get('pid') == self._pid and owner.get('token') == self._token:
+                self.lock_path.unlink(missing_ok=True)
+                if self.logger is not None:
+                    self.logger.info('lock_released', lock_path=str(self.lock_path), pid=self._pid)
+        except OSError:
+            pass
+        finally:
+            self._acquired = False
+
+    def __enter__(self) -> 'WorkerInstanceLock':
+        self.acquire()
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.release()
 
 TIER_INTERVAL_S = {
     'decision_critical': 1.5,
@@ -247,6 +485,8 @@ class C05WorkerLoop:
         offline_gap_threshold_ms: int = 120_000,
         tier_intervals_s: Optional[Dict[str, float]] = None,
         max_bg_workers: int = 3,
+        logger: Optional[log_mod.C05Logger] = None,
+        health_log_interval_s: float = 60.0,
     ):
         self.runtime = runtime
         self.c05_inbox_dir = Path(c05_inbox_dir).resolve() if c05_inbox_dir else None
@@ -301,11 +541,20 @@ class C05WorkerLoop:
         self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, int(max_bg_workers)), thread_name_prefix='c05-bg')
         self._bg_lock = threading.Lock()
         self._bg_futures: Dict[str, concurrent.futures.Future] = {}
-        self._bg_results: List[Dict[str, Any]] = []
+        self._bg_results: deque = deque(maxlen=128)
         self._webhook_lock = threading.Lock()
         self._inflight_webhooks: set = set()
         self._stop_event = threading.Event()
         self._ws_client: Optional[BinanceBookTickerWS] = None
+
+        self.logger: Optional[log_mod.C05Logger] = logger
+        self._owns_logger: bool = False
+        if self.logger is not None and self.webhook_secret:
+            self.logger.add_redact_literal(self.webhook_secret)
+        self.health_log_interval_s = max(5.0, float(health_log_interval_s))
+        self._last_health_log_ms: int = 0
+        self._last_logged_tier: Optional[str] = None
+        self._recent_tick_stats: deque = deque(maxlen=64)
 
         self._last_v4_refresh_ms: int = 0
         self._last_l2_refresh_ms: Dict[str, int] = {}
@@ -330,6 +579,10 @@ class C05WorkerLoop:
             self._ws_client.stop()
         self._executor.shutdown(wait=True, cancel_futures=False)
         self.runtime.hub.flush_bandwidth()
+        if self.logger is not None:
+            self.logger.flush()
+            if self._owns_logger:
+                self.logger.close()
 
     def current_monitoring_tier(self) -> str:
         """Compute highest active monitoring tier across open positions and armed plans."""
@@ -498,6 +751,30 @@ class C05WorkerLoop:
             kind='tier2_shock', bundle_id=f'shock-rev-{regime_rev}', priority='P1',
             packet=packet, deadline_ms=now + 300_000, ts_ms=now,
         )
+        try:
+            self.runtime.store.record_decision_evidence(
+                dec_ev_mod.build_decision_evidence(
+                    'shock_detected',
+                    reason=shock_summary,
+                    evaluation_ms=now,
+                    dispatch_ms=now,
+                    source_refs=[{'request_id': enq['request']['request_id'], 'kind': 'tier2_shock'}],
+                    metrics={'btc_move_bps': round(float(btc_move_bps), 3), 'eth_move_bps': round(float(eth_move_bps), 3)},
+                    extra={'regime_revision': regime_rev, 'active_plan_count': len(active)},
+                ),
+                ts_ms=now,
+            )
+        except Exception:
+            pass
+        if self.logger is not None:
+            self.logger.info(
+                'shock_detected',
+                regime_revision=regime_rev,
+                request_id=enq['request']['request_id'],
+                btc_move_bps=round(float(btc_move_bps), 3),
+                eth_move_bps=round(float(eth_move_bps), 3),
+                active_plan_count=len(active),
+            )
         if enq['enqueued'] and self.webhook_url:
             self._dispatch_webhook(enq['request'], now_ms=now)
         return {'status': 'enqueued', 'regime_revision': regime_rev, 'request_id': enq['request']['request_id'], 'execution_authorized': False}
@@ -512,21 +789,65 @@ class C05WorkerLoop:
         est_usd: float = 0.02,
         now_ms: Optional[int] = None,
     ) -> Dict[str, Any]:
-        """Reserve budget, snapshot 6 staleness fields, and durably enqueue a Tier 3 host request (zero Tier 1 stall)."""
-        prep = self.runtime.tier3.prepare_async_consultation(
-            plan_id, reason=reason, episode_key=episode_key, est_tokens=est_tokens, est_usd=est_usd, now_ms=now_ms,
-        )
-        if not prep.get('ready'):
-            return prep
-        enq = self.runtime.store.enqueue_host_request(
-            kind='tier3_consult', plan_id=plan_id, budget_id=prep['budget_id'], priority=prep['priority'],
-            staleness_snapshot=prep['snapshot'], packet=prep['packet'],
-            deadline_ms=prep['snapshot']['deadline_ms'], ts_ms=prep['dispatched_ms'],
-        )
-        if not enq['enqueued']:
-            # Duplicate active request -> release redundant budget reservation cleanly
-            self.runtime.store.reconcile_consultation_budget(prep['budget_id'], billed=False)
-            return {'status': 'duplicate_in_flight', 'request_id': enq['request']['request_id'], 'execution_authorized': False}
+        """Check in-flight dedup BEFORE reserving budget, snapshot 6 staleness fields, and durably enqueue a Tier 3 host request.
+
+        Fixes RC5 D-18 / A4 consultation_budget churn: never inserts a RESERVED->RELEASED
+        row when an active (`pending`, `claimed`, `response_queued`) Tier 3 request
+        already exists for `plan_id`.
+        """
+        with self.runtime.store.atomic():
+            active_req = self.runtime.store.get_active_host_request('tier3_consult', plan_id=plan_id)
+            if active_req is not None:
+                return {'status': 'duplicate_in_flight', 'request_id': active_req['request_id'], 'execution_authorized': False}
+            prep = self.runtime.tier3.prepare_async_consultation(
+                plan_id, reason=reason, episode_key=episode_key, est_tokens=est_tokens, est_usd=est_usd, now_ms=now_ms,
+            )
+            if not prep.get('ready'):
+                return prep
+            enq = self.runtime.store.enqueue_host_request(
+                kind='tier3_consult', plan_id=plan_id, budget_id=prep['budget_id'], priority=prep['priority'],
+                staleness_snapshot=prep['snapshot'], packet=prep['packet'],
+                deadline_ms=prep['snapshot']['deadline_ms'], ts_ms=prep['dispatched_ms'],
+            )
+            if not enq['enqueued']:
+                # Belt-and-suspenders fallback if another writer raced outside this connection
+                self.runtime.store.reconcile_consultation_budget(prep['budget_id'], billed=False)
+                return {'status': 'duplicate_in_flight', 'request_id': enq['request']['request_id'], 'execution_authorized': False}
+            pkt = prep.get('packet') or {}
+            px_snap, tk_ts, tk_refs = dec_ev_mod.extract_tick_evidence(pkt.get('live_tick'))
+            self.runtime.store.record_decision_evidence(
+                dec_ev_mod.build_decision_evidence(
+                    'consultation_triggered',
+                    plan_id=plan_id,
+                    plan_revision=pkt.get('plan_revision'),
+                    symbol=(pkt.get('plan') or {}).get('symbol'),
+                    state_from=pkt.get('state'),
+                    state_to=pkt.get('state'),
+                    reason=reason,
+                    price=prep.get('price_at_dispatch'),
+                    price_snapshot=px_snap,
+                    observation_end_ms=tk_ts.get('observation_end_ms'),
+                    available_ms=tk_ts.get('available_ms'),
+                    evaluation_ms=prep['dispatched_ms'],
+                    dispatch_ms=prep['dispatched_ms'],
+                    source_refs=[
+                        *tk_refs,
+                        {'request_id': enq['request']['request_id'], 'budget_id': prep['budget_id'], 'priority': prep['priority']},
+                    ],
+                    extra={'episode_key': episode_key},
+                ),
+                ts_ms=prep['dispatched_ms'],
+            )
+        if self.logger is not None:
+            self.logger.info(
+                'consultation_enqueued',
+                request_id=enq['request']['request_id'],
+                plan_id=plan_id,
+                priority=prep['priority'],
+                budget_id=prep['budget_id'],
+                reason=reason,
+                episode_key=episode_key,
+            )
         if self.webhook_url:
             self._dispatch_webhook(enq['request'], now_ms=prep['dispatched_ms'])
         return {
@@ -568,6 +889,9 @@ class C05WorkerLoop:
             out_rej['execution_authorized'] = False
             return out_rej
         req = q['request']
+        tid = store_mod.extract_thread_id_from_meta(host_meta, usage, response)
+        if tid:
+            self.runtime.store.update_c05_thread_state(thread_id=tid, ts_ms=now)
         return {
             'status': 'queued',
             'application_outcome': 'queued',
@@ -626,6 +950,7 @@ class C05WorkerLoop:
         pkt = req['packet']
         u = usage or {}
         model = (host_meta or {}).get('model') or u.get('model')
+        sup_thread_id = store_mod.extract_thread_id_from_meta(host_meta, u, response)
         out_bytes = len(json.dumps(response, ensure_ascii=False).encode('utf-8'))
 
         # --- 1. c05_compile: validate pure CPU compilation outside tx, commit/fail atomically inside tx ---
@@ -733,7 +1058,7 @@ class C05WorkerLoop:
                             expected_claim_epoch=expected_claim_epoch, expected_claimant=claimant_arg,
                             trusted_internal_override=trusted_internal_override, ts_ms=now,
                         )
-                        thread_st = self.runtime.store.update_c05_thread_state(increment_turns=True, ts_ms=now)
+                        thread_st = self.runtime.store.update_c05_thread_state(thread_id=sup_thread_id, increment_turns=True, ts_ms=now)
                         out_fail = None
                         out_ok = {
                             'status': 'committed', 'kind': kind, 'request_id': request_id,
@@ -796,6 +1121,11 @@ class C05WorkerLoop:
                 self.runtime.store.publish_market_bulletin(regime_rev, bulletin, published_ms=now)
                 enqueued_t3 = []
                 for pid in sorted(routed_tier3):
+                    # D-18 / A4: check active in-flight request BEFORE reserving consultation budget
+                    existing_t3 = self.runtime.store.get_active_host_request('tier3_consult', plan_id=pid)
+                    if existing_t3 is not None:
+                        enqueued_t3.append({'status': 'duplicate_in_flight', 'request_id': existing_t3['request_id'], 'execution_authorized': False})
+                        continue
                     prep = self.runtime.tier3.prepare_async_consultation(
                         pid, reason='tier2_routed', episode_key=f'shock:{regime_rev}', now_ms=now,
                     )
@@ -821,7 +1151,7 @@ class C05WorkerLoop:
                     expected_claim_epoch=expected_claim_epoch, expected_claimant=claimant_arg,
                     trusted_internal_override=trusted_internal_override, ts_ms=now,
                 )
-                thread_st = self.runtime.store.update_c05_thread_state(increment_turns=True, ts_ms=now)
+                thread_st = self.runtime.store.update_c05_thread_state(thread_id=sup_thread_id, increment_turns=True, ts_ms=now)
             # Dispatch webhook nudges & telemetry ONLY AFTER SQLite commit succeeded!
             if self.webhook_url:
                 for p_req in pending_webhooks:
@@ -895,7 +1225,51 @@ class C05WorkerLoop:
                     expected_claim_epoch=expected_claim_epoch, expected_claimant=claimant_arg,
                     trusted_internal_override=trusted_internal_override, ts_ms=now,
                 )
-                thread_st = self.runtime.store.update_c05_thread_state(increment_turns=True, ts_ms=now)
+                thread_st = self.runtime.store.update_c05_thread_state(thread_id=sup_thread_id, increment_turns=True, ts_ms=now)
+                try:
+                    prec_now = self.runtime.store.get_plan(req['plan_id']) if req.get('plan_id') else None
+                    sym_now = (prec_now or {}).get('symbol') or (pkt.get('plan') or {}).get('symbol')
+                    tk_now = self.runtime.hub.latest_tick(sym_now) if sym_now else None
+                    px_snap, tk_ts, tk_refs = dec_ev_mod.extract_tick_evidence(tk_now)
+                    self.runtime.store.record_decision_evidence(
+                        dec_ev_mod.build_decision_evidence(
+                            'consultation_applied' if applied else 'consultation_rejected',
+                            plan_id=req.get('plan_id'),
+                            plan_revision=(prec_now or {}).get('plan_revision'),
+                            symbol=sym_now,
+                            state_from=pkt.get('state'),
+                            state_to=(prec_now or {}).get('state'),
+                            reason=(str(response.get('reason') or '') if applied else (final_err or 'rejected')),
+                            price_snapshot=px_snap,
+                            observation_end_ms=tk_ts.get('observation_end_ms'),
+                            available_ms=tk_ts.get('available_ms'),
+                            evaluation_ms=now,
+                            transition_ms=now,
+                            dispatch_ms=req.get('created_ms'),
+                            response_ms=now,
+                            source_refs=[
+                                *tk_refs,
+                                {'request_id': request_id, 'budget_id': req.get('budget_id'), 'action': response.get('action')},
+                            ],
+                            extra={'outcome': final_outcome, 'rejection_reasons': ','.join(str(r) for r in rej_reasons)[:160] if rej_reasons else None},
+                        ),
+                        evidence_id=f'ev:consult:{request_id}:{final_outcome}',
+                        ts_ms=now,
+                    )
+                except Exception:
+                    pass
+            if self.logger is not None:
+                self.logger.info(
+                    'consultation_applied' if applied else 'consultation_rejected',
+                    request_id=request_id,
+                    plan_id=req.get('plan_id'),
+                    action=response.get('action'),
+                    outcome=final_outcome,
+                    rejection_reasons=(rej_reasons or None),
+                    latency_ms=round(lat_ms, 1),
+                    thread_id=thread_st.get('thread_id'),
+                    turn_count=thread_st.get('turn_count'),
+                )
             out_t3: Dict[str, Any] = {
                 'status': 'committed' if applied else 'rejected',
                 'applied': applied,
@@ -1016,35 +1390,43 @@ class C05WorkerLoop:
         return outcomes
 
     # --- Non-blocking Async Dispatch Helpers ---
+    def _prune_bg_futures_locked(self) -> None:
+        done_keys = [k for k, f in self._bg_futures.items() if f.done()]
+        for k in done_keys:
+            self._bg_futures.pop(k, None)
+
     def _dispatch_bg(self, key: str, fn: Callable[[], Dict[str, Any]]) -> bool:
         with self._bg_lock:
+            self._prune_bg_futures_locked()
             existing = self._bg_futures.get(key)
             if existing is not None and not existing.done():
                 return False
             fut = self._executor.submit(fn)
             self._bg_futures[key] = fut
 
-            def _done(f: concurrent.futures.Future):
-                try:
-                    res = f.result()
-                except Exception as exc:
-                    res = {'bg_key': key, 'error': f'{type(exc).__name__}:{str(exc)[:180]}'}
-                with self._bg_lock:
-                    self._bg_results.append({'bg_key': key, 'result': res, 'completed_ms': store_mod._now_ms()})
-                    if len(self._bg_results) > 128:
-                        self._bg_results = self._bg_results[-128:]
+        def _done(f: concurrent.futures.Future):
+            try:
+                res = f.result()
+            except Exception as exc:
+                res = {'bg_key': key, 'error': f'{type(exc).__name__}:{str(exc)[:180]}'}
+            with self._bg_lock:
+                self._bg_results.append({'bg_key': key, 'result': res, 'completed_ms': store_mod._now_ms()})
+                self._bg_futures.pop(key, None)
 
-            fut.add_done_callback(_done)
-            return True
+        # Register callback OUTSIDE self._bg_lock to prevent inline self-deadlock if fut finishes immediately!
+        fut.add_done_callback(_done)
+        return True
 
     def drain_bg_results(self) -> List[Dict[str, Any]]:
         with self._bg_lock:
+            self._prune_bg_futures_locked()
             out = list(self._bg_results)
             self._bg_results.clear()
             return out
 
     def pending_bg_keys(self) -> List[str]:
         with self._bg_lock:
+            self._prune_bg_futures_locked()
             return sorted(k for k, f in self._bg_futures.items() if not f.done())
 
     def _scan_inbox(self, now_ms: int) -> List[Dict[str, Any]]:
@@ -1211,9 +1593,23 @@ class C05WorkerLoop:
         self.last_recovery_summary = rec
         return rec
 
+    def _prune_poll_caches(self, deps: Dict[str, Any]) -> None:
+        """Keep per-symbol/per-lane poll timestamp caches bounded to active dependencies (RC5 §35)."""
+        if len(self._last_l2_refresh_ms) > 64:
+            active_syms = set(deps.get('all_symbols') or ()) | set(deps.get('l2_symbols') or ())
+            self._last_l2_refresh_ms = {k: v for k, v in self._last_l2_refresh_ms.items() if k in active_syms}
+        if len(self._last_bar_poll_ms) > 64:
+            active_bars = set((deps.get('bar_requirements') or {}).keys())
+            self._last_bar_poll_ms = {k: v for k, v in self._last_bar_poll_ms.items() if k in active_bars}
+        if len(self._last_oih_poll_ms) > 64:
+            active_oih = set((deps.get('oi_period_requirements') or {}).keys())
+            self._last_oih_poll_ms = {k: v for k, v in self._last_oih_poll_ms.items() if k in active_oih}
+
     def run_once(self, *, now_ms: Optional[int] = None) -> Dict[str, Any]:
-        """Execute one complete non-blocking operational cycle."""
-        now = store_mod._now_ms() if now_ms is None else int(now_ms)
+        """Execute one complete non-blocking operational cycle with fresh evaluation timestamps (RC5 D-11/§37)."""
+        fixed_now = int(now_ms) if now_ms is not None else None
+        now_start = store_mod._now_ms() if fixed_now is None else fixed_now
+        now = now_start
 
         # 0. Automatic offline-gap recovery on startup, WS reconnect, clock jump, or unresolved intervals (F-06/S4-01..03)
         recovery_res = None
@@ -1227,11 +1623,21 @@ class C05WorkerLoop:
             if self._ws_client is not None:
                 self._last_ws_reconnect_seen = self._ws_client.reconnect_count
             recovery_res = self.recover_if_gap(now_ms=now)
+            if recovery_res is not None and self.logger is not None:
+                self.logger.warning(
+                    'offline_recovery',
+                    outcome=recovery_res.get('outcome'),
+                    reason=recovery_res.get('reason'),
+                    gap_ms=recovery_res.get('gap_ms'),
+                    coverage_completeness=recovery_res.get('coverage_completeness'),
+                    ws_reconnected=ws_reconnected,
+                )
         self._last_tick_now_ms = now
 
         # Strategy-driven dependency discovery (cross-symbol, multi-TF, OI, mark/index, L2, V4 lanes)
         deps = self.runtime.hub.discover_strategy_dependencies(self.runtime.store)
         syms = deps['all_symbols']
+        self._prune_poll_caches(deps)
 
         # 1. Targeted live acquisition (native REST fallback + strategy-driven multi-TF warmup/refresh + OI + L2)
         acq_info: Dict[str, Any] = {
@@ -1317,8 +1723,18 @@ class C05WorkerLoop:
         # 2. Scheduled short-lived Collector V4 WAL refresh across required lanes (0 MB network)
         if self.runtime.hub.collector_v4_path is not None and (now - self._last_v4_refresh_ms) >= int(self.v4_refresh_interval_s * 1000):
             for s in syms:
-                req_v4_lanes = set(deps['v4_requirements'].get(s) or ()) | {'flow', 'profile'}
-                ref = self.runtime.hub.refresh_v4_symbol(s, lanes=sorted(req_v4_lanes), now_ms=now)
+                win_reqs = list((deps.get('v4_window_requirements') or {}).get(s) or ())
+                if win_reqs:
+                    # Ensure baseline profile/flow visibility when not explicitly requested, without
+                    # ever collapsing a requested 5m flow window into a 1h rolling aggregate!
+                    have_lanes = {ln for ln, _w in win_reqs}
+                    for d_ln in ('flow', 'profile'):
+                        if d_ln not in have_lanes:
+                            win_reqs.append((d_ln, 3_600_000))
+                    ref = self.runtime.hub.refresh_v4_symbol(s, requests=win_reqs, now_ms=now)
+                else:
+                    req_v4_lanes = set(deps['v4_requirements'].get(s) or ()) | {'flow', 'profile'}
+                    ref = self.runtime.hub.refresh_v4_symbol(s, lanes=sorted(req_v4_lanes), now_ms=now)
                 if any(ref.get(k) for k in ('flow', 'profile', 'benchmark', 'daily')):
                     acq_info['v4_refreshed'].append(s)
             self._last_v4_refresh_ms = now
@@ -1348,41 +1764,121 @@ class C05WorkerLoop:
                     expired_fallbacks.append({'request_id': er['request_id'], 'plan_id': er['plan_id'], 'fallback': fb})
 
         # 3b. Process durably queued CLI responses promptly via this worker's warm Shared Evidence Hub
-        submitted_outcomes = self._process_submitted_responses(now)
+        # D-11 / A2 / §37: refresh evaluation timestamp AFTER potentially slow acquisition I/O
+        now_resp = store_mod._now_ms() if fixed_now is None else fixed_now
+        submitted_outcomes = self._process_submitted_responses(now_resp)
 
-        # 4. Run Tier 1 deterministic step (ALWAYS non-blocking!)
-        t1 = self.runtime.step_tick(now_ms=now, auto_consult_wakes=False)
+        # 4. Run Tier 1 deterministic step with a FRESH evaluation timestamp (ALWAYS non-blocking!)
+        # Prevents stale timestamps captured before blocking I/O from inverting PLAN_ARMED vs STATE_CANCELLED.
+        now_eval = store_mod._now_ms() if fixed_now is None else fixed_now
+        self._last_tick_now_ms = now_eval
+        t1 = self.runtime.step_tick(now_ms=now_eval, auto_consult_wakes=False)
+        t1_actions = t1.get('actions') or []
+
+        # §38 / §39: log and persist compact material decision evidence for Tier 1 transitions
+        if t1_actions:
+            for act in t1_actions:
+                dec_kind = dec_ev_mod.classify_tier1_action(act)
+                if dec_kind is not None:
+                    try:
+                        pid_a = act.get('plan_id')
+                        prec_a = self.runtime.store.get_plan(pid_a) if pid_a else None
+                        sym_a = act.get('symbol') or (prec_a or {}).get('symbol')
+                        tk_a = self.runtime.hub.latest_tick(sym_a) if sym_a else None
+                        px_snap, tk_ts, tk_refs = dec_ev_mod.extract_tick_evidence(tk_a)
+                        self.runtime.store.record_decision_evidence(
+                            dec_ev_mod.build_decision_evidence(
+                                dec_kind,
+                                plan_id=pid_a,
+                                plan_revision=(prec_a or {}).get('plan_revision'),
+                                symbol=sym_a,
+                                state_from=act.get('from') or act.get('from_state'),
+                                state_to=act.get('to') or act.get('new_state') or act.get('state') or (prec_a or {}).get('state'),
+                                reason=act.get('reason') or act.get('action') or dec_kind,
+                                price=act.get('price'),
+                                price_snapshot=px_snap,
+                                observation_end_ms=tk_ts.get('observation_end_ms'),
+                                available_ms=tk_ts.get('available_ms'),
+                                evaluation_ms=now_eval,
+                                transition_ms=now_eval,
+                                source_refs=tk_refs,
+                                extra={'worker_tick': self.ticks_executed + 1, 'action': str(act.get('action') or '')[:64]},
+                            ),
+                            evidence_id=f'ev:t1:{pid_a or "na"}:{(prec_a or {}).get("plan_revision") or 0}:{dec_kind}:{now_eval}',
+                            ts_ms=now_eval,
+                        )
+                    except Exception:
+                        pass
+                if self.logger is not None:
+                    self.logger.info(
+                        'tier1_transition',
+                        plan_id=act.get('plan_id'),
+                        symbol=act.get('symbol'),
+                        action=act.get('action') or act.get('type'),
+                        reason=act.get('reason'),
+                        state=act.get('to') or act.get('state'),
+                        evaluation_ms=now_eval,
+                    )
 
         # 5. Dispatch any Tier 3 wakes non-blockingly (background thread OR durable host_requests queue)
+        now_post = store_mod._now_ms() if fixed_now is None else fixed_now
         dispatched_wakes = []
         for wk in t1.get('wake_candidates') or ():
             pid = wk['plan_id']
             if callable(self.runtime.tier3.tier3_llm_fn):
                 ok = self._dispatch_bg(
                     f'tier3:{pid}',
-                    lambda _pid=pid, _wk=wk, _now=now: self.runtime.tier3.consult(
+                    lambda _pid=pid, _wk=wk, _now=now_post: self.runtime.tier3.consult(
                         _pid, reason=_wk['reason'], episode_key=_wk['episode_key'], now_ms=_now,
                     ),
                 )
                 dispatched_wakes.append({'plan_id': pid, 'mode': 'bg_callback', 'dispatched': ok})
             else:
-                enq = self.enqueue_tier3_for_host(pid, reason=wk['reason'], episode_key=wk['episode_key'], now_ms=now)
+                enq = self.enqueue_tier3_for_host(pid, reason=wk['reason'], episode_key=wk['episode_key'], now_ms=now_post)
                 dispatched_wakes.append({'plan_id': pid, 'mode': 'host_queue', **enq})
 
         # 6. Check automatic BTC/ETH shock detection
-        shock = self._check_benchmark_shock(now)
+        shock = self._check_benchmark_shock(now_post)
 
         # 7. Scan inbox for overlapping C04->C05 handovers (never interrupts surviving plans/positions!)
-        inbox_events = self._scan_inbox(now)
+        inbox_events = self._scan_inbox(now_post)
 
         self.ticks_executed += 1
+        cur_tier = self.current_monitoring_tier()
+        cur_interval_s = self.current_tick_interval_s()
+        self._recent_tick_stats.append({
+            'tick': self.ticks_executed,
+            'ts_ms': now_eval,
+            'tier': cur_tier,
+            'actions': len(t1_actions),
+            'wakes': len(dispatched_wakes),
+        })
+        if self.logger is not None:
+            tier_changed = (cur_tier != self._last_logged_tier)
+            heartbeat_due = (now_post - self._last_health_log_ms) >= int(self.health_log_interval_s * 1000)
+            if tier_changed or heartbeat_due:
+                self._last_health_log_ms = now_post
+                self._last_logged_tier = cur_tier
+                self.logger.info(
+                    'health_heartbeat',
+                    tick_number=self.ticks_executed,
+                    monitoring_tier=cur_tier,
+                    next_interval_s=cur_interval_s,
+                    active_symbols=len(syms),
+                    tier1_actions=len(t1_actions),
+                    pending_bg=len(self.pending_bg_keys()),
+                    ws_connected=(bool(self._ws_client.connected) if self._ws_client else False),
+                    queued_responses=len(submitted_outcomes),
+                )
         summary = {
-            'now_ms': now,
+            'now_ms': now_eval,
+            'cycle_started_ms': now_start,
+            'evaluation_ms': now_eval,
             'tick_number': self.ticks_executed,
-            'monitoring_tier': self.current_monitoring_tier(),
-            'next_interval_s': self.current_tick_interval_s(),
+            'monitoring_tier': cur_tier,
+            'next_interval_s': cur_interval_s,
             'acquisition': acq_info,
-            'tier1_actions': t1.get('actions') or [],
+            'tier1_actions': t1_actions,
             'dispatched_wakes': dispatched_wakes,
             'shock_event': shock,
             'inbox_events': inbox_events,
@@ -1399,7 +1895,7 @@ class C05WorkerLoop:
         return summary
 
     def run_continuous(self, *, max_ticks: Optional[int] = None, duration_s: Optional[float] = None) -> Dict[str, Any]:
-        """Run the adaptive continuous worker loop until stopped, `max_ticks`, or `duration_s`."""
+        """Run the adaptive continuous worker loop until stopped, `max_ticks`, or `duration_s` (bounded memory, RC5 D-13/§35)."""
         self._stop_event.clear()
         if self.enable_ws:
             self._ws_client = BinanceBookTickerWS(
@@ -1409,14 +1905,28 @@ class C05WorkerLoop:
             )
             self._ws_client.start()
         t0 = time.monotonic()
-        history: List[Dict[str, Any]] = []
+        last_step: Optional[Dict[str, Any]] = None
+        exit_reason = 'completed'
+        if self.logger is not None:
+            self.logger.info(
+                'worker_start',
+                pid=os.getpid(),
+                db_path=str(self.runtime.store.path),
+                public_network=self.enable_public_network,
+                ws_enabled=self.enable_ws,
+                webhook_mode=self.webhook_mode,
+                max_ticks=max_ticks,
+                duration_s=duration_s,
+            )
         try:
             while not self._stop_event.is_set():
                 step = self.run_once()
-                history.append(step)
+                last_step = step
                 if max_ticks is not None and self.ticks_executed >= max_ticks:
+                    exit_reason = 'max_ticks'
                     break
                 if duration_s is not None and (time.monotonic() - t0) >= duration_s:
+                    exit_reason = 'duration_s'
                     break
                 sleep_s = self.current_tick_interval_s()
                 if self.runtime.store.has_queued_responses():
@@ -1428,16 +1938,40 @@ class C05WorkerLoop:
                     sleep_s = min(sleep_s, rem)
                 if sleep_s > 0:
                     self._stop_event.wait(timeout=sleep_s)
+            if self._stop_event.is_set():
+                exit_reason = 'stop_signal'
+        except KeyboardInterrupt:
+            exit_reason = 'interrupted'
+        except Exception as exc:
+            exit_reason = f'error:{type(exc).__name__}'
+            if self.logger is not None:
+                self.logger.error(
+                    'unexpected_error',
+                    error_type=type(exc).__name__,
+                    error=str(exc)[:400],
+                    ticks_executed=self.ticks_executed,
+                )
+            raise
         finally:
             if self._ws_client is not None:
                 self._ws_client.stop()
+            if self.logger is not None:
+                self.logger.info(
+                    'worker_shutdown',
+                    pid=os.getpid(),
+                    reason=exit_reason,
+                    ticks_executed=self.ticks_executed,
+                    elapsed_s=round(time.monotonic() - t0, 3),
+                )
         return {
             'ticks_executed': self.ticks_executed,
             'elapsed_s': round(time.monotonic() - t0, 3),
+            'exit_reason': exit_reason,
             'ws_frames_received': self._ws_client.frames_received if self._ws_client else 0,
             'ws_bytes_received': self._ws_client.bytes_received if self._ws_client else 0,
             'ws_last_error': self._ws_client.last_error if self._ws_client else None,
-            'last_tick': history[-1] if history else None,
+            'last_tick': last_step,
+            'recent_tick_stats_count': len(self._recent_tick_stats),
             'runtime_status': self.runtime.status(),
             'bandwidth_24h': self.runtime.hub.shared_bandwidth_summary(),
             'budget_24h': self.runtime.store.budget_summary_24h(),
@@ -1502,23 +2036,40 @@ def _build_worker_from_args(args: argparse.Namespace) -> C05WorkerLoop:
         native_client = acq.public_client(
             max_attempts=2000, weight_cap=600, ledger_path=ledger_p, run_id='c05-worker-live',
         )
+    secret = _load_webhook_secret(args)
+    logger: Optional[log_mod.C05Logger] = None
+    if getattr(args, 'cmd', None) == 'run' or getattr(args, 'log_file', None):
+        lp = getattr(args, 'log_file', None) or log_mod.default_worker_log_path(args.db)
+        logger = log_mod.C05Logger(lp, stream=False, redact_literals=[secret])
+    db_parent = Path(args.db).resolve().parent
+    mc_arg = getattr(args, 'market_cache', None)
+    if mc_arg is None:
+        cand_mc = db_parent.parent / 'state' / 'market_cache_v2.sqlite'
+        mc_arg = str(cand_mc) if cand_mc.is_file() else None
+    fi_arg = getattr(args, 'funding_info_cache', None) or str(db_parent / 'funding_info_cache.json')
     runtime = rt_mod.C05Runtime(
         args.db,
         collector_v4_path=getattr(args, 'collector_v4', None),
         native_client=native_client,
         bandwidth_ledger_path=getattr(args, 'bandwidth_ledger', None),
+        funding_info_cache_path=fi_arg,
+        market_cache_path=mc_arg,
     )
-    return C05WorkerLoop(
+    worker = C05WorkerLoop(
         runtime,
         c05_inbox_dir=getattr(args, 'c05_inbox', None),
         enable_public_network=bool(getattr(args, 'enable_public_network', False)),
         enable_ws=bool(getattr(args, 'enable_ws', False)),
         v4_refresh_interval_s=float(getattr(args, 'v4_refresh_s', 60.0)),
         webhook_url=getattr(args, 'webhook_url', None),
-        webhook_secret=_load_webhook_secret(args),
+        webhook_secret=secret,
         allow_degraded_no_webhook=bool(getattr(args, 'allow_degraded_no_webhook', False)),
         agent_id=getattr(args, 'agent_id', None),
+        logger=logger,
     )
+    if logger is not None:
+        worker._owns_logger = True
+    return worker
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -1538,6 +2089,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     sp_run.add_argument('--webhook-secret-file')
     sp_run.add_argument('--allow-degraded-no-webhook', action='store_true', help='Explicitly allow degraded non-autonomous mode if non-loopback webhook secret is absent')
     sp_run.add_argument('--agent-id', help='Operational OpenBot agent ID (falls back to persisted state or C05_AGENT_ID; never a hardcoded legacy ID)')
+    sp_run.add_argument('--lock-file', help='Optional single-instance PID lockfile path (defaults to <db>.worker.lock)')
+    sp_run.add_argument('--log-file', help='Optional rotating structured JSONL log file path (defaults to <db_dir>/logs/c05_worker.log)')
     sp_run.add_argument('--max-ticks', type=int)
     sp_run.add_argument('--duration-s', type=float)
 
@@ -1592,6 +2145,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     sp_sub.add_argument('--model')
     sp_sub.add_argument('--claimant')
     sp_sub.add_argument('--claim-epoch', type=int)
+    sp_sub.add_argument('--thread-id', help='Optional real host thread/conversation ID to persist in c05_shared_thread')
     sp_sub.add_argument('--apply-mode', choices=('auto', 'queue', 'direct'), default='auto',
                         help='auto queues tier2_shock and tier3_consult durably for warm-hub worker application and commits c05_compile immediately')
 
@@ -1599,7 +2153,41 @@ def main(argv: Optional[List[str]] = None) -> int:
     worker = _build_worker_from_args(a)
     try:
         if a.cmd == 'run':
-            out = worker.run_continuous(max_ticks=a.max_ticks, duration_s=a.duration_s)
+            lock_path = a.lock_file or WorkerInstanceLock.default_path_for_db(a.db)
+            lock = WorkerInstanceLock(lock_path, db_path=a.db, logger=worker.logger)
+            try:
+                lock.acquire()
+            except WorkerAlreadyRunningError as exc:
+                print(json.dumps({
+                    'status': 'duplicate_worker_blocked',
+                    'error': str(exc),
+                    'owner_pid': exc.owner.get('pid'),
+                    'lock_path': str(lock_path),
+                    'execution_authorized': False,
+                }, indent=2, ensure_ascii=False))
+                return EXIT_DUPLICATE_WORKER
+            prev_handlers = {}
+            def _handle_stop(signum, _frame):
+                if worker.logger is not None:
+                    worker.logger.info('stop_signal_received', signal=signum)
+                worker._stop_event.set()
+            for sig_name in ('SIGINT', 'SIGTERM', 'SIGBREAK'):
+                sig = getattr(signal, sig_name, None)
+                if sig is not None:
+                    try:
+                        prev_handlers[sig] = signal.getsignal(sig)
+                        signal.signal(sig, _handle_stop)
+                    except (ValueError, OSError):
+                        pass
+            try:
+                out = worker.run_continuous(max_ticks=a.max_ticks, duration_s=a.duration_s)
+            finally:
+                for sig, prev in prev_handlers.items():
+                    try:
+                        signal.signal(sig, prev)
+                    except (ValueError, OSError):
+                        pass
+                lock.release()
         elif a.cmd == 'status':
             out = {
                 'runtime': worker.runtime.status(),
@@ -1648,6 +2236,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 'model': a.model or (usage_obj or {}).get('model'),
                 'usage_source': 'measured_host_usage_file' if usage_obj else 'unavailable_from_openbot_host',
             }
+            if getattr(a, 'thread_id', None):
+                host_meta['thread_id'] = a.thread_id
             existing = worker.runtime.store.get_host_request(a.request_id)
             if existing is None:
                 raise C05StateError(f'unknown request_id: {a.request_id}')

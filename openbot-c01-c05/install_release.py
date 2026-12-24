@@ -2,7 +2,7 @@
 import argparse, hashlib, json, os, shutil, sys, tempfile
 from pathlib import Path
 
-VERSION='1.4.0-rc4'
+VERSION='1.4.0-rc5'
 HERE=Path(__file__).resolve().parent
 WIN_PATH_BUDGET=240
 
@@ -34,6 +34,10 @@ def _render_c05_launcher(python_exe:Path)->bytes:
         'setlocal',
         'set "PYTHONUTF8=1"',
         f'set "OPENBOT_PYTHON={py_win}"',
+        'REM Single-instance PID/lockfile guard is enforced inside c05_worker.py (`run` command).',
+        'REM Exit codes: 0 = clean stop, 10 = duplicate worker blocked (do NOT restart-loop), other = recoverable crash.',
+        'REM Prefer OpenBot managed-daemon supervision with backoff (skipping exit code 10) for continuous operation.',
+        'REM Logs rotate next to the C05 DB in logs\\c05_worker.log with immediate flush and secret redaction.',
         'if not exist "%OPENBOT_PYTHON%" (',
         '  echo [ERROR] Bound Python interpreter not found: "%OPENBOT_PYTHON%" 1>&2',
         '  exit /b 9009',

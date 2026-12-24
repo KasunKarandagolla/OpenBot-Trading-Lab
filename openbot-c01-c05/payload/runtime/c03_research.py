@@ -16,7 +16,7 @@ from c03_sandbox import IsolatedRunner
 import c03_retained as retained
 import collector_evidence as collector
 
-VERSION='1.4.0-rc4'
+VERSION='1.4.0-rc5'
 OPERATIONS={n:getattr(core,n) for n in ('returns_at','efficiency_at','block_table','episode_metrics','range_at','rolling_range_percentile','atr_pct','vwap','vol_split')}
 OPERATIONS.update({n:getattr(cm,n) for n in ('wilder_atr','signed_efficiency','strict_swings_causal','frozen_range_chronology','lag_trained_residual_split','reference_distance')})
 OPERATIONS.update(range_at=cm.range_with_time,episode_metrics=cm.episode_with_time,pearson_corr_beta=cm.pearson_aligned,anchored_vwap=cm.anchored_vwap)
@@ -1729,6 +1729,99 @@ class Research:
         rec=vw.record_c2_adjudication(topic,c1_observation,numerical_checks,verdict,handles,notes=notes)
         res=self.store.put([{'symbol':'visual_adjudication','status':'evaluated',**rec}],self.provenance('visual_adjudication',handles=handles))
         return {'handle':res['handle'],**rec}
+    def _reconcile_specialist_audit(self, specialist_audit, *, discovery_receipt, bound, specialist_review, collector_enabled):
+        """Reconcile specialist evidence audit bindings honestly without fabricating unqueried evidence (RC5 A5).
+
+        - Deduplicates repeated handle strings (e.g. per-row positioning/derivative entries) and duplicate attempt rows.
+        - Binds verified ``discovery_receipt`` handles to ``independent_discovery``.
+        - Marks ``order_book`` / ``derivatives`` handles already cited in ``bound`` as ``acquired_and_bound_in_report``
+          while transparently keeping ``explicit_specialist_review_supplied=False`` when no review block was passed.
+        - Never claims tick-level ``volume_profile`` / ``footprint`` when only bar/candle proxies exist.
+        """
+        if not isinstance(specialist_audit, dict):
+            return specialist_audit
+        bound_map = bound or {}
+        dossier_handles = sorted(h for h, meta in bound_map.items() if isinstance(meta, dict) and meta.get('tool') == 'candidate_dossier')
+        explicit_run_fams = {
+            e.get('family') for e in (specialist_review or ())
+            if isinstance(e, dict) and e.get('scope') == 'run' and isinstance(e.get('family'), str)
+        }
+        disc_audit = (discovery_receipt or {}).get('audit') if isinstance(discovery_receipt, dict) else None
+        disc_verified = bool(isinstance(disc_audit, dict) and disc_audit.get('valid') is True and disc_audit.get('coverage_verified') is True)
+        disc_handles = []
+        if disc_verified:
+            for cov_rec in (disc_audit.get('coverage') or {}).values():
+                if isinstance(cov_rec, dict):
+                    disc_handles.extend(cov_rec.get('handles') or ())
+            if not disc_handles:
+                disc_handles.extend(((discovery_receipt or {}).get('record') or {}).get('evidence_handles') or ())
+            disc_handles = list(dict.fromkeys(h for h in disc_handles if isinstance(h, str)))
+
+        new_resps = []
+        for entry in specialist_audit.get('responsibilities') or ():
+            rec = dict(entry)
+            if isinstance(rec.get('handles'), list):
+                rec['handles'] = list(dict.fromkeys(rec['handles']))
+            fam = rec.get('family')
+            if rec.get('scope') == 'run' and fam not in explicit_run_fams:
+                st = rec.get('status')
+                if fam == 'independent_discovery' and st == 'omitted_or_unsubstantiated' and disc_verified and disc_handles:
+                    rec['original_status'] = st
+                    rec['status'] = 'verified_via_independent_discovery_receipt'
+                    rec['handles'] = disc_handles
+                    rec['evidence_class'] = 'native_batch_measure'
+                    rec['review_binding'] = 'host_discovery_receipt'
+                elif fam in ('order_book', 'derivatives') and st == 'attempts_present_but_review_missing' and rec.get('handles'):
+                    bound_fam_handles = [h for h in rec['handles'] if h in bound_map]
+                    if bound_fam_handles:
+                        rec['original_status'] = st
+                        rec['status'] = 'acquired_and_bound_in_report'
+                        rec['handles'] = bound_fam_handles
+                        rec['review_binding'] = 'bound_in_report_evidence'
+                        rec['explicit_specialist_review_supplied'] = False
+                elif fam == 'volume_profile' and st == 'omitted_or_unsubstantiated' and not rec.get('handles'):
+                    if dossier_handles:
+                        rec['original_status'] = st
+                        rec['status'] = 'bar_proxy_only_not_tick_reconciled'
+                        rec['handles'] = dossier_handles
+                        rec['review_binding'] = 'candidate_dossier_bar_proxy'
+                        rec['tick_reconciled'] = False
+                        rec['note'] = 'Bar-approximated volume profile only (tick_reconciled=false); not tick-level Collector V4 / Basis profile evidence.'
+                    elif not collector_enabled:
+                        rec['original_status'] = st
+                        rec['status'] = 'collector_tool_unavailable'
+                        rec['note'] = 'Collector tool binding not enabled for this run; no tick-level volume_profile claimed.'
+                elif fam == 'footprint' and st == 'omitted_or_unsubstantiated' and not rec.get('handles'):
+                    if dossier_handles:
+                        rec['original_status'] = st
+                        rec['status'] = 'candle_delta_proxy_only_not_tick_reconciled'
+                        rec['handles'] = dossier_handles
+                        rec['review_binding'] = 'candidate_dossier_candle_proxy'
+                        rec['tick_reconciled'] = False
+                        rec['note'] = 'Kline taker-delta proxy only (tick_reconciled=false); not tick-level footprint evidence.'
+                    elif not collector_enabled:
+                        rec['original_status'] = st
+                        rec['status'] = 'collector_tool_unavailable'
+                        rec['note'] = 'Collector tool binding not enabled for this run; no tick-level footprint claimed.'
+            new_resps.append(rec)
+
+        dedup_attempts = []
+        seen_att = set()
+        for att in specialist_audit.get('attempts') or ():
+            if not isinstance(att, dict):
+                continue
+            key = (att.get('handle'), att.get('family'), att.get('symbol'), att.get('status'))
+            if key in seen_att:
+                continue
+            seen_att.add(key)
+            dedup_attempts.append(att)
+
+        out = dict(specialist_audit)
+        out['responsibilities'] = new_resps
+        out['attempts'] = dedup_attempts
+        out['reconciled_by_rc5_wp4'] = True
+        return out
+
     def render_report(self,markdown,tables=None,evidence_handles=None,specialist_review=None,independent_discovery=None):
         """Trusted host inserts exact selected numeric rows; never executes markdown or writes arbitrary paths."""
         if not isinstance(markdown,str) or len(markdown)>300000:raise ValueError('report size limit')
@@ -1788,6 +1881,13 @@ class Research:
                 raise ValueError('market_context hash mismatch against acquisition_receipt')
         specialist_audit=bs.audit(self.store,self.run_id,self.cutoff,self.evidence.manifest_sha,specialist_review,bound,native_sources=self.config.get('collector_enabled') is True) if self.config.get('basis_policy') or self.config.get('collector_enabled') is True else None
         if specialist_audit is not None:
+            specialist_audit=self._reconcile_specialist_audit(
+                specialist_audit,
+                discovery_receipt=discovery_receipt,
+                bound=bound,
+                specialist_review=specialist_review,
+                collector_enabled=(self.config.get('collector_enabled') is True),
+            )
             run_status=[e['family']+': '+e['status'] for e in specialist_audit['responsibilities'] if e['scope']=='run']
             markdown+='\n\n### Specialist evidence responsibility (nonblocking audit)\n'+ '; '.join(run_status)+'. Benchmark profile/footprint coverage and full attempt/exception record in report_evidence.json. This audit does not certify interpretation.'
         tmp=path.with_name('.'+uuid.uuid4().hex[:12]+'.tmp')

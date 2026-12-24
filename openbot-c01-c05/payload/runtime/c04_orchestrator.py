@@ -14,7 +14,7 @@ import sys
 import time
 import uuid
 
-ORCHESTRATOR_VERSION = '1.4.0-rc4'
+ORCHESTRATOR_VERSION = '1.4.0-rc5'
 DEFAULT_RELEASE_DIR = Path(__file__).resolve().parents[1]
 DEFAULT_C04_SKILL_NAME = 'openbot-opportunity-research'
 DEFAULT_C04_SKILL_ID = 'resolve-enabled-skill-by-name-on-current-agent'
@@ -68,6 +68,7 @@ def _read_json_nosym(path):
 
 
 def _write_json_atomic(path, obj):
+    import comp01_core as _core
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     raw = json.dumps(obj, indent=2, ensure_ascii=False, allow_nan=False) + '\n'
@@ -77,7 +78,7 @@ def _write_json_atomic(path, obj):
             f.write(raw)
             f.flush()
             os.fsync(f.fileno())
-        tmp.replace(p)
+        _core.atomic_replace_with_retry(tmp, p)
     finally:
         tmp.unlink(missing_ok=True)
 
@@ -229,12 +230,22 @@ def prepare_c04_session(
         )
 
     live_out_dir = c04_dir / 'live'
+    import c03_acquisition as _acq
+    if acquisition_ledger is not None:
+        eff_acq_ledger = str(_acq.validate_ledger_path(acquisition_ledger).resolve())
+    elif live_native_enabled:
+        # Always bind fresh C04 live sessions to a run-owned JSON acquisition ledger.
+        eff_acq_ledger = str((c04_dir / 'c04_acquisition_ledger.json').resolve())
+    else:
+        eff_acq_ledger = None
     c04_config = {
         'case_root': str(run_dir),
         'run_id': run_id,
         'cutoff_ms': cutoff_ms,
+        'anchor_cutoff_ms': cutoff_ms,
         'handover_sha256': handover_sha,
         'decision_ms': dec_ms,
+        'initial_decision_ms': dec_ms,
         'clock_mode': eff_clock_mode,
         'c04_session_start_ms': session_start_ms,
         'base_state_revision': base_rev,
@@ -250,7 +261,7 @@ def prepare_c04_session(
         'live_output_dir': str(live_out_dir),
         'live_native_enabled': bool(live_native_enabled),
         'collector_v4_path': (str(Path(collector_v4_path).resolve()) if collector_v4_path else None),
-        'acquisition_ledger': (str(Path(acquisition_ledger).resolve()) if acquisition_ledger else None),
+        'acquisition_ledger': eff_acq_ledger,
         'market_researcher_identity': str(market_researcher_identity),
         'authorized_handles': auth_list,
         'direct_image_transport_verified': bool(direct_image_transport_verified),
@@ -534,6 +545,7 @@ def publish_c04_bundle(
     live_auth = list(cfg.get('authorized_handles') or ())
     live_reg = {}
     if live_out is not None and (live_out / 'live_evidence_registry.json').is_file():
+        import comp01_core as _core
         raw_live_reg = _read_json_nosym(live_out / 'live_evidence_registry.json')
         for _lh, _le in (raw_live_reg or {}).items():
             # Mirror SHA-verified immutable live artifact into runs_root so
@@ -548,11 +560,26 @@ def publish_c04_bundle(
                     tmp_art = dst_art.with_name(f'.{uuid.uuid4().hex[:12]}.tmp')
                     try:
                         tmp_art.write_bytes(src_art.read_bytes())
-                        tmp_art.replace(dst_art)
+                        _core.atomic_replace_with_retry(tmp_art, dst_art)
                     finally:
                         tmp_art.unlink(missing_ok=True)
-                reader.register_live(_lh, _le, live_out)
-                live_reg[_lh] = _le
+                norm_le = dict(_le)
+                if not norm_le.get('source_type'):
+                    # Derive strictly from real recorded origin (entry.tool or artifact provenance.tool).
+                    # Never fabricate a placeholder; leave missing if origin is absent so validation still rejects.
+                    derived_st = norm_le.get('tool')
+                    if not isinstance(derived_st, str) or not derived_st.strip() or derived_st == 'unknown':
+                        try:
+                            art_obj = json.loads(src_art.read_text(encoding='utf-8-sig'))
+                            prov_tool = (art_obj.get('provenance') or {}).get('tool') if isinstance(art_obj, dict) else None
+                            if isinstance(prov_tool, str) and prov_tool.strip() and prov_tool != 'unknown':
+                                derived_st = prov_tool.strip()
+                        except (OSError, ValueError, TypeError):
+                            derived_st = None
+                    if isinstance(derived_st, str) and derived_st.strip() and derived_st != 'unknown':
+                        norm_le['source_type'] = derived_st.strip()
+                reader.register_live(_lh, norm_le, live_out)
+                live_reg[_lh] = norm_le
                 if _lh not in live_auth:
                     live_auth.append(_lh)
     snap = None
@@ -1248,7 +1275,7 @@ def main(argv=None):
                 cand_v4 = _ce.v4_cache_path(state_dir)
                 if cand_v4.is_file() and _ce.detect_schema(cand_v4) == 'v4':
                     v4_path = str(cand_v4)
-            acq_ledger = a.acquisition_ledger or (str(Path(state_dir).resolve() / 'c04_acquisition_ledger.json') if live_native else None)
+            acq_ledger = a.acquisition_ledger  # None -> prepare_c04_session assigns run-owned c04_acquisition_ledger.json
             eff_clock_mode = a.clock_mode
         out = prepare_c04_session(
             runs_dir=runs_dir,

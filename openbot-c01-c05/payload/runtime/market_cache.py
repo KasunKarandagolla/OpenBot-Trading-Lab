@@ -15,10 +15,214 @@ from pathlib import Path
 import comp01_core as core
 import c03_math as cm
 from c03_evidence import digest, write_json
+from comp01_core import atomic_replace_with_retry, TRANSIENT_WINERRORS
 
 CACHE_SCHEMA_VERSION = 'openbot-market-cache-v2'
 SNAPSHOT_SCHEMA_VERSION = 'openbot-evidence-snapshot-v1'
 MANIFEST_SCHEMA_VERSION = 'openbot-run-manifest-v1'
+
+# Type-appropriate reference metadata TTLs (seconds); never a blanket 1h TTL.
+METADATA_CACHE_TTLS_S = {
+    'funding_info': 3600,          # Adjusted funding cadence metadata (changes rarely; 1h)
+    'exchange_info': 21600,        # Contract specs / tick sizes / trading status (6h)
+    'symbol_meta': 21600,          # Symbol precision / lot metadata (6h)
+    'contract_taxonomy': 21600,    # COIN / COIN_RWA / INDEX classification (6h)
+}
+
+
+def read_cached_json_with_ttl(path, *, ttl_s, now_ms=None):
+    """Read a disk-backed JSON metadata cache envelope if present and fresh within ttl_s.
+
+    Returns {'payload': ..., 'fetched_ms': int, 'age_ms': int, 'ttl_s': float,
+    'source': str|None, 'cache_key': str|None} or None if missing, corrupt, or expired.
+    Never raises on corrupt/locked cache files so callers can fall back cleanly.
+    """
+    if isinstance(ttl_s, bool) or not isinstance(ttl_s, (int, float)) or ttl_s <= 0:
+        raise ValueError('ttl_s must be positive number')
+    p = Path(path)
+    if not p.is_file() or p.is_symlink():
+        return None
+    try:
+        env = json.loads(p.read_text(encoding='utf-8-sig'))
+    except (OSError, ValueError, TypeError):
+        return None
+    if not isinstance(env, dict) or env.get('schema') != 'openbot-metadata-cache-v1':
+        return None
+    fetched_ms = env.get('fetched_ms')
+    if type(fetched_ms) is not int or fetched_ms < 0:
+        return None
+    cur_ms = _now_ms() if now_ms is None else int(now_ms)
+    age_ms = cur_ms - fetched_ms
+    if age_ms < 0 or age_ms > int(ttl_s * 1000):
+        return None
+    return {
+        'payload': env.get('payload'),
+        'fetched_ms': fetched_ms,
+        'age_ms': age_ms,
+        'ttl_s': float(ttl_s),
+        'source': env.get('source'),
+        'cache_key': env.get('cache_key'),
+    }
+
+
+def write_cached_json(path, payload, *, fetched_ms=None, ttl_s=None, source=None, cache_key=None):
+    """Atomically persist a JSON metadata cache envelope using bounded Windows retry."""
+    import uuid
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    ts = _now_ms() if fetched_ms is None else int(fetched_ms)
+    env = {
+        'schema': 'openbot-metadata-cache-v1',
+        'fetched_ms': ts,
+        'ttl_s': float(ttl_s) if ttl_s is not None else None,
+        'source': source,
+        'cache_key': cache_key,
+        'payload': payload,
+    }
+    raw = json.dumps(env, ensure_ascii=False, allow_nan=False, separators=(',', ':')) + '\n'
+    tmp = p.with_name(f'.{uuid.uuid4().hex[:12]}.tmp')
+    try:
+        with tmp.open('x', encoding='utf-8', newline='\n') as fh:
+            fh.write(raw)
+            fh.flush()
+            os.fsync(fh.fileno())
+        atomic_replace_with_retry(tmp, p)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return env
+
+
+def read_compatible_bars(
+    cache_path,
+    symbol,
+    lane,
+    *,
+    max_end_ms=None,
+    min_start_ms=None,
+    limit=500,
+    allowed_sources=('native', 'agg_15m'),
+    require_contiguous=False,
+    busy_timeout_ms=1000,
+):
+    """Short, read-only, bounded lookup of compatible closed bars from market_cache_v2.sqlite.
+
+    Designed for C05 reuse without depending on an active research session:
+    - Opens strictly read-only (`?mode=ro` URI, `PRAGMA query_only=ON`, short busy_timeout).
+    - Never creates, writes, or blocks long on the research cache.
+    - Never serves bars closing after `max_end_ms` (if supplied) or with incompatible source.
+    - Never raises on missing/locked/corrupt cache: returns structured status + `rows: []`
+      so callers can fall back independently to REST acquisition.
+    """
+    if lane not in ALL_LANES:
+        return {'status': 'incompatible', 'reason': f'unsupported_lane:{lane}', 'rows': [], 'bar_count': 0, 'source': 'market_cache_v2'}
+    if not isinstance(symbol, str) or not symbol.strip():
+        return {'status': 'incompatible', 'reason': 'invalid_symbol', 'rows': [], 'bar_count': 0, 'source': 'market_cache_v2'}
+    if type(limit) is not int or limit < 1:
+        raise ValueError('limit must be integer >= 1')
+    cap = min(limit, 2000)
+    p = Path(cache_path) if cache_path else None
+    if p is None or not p.is_file() or p.is_symlink():
+        return {'status': 'missing', 'reason': 'cache_file_absent', 'rows': [], 'bar_count': 0, 'source': 'market_cache_v2'}
+    timeout_ms = max(100, min(int(busy_timeout_ms), 5000))
+    conn = None
+    try:
+        conn = sqlite3.connect(p.resolve().as_uri() + '?mode=ro', uri=True, timeout=timeout_ms / 1000.0)
+        conn.execute('PRAGMA query_only=ON;')
+        conn.execute(f'PRAGMA busy_timeout={timeout_ms};')
+        meta_row = conn.execute(
+            'SELECT symbol, lane, contract_type, first_open_ms, last_closed_ms, bar_count, last_native_verified_ms, status, updated_at_ms '
+            'FROM series_meta WHERE symbol=? AND lane=?',
+            (symbol, lane),
+        ).fetchone()
+        meta = (
+            {
+                'symbol': meta_row[0], 'lane': meta_row[1], 'contract_type': meta_row[2],
+                'first_open_ms': meta_row[3], 'last_closed_ms': meta_row[4], 'bar_count': meta_row[5],
+                'last_native_verified_ms': meta_row[6], 'status': meta_row[7], 'updated_at_ms': meta_row[8],
+            }
+            if meta_row else None
+        )
+        where = ['symbol=?', 'lane=?']
+        params = [symbol, lane]
+        if max_end_ms is not None:
+            where.append('close_time_ms<=?')
+            params.append(int(max_end_ms))
+        if min_start_ms is not None:
+            where.append('open_time_ms>=?')
+            params.append(int(min_start_ms))
+        if allowed_sources:
+            src_list = tuple(str(s) for s in allowed_sources)
+            ph = ','.join('?' for _ in src_list)
+            where.append(f'source IN ({ph})')
+            params.extend(src_list)
+        q = (
+            'SELECT open_time_ms, close_time_ms, o, h, l, c, v, qv, tb, tq, trade_count, source '
+            f'FROM klines WHERE {" AND ".join(where)} ORDER BY open_time_ms DESC LIMIT ?'
+        )
+        raw_rows = list(reversed(conn.execute(q, (*params, cap)).fetchall()))
+    except sqlite3.OperationalError as exc:
+        msg = str(exc).lower()
+        st_kind = 'locked' if ('locked' in msg or 'busy' in msg) else 'error'
+        return {'status': st_kind, 'reason': f'sqlite_{st_kind}:{str(exc)[:120]}', 'rows': [], 'bar_count': 0, 'source': 'market_cache_v2'}
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        return {'status': 'error', 'reason': f'{type(exc).__name__}:{str(exc)[:120]}', 'rows': [], 'bar_count': 0, 'source': 'market_cache_v2'}
+    finally:
+        if conn is not None:
+            conn.close()
+
+    if not raw_rows:
+        return {
+            'status': 'empty',
+            'reason': 'no_matching_closed_bars',
+            'rows': [],
+            'bar_count': 0,
+            'meta': meta,
+            'gap_detected': bool(meta and meta.get('status') == 'gap_detected'),
+            'first_open_ms': None,
+            'last_closed_ms': None,
+            'source': 'market_cache_v2',
+        }
+    rows = [
+        {
+            't': r[0], 'ct': r[1], 'o': r[2], 'h': r[3], 'l': r[4], 'c': r[5],
+            'v': r[6], 'qv': r[7], 'tb': r[8], 'tq': r[9], 'tc': r[10], 'source': r[11],
+        }
+        for r in raw_rows
+    ]
+    cont = core.continuity_report(rows, lane)
+    if require_contiguous and not cont['present']:
+        return {
+            'status': 'incompatible',
+            'reason': 'non_contiguous_cached_slice',
+            'rows': [],
+            'bar_count': 0,
+            'available_bar_count': len(rows),
+            'meta': meta,
+            'coverage': cont,
+            'gap_detected': True,
+            'first_open_ms': rows[0]['t'],
+            'last_closed_ms': rows[-1]['ct'],
+            'source': 'market_cache_v2',
+        }
+    sources_seen = sorted({r['source'] for r in rows})
+    return {
+        'status': 'ok',
+        'reason': None,
+        'rows': rows,
+        'bar_count': len(rows),
+        'meta': meta,
+        'coverage': cont,
+        'sources_seen': sources_seen,
+        'gap_detected': bool((meta and meta.get('status') == 'gap_detected') or not cont['present']),
+        'first_open_ms': rows[0]['t'],
+        'last_closed_ms': rows[-1]['ct'],
+        'source': 'market_cache_v2',
+    }
+
+
+def read_compatible_history(cache_path, symbol, lane, *, max_end_ms=None, limit=500, **kwargs):
+    """Alias for `read_compatible_bars` returning read-only bounded cache result dict."""
+    return read_compatible_bars(cache_path, symbol, lane, max_end_ms=max_end_ms, limit=limit, **kwargs)
 
 ALL_LANES = ('1d', '4h', '1h', '15m')
 INTRADAY_LANES = ('4h', '1h', '15m')
@@ -868,7 +1072,7 @@ def _write_snapshot_sqlite(
     else:
         c.close()
 
-    os.replace(tmp_path, snap_path)
+    atomic_replace_with_retry(tmp_path, snap_path)
     try:
         os.chmod(snap_path, 0o444)
     except OSError:

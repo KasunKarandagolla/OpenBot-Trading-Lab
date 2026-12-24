@@ -277,6 +277,59 @@ class ToolTelemetry:
 
 _LEDGER_SOURCES = frozenset(('collector_v4', 'native', 'llm'))
 _BYTES_BASIS = frozenset(('measured', 'estimated', 'unmeasured'))
+_TRANSPORT_SCOPES = frozenset(('rest', 'ws', 'unknown'))
+_DIRECTION_SCOPES = frozenset(('rx', 'tx', 'rx_tx', 'unknown'))
+
+
+def reconcile_native_ledgers(json_summary=None, sqlite_summary=None):
+    """Compare JSON SharedLedger totals vs SQLite DailyBandwidthLedger native totals.
+
+    Explicitly separates measured vs unavailable values and highlights unflushed
+    or restart-lost transfer gaps without double-counting.
+    """
+    json_rx = None
+    json_transfers = None
+    json_attempts = None
+    json_unflushed = None
+    if isinstance(json_summary, dict):
+        if json_summary.get('bytes_rx_total') is not None:
+            json_rx = _measured_bytes(json_summary.get('bytes_rx_total'), 'json bytes_rx_total')
+        json_transfers = json_summary.get('transfers_total')
+        json_attempts = json_summary.get('total_attempts')
+        json_unflushed = json_summary.get('pending_transfers_unflushed')
+
+    sqlite_rx = None
+    sqlite_tx = None
+    if isinstance(sqlite_summary, dict):
+        if sqlite_summary.get('native_rx_bytes') is not None:
+            sqlite_rx = _measured_bytes(sqlite_summary.get('native_rx_bytes'), 'sqlite native_rx_bytes')
+        if sqlite_summary.get('native_tx_bytes') is not None:
+            sqlite_tx = _measured_bytes(sqlite_summary.get('native_tx_bytes'), 'sqlite native_tx_bytes')
+
+    delta = (sqlite_rx - json_rx) if (sqlite_rx is not None and json_rx is not None) else None
+    lost_attempts = (
+        (json_attempts - json_transfers)
+        if (type(json_attempts) is int and type(json_transfers) is int and json_attempts >= json_transfers)
+        else None
+    )
+    if sqlite_rx is None or json_rx is None:
+        status = 'incomplete_measurement'
+    elif delta == 0:
+        status = 'reconciled'
+    else:
+        status = 'discrepancy_detected'
+    return {
+        'status': status,
+        'json_rx_bytes': json_rx,
+        'sqlite_rx_bytes': sqlite_rx,
+        'sqlite_tx_bytes': sqlite_tx,
+        'delta_sqlite_minus_json_bytes': delta,
+        'json_attempts': json_attempts,
+        'json_transfers': json_transfers,
+        'json_unflushed_transfers': json_unflushed,
+        'json_unrecorded_attempt_gap': lost_attempts,
+        'basis': 'measured_only_unknown_excluded',
+    }
 
 
 def _utc_day(ts_ms):
@@ -319,7 +372,10 @@ class DailyBandwidthLedger:
                     run_id TEXT,
                     dedup_key TEXT UNIQUE,
                     bytes_rx INTEGER,
+                    bytes_tx INTEGER,
                     bytes_basis TEXT NOT NULL,
+                    transport TEXT,
+                    direction_scope TEXT,
                     window_ms INTEGER,
                     note TEXT
                 );
@@ -343,6 +399,11 @@ class DailyBandwidthLedger:
                 CREATE INDEX IF NOT EXISTS idx_llm_ts_stage ON llm_telemetry(ts_ms, stage);
                 """
             )
+            # Safe additive migration for pre-RC5 RC4 SQLite bandwidth ledgers.
+            existing_cols = {r[1] for r in conn.execute("PRAGMA table_info(bandwidth_events)")}
+            for col_name, col_type in (('bytes_tx', 'INTEGER'), ('transport', 'TEXT'), ('direction_scope', 'TEXT')):
+                if col_name not in existing_cols:
+                    conn.execute(f"ALTER TABLE bandwidth_events ADD COLUMN {col_name} {col_type}")
             conn.commit()
         finally:
             conn.close()
@@ -352,40 +413,64 @@ class DailyBandwidthLedger:
         conn.execute('PRAGMA busy_timeout=5000;')
         return conn
 
-    def record_bytes(self, source, bytes_rx, *, run_id=None, ts_ms=None,
-                     bytes_basis='measured', window_ms=None, dedup_key=None, note=None):
+    def record_bytes(self, source, bytes_rx, *, bytes_tx=None, run_id=None, ts_ms=None,
+                     bytes_basis='measured', transport=None, direction_scope=None,
+                     window_ms=None, dedup_key=None, note=None):
         if source not in _LEDGER_SOURCES:
             raise ValueError(f'unknown bandwidth source: {source!r}')
         if bytes_basis not in _BYTES_BASIS:
             raise ValueError(f'invalid bytes_basis: {bytes_basis!r}')
-        if bytes_rx is None:
+        if transport is not None and transport not in _TRANSPORT_SCOPES:
+            raise ValueError(f'invalid transport scope: {transport!r}')
+        if direction_scope is not None and direction_scope not in _DIRECTION_SCOPES:
+            raise ValueError(f'invalid direction_scope: {direction_scope!r}')
+        if bytes_rx is None and bytes_tx is None:
             if bytes_basis != 'unmeasured':
                 raise ValueError('bytes_rx=None requires bytes_basis="unmeasured"')
         else:
             bytes_rx = _measured_bytes(bytes_rx, 'bytes_rx')
+            bytes_tx = _measured_bytes(bytes_tx, 'bytes_tx')
+        if direction_scope is None:
+            if bytes_rx is not None and bytes_tx is not None:
+                direction_scope = 'rx_tx'
+            elif bytes_rx is not None:
+                direction_scope = 'rx'
+            elif bytes_tx is not None:
+                direction_scope = 'tx'
+            else:
+                direction_scope = 'unknown'
         ts = int(time.time() * 1000) if ts_ms is None else _ms(ts_ms, 'ts_ms')
         win = _ms(window_ms, 'window_ms')
         conn = self._open()
         try:
             conn.execute(
                 """
-                INSERT INTO bandwidth_events (ts_ms, day_utc, source, run_id, dedup_key, bytes_rx, bytes_basis, window_ms, note)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO bandwidth_events (
+                    ts_ms, day_utc, source, run_id, dedup_key, bytes_rx, bytes_tx,
+                    bytes_basis, transport, direction_scope, window_ms, note
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(dedup_key) DO UPDATE SET
                     ts_ms=excluded.ts_ms,
                     day_utc=excluded.day_utc,
+                    run_id=COALESCE(excluded.run_id, bandwidth_events.run_id),
                     bytes_rx=excluded.bytes_rx,
+                    bytes_tx=excluded.bytes_tx,
                     bytes_basis=excluded.bytes_basis,
+                    transport=COALESCE(excluded.transport, bandwidth_events.transport),
+                    direction_scope=COALESCE(excluded.direction_scope, bandwidth_events.direction_scope),
                     window_ms=excluded.window_ms,
                     note=excluded.note
                 """,
-                (ts, _utc_day(ts), source, run_id, dedup_key, bytes_rx, bytes_basis, win, note),
+                (ts, _utc_day(ts), source, run_id, dedup_key, bytes_rx, bytes_tx, bytes_basis, transport, direction_scope, win, note),
             )
             conn.commit()
         finally:
             conn.close()
 
-    def record_bytes_buffered(self, source, bytes_rx, *, bytes_basis='measured', note='ws_buffered', ts_ms=None, non_blocking=False):
+    def record_bytes_buffered(self, source, bytes_rx, *, bytes_tx=None, run_id=None,
+                              bytes_basis='measured', transport='ws', note='ws_buffered',
+                              ts_ms=None, non_blocking=False):
         """Accumulate high-frequency payload bytes (e.g. WebSocket frames) in memory without per-frame SQLite writes.
 
         Flushes in one batched WAL transaction when byte, event, or time threshold is reached.
@@ -397,22 +482,26 @@ class DailyBandwidthLedger:
             raise ValueError(f'unknown bandwidth source: {source!r}')
         if bytes_basis not in _BYTES_BASIS:
             raise ValueError(f'invalid bytes_basis: {bytes_basis!r}')
+        if transport is not None and transport not in _TRANSPORT_SCOPES:
+            raise ValueError(f'invalid transport scope: {transport!r}')
         b = _measured_bytes(bytes_rx, 'bytes_rx')
-        if b is None or b == 0:
+        b_tx = _measured_bytes(bytes_tx, 'bytes_tx')
+        if (b is None or b == 0) and (b_tx is None or b_tx == 0):
             return False
         ts = int(time.time() * 1000) if ts_ms is None else _ms(ts_ms, 'ts_ms')
-        key = (source, bytes_basis, str(note or 'buffered'))
+        key = (source, bytes_basis, str(note or 'buffered'), transport or 'unknown', run_id)
         should_flush = False
         with self._buf_lock:
             slot = self._buf.get(key)
             if slot is None:
-                self._buf[key] = [b, 1, ts]
+                self._buf[key] = [b or 0, 1, ts, b_tx or 0]
             else:
-                slot[0] += b
+                slot[0] += b or 0
                 slot[1] += 1
                 if ts > slot[2]:
                     slot[2] = ts
-            self._buf_bytes += b
+                slot[3] += b_tx or 0
+            self._buf_bytes += (b or 0) + (b_tx or 0)
             self._buf_events += 1
             now_m = time.monotonic()
             if (
@@ -482,16 +571,30 @@ class DailyBandwidthLedger:
         try:
             conn = self._open()
             try:
-                for idx, ((src, basis, note), (tot_b, ev_cnt, max_ts)) in enumerate(batch.items()):
+                for idx, (key, slot) in enumerate(batch.items()):
+                    src, basis, note = key[0], key[1], key[2]
+                    transport = key[3] if len(key) > 3 else 'ws'
+                    run_id = key[4] if len(key) > 4 else None
+                    tot_b, ev_cnt, max_ts = slot[0], slot[1], slot[2]
+                    tot_tx = slot[3] if len(slot) > 3 else 0
                     eff_ts = max_ts if ts_ms is None else _ms(ts_ms, 'ts_ms')
-                    dkey = f'buf:{self._instance_id}:{seq}:{idx}:{src}'
+                    dkey = f'buf:{self._instance_id}:{seq}:{idx}:{src}:{transport}'
+                    dir_scope = 'rx_tx' if (tot_b > 0 and tot_tx > 0) else ('rx' if tot_b > 0 else 'tx')
                     conn.execute(
                         """
-                        INSERT INTO bandwidth_events (ts_ms, day_utc, source, run_id, dedup_key, bytes_rx, bytes_basis, window_ms, note)
-                        VALUES (?, ?, ?, NULL, ?, ?, ?, NULL, ?)
+                        INSERT INTO bandwidth_events (
+                            ts_ms, day_utc, source, run_id, dedup_key, bytes_rx, bytes_tx,
+                            bytes_basis, transport, direction_scope, window_ms, note
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
                         ON CONFLICT(dedup_key) DO NOTHING
                         """,
-                        (eff_ts, _utc_day(eff_ts), src, dkey, int(tot_b), basis, f'{note} (events={ev_cnt})'),
+                        (
+                            eff_ts, _utc_day(eff_ts), src, run_id, dkey,
+                            int(tot_b) if tot_b > 0 else None,
+                            int(tot_tx) if tot_tx > 0 else None,
+                            basis, transport, dir_scope, f'{note} (events={ev_cnt})',
+                        ),
                     )
                 conn.commit()
                 self.sqlite_flush_commits += 1
@@ -500,14 +603,20 @@ class DailyBandwidthLedger:
         except Exception:
             # Re-queue cleanly on transient DB failure so bytes are never silently dropped
             with self._buf_lock:
-                for key, (tot_b, ev_cnt, max_ts) in batch.items():
-                    slot = self._buf.get(key)
-                    if slot is None:
-                        self._buf[key] = [tot_b, ev_cnt, max_ts]
+                for key, slot in batch.items():
+                    tot_b, ev_cnt, max_ts = slot[0], slot[1], slot[2]
+                    tot_tx = slot[3] if len(slot) > 3 else 0
+                    cur = self._buf.get(key)
+                    if cur is None:
+                        self._buf[key] = [tot_b, ev_cnt, max_ts, tot_tx]
                     else:
-                        slot[0] += tot_b
-                        slot[1] += ev_cnt
-                        slot[2] = max(slot[2], max_ts)
+                        cur[0] += tot_b
+                        cur[1] += ev_cnt
+                        cur[2] = max(cur[2], max_ts)
+                        if len(cur) > 3:
+                            cur[3] += tot_tx
+                        else:
+                            cur.append(tot_tx)
                 self._buf_bytes += flushed_bytes
                 self._buf_events += flushed_events
             raise
@@ -585,11 +694,15 @@ class DailyBandwidthLedger:
         try:
             rows = conn.execute(
                 """
-                SELECT source, bytes_basis, COUNT(*), SUM(CASE WHEN bytes_rx IS NOT NULL THEN bytes_rx ELSE 0 END),
-                       SUM(CASE WHEN bytes_rx IS NOT NULL THEN 1 ELSE 0 END)
+                SELECT source, bytes_basis, COUNT(*),
+                       SUM(CASE WHEN bytes_rx IS NOT NULL THEN bytes_rx ELSE 0 END),
+                       SUM(CASE WHEN bytes_rx IS NOT NULL THEN 1 ELSE 0 END),
+                       SUM(CASE WHEN bytes_tx IS NOT NULL THEN bytes_tx ELSE 0 END),
+                       SUM(CASE WHEN bytes_tx IS NOT NULL THEN 1 ELSE 0 END),
+                       COALESCE(transport, 'unknown')
                 FROM bandwidth_events
                 WHERE ts_ms >= ? AND ts_ms <= ?
-                GROUP BY source, bytes_basis
+                GROUP BY source, bytes_basis, COALESCE(transport, 'unknown')
                 """,
                 (since, now),
             ).fetchall()
@@ -609,13 +722,24 @@ class DailyBandwidthLedger:
             conn.close()
 
         measured_by_src = {}
+        measured_tx_by_src = {}
+        by_transport = {}
         basis_by_src = {}
-        for src, basis, _cnt, total_b, non_null_cnt in rows:
+        for src, basis, cnt, total_b, non_null_cnt, total_tx, non_null_tx, tr in rows:
             if basis == 'measured' and non_null_cnt > 0:
                 measured_by_src[src] = measured_by_src.get(src, 0) + int(total_b)
                 basis_by_src[src] = 'measured'
             elif src not in basis_by_src:
                 basis_by_src[src] = basis
+            if basis == 'measured' and non_null_tx > 0:
+                measured_tx_by_src[src] = measured_tx_by_src.get(src, 0) + int(total_tx)
+            t_slot = by_transport.setdefault(f'{src}:{tr}', {'events': 0, 'rx_bytes': 0, 'tx_bytes': 0, 'tx_measured': False})
+            t_slot['events'] += int(cnt or 0)
+            if basis == 'measured':
+                t_slot['rx_bytes'] += int(total_b or 0)
+                if non_null_tx > 0:
+                    t_slot['tx_bytes'] += int(total_tx or 0)
+                    t_slot['tx_measured'] = True
 
         # Live v4_summary supersedes stored collector_v4 rows (no double-count).
         v4_obj = None
@@ -623,6 +747,8 @@ class DailyBandwidthLedger:
             v4_obj = dict(v4_summary)
         elif 'collector_v4' in measured_by_src:
             v4_obj = {'rx_bytes': measured_by_src['collector_v4'], 'window_ms': window_ms}
+            if 'collector_v4' in measured_tx_by_src:
+                v4_obj['tx_bytes'] = measured_tx_by_src['collector_v4']
         native_obj = {'bytes_rx_total': measured_by_src['native']} if 'native' in measured_by_src else None
         llm_bytes = measured_by_src.get('llm')
         combined = combined_bandwidth(
@@ -633,6 +759,8 @@ class DailyBandwidthLedger:
             native_window_ms=(window_ms if native_obj is not None else None),
             llm_window_ms=(window_ms if llm_bytes is not None else None),
         )
+        combined['native_tx_bytes'] = measured_tx_by_src.get('native')
+        combined['by_source_transport'] = by_transport
         if v4_summary is not None and v4_summary.get('rx_bytes') is not None:
             basis_by_src['collector_v4'] = 'measured'
         for src in _LEDGER_SOURCES:

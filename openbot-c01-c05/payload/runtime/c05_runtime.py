@@ -41,6 +41,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 import c05_compiler as compiler
 import c05_engine as engine
 import c05_schema as ws1
+import c05_semantics as sem
 import c05_shadow as shadow_mod
 import c05_state_store as store_mod
 import shared_evidence as se
@@ -70,10 +71,18 @@ class SharedEvidenceHub:
         collector_v4_path: Optional[Any] = None,
         native_client: Optional[Any] = None,
         bandwidth_ledger_path: Optional[Any] = None,
+        funding_info_cache_path: Optional[Any] = None,
+        market_cache_path: Optional[Any] = None,
+        run_id: Optional[str] = None,
     ):
         self.collector_v4_path = Path(collector_v4_path).resolve() if collector_v4_path else None
         self.native_client = native_client
         self.bandwidth_ledger_path = Path(bandwidth_ledger_path).resolve() if bandwidth_ledger_path else None
+        self.funding_info_cache_path = Path(funding_info_cache_path).resolve() if funding_info_cache_path else (
+            (self.bandwidth_ledger_path.parent / 'funding_info_cache.json') if self.bandwidth_ledger_path else None
+        )
+        self.market_cache_path = Path(market_cache_path).resolve() if market_cache_path else None
+        self.run_id = run_id
         self._bw_ledger = se.DailyBandwidthLedger(self.bandwidth_ledger_path) if self.bandwidth_ledger_path else None
         self._lock = threading.RLock()
         self._live_ticks: Dict[str, Dict[str, Any]] = {}
@@ -81,6 +90,10 @@ class SharedEvidenceHub:
         self._executed_bars: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
         self._v4_metrics: Dict[Tuple[str, str], Dict[str, Any]] = {}
         self._v4_history: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+        # RC5 D-04/§15: window-scoped V4 storage keyed by (symbol, canonical_lane, window_ms)
+        # so a 1h rolling aggregate can never silently answer a 5m metric request.
+        self._v4_window_metrics: Dict[Tuple[str, str, int], Dict[str, Any]] = {}
+        self._v4_window_history: Dict[Tuple[str, str, int], List[Dict[str, Any]]] = {}
         self._l2_books: Dict[str, Dict[str, Any]] = {}
         self._funding_state: Dict[str, Dict[str, Any]] = {}
         self._funding_info: Dict[str, float] = {}
@@ -93,6 +106,7 @@ class SharedEvidenceHub:
         self._v4_outage: bool = False
         self._last_native_bytes_recorded: int = 0
         self._ws_bytes_total: int = 0
+        self._load_funding_info_cache()
 
     @property
     def bandwidth_ledger(self) -> Optional[se.DailyBandwidthLedger]:
@@ -118,6 +132,8 @@ class SharedEvidenceHub:
         mark_index_syms: set = set()
         l2_syms: set = set()
         v4_reqs: Dict[str, set] = {}
+        v4_win_reqs: Dict[str, set] = {}
+        monitor_only_syms: set = set()
 
         def _bump_bar(sym: str, lane: str, need: int) -> None:
             k = (str(sym), str(lane))
@@ -125,10 +141,13 @@ class SharedEvidenceHub:
 
         for p in store.list_plans(states=ACTIVE_PRE_ENTRY_STATES | OPEN_POSITION_STATES):
             psym = p['symbol']
+            is_mon = (p['state'] == 'MONITOR_ONLY')
+            if is_mon:
+                monitor_only_syms.add(psym)
             all_syms.add(psym)
             plan = p.get('plan') or {}
             sz = plan.get('sizing_and_costs') or {}
-            if p['state'] in ACTIVE_PRE_ENTRY_STATES and sz.get('order_type') in ('limit', 'stop_limit'):
+            if (not is_mon) and p['state'] in ACTIVE_PRE_ENTRY_STATES and sz.get('order_type') in ('limit', 'stop_limit'):
                 passive_1m.add(psym)
                 _bump_bar(psym, '1m', 3)
             for m in plan.get('metrics') or ():
@@ -152,7 +171,7 @@ class SharedEvidenceHub:
                 elif cap.startswith('bar.'):
                     blane = str(lane or '1m')
                     _bump_bar(msym, blane, 3)
-                    if blane == '1m':
+                    if blane == '1m' and not is_mon:
                         passive_1m.add(msym)
                 elif cap.startswith('math.'):
                     blane = str(lane or '1m')
@@ -168,15 +187,15 @@ class SharedEvidenceHub:
                     else:
                         need = n_len + 2
                     _bump_bar(msym, blane, need)
-                    if blane == '1m':
+                    if blane == '1m' and not is_mon:
                         passive_1m.add(msym)
                 elif cap.startswith('v4.'):
-                    vlane = self._V4_LANE_ALIAS.get(str(lane or ''), str(lane or ''))
-                    if not vlane:
-                        vlane = 'profile' if 'profile' in cap or 'lvn' in cap else 'flow'
-                    v4_reqs.setdefault(msym, set()).add(vlane)
+                    norm_lane, win_ms = self.resolve_v4_lane_and_window(lane, capability=cap, params=params)
+                    v4_reqs.setdefault(msym, set()).add(norm_lane)
+                    v4_win_reqs.setdefault(msym, set()).add((norm_lane, win_ms))
         return {
             'all_symbols': sorted(all_syms),
+            'monitor_only_symbols': sorted(monitor_only_syms),
             'passive_bar_symbols': sorted(passive_1m),
             'bar_requirements': bar_reqs,
             'oi_snapshot_symbols': sorted(oi_snap_syms),
@@ -184,6 +203,7 @@ class SharedEvidenceHub:
             'mark_index_symbols': sorted(mark_index_syms),
             'l2_symbols': sorted(l2_syms),
             'v4_requirements': {s: sorted(ls) for s, ls in v4_reqs.items()},
+            'v4_window_requirements': {s: sorted(ws) for s, ws in v4_win_reqs.items()},
         }
 
     def subscribed_symbols(self, store: C05StateStore) -> List[str]:
@@ -632,19 +652,92 @@ class SharedEvidenceHub:
             self._funding_info_fetched_ms = now
         return loaded
 
-    def refresh_funding_info(self, *, now_ms: Optional[int] = None, max_age_ms: int = 3_600_000) -> bool:
-        """Fetch `/fapi/v1/fundingInfo` periodically when native_client is configured."""
+    def _load_funding_info_cache(self) -> None:
+        p = self.funding_info_cache_path
+        if p is None:
+            return
+        try:
+            import market_cache as _mc
+            # Read with generous outer TTL to restore cache; refresh_funding_info enforces actual TTL.
+            cached = _mc.read_cached_json_with_ttl(p, ttl_s=7 * 86_400)
+            obj = (cached or {}).get('payload') if cached else None
+            fetched = (cached or {}).get('fetched_ms') if cached else None
+            if isinstance(obj, dict) and fetched:
+                fi_map = obj.get('funding_info') if isinstance(obj.get('funding_info'), dict) else obj
+                with self._lock:
+                    for k, v in fi_map.items():
+                        if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
+                            self._funding_info[str(k)] = float(v)
+                    self._funding_info_fetched_ms = int(fetched)
+        except Exception:
+            pass
+
+    def _save_funding_info_cache(self, *, ttl_s: int = 6 * 3600) -> None:
+        p = self.funding_info_cache_path
+        if p is None:
+            return
+        try:
+            import market_cache as _mc
+            with self._lock:
+                payload = {'funding_info': dict(self._funding_info)}
+                fetched = self._funding_info_fetched_ms
+            _mc.write_cached_json(
+                p, payload, fetched_ms=fetched, ttl_s=ttl_s,
+                source='binance_fapi_fundingInfo', cache_key='funding_info',
+            )
+        except Exception:
+            pass
+
+    def read_compatible_history(
+        self, symbol: str, lane: str, *, max_end_ms: Optional[int] = None, limit: int = 500,
+    ) -> Dict[str, Any]:
+        """RC5 §32: Bounded read-only reuse of compatible closed history from research `market_cache_v2.sqlite`.
+
+        Never opens RW, never blocks long, never serves stale live quotes/order books as current,
+        and cleanly returns status='missing'|'empty'|'locked' so C05 falls back independently.
+        """
+        if self.market_cache_path is None:
+            return {'status': 'missing', 'reason': 'market_cache_path_not_configured', 'rows': [], 'bar_count': 0}
+        try:
+            import market_cache as _mc
+            res = _mc.read_compatible_bars(
+                self.market_cache_path, str(symbol), str(lane),
+                max_end_ms=max_end_ms, limit=limit,
+            )
+            if res.get('status') == 'ok' and res.get('rows'):
+                for r in res['rows']:
+                    try:
+                        # Ingest closed historical bars with honest observation/availability timestamps.
+                        ct = int(r.get('close_time_ms') or r.get('open_time_ms') or 0)
+                        ot = int(r.get('open_time_ms') or 0)
+                        if ct > 0 and ot > 0:
+                            self.ingest_bar(
+                                str(symbol), str(lane),
+                                {'t': ot, 'T': ct, 'o': r['open'], 'h': r['high'], 'l': r['low'], 'c': r['close'],
+                                 'v': r.get('volume', 0.0), 'qv': r.get('quote_volume', 0.0), 'x': True},
+                                available_ms=ct,
+                                source_lineage={'source': 'market_cache_v2_readonly', 'bar_source': r.get('source', 'native')},
+                            )
+                    except Exception:
+                        continue
+            return res
+        except Exception as exc:
+            return {'status': 'error', 'reason': str(exc)[:160], 'rows': [], 'bar_count': 0}
+
+    def refresh_funding_info(self, *, now_ms: Optional[int] = None, max_age_ms: int = 6 * 3_600_000, force: bool = False) -> bool:
+        """Fetch `/fapi/v1/fundingInfo` with restart-safe disk cache (6h default TTL for exchange schedule metadata)."""
         if self.native_client is None:
             return False
         now = store_mod._now_ms() if now_ms is None else int(now_ms)
         with self._lock:
-            if self._funding_info_fetched_ms is not None and (now - self._funding_info_fetched_ms) < max_age_ms:
+            if (not force) and self._funding_info_fetched_ms is not None and (now - self._funding_info_fetched_ms) < max_age_ms:
                 return False
         try:
             raw = self.native_client.get('/fapi/v1/fundingInfo', {}, tag='c05_funding_info')
             if isinstance(raw, list):
                 self.ingest_funding_info(raw, fetched_ms=now)
-                self._sync_native_bandwidth(ts_ms=now, note='c05_funding_info')
+                self._save_funding_info_cache(ttl_s=max(1, int(max_age_ms // 1000)))
+                self._sync_native_bandwidth(ts_ms=now, note='c05_funding_info', dedup_key=f'funding_info:{now // max(1, max_age_ms)}')
                 return True
         except Exception:
             pass
@@ -864,31 +957,61 @@ class SharedEvidenceHub:
         *,
         available_ms: int,
         observation_end_ms: Optional[int] = None,
+        window_ms: Optional[int] = None,
         quality: str = 'complete',
         source_lineage: Optional[Dict[str, Any]] = None,
     ) -> None:
         obs = int(available_ms) if observation_end_ms is None else int(observation_end_ms)
         avail = int(available_ms)
+        norm_lane = self._V4_LANE_ALIAS.get(str(lane), str(lane))
+        eff_win = int(window_ms) if window_ms is not None else self._V4_TF_WINDOW_MS.get(str(lane))
         tmeta = se.timing(obs, avail, decision_ms=avail, now_ms=avail)
         rec = {
             'symbol': symbol,
-            'lane': lane,
+            'lane': norm_lane,
+            'requested_lane': str(lane),
+            'window_ms': eff_win,
             'values': copy.deepcopy(values),
             'observation_end_ms': obs,
             'available_ms': avail,
             'delivery_latency_ms': tmeta['delivery_latency_ms'],
             'clock_inconsistent': tmeta['clock_inconsistent'],
             'quality': quality,
-            'source_lineage': copy.deepcopy(source_lineage or {'source': 'collector_v4', 'symbol': symbol, 'lane': lane}),
+            'source_lineage': copy.deepcopy(source_lineage or {'source': 'collector_v4', 'symbol': symbol, 'lane': norm_lane, 'window_ms': eff_win}),
         }
         with self._lock:
-            existing = self._v4_metrics.get((symbol, lane))
+            if eff_win is not None:
+                wk = (symbol, norm_lane, int(eff_win))
+                exw = self._v4_window_metrics.get(wk)
+                if exw is None or obs >= int(exw['observation_end_ms']):
+                    self._v4_window_metrics[wk] = rec
+                whist = self._v4_window_history.setdefault(wk, [])
+                wrep = False
+                for idx_w, wrec in enumerate(whist):
+                    if wrec['observation_end_ms'] == obs:
+                        if avail >= int(wrec['available_ms']):
+                            whist[idx_w] = rec
+                        wrep = True
+                        break
+                if not wrep:
+                    whist.append(rec)
+                    whist.sort(key=lambda r: int(r['observation_end_ms']))
+                    if len(whist) > 16:
+                        del whist[:-16]
+            existing = self._v4_metrics.get((symbol, norm_lane))
             if existing is None or obs >= int(existing['observation_end_ms']):
-                self._v4_metrics[(symbol, lane)] = rec
-            hist = self._v4_history.setdefault((symbol, lane), [])
+                # Only update legacy generic slot when window_ms matches default or no window specified,
+                # so a 1h snapshot never silently overwrites a 5m generic slot (and vice versa when tagged).
+                if eff_win is None or existing is None or existing.get('window_ms') in (None, eff_win):
+                    self._v4_metrics[(symbol, norm_lane)] = rec
+            if lane != norm_lane:
+                ex_alias = self._v4_metrics.get((symbol, str(lane)))
+                if ex_alias is None or obs >= int(ex_alias['observation_end_ms']):
+                    self._v4_metrics[(symbol, str(lane))] = rec
+            hist = self._v4_history.setdefault((symbol, norm_lane), [])
             replaced = False
             for idx_h, hrec in enumerate(hist):
-                if hrec['observation_end_ms'] == obs:
+                if hrec['observation_end_ms'] == obs and hrec.get('window_ms') == eff_win:
                     if avail >= int(hrec['available_ms']):
                         hist[idx_h] = rec
                     replaced = True
@@ -896,10 +1019,55 @@ class SharedEvidenceHub:
             if not replaced:
                 hist.append(rec)
                 hist.sort(key=lambda r: int(r['observation_end_ms']))
-                if len(hist) > 16:
-                    del hist[:-16]
+                if len(hist) > 32:
+                    del hist[:-32]
 
     _V4_LANE_MS = {'benchmark': 60_000, 'flow': 300_000, 'profile': 900_000, 'focus': 60_000, 'daily': 86_400_000}
+    _V4_TF_WINDOW_MS = {
+        '1m': 60_000, '5m': 300_000, '15m': 900_000, '30m': 1_800_000,
+        '1h': 3_600_000, '4h': 14_400_000, '1d': 86_400_000,
+    }
+    _V4_LANE_DEFAULT_WINDOW_MS = {
+        'benchmark': 900_000, 'flow': 3_600_000, 'profile': 3_600_000, 'daily': 14 * 86_400_000, 'focus': 900_000,
+    }
+
+    @classmethod
+    def resolve_v4_lane_and_window(
+        cls, lane: Optional[str], *, capability: Optional[str] = None, params: Optional[Dict[str, Any]] = None,
+        default_window_ms: Optional[int] = None,
+    ) -> Tuple[str, int]:
+        """Resolve canonical Collector V4 storage lane AND exact aggregation window_ms.
+
+        Preserves timeframe intent: ``5m`` -> ``('flow', 300_000)``, NEVER silently
+        collapsing ``5m`` into a 1-hour ``3_600_000`` rolling window!
+        """
+        lstr = str(lane or '').strip()
+        cap = str(capability or '')
+        if not lstr:
+            norm = 'profile' if ('profile' in cap or 'lvn' in cap) else 'flow'
+        elif lstr in ('flow', 'profile', 'benchmark', 'daily', 'focus'):
+            norm = lstr
+        elif lstr in ('1m', 'benchmark'):
+            norm = 'benchmark'
+        elif lstr in ('1d', 'daily'):
+            norm = 'daily'
+        elif lstr in ('15m', '30m', '1h', '4h') and ('profile' in cap or 'lvn' in cap):
+            norm = 'profile'
+        elif lstr == '15m' and not cap:
+            norm = 'profile'
+        elif lstr in ('5m', '15m', '30m', '1h', '4h'):
+            norm = 'flow'
+        else:
+            norm = cls._V4_LANE_ALIAS.get(lstr, lstr)
+        p = params or {}
+        explicit_win = p.get('window_ms') if p.get('window_ms') is not None else p.get('aggregation_window_ms')
+        if type(explicit_win) is int and explicit_win > 0:
+            return (norm, explicit_win)
+        if lstr in cls._V4_TF_WINDOW_MS:
+            return (norm, cls._V4_TF_WINDOW_MS[lstr])
+        if default_window_ms is not None and int(default_window_ms) > 0:
+            return (norm, int(default_window_ms))
+        return (norm, cls._V4_LANE_DEFAULT_WINDOW_MS.get(norm, 3_600_000))
 
     def read_v4_live_card(
         self, symbol: str, lane: str, start_ms: int, end_ms: int, cutoff_ms: Optional[int] = None, *, now_ms: Optional[int] = None
@@ -932,21 +1100,39 @@ class SharedEvidenceHub:
         lanes: Optional[Iterable[str]] = None,
         now_ms: Optional[int] = None,
         window_ms: int = 3_600_000,
+        requests: Optional[Iterable[Tuple[str, int]]] = None,
     ) -> Dict[str, Any]:
-        """Populate hub V4 metrics across requested lanes (`flow`, `profile`, `benchmark`, `daily`) from live WAL cards."""
+        """Populate hub V4 metrics across requested lanes and exact aggregation windows from live WAL cards.
+
+        Supports:
+        - ``requests=[('flow', 300_000), ('flow', 3_600_000)]`` (exact per-window acquisition)
+        - ``lanes=['5m', 'profile']`` (timeframe aliases resolve to their exact window width, NOT 1h!)
+        - legacy ``lanes=['flow', 'profile']`` (uses caller ``window_ms``)
+        """
         now = store_mod._now_ms() if now_ms is None else int(now_ms)
-        req_lanes = [self._V4_LANE_ALIAS.get(str(l), str(l)) for l in (lanes or ('flow', 'profile'))]
-        out: Dict[str, Any] = {'symbol': symbol, 'flow': None, 'profile': None, 'benchmark': None, 'daily': None}
+        out: Dict[str, Any] = {'symbol': symbol, 'flow': None, 'profile': None, 'benchmark': None, 'daily': None, 'windows': {}}
         with self._lock:
             if self._v4_outage or self.collector_v4_path is None:
                 return out
-        for ln in dict.fromkeys(req_lanes):
-            if ln not in ('flow', 'profile', 'benchmark', 'daily'):
+        plan_reqs: List[Tuple[str, int, str]] = []
+        if requests is not None:
+            for rq in requests:
+                ln_raw, wm = rq[0], int(rq[1])
+                norm, _ = self.resolve_v4_lane_and_window(ln_raw, default_window_ms=wm)
+                plan_reqs.append((norm, wm, str(ln_raw)))
+        else:
+            for l_raw in (lanes or ('flow', 'profile')):
+                norm, wm = self.resolve_v4_lane_and_window(l_raw, default_window_ms=window_ms)
+                plan_reqs.append((norm, wm, str(l_raw)))
+        seen_pairs = set()
+        for ln, win, raw_label in plan_reqs:
+            if ln not in ('flow', 'profile', 'benchmark', 'daily') or (ln, win) in seen_pairs:
                 continue
-            win = 14 * 86_400_000 if ln == 'daily' else (900_000 if ln == 'benchmark' else window_ms)
+            seen_pairs.add((ln, win))
+            step = self._V4_LANE_MS[ln]
+            # Try the latest sealed bucket; step back only for collector delivery lag (never silently widen window!).
             card = self.read_v4_live_card(symbol, ln, now - win, now, now, now_ms=now)
             if not (card and card.get('status') == 'evaluated' and card.get('availability_known')):
-                step = self._V4_LANE_MS[ln]
                 card = self.read_v4_live_card(symbol, ln, now - win - step, now - step, now - step, now_ms=now)
             if not (card and card.get('status') == 'evaluated' and card.get('availability_known')):
                 continue
@@ -968,7 +1154,6 @@ class SharedEvidenceHub:
             for k_src, k_dst in (('poc', 'profile_poc'), ('vah', 'profile_vah'), ('val', 'profile_val')):
                 if ppd.get(k_src) is not None:
                     vals[k_dst] = float(ppd[k_src])
-            # Derive lvn_proximity_bps & delta_displacement when profile/flow + live price are available
             tk = self.latest_tick(symbol)
             if tk and tk.get('last') and ppd.get('lvns'):
                 try:
@@ -987,18 +1172,22 @@ class SharedEvidenceHub:
                 except Exception:
                     pass
             lineage = {
-                'source': 'collector_v4', 'lane': ln, 'symbol': symbol,
+                'source': 'collector_v4', 'lane': ln, 'requested_lane': raw_label, 'window_ms': win, 'symbol': symbol,
                 'proof_sha256': card.get('proof_sha256'), 'gaps_in_window': card.get('gaps_in_window'),
                 'availability_basis': card.get('availability_basis'), 'shard_health': card.get('shard_health'),
             }
             self.ingest_v4_metrics(
-                symbol, ln, vals, available_ms=avail, observation_end_ms=obs_end,
+                symbol, raw_label if raw_label in self._V4_TF_WINDOW_MS else ln, vals,
+                available_ms=avail, observation_end_ms=obs_end, window_ms=win,
                 quality=str(card.get('quality') or 'unknown'), source_lineage=lineage,
             )
-            out[ln] = {'observation_end_ms': obs_end, 'available_ms': avail, 'quality': card.get('quality'), 'values': vals, 'source_lineage': lineage}
+            entry = {'observation_end_ms': obs_end, 'available_ms': avail, 'window_ms': win, 'quality': card.get('quality'), 'values': vals, 'source_lineage': lineage}
+            out['windows'][f'{ln}:{win}'] = entry
+            if out.get(ln) is None:
+                out[ln] = entry
         return out
 
-    def _sync_native_bandwidth(self, *, ts_ms: Optional[int] = None, note: str = 'c05_native_poll') -> int:
+    def _sync_native_bandwidth(self, *, ts_ms: Optional[int] = None, note: str = 'c05_native_poll', dedup_key: Optional[str] = None) -> int:
         """Record incremental measured bytes from native_client into DailyBandwidthLedger."""
         if self.native_client is None or self._bw_ledger is None:
             return 0
@@ -1010,7 +1199,13 @@ class SharedEvidenceHub:
                 if delta <= 0:
                     return 0
                 self._last_native_bytes_recorded = cur_bytes
-            self._bw_ledger.record_bytes('native', delta, ts_ms=ts_ms, bytes_basis='measured', note=note)
+            try:
+                self._bw_ledger.record_bytes(
+                    'native', delta, ts_ms=ts_ms, bytes_basis='measured', note=note,
+                    run_id=self.run_id, dedup_key=dedup_key,
+                )
+            except TypeError:
+                self._bw_ledger.record_bytes('native', delta, ts_ms=ts_ms, bytes_basis='measured', note=note)
             return delta
         except Exception:
             return 0
@@ -1185,16 +1380,37 @@ class SharedEvidenceHub:
                 return None
         return rec['book']
 
-    _V4_LANE_ALIAS = {'1m': 'benchmark', '5m': 'flow', '15m': 'profile', '1d': 'daily'}
+    _V4_LANE_ALIAS = {'1m': 'benchmark', '5m': 'flow', '15m': 'profile', '30m': 'flow', '1h': 'flow', '4h': 'flow', '1d': 'daily'}
 
-    def latest_v4(self, symbol: str, lane: Optional[str]) -> Optional[Dict[str, Any]]:
+    def latest_v4(
+        self, symbol: str, lane: Optional[str], *, window_ms: Optional[int] = None, capability: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Return latest eligible V4 observation respecting exact requested timeframe/window.
+
+        NEVER silently substitutes a 1-hour rolling aggregate for a requested ``5m`` metric!
+        """
         with self._lock:
             if self._v4_outage:
                 return None
             if lane is not None:
-                norm_lane = self._V4_LANE_ALIAS.get(lane, lane)
-                if (symbol, lane) in self._v4_metrics:
-                    return copy.deepcopy(self._v4_metrics[(symbol, lane)])
+                lstr = str(lane)
+                req_win = int(window_ms) if window_ms is not None else self._V4_TF_WINDOW_MS.get(lstr)
+                norm_lane, _ = self.resolve_v4_lane_and_window(lstr, capability=capability, default_window_ms=req_win)
+                if req_win is not None:
+                    exact = self._v4_window_metrics.get((symbol, norm_lane, req_win))
+                    if exact is not None:
+                        return copy.deepcopy(exact)
+                    # Check legacy slot ONLY if its recorded window matches (or is untagged legacy).
+                    cand = self._v4_metrics.get((symbol, lstr))
+                    if cand is not None and cand.get('window_ms') in (None, req_win):
+                        return copy.deepcopy(cand)
+                    cand_n = self._v4_metrics.get((symbol, norm_lane))
+                    if cand_n is not None and cand_n.get('window_ms') == req_win:
+                        return copy.deepcopy(cand_n)
+                    # Explicit mismatch: do NOT silently fall back to a different timeframe window!
+                    return None
+                if (symbol, lstr) in self._v4_metrics:
+                    return copy.deepcopy(self._v4_metrics[(symbol, lstr)])
                 if (symbol, norm_lane) in self._v4_metrics:
                     return copy.deepcopy(self._v4_metrics[(symbol, norm_lane)])
                 return None
@@ -1203,13 +1419,27 @@ class SharedEvidenceHub:
                     return copy.deepcopy(val)
             return None
 
-    def v4_history(self, symbol: str, lane: Optional[str]) -> List[Dict[str, Any]]:
+    def v4_history(
+        self, symbol: str, lane: Optional[str], *, window_ms: Optional[int] = None, capability: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Return V4 history strictly scoped to the requested timeframe window when specified."""
         with self._lock:
             if self._v4_outage:
                 return []
             if lane is not None:
-                norm_lane = self._V4_LANE_ALIAS.get(lane, lane)
-                hist = self._v4_history.get((symbol, lane)) or self._v4_history.get((symbol, norm_lane)) or []
+                lstr = str(lane)
+                req_win = int(window_ms) if window_ms is not None else self._V4_TF_WINDOW_MS.get(lstr)
+                norm_lane, _ = self.resolve_v4_lane_and_window(lstr, capability=capability, default_window_ms=req_win)
+                if req_win is not None:
+                    whist = self._v4_window_history.get((symbol, norm_lane, req_win))
+                    if whist:
+                        return copy.deepcopy(whist)
+                    cand = [
+                        r for r in (self._v4_history.get((symbol, lstr)) or self._v4_history.get((symbol, norm_lane)) or [])
+                        if r.get('window_ms') == req_win or (r.get('requested_lane') == lstr and r.get('window_ms') in (None, req_win))
+                    ]
+                    return copy.deepcopy(cand)
+                hist = self._v4_history.get((symbol, lstr)) or self._v4_history.get((symbol, norm_lane)) or []
                 return copy.deepcopy(hist)
             for (s, _l), hist in self._v4_history.items():
                 if s == symbol:
@@ -1260,7 +1490,9 @@ class V2MetricView:
                 return None
             return {'value': str(val), 'event_ms': obs, 'available_ms': avail, 'delivery_latency_ms': tm['delivery_latency_ms']}
         if cap.startswith('v4.'):
-            rec = self.hub.latest_v4(sym, m.get('lane'))
+            params_m = m.get('params') or {}
+            exp_win = params_m.get('window_ms') if params_m.get('window_ms') is not None else params_m.get('aggregation_window_ms')
+            rec = self.hub.latest_v4(sym, m.get('lane'), window_ms=exp_win, capability=cap)
             if rec is None or rec.get('quality') in ('partial', 'missing', 'unknown', 'stale', 'evicted', 'unavailable'):
                 return None
             obs = int(rec.get('observation_end_ms', rec['available_ms']))
@@ -1274,7 +1506,11 @@ class V2MetricView:
             val = rec['values'].get(key)
             if val is None:
                 return None
-            return {'value': str(val), 'event_ms': obs, 'available_ms': avail, 'delivery_latency_ms': tm['delivery_latency_ms']}
+            return {
+                'value': str(val), 'event_ms': obs, 'available_ms': avail,
+                'delivery_latency_ms': tm['delivery_latency_ms'],
+                'window_ms': rec.get('window_ms'), 'lane': rec.get('lane'),
+            }
         if cap.startswith('bar.'):
             lane = m.get('lane') or '1m'
             bars = [
@@ -1448,8 +1684,10 @@ class V2MetricView:
         max_age = int(m['max_age_ms'])
         key = cap.split('.', 1)[1]
         if cap.startswith('v4.'):
+            params_m = m.get('params') or {}
+            exp_win = params_m.get('window_ms') if params_m.get('window_ms') is not None else params_m.get('aggregation_window_ms')
             hist = [
-                r for r in self.hub.v4_history(sym, m.get('lane'))
+                r for r in self.hub.v4_history(sym, m.get('lane'), window_ms=exp_win, capability=cap)
                 if r.get('quality') not in ('partial', 'missing', 'unknown', 'stale', 'evicted', 'unavailable')
                 and not r.get('clock_inconsistent')
                 and int(r['available_ms']) <= t
@@ -1869,7 +2107,7 @@ class Tier3ConsultationManager:
             return {'applied': False, 'validation': v, 'execution_authorized': False}
 
         action = response.get('action')
-        allowed = {'continue', 'confirm_qualitative', 'revise_plan', 'suspend', 'resume', 'cancel', 'shadow_manage_action', 'request_evidence', 'fork_new_plan'}
+        allowed = {'continue', 'confirm_qualitative', 'revise_plan', 'promote_monitor_only', 'suspend', 'resume', 'cancel', 'shadow_manage_action', 'request_evidence', 'fork_new_plan'}
         if action not in allowed:
             raise C05StateError(f'unsupported Tier 3 action: {action!r}')
 
@@ -1878,31 +2116,16 @@ class Tier3ConsultationManager:
         if action == 'confirm_qualitative':
             # Recalculate decision-critical remaining opportunity before applying delayed pre-entry confirmation!
             if prec['state'] in ACTIVE_PRE_ENTRY_STATES and current_price is not None:
-                ep = prec['plan'].get('entry_policy') or {}
-                mmc = ep.get('missed_move_cancel') or {}
-                sat = prec['plan'].get('stops_and_targets') or {}
-                sz = prec['plan'].get('sizing_and_costs') or {}
-                rt_bps = float(sz.get('assumed_taker_bps', 5.0)) * 2.0
-                rem_r = compute_dynamic_remaining_r(
-                    direction=prec['direction'] or 'long', current_price=current_price,
-                    invalidation_level=sat.get('invalidation_level'),
-                    target_level=(sat.get('target_levels') or [None])[0],
-                    round_trip_cost_bps=rt_bps,
+                guard = sem.evaluate_missed_move_guard(
+                    prec['plan'], direction=prec['direction'] or 'long', current_price=current_price,
+                    working_order=self.store.get_meta(f'working_order:{plan_id}') or None,
                 )
-                chase_hit = (
-                    mmc.get('max_chase_level') is not None
-                    and ((current_price > float(mmc['max_chase_level'])) if prec['direction'] == 'long' else (current_price < float(mmc['max_chase_level'])))
-                )
-                rem_hit = (
-                    mmc.get('min_remaining_r_ratio') is not None
-                    and rem_r is not None
-                    and rem_r < float(mmc['min_remaining_r_ratio'])
-                )
-                if chase_hit or rem_hit:
+                if guard['breached'] is True:
                     return {
                         'applied': False,
-                        'validation': {'status': 'hard_incompatible', 'hard_reasons': ['remaining_opportunity_eroded_during_latency'], 'relevance_reasons': []},
-                        'remaining_r_ratio': rem_r,
+                        'validation': {'status': 'hard_incompatible', 'hard_reasons': ['remaining_opportunity_eroded_during_latency'],
+                                       'relevance_reasons': [], 'missed_move_reason': guard['reason']},
+                        'remaining_r_ratio': guard['remaining_r'],
                         'execution_authorized': False,
                     }
             self.store.record_event_idempotent(
@@ -1913,12 +2136,18 @@ class Tier3ConsultationManager:
         if action == 'revise_plan':
             updates = response.get('updates') or {}
             # Validate merged revised plan against V2 contract using CURRENT decision clock (S3-05)!
+            # Deep-merge nested dict sections (e.g. partial stops_and_targets={'stop_level': ...})
+            # so updating one field never silently drops target_levels/invalidation_level.
             merged_plan = copy.deepcopy(prec['plan'])
             for uk, uv in updates.items():
-                merged_plan[uk] = copy.deepcopy(uv)
+                if isinstance(uv, dict) and isinstance(merged_plan.get(uk), dict):
+                    merged_plan[uk] = {**merged_plan[uk], **copy.deepcopy(uv)}
+                else:
+                    merged_plan[uk] = copy.deepcopy(uv)
             has_open = self.store.get_open_position(plan_id) is not None
             val_res = compiler.validate_plan_v2(
-                merged_plan, bundle_id=prec['bundle_id'], decision_ms=now, now_ms=now, has_open_position=has_open,
+                merged_plan, bundle_id=prec['bundle_id'], decision_ms=now, now_ms=now,
+                has_open_position=has_open, direction=prec.get('direction'),
             )
             if not val_res['valid']:
                 return {
@@ -1928,21 +2157,15 @@ class Tier3ConsultationManager:
                 }
             # Pre-entry economic eligibility check (NEVER bypassed by LLM-supplied is_protective=True!)
             if prec['state'] in ACTIVE_PRE_ENTRY_STATES and current_price is not None:
-                ep_m = merged_plan.get('entry_policy') or {}
-                mmc_m = ep_m.get('missed_move_cancel') or {}
-                sat_m = merged_plan.get('stops_and_targets') or {}
-                sz_m = merged_plan.get('sizing_and_costs') or {}
-                rem_r = compute_dynamic_remaining_r(
-                    direction=prec['direction'] or 'long', current_price=current_price,
-                    invalidation_level=sat_m.get('invalidation_level'),
-                    target_level=(sat_m.get('target_levels') or [None])[0],
-                    round_trip_cost_bps=float(sz_m.get('assumed_taker_bps', 5.0)) * 2.0,
+                guard_m = sem.evaluate_missed_move_guard(
+                    merged_plan, direction=prec['direction'] or 'long', current_price=current_price,
                 )
-                if mmc_m.get('min_remaining_r_ratio') is not None and rem_r is not None and rem_r < float(mmc_m['min_remaining_r_ratio']):
+                if guard_m['breached'] is True and str(guard_m['reason']).startswith('remaining_r_below_guard'):
                     return {
                         'applied': False,
-                        'validation': {'status': 'hard_incompatible', 'hard_reasons': ['revised_remaining_r_below_guard'], 'relevance_reasons': []},
-                        'remaining_r_ratio': rem_r,
+                        'validation': {'status': 'hard_incompatible', 'hard_reasons': ['revised_remaining_r_below_guard'],
+                                       'relevance_reasons': [], 'missed_move_reason': guard_m['reason']},
+                        'remaining_r_ratio': guard_m['remaining_r'],
                         'execution_authorized': False,
                     }
             # Deterministic runtime independently evaluates risk-reduction; LLM is_protective cannot bypass!
@@ -1955,6 +2178,108 @@ class Tier3ConsultationManager:
                 ts_ms=now,
             )
             return {'applied': True, 'action': 'revise_plan', 'plan_revision': updated['plan_revision'], 'execution_authorized': False}
+        if action == 'promote_monitor_only':
+            # RC5 §18: Promote MONITOR_ONLY -> ARMED ONLY with valid economics, consistency & risk headroom.
+            if prec['state'] != 'MONITOR_ONLY':
+                return {
+                    'applied': False,
+                    'validation': {'status': 'hard_incompatible', 'hard_reasons': [f'not_monitor_only:{prec["state"]}'], 'relevance_reasons': []},
+                    'execution_authorized': False,
+                }
+            updates = response.get('updates') or response.get('plan') or {}
+            merged_plan = copy.deepcopy(prec['plan'])
+            for uk, uv in updates.items():
+                merged_plan[uk] = copy.deepcopy(uv)
+            merged_plan['disposition'] = 'prepare'
+            merged_plan['execution_authorized'] = False
+            eff_dir = response.get('direction') or merged_plan.get('direction') or prec.get('direction')
+            val_res = compiler.validate_plan_v2(
+                merged_plan, bundle_id=prec['bundle_id'], decision_ms=now, now_ms=now,
+                has_open_position=False, direction=eff_dir,
+            )
+            if not val_res['valid']:
+                return {
+                    'applied': False,
+                    'validation': {'status': 'invalid_promotion_contract', 'errors': val_res['errors']},
+                    'execution_authorized': False,
+                }
+            if current_price is not None:
+                guard_p = sem.evaluate_missed_move_guard(merged_plan, direction=eff_dir, current_price=current_price)
+                if guard_p['breached'] is True:
+                    return {
+                        'applied': False,
+                        'validation': {'status': 'hard_incompatible', 'hard_reasons': ['promotion_missed_move_breached'],
+                                       'relevance_reasons': [], 'missed_move_reason': guard_p['reason']},
+                        'remaining_r_ratio': guard_p['remaining_r'],
+                        'execution_authorized': False,
+                    }
+            # Advisory portfolio + cluster headroom check (reservation occurs atomically at ENTRY_ELIGIBLE).
+            req_risk = float((merged_plan.get('sizing_and_costs') or {}).get('max_dollar_risk_usd') or 0.0)
+            child_cluster = (merged_plan.get('cluster_ids') or [None])[0] if isinstance(merged_plan.get('cluster_ids'), list) else merged_plan.get('cluster_id')
+            if self.portfolio is not None:
+                cap_sum = self.portfolio.risk_capacity_summary()
+                rem_port = cap_sum.get('remaining_portfolio_risk_usd')
+                if rem_port is not None and req_risk > float(rem_port) + 1e-6:
+                    return {
+                        'applied': False,
+                        'validation': {'status': 'portfolio_capacity_insufficient', 'requested_risk_usd': req_risk,
+                                       'remaining_usd': rem_port},
+                        'execution_authorized': False,
+                    }
+                if child_cluster and cap_sum.get('max_cluster_risk_usd') is not None:
+                    cl_rem = ((cap_sum.get('cluster_risk') or {}).get(child_cluster) or {}).get('remaining_risk_usd', cap_sum['max_cluster_risk_usd'])
+                    if req_risk > float(cl_rem) + 1e-6:
+                        return {
+                            'applied': False,
+                            'validation': {'status': 'cluster_capacity_insufficient', 'cluster_id': child_cluster,
+                                           'requested_risk_usd': req_risk, 'remaining_usd': cl_rem},
+                            'execution_authorized': False,
+                        }
+            # Promote atomically WITHOUT weakening revise_plan_in_place's risk-raise guard:
+            # supersede the original MONITOR_ONLY record and insert a versioned ARMED child plan
+            # linked via parent_plan_id and exposure_lineage_id.
+            new_pid = compiler._plan_key(prec['bundle_id'], f"{merged_plan.get('opportunity_id', prec['symbol'])}:promo:{now}", merged_plan.get('scenario_id'))
+            reason = response.get('reason') or 'tier3_promote_monitor_only'
+            with self.store._tx() as conn:
+                cur_row = conn.execute('SELECT * FROM plans WHERE plan_id=?', (plan_id,)).fetchone()
+                if cur_row is None or cur_row['state'] != 'MONITOR_ONLY' or int(cur_row['plan_revision']) != int(snapshot['plan_revision']):
+                    return {
+                        'applied': False,
+                        'validation': {'status': 'hard_incompatible', 'hard_reasons': ['monitor_only_state_or_revision_changed'], 'relevance_reasons': []},
+                        'execution_authorized': False,
+                    }
+                conn.execute(
+                    "UPDATE plans SET state='SUPERSEDED', plan_revision=plan_revision+1, updated_ms=?, thesis_change_reason=? WHERE plan_id=?",
+                    (now, reason, plan_id),
+                )
+                lineage_id = cur_row['exposure_lineage_id'] or plan_id
+                conn.execute(
+                    """
+                    INSERT INTO plans (
+                        plan_id, bundle_id, parent_plan_id, exposure_lineage_id, plan_revision,
+                        symbol, direction, cluster_id, conflict_group, state, profile_tier,
+                        thesis_change_reason, owner_authorized_risk_usd, regime_revision_seen,
+                        cluster_revision_seen, plan_json, dependency_json, decision_ledger_json,
+                        created_ms, updated_ms
+                    ) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, 'ARMED', 'sentinel', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        new_pid, prec['bundle_id'], plan_id, lineage_id,
+                        prec['symbol'], eff_dir, child_cluster, merged_plan.get('conflict_group'),
+                        reason, req_risk,
+                        self.store.current_regime_revision(), self.store.current_cluster_revision(child_cluster),
+                        json.dumps(merged_plan, separators=(',', ':')),
+                        json.dumps(merged_plan.get('market_dependency_profile') or {}, separators=(',', ':')),
+                        json.dumps([{'ts_ms': now, 'action': 'PROMOTED_FROM_MONITOR_ONLY', 'parent_plan_id': plan_id, 'reason': reason}], separators=(',', ':')),
+                        now, now,
+                    ),
+                )
+            self.store.record_event_idempotent(
+                f'promo:{plan_id}:{new_pid}', 'MONITOR_ONLY_PROMOTED', plan_id=new_pid,
+                payload={'parent_plan_id': plan_id, 'risk_usd': req_risk, 'reason': reason}, ts_ms=now,
+            )
+            return {'applied': True, 'action': 'promote_monitor_only', 'state': 'ARMED',
+                    'plan_id': new_pid, 'parent_plan_id': plan_id, 'plan_revision': 1, 'execution_authorized': False}
         if action == 'suspend':
             updated = self.store.transition_plan(plan_id, 'SUSPENDED', expected_revision=snapshot['plan_revision'], reason=response.get('reason') or 'tier3_suspend', ts_ms=now)
             return {'applied': True, 'action': 'suspend', 'state': updated['state'], 'execution_authorized': False}
@@ -2278,13 +2603,10 @@ class Tier1Worker:
             metrics_map = {m['id']: m for m in (plan.get('metrics') or ())}
             ep_open = plan.get('entry_policy') or {}
             sz_open = plan.get('sizing_and_costs') or {}
-            t_open = (sat.get('target_levels') or [None])[0]
-            rem_r_open = compute_dynamic_remaining_r(
-                direction=pos['direction'], current_price=price,
-                invalidation_level=(pos.get('stop_level') or sat.get('invalidation_level')),
-                target_level=t_open,
-                round_trip_cost_bps=float(sz_open.get('assumed_taker_bps', 5.0)) * 2.0,
+            ro_open = sem.remaining_opportunity(
+                plan, direction=pos['direction'], current_price=price, open_position=pos,
             )
+            rem_r_open = ro_open.get('r')
             rlo_o, rhi_o = (float(ep_open.get('region_low', price)), float(ep_open.get('region_high', price)))
             mid_o = (rlo_o + rhi_o) / 2.0
             dist_bps_open = abs(price - mid_o) / mid_o * 10_000.0 if mid_o > 0 else 0.0
@@ -2388,6 +2710,41 @@ class Tier1Worker:
             elif clocks.get('reassessment_deadline_ts') and now >= clocks['reassessment_deadline_ts']:
                 wake_candidates.append({'plan_id': pid, 'reason': 'reassessment_deadline_reached', 'episode_key': 'reassess_deadline'})
 
+        # 1b. Evaluate MONITOR_ONLY plans for invalidation, reassessment deadlines & promotion wakes (RC5 D-05/§18)
+        # Never auto-promote directly on a single condition: emit a wake_candidate for LLM reassessment
+        # (promotion requires `promote_monitor_only` with valid compiled economics & portfolio headroom).
+        for mrec in self.store.list_plans(states=('MONITOR_ONLY',)):
+            mpid = mrec['plan_id']
+            mplan = mrec['plan']
+            mclocks = mplan.get('clocks') or {}
+            mtk = self.hub.latest_tick(mrec['symbol'])
+            mmetrics = {m['id']: m for m in (mplan.get('metrics') or ())}
+            mview = V2MetricView(self.hub)
+            # Invalidation check (non-resurrectable!)
+            minv_ast = engine.eval_expr(mplan.get('invalidation_expr'), mmetrics, mview, now) if mplan.get('invalidation_expr') else None
+            minv_lv = (mplan.get('stops_and_targets') or {}).get('invalidation_level')
+            minv_px = (
+                mtk is not None and minv_lv is not None and mrec.get('direction') in ('long', 'short')
+                and ((mtk['last'] <= float(minv_lv)) if mrec['direction'] == 'long' else (mtk['last'] >= float(minv_lv)))
+            )
+            if minv_ast is True or minv_px:
+                self.store.transition_plan(mpid, 'INVALIDATED', expected_revision=mrec['plan_revision'], reason='monitor_only_invalidation_triggered', ts_ms=now)
+                actions.append({'plan_id': mpid, 'action': 'INVALIDATED', 'from_state': 'MONITOR_ONLY'})
+                continue
+            mwakes = mplan.get('wake_triggers') or {}
+            if mwakes.get('trigger_expr') is not None and engine.eval_expr(mwakes['trigger_expr'], mmetrics, mview, now) is True:
+                wake_candidates.append({
+                    'plan_id': mpid, 'reason': 'monitor_only_promotion_review',
+                    'episode_key': 'monitor_only_trigger', 'from_state': 'MONITOR_ONLY',
+                })
+                actions.append({'plan_id': mpid, 'action': 'MONITOR_ONLY_WAKE', 'reason': 'trigger_expr_true'})
+            elif mclocks.get('reassessment_deadline_ts') and now >= mclocks['reassessment_deadline_ts']:
+                wake_candidates.append({
+                    'plan_id': mpid, 'reason': 'monitor_only_reassessment_due',
+                    'episode_key': 'monitor_only_deadline', 'from_state': 'MONITOR_ONLY',
+                })
+                actions.append({'plan_id': mpid, 'action': 'MONITOR_ONLY_WAKE', 'reason': 'reassessment_deadline_reached'})
+
         # 2. Process pre-entry ARMED / CONDITION_SATISFIED / ENTRY_ELIGIBLE / SIM_ORDER_SUBMITTED plans
         for prec in self.store.list_plans(states=('ARMED', 'CONDITION_SATISFIED', 'ENTRY_ELIGIBLE', 'SIM_ORDER_SUBMITTED')):
             pid = prec['plan_id']
@@ -2405,14 +2762,15 @@ class Tier1Worker:
             sat = plan.get('stops_and_targets') or {}
             ep = plan.get('entry_policy') or {}
             inv_lv = sat.get('invalidation_level')
-            target_lv = (sat.get('target_levels') or [None])[0]
             metrics_map = {m['id']: m for m in (plan.get('metrics') or ())}
-            sz = plan.get('sizing_and_costs') or {}
-            rt_bps = float(sz.get('assumed_taker_bps', 5.0)) * 2.0
-            rem_r = compute_dynamic_remaining_r(
-                direction=prec['direction'] or 'long', current_price=price,
-                invalidation_level=inv_lv, target_level=target_lv, round_trip_cost_bps=rt_bps,
+            wo_cur = self.store.get_meta(f'working_order:{pid}') if prec['state'] == 'SIM_ORDER_SUBMITTED' else None
+            # RC5 D-01/§11: Shared semantics for remaining-R and missed-move guard!
+            # Evaluates resting limits at working/intended limit price + maker fee against explicit destination;
+            # evaluates immediate/marketable entries at current market price + taker fee.
+            mm_guard = sem.evaluate_missed_move_guard(
+                plan, direction=prec['direction'] or 'long', current_price=price, working_order=wo_cur,
             )
+            rem_r = mm_guard['remaining_r']
             rlo, rhi = entry_region_with_elastic_bounds(plan)
             mid_e = (rlo + rhi) / 2.0
             dist_bps = abs(price - mid_e) / mid_e * 10_000.0 if mid_e > 0 else 0.0
@@ -2426,20 +2784,15 @@ class Tier1Worker:
                 actions.append({'plan_id': pid, 'action': 'INVALIDATED'})
                 continue
 
-            # Missed-move protection guard (max_chase_level or min_remaining_r_ratio)
-            mmc = ep.get('missed_move_cancel') or {}
-            chase_breached = (
-                mmc.get('max_chase_level') is not None
-                and ((price > float(mmc['max_chase_level'])) if prec['direction'] == 'long' else (price < float(mmc['max_chase_level'])))
-            )
-            rem_r_breached = (
-                mmc.get('min_remaining_r_ratio') is not None
-                and rem_r is not None
-                and rem_r < float(mmc['min_remaining_r_ratio'])
-            )
-            if chase_breached or rem_r_breached:
+            # Missed-move protection guard (max_chase_level, destination_reached_before_fill, or min_remaining_r_ratio)
+            if mm_guard['breached'] is True:
                 self.store.transition_plan(pid, 'CANCELLED', expected_revision=prec['plan_revision'], reason='missed_move_cancel_triggered', ts_ms=now)
-                actions.append({'plan_id': pid, 'action': 'CANCELLED_MISSED_MOVE', 'remaining_r': rem_r})
+                actions.append({
+                    'plan_id': pid, 'action': 'CANCELLED_MISSED_MOVE',
+                    'remaining_r': rem_r, 'missed_move_reason': mm_guard['reason'],
+                    'basis': (mm_guard.get('detail') or {}).get('basis'),
+                    'destination': (mm_guard.get('detail') or {}).get('destination'),
+                })
                 continue
 
             # Authored Tier-3 wake expression
@@ -2454,6 +2807,12 @@ class Tier1Worker:
                 prec['profile_tier'] = new_tier
             in_region = (rlo <= price <= rhi)
             conf_val = engine.eval_expr(plan.get('confirmation_expr'), metrics_map, view, now) if plan.get('confirmation_expr') else True
+            # RC5 §16: Material contradictory confirmation on a resting order emits a reassessment wake
+            # so obsolete confirmation never protects a working order indefinitely.
+            if prec['state'] == 'SIM_ORDER_SUBMITTED' and conf_val is False:
+                wake_candidates.append({
+                    'plan_id': pid, 'reason': 'confirmation_contradicted', 'episode_key': 'conf_contradicted',
+                })
             # Already-submitted working passive order stays eligible for bar fill evaluation
             if prec['state'] == 'SIM_ORDER_SUBMITTED' or (in_region and conf_val is True):
                 if prec['state'] == 'ARMED':
@@ -2483,17 +2842,9 @@ class Tier1Worker:
                     order_type = sz.get('order_type', 'limit')
                     stop_lv = (plan.get('stops_and_targets') or {}).get('stop_level') or (plan.get('stops_and_targets') or {}).get('invalidation_level')
                     if order_type in ('limit', 'stop_limit'):
-                        # S3-09: Working limit price stays anchored to explicit limit_price or core region,
-                        # NEVER silently worsened by elastic eligibility bounds unless allow_elastic_repricing=True!
-                        core_lim = float(ep['region_high'] if prec['direction'] == 'long' else ep['region_low'])
-                        lim_px = float(ep['limit_price']) if ep.get('limit_price') is not None else core_lim
-                        if ep.get('allow_elastic_repricing') is True and ep.get('limit_price') is None:
-                            elo, ehi = entry_region_with_elastic_bounds(plan)
-                            mmc = ep.get('missed_move_cancel') or {}
-                            cand = ehi if prec['direction'] == 'long' else elo
-                            if mmc.get('max_chase_level') is not None:
-                                cand = min(cand, float(mmc['max_chase_level'])) if prec['direction'] == 'long' else max(cand, float(mmc['max_chase_level']))
-                            lim_px = cand
+                        # RC5 D-14/§17: Anchor initial working limit to explicit limit_price / intended_entry_price / core edge.
+                        # When allow_elastic_repricing=True, bounded passive repricing works WITH explicit limit_price!
+                        lim_px = sem.resting_price(plan, prec['direction']) or float(ep['region_high'] if prec['direction'] == 'long' else ep['region_low'])
 
                         wo_key = f'working_order:{prec["plan_id"]}'
                         wo = self.store.get_meta(wo_key) or {}
@@ -2503,6 +2854,7 @@ class Tier1Worker:
                                 'activated_ms': now,
                                 'order_type': order_type,
                                 'working_limit_price': lim_px,
+                                'initial_limit_price': lim_px,
                                 'stop_trigger_price': float(ep['stop_trigger_price']) if ep.get('stop_trigger_price') is not None else None,
                                 'stop_triggered_ms': None,
                             }
@@ -2516,6 +2868,33 @@ class Tier1Worker:
                                 )
                         else:
                             lim_px = float(wo['working_limit_price'])
+                            if ep.get('allow_elastic_repricing') is True and order_type == 'limit':
+                                tk_sym = self.hub.latest_tick(prec['symbol']) or {}
+                                tick_sz = ep.get('tick_size') or tk_sym.get('tick_size')
+                                vol_bps = tk_sym.get('volatility_bps')
+                                rprop = sem.propose_reprice(
+                                    plan, direction=prec['direction'], current_price=price,
+                                    working_limit=lim_px,
+                                    tick_size=(float(tick_sz) if tick_sz else None),
+                                    volatility_bps=(float(vol_bps) if vol_bps else None),
+                                )
+                                if rprop['action'] == 'reprice':
+                                    old_lim = lim_px
+                                    lim_px = float(rprop['new_limit'])
+                                    wo['working_limit_price'] = lim_px
+                                    wo['last_reprice_ms'] = now
+                                    wo['reprice_count'] = int(wo.get('reprice_count') or 0) + 1
+                                    self.store.set_meta(wo_key, wo, ts_ms=now)
+                                    actions.append({
+                                        'plan_id': prec['plan_id'], 'action': 'ELASTIC_REPRICE',
+                                        'old_limit': old_lim, 'new_limit': lim_px,
+                                        'bound': rprop.get('bound'), 'remaining_r': rprop.get('remaining_r'),
+                                    })
+                                elif rprop['action'] == 'reassess':
+                                    wake_candidates.append({
+                                        'plan_id': prec['plan_id'], 'reason': f"elastic_reprice_reassess:{rprop.get('reason')}",
+                                        'episode_key': 'elastic_bound_reached',
+                                    })
 
                         # Candidate executed bars from independent hub bar history (never evicted by quote churn!)
                         hub_bars = self.hub.bar_history(prec['symbol'], '1m', closed_only=False)
@@ -2622,6 +3001,9 @@ class C05Runtime:
         collector_v4_path: Optional[Any] = None,
         native_client: Optional[Any] = None,
         bandwidth_ledger_path: Optional[Any] = None,
+        funding_info_cache_path: Optional[Any] = None,
+        market_cache_path: Optional[Any] = None,
+        run_id: Optional[str] = None,
         max_portfolio_risk_usd: float = 1000.0,
         max_cluster_risk_usd: Optional[float] = 500.0,
         max_tokens_24h: int = 200_000,
@@ -2631,7 +3013,13 @@ class C05Runtime:
         tier3_llm_fn: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
     ):
         self.store = C05StateStore(db_path)
-        self.hub = SharedEvidenceHub(collector_v4_path=collector_v4_path, native_client=native_client, bandwidth_ledger_path=bandwidth_ledger_path)
+        self.hub = SharedEvidenceHub(
+            collector_v4_path=collector_v4_path, native_client=native_client,
+            bandwidth_ledger_path=bandwidth_ledger_path,
+            funding_info_cache_path=funding_info_cache_path,
+            market_cache_path=market_cache_path,
+            run_id=run_id,
+        )
         self.shadow = shadow_mod.ShadowExecutionEngine(self.store)
         self.portfolio = PortfolioCoordinator(self.store, max_portfolio_risk_usd=max_portfolio_risk_usd, max_cluster_risk_usd=max_cluster_risk_usd)
         self.tier1 = Tier1Worker(self.store, self.hub, self.portfolio, self.shadow)

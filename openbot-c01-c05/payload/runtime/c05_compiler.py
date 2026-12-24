@@ -26,6 +26,7 @@ from decimal import Decimal
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 import c05_schema as ws1
+import c05_semantics as sem
 
 PLAN_V2_SCHEMA = 'openbot-c05-plan-v2'
 BATCH_SCHEMA = 'openbot-c05-compilation-batch-v1'
@@ -54,6 +55,20 @@ V2_EXTRA_CAPABILITIES = {
 }
 
 
+V4_LANE_SUPPORTED_ALIASES = {
+    'flow': frozenset(('5m', '15m', '30m', '1h', '4h', 'flow')),
+    'profile': frozenset(('15m', '30m', '1h', '4h', 'profile')),
+    'benchmark': frozenset(('1m', 'benchmark')),
+    'daily': frozenset(('1d', 'daily')),
+}
+V4_WINDOW_MS_BY_LANE = {
+    '1m': 60_000, '5m': 300_000, '15m': 900_000, '30m': 1_800_000,
+    '1h': 3_600_000, '4h': 14_400_000, '1d': 86_400_000,
+}
+V4_STEP_MS_BY_LANE = {'benchmark': 60_000, 'flow': 300_000, 'profile': 900_000, 'daily': 86_400_000}
+V4_VALID_LANES = frozenset(('1m', '5m', '15m', '30m', '1h', '4h', '1d', 'flow', 'profile', 'benchmark', 'daily'))
+
+
 def validate_v2_metric(m: Dict[str, Any], path: str) -> None:
     """Validate a metric against executable Architecture D runtime capabilities.
 
@@ -70,8 +85,41 @@ def validate_v2_metric(m: Dict[str, Any], path: str) -> None:
         ws1.symbol(m['symbol'], path)
         spec = V2_EXTRA_CAPABILITIES[cap]
         if spec['kind'] == 'v4':
-            if m['lane'] is not None and m['lane'] not in ('1m', '5m', '15m', '1d', 'flow', 'profile', 'benchmark', 'daily'):
-                raise ws1.ContractError(path + '.lane', 'invalid', f"unsupported V4 lane: {m['lane']!r}")
+            lane = m['lane']
+            if lane is not None and lane not in V4_VALID_LANES:
+                raise ws1.ContractError(path + '.lane', 'invalid', f"unsupported V4 lane: {lane!r}")
+            # Reject incompatible capability/lane pairs (e.g. profile metric on 5m flow-only lane).
+            if lane is not None:
+                is_profile_cap = ('profile' in cap or 'lvn' in cap)
+                is_bench_cap = (cap == 'v4.flow_breadth')
+                if is_profile_cap and lane not in V4_LANE_SUPPORTED_ALIASES['profile']:
+                    raise ws1.ContractError(
+                        path + '.lane', 'structurally_unsupported',
+                        f"{cap} requires profile-compatible lane ({sorted(V4_LANE_SUPPORTED_ALIASES['profile'])}), got {lane!r}",
+                    )
+                if is_bench_cap and lane not in ('1d', 'daily', '15m', '30m', '1h', '4h', 'flow', '5m'):
+                    raise ws1.ContractError(path + '.lane', 'invalid', f"unsupported lane {lane!r} for {cap}")
+            params = m['params']
+            ws1.need(isinstance(params, dict), path + '.params', 'params must be dict')
+            win = params.get('window_ms') if params.get('window_ms') is not None else params.get('aggregation_window_ms')
+            if win is not None:
+                if type(win) is not int or win <= 0:
+                    raise ws1.ContractError(path + '.params.window_ms', 'invalid', 'window_ms must be positive integer ms')
+                norm = 'profile' if ('profile' in cap or 'lvn' in cap) else (
+                    'benchmark' if lane in ('1m', 'benchmark') else ('daily' if lane in ('1d', 'daily') else 'flow')
+                )
+                step = V4_STEP_MS_BY_LANE[norm]
+                if win < step or (win % step) != 0:
+                    raise ws1.ContractError(
+                        path + '.params.window_ms', 'invalid',
+                        f"window_ms {win} must be a positive multiple of {norm} lane step {step} ms",
+                    )
+            obs_mode = params.get('observation_mode')
+            if obs_mode is not None and obs_mode not in ('closed', 'developing', 'latest_eligible'):
+                raise ws1.ContractError(
+                    path + '.params.observation_mode', 'invalid',
+                    "observation_mode must be 'closed', 'developing', or 'latest_eligible'",
+                )
         else:
             ws1.need(m['lane'] is None, path + '.lane', f"{spec['kind']} metric lane must be null")
         ws1.integer(m['max_age_ms'], path + '.max_age_ms', 1, 30 * 86400000)
@@ -264,16 +312,19 @@ def validate_plan_v2(
     config: Optional[Dict[str, Any]] = None,
     has_open_position: bool = False,
     now_ms: Optional[int] = None,
+    direction: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Validate an individualized Architecture D (`openbot-c05-plan-v2`) strategy plan.
 
     Enforces correctness invariants (no arbitrary executable code, hard
     execution_authorized=False, three independent clocks, notional bounds,
-    explicit fallback, structured AST expressions) without imposing rigid
-    R:R cutoffs, universal 8h expiry, uniform templates, or per-plan caps.
+    explicit fallback, structured AST expressions, and semantic/economic
+    self-consistency via `c05_semantics`) without imposing rigid R:R cutoffs,
+    universal 8h expiry, uniform templates, or per-plan caps.
     """
     cfg = normalize_compiler_config(config)
     errors: List[Dict[str, str]] = []
+    warnings: List[Dict[str, str]] = []
 
     def err(path: str, msg: str):
         errors.append({'path': path, 'message': msg})
@@ -405,11 +456,19 @@ def validate_plan_v2(
             err(exc.item['path'], exc.item['message'])
 
     if disp == 'monitor_only':
+        has_wake_expr = isinstance(wakes, dict) and wakes.get('trigger_expr') is not None
+        has_reassess = isinstance(clocks, dict) and clocks.get('reassessment_deadline_ts') is not None
+        if not (has_wake_expr or has_reassess):
+            warnings.append({
+                'path': 'wake_triggers.trigger_expr',
+                'message': 'monitor_only plan has neither wake_triggers.trigger_expr nor clocks.reassessment_deadline_ts; autonomous promotion wake may not trigger',
+            })
         return {
             'valid': not errors,
             'plan_id': _plan_key(bundle_id, oid or '', plan.get('scenario_id')),
             'disposition': disp,
             'errors': errors,
+            'warnings': warnings,
             'execution_authorized': False,
         }
 
@@ -433,11 +492,27 @@ def validate_plan_v2(
         if et is not None:
             if not isinstance(et, dict) or not et.get('rationale'):
                 err('entry_policy.elastic_tolerance', 'must include justification rationale')
-            elif et.get('bps') is not None:
-                try:
-                    _finite_nonneg(et.get('bps'), 'entry_policy.elastic_tolerance.bps')
-                except ValueError as exc:
-                    err('entry_policy.elastic_tolerance.bps', str(exc))
+            else:
+                if et.get('bps') is not None:
+                    try:
+                        _finite_nonneg(et.get('bps'), 'entry_policy.elastic_tolerance.bps')
+                    except ValueError as exc:
+                        err('entry_policy.elastic_tolerance.bps', str(exc))
+                if et.get('ticks') is not None:
+                    try:
+                        _finite_nonneg(et.get('ticks'), 'entry_policy.elastic_tolerance.ticks')
+                    except ValueError as exc:
+                        err('entry_policy.elastic_tolerance.ticks', str(exc))
+                if et.get('volatility_fraction') is not None:
+                    try:
+                        _finite_nonneg(et.get('volatility_fraction'), 'entry_policy.elastic_tolerance.volatility_fraction')
+                    except ValueError as exc:
+                        err('entry_policy.elastic_tolerance.volatility_fraction', str(exc))
+        if ep.get('intended_entry_price') is not None:
+            try:
+                _finite_pos(ep['intended_entry_price'], 'entry_policy.intended_entry_price')
+            except ValueError as exc:
+                err('entry_policy.intended_entry_price', str(exc))
         if 'allow_elastic_repricing' in ep and type(ep['allow_elastic_repricing']) is not bool:
             err('entry_policy.allow_elastic_repricing', 'must be strict boolean')
         if ep.get('limit_price') is not None:
@@ -459,6 +534,16 @@ def validate_plan_v2(
         mmc = ep.get('missed_move_cancel')
         if not isinstance(mmc, dict) or not (mmc.get('max_chase_level') is not None or mmc.get('min_remaining_r_ratio') is not None):
             err('entry_policy.missed_move_cancel', 'explicit missed_move_cancel guard (max_chase_level or min_remaining_r_ratio) required')
+        elif isinstance(mmc, dict):
+            if mmc.get('destination_level') is not None:
+                try:
+                    _finite_pos(mmc['destination_level'], 'entry_policy.missed_move_cancel.destination_level')
+                except ValueError as exc:
+                    err('entry_policy.missed_move_cancel.destination_level', str(exc))
+            if mmc.get('destination_ref') is not None and not isinstance(mmc['destination_ref'], str):
+                err('entry_policy.missed_move_cancel.destination_ref', 'must be string reference (primary_destination | final_target | first_target | target:N)')
+            if mmc.get('reference_price') is not None and str(mmc['reference_price']).lower() not in ('auto', 'resting_entry', 'resting', 'current_price'):
+                err('entry_policy.missed_move_cancel.reference_price', "must be one of ['auto', 'current_price', 'resting', 'resting_entry']")
         if not isinstance(ep.get('remaining_opportunity_eval'), str) or not ep['remaining_opportunity_eval'].strip():
             err('entry_policy.remaining_opportunity_eval', 'explicit remaining-opportunity evaluation required')
 
@@ -486,6 +571,11 @@ def validate_plan_v2(
             err('sizing_and_costs.fee_source', 'must be "assumed_config"')
         if sz.get('verified_account_fees') is not None:
             err('sizing_and_costs.verified_account_fees', 'must remain null until real account fees are verified')
+        if sz.get('assumed_slippage_bps') is not None:
+            try:
+                _finite_nonneg(sz['assumed_slippage_bps'], 'sizing_and_costs.assumed_slippage_bps')
+            except ValueError as exc:
+                err('sizing_and_costs.assumed_slippage_bps', str(exc))
 
     # Optional explicit stops_and_targets for deterministic remaining-R & shadow stop math.
     sat = plan.get('stops_and_targets')
@@ -493,7 +583,7 @@ def validate_plan_v2(
         if not isinstance(sat, dict):
             err('stops_and_targets', 'must be object')
         else:
-            for lk in ('invalidation_level', 'stop_level'):
+            for lk in ('invalidation_level', 'stop_level', 'primary_destination'):
                 if sat.get(lk) is not None:
                     try:
                         _finite_pos(sat[lk], f'stops_and_targets.{lk}')
@@ -557,11 +647,28 @@ def validate_plan_v2(
                         except ValueError as exc:
                             err(f'management_rules.{i}.stop_policy.offset_bps', str(exc))
 
+    # --- Semantic & economic self-consistency (D-03 / RC5 §13) ---
+    # Only run when basic shapes passed (no TypeError surprises) and never reject
+    # a valid conditional pullback solely because its entry is not currently at market.
+    if isinstance(ep, dict) and isinstance(sz, dict) and (sat is None or isinstance(sat, dict)):
+        eff_dir = direction if direction in ('long', 'short') else plan.get('direction')
+        if eff_dir in ('long', 'short') or eff_dir is None:
+            # Skip modeled-loss check if basic notional/risk failed above, or check handles missing fields cleanly.
+            for issue in sem.check_plan_consistency(plan, direction=eff_dir):
+                msg = f"[{issue['code']}] {issue['message']}" + (f" -> {issue['repair_hint']}" if issue.get('repair_hint') else '')
+                if issue['severity'] == 'error':
+                    # Don't duplicate identical codes/paths if a shape error already hit that exact field.
+                    if not any(e['path'] == issue['path'] and issue['code'] in e['message'] for e in errors):
+                        err(issue['path'], msg)
+                else:
+                    warnings.append({'path': issue['path'], 'message': msg})
+
     return {
         'valid': not errors,
         'plan_id': _plan_key(bundle_id, oid or '', plan.get('scenario_id')),
         'disposition': disp,
         'errors': errors,
+        'warnings': warnings,
         'execution_authorized': False,
     }
 
@@ -640,16 +747,27 @@ def compile_batch(
     skipped_duplicates = []
     repaired_count = 0
     covered_opps = set()
+    def _expected_dir(prop: Dict[str, Any]) -> Optional[str]:
+        if not isinstance(prop, dict):
+            return None
+        opp = opp_by_id.get(prop.get('opportunity_id'))
+        if not isinstance(opp, dict):
+            return prop.get('direction') if prop.get('direction') in ('long', 'short') else None
+        sid = prop.get('scenario_id')
+        sc = next((s for s in (opp.get('scenarios') or ()) if isinstance(s, dict) and s.get('scenario_id') == sid), None) if sid else None
+        ed = (sc or {}).get('direction') or opp.get('direction') or prop.get('direction')
+        return ed if ed in ('long', 'short') else None
+
     for prop in proposals:
         cur = copy.deepcopy(prop)
-        res = validate_plan_v2(cur, bundle_id=bundle_id, decision_ms=decision_ms, config=cfg)
+        res = validate_plan_v2(cur, bundle_id=bundle_id, decision_ms=decision_ms, config=cfg, direction=_expected_dir(cur))
         b_errs = _binding_errors(cur, opp_by_id, elig_set)
         all_errs = list(res['errors']) + b_errs
         attempt = 0
         while all_errs and callable(repair_fn) and attempt < max_repairs:
             attempt += 1
             cur = copy.deepcopy(repair_fn(cur, all_errs, copy.deepcopy(batch)))
-            res = validate_plan_v2(cur, bundle_id=bundle_id, decision_ms=decision_ms, config=cfg)
+            res = validate_plan_v2(cur, bundle_id=bundle_id, decision_ms=decision_ms, config=cfg, direction=_expected_dir(cur))
             b_errs = _binding_errors(cur, opp_by_id, elig_set)
             all_errs = list(res['errors']) + b_errs
         pid = res.get('plan_id')

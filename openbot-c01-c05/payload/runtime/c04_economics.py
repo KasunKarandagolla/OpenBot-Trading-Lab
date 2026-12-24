@@ -119,9 +119,15 @@ def reference_friction(direction, slippage, *, fee_rt_bps=None, carry_cost_pct=N
     if slippage_includes_spread is not None and type(slippage_includes_spread) is not bool:
         raise ValueError('spread inclusion must be boolean or null')
     if slippage_includes_spread is True and extra_spread_bps is not None:
-        raise ValueError('would double count spread')
+        raise ValueError(
+            'would double count spread: slippage_includes_spread=true already includes half-spread from mid; '
+            'set extra_spread_bps=null when passing measured mid-referenced slippage (e.g. native_l2_depth)'
+        )
     if extra_spread_bps is not None and slippage_includes_spread is not False:
-        raise ValueError('spread semantics unknown')
+        raise ValueError(
+            'spread semantics unknown: set slippage_includes_spread=false before supplying extra_spread_bps, '
+            'or omit extra_spread_bps when spread is already included or unverified'
+        )
     spread = (0.0 if slippage_includes_spread is True else None if extra_spread_bps is None else number(extra_spread_bps,'extra_spread_bps',nonnegative=True))
     fee = None if fee_rt_bps is None else number(fee_rt_bps,'fee_rt_bps',nonnegative=True)
     carry = None if carry_cost_pct is None else 100*number(carry_cost_pct,'carry_cost_pct')
@@ -377,4 +383,324 @@ def compute_native_l2_slippage(
             'non_equivalent_to': ['basis_orderbook_read', 'realized_execution_fill'],
             'note': 'Displayed snapshot liquidity only; adverse slippage from mid already includes half-spread; fees unknown remain null.',
         },
+    }
+
+
+def _normalize_batch_targets(sc):
+    """Extract ordered (target_price, target_id, role) list from targets or references."""
+    raw_targets = sc.get('targets')
+    out = []
+    if isinstance(raw_targets, list) and raw_targets:
+        for i, item in enumerate(raw_targets):
+            if isinstance(item, dict):
+                lvl = number(item.get('level'), f'targets[{i}].level', positive=True)
+                tid = str(item.get('id') or f't{i + 1}')
+                role = item.get('role')
+            else:
+                lvl = number(item, f'targets[{i}]', positive=True)
+                tid = f't{i + 1}'
+                role = None
+            out.append({'id': tid, 'level': lvl, 'role': role})
+        return out
+    refs = sc.get('references')
+    if isinstance(refs, list) and refs:
+        for i, ref in enumerate(refs):
+            if isinstance(ref, dict) and 'level' in ref:
+                lvl = number(ref.get('level'), f'references[{i}].level', positive=True)
+                out.append({'id': str(ref.get('id') or f'ref{i + 1}'), 'level': lvl, 'role': ref.get('role')})
+    if not out and sc.get('destination') is not None:
+        out.append({'id': 'destination', 'level': number(sc['destination'], 'destination', positive=True), 'role': 'destination'})
+    return out
+
+
+def _evaluate_single_scenario(sc):
+    """Evaluate one candidate scenario deterministically using c05_semantics (read-only)."""
+    import c05_semantics as sem
+
+    if not isinstance(sc, dict):
+        raise ValueError('scenario must be an object')
+    sid = sc.get('id') or sc.get('symbol') or 'scenario'
+    symbol = sc.get('symbol')
+    direction = sc.get('direction')
+    direction_sign(direction)
+
+    lo = number(sc.get('entry_low'), 'entry_low', positive=True)
+    hi = number(sc.get('entry_high'), 'entry_high', positive=True)
+    if lo > hi:
+        raise ValueError('entry region reversed')
+    invalidation = number(sc.get('invalidation'), 'invalidation', positive=True)
+    stop_raw = sc.get('stop_level')
+    if stop_raw is not None:
+        stop_level = number(stop_raw, 'stop_level', positive=True)
+        stop_source = 'stop_level'
+    else:
+        stop_level = invalidation
+        stop_source = 'invalidation_level'
+
+    intended_raw = sc.get('intended_entry')
+    if intended_raw is None:
+        intended_raw = sc.get('limit_price')
+    intended_entry = number(intended_raw, 'intended_entry', positive=True) if intended_raw is not None else (lo + hi) / 2.0
+    intended_source = 'authored' if intended_raw is not None else 'region_midpoint'
+
+    # 1. Geometry over full entry region [entry_low, entry_high]
+    refs_in = sc.get('references')
+    target_items = _normalize_batch_targets(sc)
+    geom_refs = []
+    if isinstance(refs_in, list) and refs_in:
+        seen_ids = set()
+        for r in refs_in:
+            rid = r.get('id')
+            if rid not in seen_ids:
+                seen_ids.add(rid)
+                geom_refs.append({'id': rid, 'level': r['level']})
+    else:
+        geom_refs = [{'id': t['id'], 'level': t['level']} for t in target_items]
+    geom = geometry(direction, lo, hi, invalidation, geom_refs)
+
+    # 2. Funding settlements & carry sensitivity (optional; never forecasts rates)
+    settlements_info = None
+    carry_info = None
+    funding_in = sc.get('funding')
+    if isinstance(funding_in, dict):
+        cadence_h = funding_in.get('cadence_hours')
+        settle_count = funding_in.get('settlements')
+        if funding_in.get('horizon_ms') is not None and cadence_h is not None:
+            settlements_info = settlements_for_horizon(funding_in['horizon_ms'], cadence_h)
+            if settle_count is None:
+                settle_count = settlements_info['settlements_max']
+        if funding_in.get('rate_pct') is not None and cadence_h is not None and settle_count is not None:
+            carry_info = carry_sensitivity(direction, funding_in['rate_pct'], cadence_h, int(settle_count))
+
+    # 3. Role-aware fees & slippage (consistent with c05_semantics; assumed_config only)
+    entry_role = str(sc.get('entry_role') or 'maker').lower()
+    exit_role = str(sc.get('exit_role') or 'taker').lower()
+    if entry_role not in ('maker', 'taker'):
+        raise ValueError(f'invalid entry_role: {entry_role!r}')
+    if exit_role not in ('maker', 'taker'):
+        raise ValueError(f'invalid exit_role: {exit_role!r}')
+    maker_bps = number(sc['maker_bps'], 'maker_bps', nonnegative=True) if sc.get('maker_bps') is not None else sem.DEFAULT_MAKER_BPS
+    taker_bps = number(sc['taker_bps'], 'taker_bps', nonnegative=True) if sc.get('taker_bps') is not None else sem.DEFAULT_TAKER_BPS
+    fee_rt_bps = sc.get('fee_rt_bps')
+    if fee_rt_bps is None:
+        fee_rt_bps = (maker_bps if entry_role == 'maker' else taker_bps) + (maker_bps if exit_role == 'maker' else taker_bps)
+    else:
+        fee_rt_bps = number(fee_rt_bps, 'fee_rt_bps', nonnegative=True)
+
+    friction_info = None
+    slippage_in = sc.get('slippage')
+    if isinstance(slippage_in, dict):
+        friction_info = reference_friction(
+            direction,
+            slippage_in,
+            fee_rt_bps=fee_rt_bps,
+            carry_cost_pct=(carry_info['cost_pct'] if carry_info is not None else sc.get('carry_cost_pct')),
+            extra_spread_bps=sc.get('extra_spread_bps'),
+            slippage_includes_spread=sc.get('slippage_includes_spread'),
+        )
+
+    # Effective one-way slippage for c05_semantics.scenario_economics
+    if sc.get('slippage_bps') is not None:
+        slip_one_way_bps = number(sc['slippage_bps'], 'slippage_bps', nonnegative=True)
+        slip_basis = 'explicit_slippage_bps'
+    elif friction_info and friction_info.get('slippage_only_sensitivity', {}).get('status') == 'measured':
+        slip_one_way_bps = friction_info['slippage_only_sensitivity']['round_trip_slippage_bps'] / 2.0
+        slip_basis = 'measured_l2_half_round_trip'
+    else:
+        slip_one_way_bps = 0.0
+        slip_basis = 'none_supplied'
+
+    # 4. Adjusted region geometry & slippage-only net R
+    dest_raw = sc.get('destination')
+    destination = number(dest_raw, 'destination', positive=True) if dest_raw is not None else (target_items[-1]['level'] if target_items else None)
+    adjusted_info = None
+    slippage_only_info = None
+    if destination is not None:
+        if friction_info is not None:
+            slippage_only_info = slippage_only_adjusted_geometry(direction, lo, hi, invalidation, destination, friction_info)
+        fav_pct = sc.get('favorable_cost_pct')
+        adv_pct = sc.get('adverse_cost_pct')
+        if fav_pct is None and adv_pct is None:
+            total_bps = (friction_info or {}).get('total_sensitivity_bps')
+            if total_bps is not None:
+                fav_pct = total_bps / 100.0
+                adv_pct = total_bps / 100.0
+            else:
+                carry_bps = carry_info['cost_bps'] if carry_info is not None else 0.0
+                est_bps = fee_rt_bps + 2.0 * slip_one_way_bps + carry_bps
+                fav_pct = est_bps / 100.0
+                adv_pct = est_bps / 100.0
+        adjusted_info = adjusted_geometry(direction, lo, hi, invalidation, destination, fav_pct, adv_pct)
+
+    # 5. c05_semantics multi-target + partial allocation + sizing economics
+    target_prices = [t['level'] for t in target_items]
+    n_targets = len(target_prices)
+    allocs = None
+    if n_targets:
+        raw_alloc = sc.get('target_allocations')
+        if raw_alloc is not None:
+            if not isinstance(raw_alloc, list) or len(raw_alloc) != n_targets:
+                raise ValueError('target_allocations length must match target count')
+            parsed_alloc = [number(a, f'target_allocations[{i}]', positive=True) for i, a in enumerate(raw_alloc)]
+            if sum(parsed_alloc) > 1.0 + 1e-6:
+                raise ValueError('target_allocations total cannot exceed 1.0')
+            allocs = sem.target_allocations({'target_allocations': parsed_alloc}, n_targets)
+        else:
+            allocs = sem.target_allocations({}, n_targets)
+
+    notional_usd = number(sc['notional_usd'], 'notional_usd', positive=True) if sc.get('notional_usd') is not None else None
+    max_risk_usd = number(sc['max_dollar_risk_usd'], 'max_dollar_risk_usd', positive=True) if sc.get('max_dollar_risk_usd') is not None else None
+    funding_bps = carry_info['cost_bps'] if carry_info is not None else (number(sc['funding_bps'], 'funding_bps') if sc.get('funding_bps') is not None else 0.0)
+
+    sem_econ = None
+    if target_prices:
+        sem_econ = sem.scenario_economics(
+            direction=direction,
+            entry=intended_entry,
+            stop=stop_level,
+            targets_=target_prices,
+            allocations=allocs,
+            notional_usd=notional_usd,
+            entry_role=entry_role,
+            exit_role=exit_role,
+            maker_bps=maker_bps,
+            taker_bps=taker_bps,
+            slippage_bps=slip_one_way_bps,
+            funding_bps=funding_bps,
+        )
+        sem_econ['stop_source'] = stop_source
+        sem_econ['entry_source'] = intended_source
+        sem_econ['slippage_basis'] = slip_basis
+        sem_econ['verified_account_fees'] = None
+        if max_risk_usd is not None and sem_econ.get('risk_per_unit_net') and sem_econ['risk_per_unit_net'] > 0:
+            max_qty = max_risk_usd / sem_econ['risk_per_unit_net']
+            sem_econ['sizing_at_max_risk'] = {
+                'max_dollar_risk_usd': max_risk_usd,
+                'implied_quantity': max_qty,
+                'implied_notional_usd': max_qty * intended_entry,
+            }
+
+    # 6. Comparative entry scenarios (resting vs aggressive / user-supplied entries)
+    comparative = []
+    comp_in = sc.get('comparative_entries')
+    if target_prices:
+        if isinstance(comp_in, list) and comp_in:
+            for ce in comp_in:
+                if not isinstance(ce, dict):
+                    continue
+                ce_px = number(ce.get('price'), 'comparative_entries.price', positive=True)
+                ce_role = str(ce.get('entry_role') or entry_role).lower()
+                if ce_role not in ('maker', 'taker'):
+                    raise ValueError(f'invalid comparative entry_role: {ce_role!r}')
+                ce_econ = sem.scenario_economics(
+                    direction=direction,
+                    entry=ce_px,
+                    stop=stop_level,
+                    targets_=target_prices,
+                    allocations=allocs,
+                    notional_usd=notional_usd,
+                    entry_role=ce_role,
+                    exit_role=exit_role,
+                    maker_bps=maker_bps,
+                    taker_bps=taker_bps,
+                    slippage_bps=slip_one_way_bps,
+                    funding_bps=funding_bps,
+                )
+                comparative.append({'label': str(ce.get('label') or f'{ce_role}@{ce_px}'), 'entry_role': ce_role, 'economics': ce_econ})
+        else:
+            auto_pts = [
+                ('region_low', lo, entry_role),
+                (intended_source, intended_entry, entry_role),
+                ('region_high', hi, entry_role),
+            ]
+            seen_pts = set()
+            for lbl, px, role in auto_pts:
+                key = (round(px, 12), role)
+                if key in seen_pts:
+                    continue
+                seen_pts.add(key)
+                ce_econ = sem.scenario_economics(
+                    direction=direction,
+                    entry=px,
+                    stop=stop_level,
+                    targets_=target_prices,
+                    allocations=allocs,
+                    notional_usd=notional_usd,
+                    entry_role=role,
+                    exit_role=exit_role,
+                    maker_bps=maker_bps,
+                    taker_bps=taker_bps,
+                    slippage_bps=slip_one_way_bps,
+                    funding_bps=funding_bps,
+                )
+                comparative.append({'label': lbl, 'entry_role': role, 'economics': ce_econ})
+
+    # Per-target leg summary mapped to caller IDs
+    target_scenarios = []
+    if sem_econ and sem_econ.get('legs'):
+        for tmeta, leg in zip(target_items, sem_econ['legs']):
+            target_scenarios.append({**tmeta, **leg})
+
+    return {
+        'id': sid,
+        'symbol': symbol,
+        'status': 'ok',
+        'direction': direction,
+        'entry_region': {'low': lo, 'high': hi},
+        'intended_entry': intended_entry,
+        'intended_entry_source': intended_source,
+        'analytical_invalidation': invalidation,
+        'executable_stop': stop_level,
+        'stop_source': stop_source,
+        'destination': destination,
+        'geometry': geom,
+        'settlements': settlements_info,
+        'carry': carry_info,
+        'friction': friction_info,
+        'adjusted': adjusted_info,
+        'slippage_only_adjusted': slippage_only_info,
+        'c05_semantics_economics': sem_econ,
+        'target_scenarios': target_scenarios,
+        'comparative_entries': comparative,
+        'fee_source': 'assumed_config',
+        'verified_account_fees': None,
+        'scoring_applied': False,
+    }
+
+
+def evaluate_scenarios_batch(scenarios):
+    """Batched deterministic scenario economics across multiple candidates (RC5 §26 / D-10).
+
+    Reuses ``c05_semantics.scenario_economics`` for C04/C05 parity.  No universal R
+    thresholds, no scoring, no trading recommendations, and isolated per-item errors.
+    """
+    if not isinstance(scenarios, list) or not scenarios:
+        raise ValueError('scenarios must be a non-empty list')
+    if len(scenarios) > 64:
+        raise ValueError('scenarios batch limited to 64 items per call')
+    results = []
+    errors = 0
+    for idx, sc in enumerate(scenarios):
+        sid = sc.get('id') or sc.get('symbol') or f'scenario_{idx}' if isinstance(sc, dict) else f'scenario_{idx}'
+        try:
+            results.append(_evaluate_single_scenario(sc))
+        except (ValueError, TypeError, KeyError) as exc:
+            errors += 1
+            results.append({
+                'id': sid,
+                'symbol': sc.get('symbol') if isinstance(sc, dict) else None,
+                'status': 'error',
+                'error': f'{type(exc).__name__}: {exc}',
+            })
+    return {
+        'schema': 'openbot-c04-scenario-batch-v1',
+        'semantics_source': 'c05_semantics',
+        'scenario_count': len(scenarios),
+        'ok_count': len(scenarios) - errors,
+        'error_count': errors,
+        'scoring_applied': False,
+        'fee_source': 'assumed_config',
+        'verified_account_fees': None,
+        'results': results,
+        'note': 'Deterministic arithmetic only; no universal R thresholds, scoring, or trade selection.',
     }

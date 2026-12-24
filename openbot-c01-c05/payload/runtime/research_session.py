@@ -26,12 +26,12 @@ import intelligence_state as ist
 import market_cache as mc
 from active_research_lock import acquire_lease, verify_lease, renew_lease, release_lease, inspect_lease
 
-VERSION='1.4.0-rc4'  # Runtime version
-RELEASE_ID='1.4.0-rc4'  # Upgraded C01-C05 Architecture D release identity
+VERSION='1.4.0-rc5'  # Runtime version
+RELEASE_ID='1.4.0-rc5'  # Upgraded C01-C05 Architecture D release identity
 _ROOT_DIR=Path(__file__).resolve().parents[1]
 # Immutable install nests runtime under <root>/releases/<version>; legacy layouts differ.
 _SETTINGS_ROOT=_ROOT_DIR.parent.parent if _ROOT_DIR.parent.name=='releases' else _ROOT_DIR
-DEFAULT_SETTINGS=_SETTINGS_ROOT/'settings.1.4.0-rc4.json'
+DEFAULT_SETTINGS=_SETTINGS_ROOT/'settings.1.4.0-rc5.json'
 RUN_RE=re.compile(r'^research-[0-9]{8}T[0-9]{6}Z-[a-f0-9]{8}$')
 
 def now_ms():return int(time.time()*1000)
@@ -114,7 +114,15 @@ def prior_run(s):
 
 def qualified_worker(s):
     qpath=s.get('worker_qualification_file')
-    if not qpath:return dict(isolated_worker_qualified=False,worker_status='not_qualified')
+    if not qpath:
+        return dict(
+            isolated_worker_qualified=False,
+            novel_python_enabled=False,
+            novel_python_required=False,
+            deterministic_tools_sufficient=True,
+            worker_status='not_qualified',
+            reason='worker_qualification_file not configured; deterministic C01-C04 batch tools cover standard research without unrestricted code execution',
+        )
     try:
         q=read(qpath);image=q.get('image_id');checks=q.get('container_checks',{})
         if (q.get('status')!='qualification_checks_passed' or not isinstance(image,str) or not re.fullmatch(r'sha256:[a-f0-9]{64}',image)
@@ -297,8 +305,19 @@ def _start_locked(s,*,run_id,scope=None,target_symbols=None,request_text='Perfor
                 extra_cfg.update(c02_digest_sanitized=str(c02_digest_sanitized_path),c02_digest_sanitized_sha256=digest(c02_digest_sanitized_path),c02_digest_sanitized_available_ms=now_ms())
         if s.get('collector_enabled') is True:
             from collector_evidence import bind,cache_path
-            cp=Path(s['collector_cache_path']).resolve() if s.get('collector_cache_path') else cache_path(_state_dir(s))
-            extra_cfg.update(collector_enabled=True,collector_cache_path=str(cp),collector_binding=bind(cp))
+            if s.get('collector_v4_path'):
+                cp=Path(s['collector_v4_path']).resolve()
+            elif s.get('collector_cache_path'):
+                cp=Path(s['collector_cache_path']).resolve()
+            else:
+                cp=cache_path(_state_dir(s))
+            binding=bind(cp)
+            extra_cfg.update(
+                collector_enabled=True,
+                collector_v4_path=(str(cp) if binding.get('status')=='v4_bound_readonly' else None),
+                collector_cache_path=str(cp),
+                collector_binding=binding,
+            )
         # Basis is permanently retired from active runtime dependencies regardless of legacy settings.
         cfg=dict(run_id=run_id,manifest=str(man),acquisition_receipt=str(receipt),output_dir=str(out),intellectual_arm='enhanced',native_enabled=True,native_max_attempts=s['run_max_attempts'],native_weight_cap=s['weight_cap'],native_workers=s['workers'],acquisition_ledger=str(ledger),run_max_attempts=s['run_max_attempts'],domain_caps=caps,basis_enabled=False,basis_retired=True,basis_qualified_tools=[],basis_policy=None,basis_private_root=str(s.get('basis_private_root') or root.parent/'basis_private'),**extra_cfg,**worker)
         write_json(config_path(run,'c01'),cfg)
@@ -492,6 +511,13 @@ def _maybe_auto_prepare_c04(s,run_id,*,c04_invoker=None):
     """
     try:
         from c04_orchestrator import prepare_c04_session
+        c04_ledger=s.get('c04_acquisition_ledger')
+        if c04_ledger is None:
+            raw_s_ledger=s.get('acquisition_ledger')
+            if raw_s_ledger is not None:
+                import c03_acquisition as _acq
+                _acq.validate_ledger_path(raw_s_ledger)
+                c04_ledger=raw_s_ledger
         res=prepare_c04_session(
             runs_dir=s['runs_dir'],
             state_dir=_state_dir(s),
@@ -499,7 +525,7 @@ def _maybe_auto_prepare_c04(s,run_id,*,c04_invoker=None):
             release_dir=s.get('c04_release_dir'),
             live_native_enabled=bool(s.get('c04_live_native_enabled', s.get('native_enabled', False))),
             collector_v4_path=s.get('collector_v4_path'),
-            acquisition_ledger=s.get('acquisition_ledger'),
+            acquisition_ledger=c04_ledger,
             market_researcher_identity=s.get('market_researcher_identity','market_researcher'),
         )
         out={'status':'prepared','c04_dir':res.get('c04_dir'),'c04_handoff_path':res.get('c04_handoff_path'),

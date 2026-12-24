@@ -191,7 +191,162 @@ DOSSIER_SCHEMA = 'openbot-c03-candidate-dossier-v1'
 PACKET_SCHEMA = 'openbot-c04-candidate-packet-v1'
 
 
-def _compact_row_metrics(row, max_keys=16):
+def assess_liquidity_context(
+    slippage_summary: dict | None,
+    *,
+    reference_notional_usd: float | None = None,
+    atr_pct: float | None = None,
+) -> dict:
+    """Relative liquidity assessment against realistic strategy sizing and volatility.
+
+    Never applies a universal fillable-depth dollar threshold or hardcoded symbol rules.
+    """
+    if not isinstance(slippage_summary, dict) or not slippage_summary:
+        return {
+            'status': 'unavailable',
+            'reference_notional_usd': reference_notional_usd,
+            'fully_covered_both_sides': None,
+            'round_trip_slippage_bps': None,
+            'spread_bps': None,
+            'slippage_to_atr_pct': None,
+            'depth_note': 'No orderbook slippage summary supplied; assess liquidity relative to strategy sizing before promotion.',
+            'universal_threshold_applied': False,
+        }
+    status = slippage_summary.get('status') or slippage_summary.get('depth_status') or 'unavailable'
+    spread_bps = slippage_summary.get('spread_bps')
+    tiers = slippage_summary.get('tiers')
+    selected = None
+    if isinstance(tiers, list) and tiers:
+        valid_tiers = [t for t in tiers if isinstance(t, dict) and isinstance(t.get('notional_usd'), (int, float))]
+        if reference_notional_usd is not None and valid_tiers:
+            selected = min(valid_tiers, key=lambda t: abs(float(t['notional_usd']) - float(reference_notional_usd)))
+        elif valid_tiers:
+            selected = next((t for t in valid_tiers if t.get('is_operating_size')), valid_tiers[0])
+    if selected is not None:
+        ref_n = float(selected['notional_usd'])
+        buy = selected.get('buy') if isinstance(selected.get('buy'), dict) else {}
+        sell = selected.get('sell') if isinstance(selected.get('sell'), dict) else {}
+        cov_b = buy.get('coverageRatio')
+        cov_s = sell.get('coverageRatio')
+        full_b = buy.get('fullyCoveredByObservedDepth')
+        full_s = sell.get('fullyCoveredByObservedDepth')
+        full_both = bool(full_b is True and full_s is True) if (full_b is not None and full_s is not None) else selected.get('fully_covered_both_sides')
+        rt_bps = selected.get('round_trip_slippage_bps_illustration')
+        if rt_bps is None and isinstance(buy.get('adverseSlippageBpsFromMid'), (int, float)) and isinstance(sell.get('adverseSlippageBpsFromMid'), (int, float)):
+            rt_bps = round(float(buy['adverseSlippageBpsFromMid']) + float(sell['adverseSlippageBpsFromMid']), 4)
+        eff_status = 'measured' if full_both is True else ('insufficient_depth' if full_both is False else status)
+    else:
+        ref_n = reference_notional_usd if reference_notional_usd is not None else slippage_summary.get('notional_usd')
+        buy_bps = slippage_summary.get('buy_slippage_bps')
+        sell_bps = slippage_summary.get('sell_slippage_bps')
+        cov_b = cov_s = None
+        if isinstance(buy_bps, (int, float)) and isinstance(sell_bps, (int, float)):
+            rt_bps = round(float(buy_bps) + float(sell_bps), 4)
+            full_both = True
+            eff_status = 'measured'
+        else:
+            rt_bps = None
+            full_both = False if status == 'insufficient_depth' else None
+            eff_status = status if status in ('insufficient_depth', 'partial', 'measured') else 'unavailable'
+
+    slip_to_atr = None
+    if isinstance(rt_bps, (int, float)) and isinstance(atr_pct, (int, float)) and atr_pct > 0:
+        slip_to_atr = round((float(rt_bps) / 100.0) / float(atr_pct) * 100.0, 2)
+
+    if full_both is False:
+        note = 'Observed book depth does not fully cover the evaluated reference notional; consider resizing, passive limit execution, or reserve disposition.'
+    elif eff_status == 'measured':
+        note = 'Depth covers the evaluated reference notional; compare slippage relative to volatility/range width and execution style.'
+    else:
+        note = 'Liquidity measurement incomplete or unavailable at reference sizing.'
+
+    return {
+        'status': eff_status,
+        'reference_notional_usd': ref_n,
+        'fully_covered_both_sides': full_both,
+        'coverage_ratio_buy': cov_b,
+        'coverage_ratio_sell': cov_s,
+        'round_trip_slippage_bps': rt_bps,
+        'spread_bps': spread_bps,
+        'slippage_to_atr_pct': slip_to_atr,
+        'depth_note': note,
+        'universal_threshold_applied': False,
+    }
+
+
+def assess_candidate_differentiation(
+    candidates: list[dict],
+    correlation_matrix: dict | None = None,
+    *,
+    decoupled_corr_threshold: float = 0.4,
+    high_overlap_corr_threshold: float = 0.75,
+) -> dict:
+    """Summarize cluster overlap, correlation redundancy, and decoupled names purely from data.
+
+    Ticker-agnostic; imposes no opportunity quotas and no hardcoded symbol names.
+    """
+    def _corr(a: str, b: str) -> float | None:
+        if not isinstance(correlation_matrix, dict) or a == b:
+            return None
+        for key in ((a, b), (b, a)):
+            if key in correlation_matrix and isinstance(correlation_matrix[key], (int, float)):
+                return float(correlation_matrix[key])
+        row_a = correlation_matrix.get(a)
+        if isinstance(row_a, dict) and isinstance(row_a.get(b), (int, float)):
+            return float(row_a[b])
+        row_b = correlation_matrix.get(b)
+        if isinstance(row_b, dict) and isinstance(row_b.get(a), (int, float)):
+            return float(row_b[a])
+        return None
+
+    items = [c for c in (candidates or []) if isinstance(c, dict) and isinstance(c.get('symbol'), str)]
+    syms = [c['symbol'] for c in items]
+    peer_summaries = []
+    cluster_groups: dict[str, list[str]] = {}
+    for c in items:
+        sym = c['symbol']
+        direction = c.get('conditional_direction') or 'unknown'
+        cids = list(c.get('cluster_ids') or ()) or ['unclustered']
+        for cid in cids:
+            cluster_groups.setdefault(f'{cid}:{direction}', []).append(sym)
+        peers = []
+        for other in syms:
+            if other == sym:
+                continue
+            cv = _corr(sym, other)
+            if cv is not None:
+                peers.append((abs(cv), cv, other))
+        peers.sort(reverse=True)
+        max_abs, signed_corr, nearest = peers[0] if peers else (None, None, None)
+        if max_abs is None:
+            role = 'correlation_unavailable'
+        elif max_abs < decoupled_corr_threshold:
+            role = 'relatively_decoupled'
+        elif max_abs >= high_overlap_corr_threshold:
+            role = 'high_peer_overlap'
+        else:
+            role = 'moderate_peer_overlap'
+        peer_summaries.append({
+            'symbol': sym,
+            'conditional_direction': direction,
+            'horizon': c.get('horizon'),
+            'cluster_ids': cids,
+            'nearest_peer': nearest,
+            'nearest_peer_corr': round(signed_corr, 4) if signed_corr is not None else None,
+            'differentiation_label': role,
+            'liquidity_status': ((c.get('liquidity_context') or {}).get('status') if isinstance(c.get('liquidity_context'), dict) else None),
+        })
+    return {
+        'schema': 'openbot-c03-differentiation-v1',
+        'candidate_count': len(items),
+        'cluster_direction_groups': {k: sorted(set(v)) for k, v in sorted(cluster_groups.items())},
+        'candidates': peer_summaries,
+        'scoring_applied': False,
+        'note': 'Descriptive correlation/cluster differentiation only; no hardcoded symbols or opportunity quotas.',
+    }
+
+
+def _compact_row_metrics(row, max_keys=24):
     """Extract bounded scalar/small-dict metrics from a matching artifact row."""
     out = {}
     if not isinstance(row, dict):
@@ -199,8 +354,11 @@ def _compact_row_metrics(row, max_keys=16):
     preferred = (
         'status', 'depth_status', 'lane', 'period', 'last_close_ms', 'observed_ms',
         'poc', 'vah', 'val', 'vwap', 'vwap_price_display', 'delta_fraction',
-        'oi_latest', 'oi_change_pct', 'funding_rate', 'cadence_hours',
-        'slippage', 'slippage_by_notional', 'measurements', 'executionEstimate',
+        'oi_latest', 'oi_change_pct', 'funding_rate', 'indicative_funding_rate_pct',
+        'funding_interval_hours', 'cadence_hours', 'mark_index_basis_bps',
+        'spread_bps', 'reference_mid', 'slippage_includes_spread',
+        'slippage', 'slippage_by_notional', 'measurements', 'values',
+        'executionEstimate', 'tiers',
         'coverage_status', 'quality', 'tick_reconciled', 'after_anchor',
     )
     for k in preferred:
@@ -209,9 +367,27 @@ def _compact_row_metrics(row, max_keys=16):
         v = row[k]
         if isinstance(v, (int, float, bool, str)) or v is None:
             out[k] = v
-        elif isinstance(v, list) and len(v) <= 4 and all(isinstance(x, (int, float, bool, str)) or x is None for x in v):
-            out[k] = v
-        elif isinstance(v, dict) and len(v) <= 12:
+        elif isinstance(v, list) and len(v) <= 4:
+            if all(isinstance(x, (int, float, bool, str)) or x is None for x in v):
+                out[k] = v
+            elif k == 'tiers':
+                compact_tiers = []
+                for t in v:
+                    if not isinstance(t, dict):
+                        continue
+                    b = t.get('buy') if isinstance(t.get('buy'), dict) else {}
+                    s = t.get('sell') if isinstance(t.get('sell'), dict) else {}
+                    compact_tiers.append({
+                        'notional_usd': t.get('notional_usd'),
+                        'fully_covered_both_sides': t.get('fully_covered_both_sides'),
+                        'buy_slip_bps': b.get('adverseSlippageBpsFromMid'),
+                        'sell_slip_bps': s.get('adverseSlippageBpsFromMid'),
+                        'buy_cov': b.get('coverageRatio'),
+                        'sell_cov': s.get('coverageRatio'),
+                    })
+                if compact_tiers:
+                    out[k] = compact_tiers
+        elif isinstance(v, dict) and len(v) <= 24:
             # Keep shallow scalars/short dicts only (no raw ladders/arrays).
             sub = {}
             for sk, sv in v.items():
@@ -271,6 +447,8 @@ def handover_candidate_packet(item, tier, cutoff_ms, *, reader=None):
             if not compact_rows:
                 continue
             measurement_handles.append(h)
+            m_obj = compact_rows[0] if len(compact_rows) == 1 else compact_rows
+            field_hints = sorted(m_obj.keys()) if isinstance(m_obj, dict) else []
             qualified_measurements.append({
                 'handle': h,
                 'tool': prov.get('tool'),
@@ -278,9 +456,14 @@ def handover_candidate_packet(item, tier, cutoff_ms, *, reader=None):
                 'symbol': sym,
                 'cutoff_ms': prov.get('cutoff_ms'),
                 'available_ms': insp.get('available_ms') or prov.get('available_ms') or prov.get('retrieved_ms'),
-                'metrics': compact_rows[0] if len(compact_rows) == 1 else compact_rows,
+                'metrics': m_obj,
+                'drill_down_ref': {'handle_id': h, 'symbol': sym, 'suggested_fields': field_hints[:12]},
             })
     has_meas = bool(qualified_measurements)
+    liq_ctx = assess_liquidity_context(
+        (item.get('liquidity_positioning_summary') or {}).get('l2_depth')
+        or (item.get('liquidity_positioning_summary') or {}).get('slippage')
+    )
     return {
         'schema': PACKET_SCHEMA,
         'packet_kind': ('evidence_backed_handover_packet' if has_meas else 'handover_packet_narrative_only'),
@@ -293,6 +476,7 @@ def handover_candidate_packet(item, tier, cutoff_ms, *, reader=None):
         'origin_and_stage': item.get('origin_and_stage'),
         'cross_tf_references': list(item.get('nearby_references') or ()),
         'liquidity_positioning_summary': item.get('liquidity_positioning_summary') or {},
+        'liquidity_context': liq_ctx,
         'qualified_measurements': qualified_measurements,
         'qualified_measurement_count': len(qualified_measurements),
         'measurement_handles': measurement_handles,
@@ -485,6 +669,10 @@ def build_candidate_dossier(
         'execution_context': {
             'slippage': slippage_summary,
             'funding': funding_summary,
+            'liquidity_context': assess_liquidity_context(
+                slippage_summary,
+                atr_pct=(round((atr['atr'] / last_bar['c']) * 100.0, 4) if atr.get('status') == 'ok' and last_bar['c'] else None),
+            ),
         },
         'outstanding_questions': list(outstanding_questions or ()),
         'supporting_handles': list(dict.fromkeys(supporting_handles or ())),

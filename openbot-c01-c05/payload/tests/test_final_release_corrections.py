@@ -24,7 +24,7 @@ import c05_worker as wk_mod
 
 def _plan(bundle_id, oid, sym, dec, *, direction='long', order_type='limit',
           region_low=100.0, region_high=101.0, inv_level=98.0, stop_level=98.0,
-          target_level=110.0, risk_usd=100.0, notional_usd=5000.0, mgmt=None,
+          target_level=110.0, risk_usd=100.0, notional_usd=2500.0, mgmt=None,
           metrics=None, conf=None, cluster_id='CL_A'):
     mets = metrics or [
         {'id': 'px', 'capability': 'live.last', 'symbol': sym, 'lane': None, 'params': {}, 'max_age_ms': 60000, 'required': True}
@@ -149,10 +149,12 @@ class FinalReleaseCorrectionsTests(unittest.TestCase):
         dec = 1_800_000_000_000
         with tempfile.TemporaryDirectory() as td:
             app = rt.C05Runtime(Path(td) / 'c05.sqlite3')
-            # Lane alias: ingest under 'flow', read via '5m'
-            app.hub.ingest_v4_metrics('BTCUSDT', 'flow', {'flow_delta_fraction': -0.05},
+            # RC5 D-04/§15: Window-scoped V4 lookup — a 1h/generic 'flow' record MUST NOT silently answer a '5m' request!
+            app.hub.ingest_v4_metrics('BTCUSDT', 'flow', {'flow_delta_fraction': -0.99},
+                                      observation_end_ms=dec, available_ms=dec + 1000, window_ms=3_600_000, quality='complete')
+            app.hub.ingest_v4_metrics('BTCUSDT', '5m', {'flow_delta_fraction': -0.05},
                                       observation_end_ms=dec - 300_000, available_ms=dec - 299_000, quality='complete')
-            app.hub.ingest_v4_metrics('BTCUSDT', 'flow', {'flow_delta_fraction': 0.08},
+            app.hub.ingest_v4_metrics('BTCUSDT', '5m', {'flow_delta_fraction': 0.08},
                                       observation_end_ms=dec, available_ms=dec + 1000, quality='complete')
             app.hub.ingest_funding_info([{'symbol': 'SOLUSDT', 'fundingIntervalHours': 4}], fetched_ms=dec)
             app.hub.ingest_funding_snapshot('SOLUSDT', last_funding_rate=0.0002, mark_price=100.0,
@@ -209,7 +211,7 @@ class FinalReleaseCorrectionsTests(unittest.TestCase):
             app = rt.C05Runtime(Path(td) / 'c05.sqlite3', max_portfolio_risk_usd=400.0, max_cluster_risk_usd=200.0)
             ho = _handover('c04b-ln', [{'opportunity_id': 'o1', 'symbol': 'BTCUSDT', 'direction': 'long'}], dec)
             pid = app.ingest_handover(ho, compiler_fn=lambda b: [
-                _plan(b['bundle_id'], 'o1', 'BTCUSDT', dec, order_type='market', risk_usd=100.0, notional_usd=5000.0, stop_level=98.0)
+                _plan(b['bundle_id'], 'o1', 'BTCUSDT', dec, order_type='market', risk_usd=160.0, notional_usd=5000.0, stop_level=98.0)
             ], ts_ms=dec)['plan_ids'][0]
 
             # Consultation packet MUST include portfolio_risk_capacity + exposure_lineage_risk
@@ -236,7 +238,7 @@ class FinalReleaseCorrectionsTests(unittest.TestCase):
             self.assertEqual(res_bad['validation']['status'], 'invalid_fork_contract')
 
             # Fork widening stop so cumulative lineage risk > $100 MUST raise RiskInvariantError!
-            wide_fork = _plan('c04b-ln', 'o1_wide', 'BTCUSDT', dec, risk_usd=100.0, stop_level=90.0)
+            wide_fork = _plan('c04b-ln', 'o1_wide', 'BTCUSDT', dec, risk_usd=100.0, notional_usd=800.0, stop_level=90.0)
             with self.assertRaises(st_mod.RiskInvariantError):
                 app.store.fork_plan_with_position_continuity(
                     pid, expected_revision=app.store.get_plan(pid)['plan_revision'],

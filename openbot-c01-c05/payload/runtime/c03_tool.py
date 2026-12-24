@@ -108,6 +108,7 @@ def main():
             tf.write(json.dumps({
                 'ts_ms': int(time.time() * 1000),
                 'tool': a.tool,
+                'stage': classify_c03_stage(a.tool),
                 'args': args,
                 'query_context': query_ctx,
                 'is_error': is_err,
@@ -124,6 +125,107 @@ def main():
             sys.exit(2)
     finally:
         r.close()
+
+
+_C03_STAGE_BY_TOOL = {
+    'native_l2_depth': 'native_acquisition',
+    'targeted_positioning': 'native_acquisition',
+    'broad_positioning_survey': 'native_acquisition',
+    'batch_candidate_bundle': 'native_acquisition',
+    'position_record': 'native_acquisition',
+    'collector_market': 'evidence_retrieval',
+    'collector_cards': 'evidence_retrieval',
+    'collector_detail': 'evidence_retrieval',
+    'collector_reconcile': 'evidence_retrieval',
+    'inspect_result_table': 'evidence_retrieval',
+    'history': 'evidence_retrieval',
+    'context': 'evidence_retrieval',
+    'context_text': 'evidence_retrieval',
+    'batch_measure': 'local_compute',
+    'batch_measure_multi_lane': 'local_compute',
+    'population': 'local_compute',
+    'join_results': 'local_compute',
+    'cross_lane_distance': 'local_compute',
+    'directional_references': 'local_compute',
+    'candidate_correlation_matrix': 'local_compute',
+    'v4_primitives': 'local_compute',
+    'candidate_dossier': 'artifact_generation',
+    'render_chart': 'artifact_generation',
+    'visual_adjudication': 'artifact_generation',
+    'render_report': 'publication',
+}
+
+
+def classify_c03_stage(tool):
+    """Map a C03 tool name to its performance instrumentation stage."""
+    return _C03_STAGE_BY_TOOL.get(tool, 'tool_execution')
+
+
+def summarize_c03_trace(trace_path):
+    """Aggregate stage-level performance telemetry from c03_tool_trace.jsonl.
+
+    Never invents unavailable LLM token or USD cost telemetry.
+    """
+    p = Path(trace_path)
+    if not p.is_file():
+        return {'status': 'missing', 'total_calls': 0}
+    rows = []
+    with open(p, 'r', encoding='utf-8') as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rows.append(json.loads(line))
+            except ValueError:
+                continue
+    by_stage = {}
+    by_tool = {}
+    total_ms = 0.0
+    total_bytes = 0
+    errors = 0
+    dupes = 0
+    cache_hits = 0
+    for r in rows:
+        t = r.get('tool') or 'unknown'
+        st = r.get('stage') or classify_c03_stage(t)
+        ms = float(r.get('elapsed_ms') or 0.0)
+        ob = int(r.get('output_bytes') or 0)
+        total_ms += ms
+        total_bytes += ob
+        by_tool[t] = by_tool.get(t, 0) + 1
+        rec = by_stage.setdefault(st, {'calls': 0, 'elapsed_ms': 0.0, 'output_bytes': 0, 'errors': 0, 'cache_hits': 0})
+        rec['calls'] += 1
+        rec['elapsed_ms'] = round(rec['elapsed_ms'] + ms, 2)
+        rec['output_bytes'] += ob
+        if r.get('is_error'):
+            errors += 1
+            rec['errors'] += 1
+        if r.get('is_duplicate_query'):
+            dupes += 1
+        if r.get('cache_hit'):
+            cache_hits += 1
+            rec['cache_hits'] += 1
+    span_ms = (rows[-1]['ts_ms'] - rows[0]['ts_ms']) if len(rows) >= 2 and isinstance(rows[0].get('ts_ms'), int) and isinstance(rows[-1].get('ts_ms'), int) else None
+    return {
+        'schema': 'openbot-tool-trace-summary-v1',
+        'status': 'measured',
+        'total_calls': len(rows),
+        'error_count': errors,
+        'duplicate_calls': dupes,
+        'cache_hits': cache_hits,
+        'total_elapsed_ms': round(total_ms, 2),
+        'wall_span_ms': span_ms,
+        'total_output_bytes': total_bytes,
+        'by_stage': by_stage,
+        'by_tool': by_tool,
+        'llm_usage': {
+            'prompt_tokens': None,
+            'completion_tokens': None,
+            'estimated_usd': None,
+            'usage_source': 'unavailable_from_openbot_host',
+        },
+    }
 
 
 if __name__ == '__main__':

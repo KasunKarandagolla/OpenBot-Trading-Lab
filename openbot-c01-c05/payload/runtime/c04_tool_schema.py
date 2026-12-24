@@ -16,6 +16,7 @@ SCHEMAS={
  'settlements':spec({'horizon_ms':I,'cadence_hours':N}),
  'friction':spec({'direction':G['direction'],'slippage':O},{'fee_rt_bps':NN,'carry_cost_pct':NN,'extra_spread_bps':NN,'slippage_includes_spread':{'type':['boolean','null']}}),
  'adjusted':spec({**G,'destination':N,'favorable_cost_pct':NN,'adverse_cost_pct':NN}),
+ 'evaluate_scenarios_batch':spec({'scenarios':{'type':'array','items':O,'minItems':1,'maxItems':64}}),
  'bps_to_pct':spec({'bps':N}),'pct_to_bps':spec({'pct':N}), 'count_claim':spec({'claim':O,'measurement':O}),
  'watermark':spec({'symbol':S,'boundary_symbol':S,'boundary_level':N,'boundary_lane':S,'boundary_observed_ms':I,'local_price':N,'local_lane':S,'local_close_ms':I,'decision_ms':I}),
  'frozen_measures':spec(WINDOW),'frozen_microstructure':spec({'symbol':S,'lane':WINDOW['lane']},{'bars':I}),'frozen_bars':spec(WINDOW),'frozen_chart':spec(WINDOW,{'include_oi':B,'include_approx_overlays':B}),

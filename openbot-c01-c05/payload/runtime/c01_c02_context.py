@@ -733,3 +733,84 @@ def assemble_static_prefix_prompt(static_sections, dynamic_payload):
         'dynamic_suffix': dynamic_block,
         'combined_prompt': static_block + '\n\n--- DYNAMIC RUN CONTEXT ---\n' + dynamic_block + '\n',
     }
+
+
+def compute_oi_flow_temporal_decomposition(oi_slices, flow_slices, *, cutoff_ms=None, flat_eps=1e-9):
+    """Align OI change slices with executed-flow/delta slices descriptively (RC5 §22).
+
+    Distinguishes contemporaneous OI build vs lagged/opposing flow tension and flags
+    OI quantity-vs-USD notional divergence without imposing mandatory indicators,
+    hardcoded symbols, or directional verdicts.
+    """
+    def _eligible_slice(s):
+        if not isinstance(s, dict):
+            return False
+        fm = s.get('from_ms')
+        tm = s.get('to_ms')
+        if type(fm) is not int or type(tm) is not int or tm <= fm:
+            return False
+        if cutoff_ms is not None and tm > cutoff_ms:
+            return False
+        return True
+
+    oi_ok = [s for s in (oi_slices or ()) if _eligible_slice(s)]
+    fl_ok = [s for s in (flow_slices or ()) if _eligible_slice(s)]
+    fl_by_window = {(s['from_ms'], s['to_ms']): s for s in fl_ok}
+    aligned = []
+    qty_usd_divergent_count = 0
+    tension_count = 0
+
+    for oi in sorted(oi_ok, key=lambda x: (x['from_ms'], x['to_ms'])):
+        key = (oi['from_ms'], oi['to_ms'])
+        fl = fl_by_window.get(key)
+        qty_pct = oi.get('oi_qty_pct')
+        usd_pct = oi.get('oi_usd_pct')
+        qty_f = float(qty_pct) if _finite(qty_pct) else None
+        usd_f = float(usd_pct) if _finite(usd_pct) else None
+        qty_usd_div = bool(
+            qty_f is not None and usd_f is not None
+            and abs(qty_f) > flat_eps and abs(usd_f) > flat_eps
+            and (qty_f > 0) != (usd_f > 0)
+        )
+        if qty_usd_div:
+            qty_usd_divergent_count += 1
+        delta_pct = fl.get('delta_pct') if isinstance(fl, dict) else None
+        delta_f = float(delta_pct) if _finite(delta_pct) else None
+
+        if fl is None or delta_f is None or qty_f is None:
+            relation = 'unaligned'
+        elif abs(qty_f) <= flat_eps or abs(delta_f) <= flat_eps:
+            relation = 'flat_or_mixed'
+        elif qty_f > 0 and delta_f > 0:
+            relation = 'oi_up_delta_positive'
+        elif qty_f > 0 and delta_f < 0:
+            relation = 'oi_up_delta_negative'
+            tension_count += 1
+        elif qty_f < 0 and delta_f > 0:
+            relation = 'oi_down_delta_positive'
+            tension_count += 1
+        else:
+            relation = 'oi_down_delta_negative'
+
+        aligned.append({
+            'from_ms': oi['from_ms'],
+            'to_ms': oi['to_ms'],
+            'oi_qty_pct': qty_f,
+            'oi_usd_pct': usd_f,
+            'delta_pct': delta_f,
+            'relation': relation,
+            'oi_qty_vs_usd_divergent': qty_usd_div,
+        })
+
+    return {
+        'schema': 'openbot-oi-flow-temporal-decomposition-v1',
+        'cutoff_ms': cutoff_ms,
+        'slice_count': len(aligned),
+        'aligned_count': sum(1 for r in aligned if r['relation'] != 'unaligned'),
+        'unaligned_count': sum(1 for r in aligned if r['relation'] == 'unaligned'),
+        'tension_slice_count': tension_count,
+        'oi_qty_vs_usd_divergent_count': qty_usd_divergent_count,
+        'temporal_tension_detected': tension_count > 0,
+        'slices': aligned,
+        'note': 'Descriptive slice alignment only; distinguishes contemporaneous OI build from opposing delta without implying trade direction.',
+    }

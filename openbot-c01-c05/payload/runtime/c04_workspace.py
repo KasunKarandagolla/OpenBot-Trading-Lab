@@ -9,7 +9,7 @@ import time
 import uuid
 from pathlib import Path
 from c04_context import EvidenceReader, prepare, candidate, report, sha256, _case_path, permitted_evidence_scope
-from c04_economics import geometry, carry_sensitivity, settlements_for_horizon, reference_friction, adjusted_geometry, bps_to_pct, pct_to_bps
+from c04_economics import geometry, carry_sensitivity, settlements_for_horizon, reference_friction, adjusted_geometry, evaluate_scenarios_batch, bps_to_pct, pct_to_bps
 from c04_diagnostics import count_claim, watermark_relation
 from c04_handover import validate_draft, compact_receipt
 from c04_projection import project
@@ -21,8 +21,75 @@ from shared_evidence import timing as _ev_timing
 from visual_worker import build_neutral_c1_packet, record_c2_adjudication
 
 
+def _resolve_live_source_type(tool, extra_prov=None):
+    """Map real live acquisition origin to authoritative `source_type`. Never fabricates provenance."""
+    if isinstance(extra_prov, dict):
+        explicit = extra_prov.get('source_type')
+        if isinstance(explicit, str) and explicit.strip() and explicit.strip() != 'unknown':
+            return explicit.strip()
+    if isinstance(tool, str) and tool.strip() and tool.strip() != 'unknown':
+        return tool.strip()
+    raise ValueError(f'cannot determine authoritative source_type for live evidence tool={tool!r}')
+
+
+def _compact_v4_card(card):
+    """Compact summary view of a Collector V4 card (strips duplicated shard interval/gap arrays).
+
+    Preserves all metrics, coverage counts, gap summaries, shard health, timing, and proof hashes.
+    Full arrays remain retrievable via `detail=True` or `artifact(handle_id, full=True)`.
+    """
+    if not isinstance(card, dict):
+        return card
+    skip = {'levels', 'cvd', 'proof', 'coverage_intervals', 'gaps'}
+    out = {k: v for k, v in card.items() if k not in skip}
+    ivs = card.get('coverage_intervals')
+    if isinstance(ivs, list):
+        starts = [i.get('start_ms') for i in ivs if isinstance(i, dict) and type(i.get('start_ms')) is int]
+        ends = [i.get('end_ms') for i in ivs if isinstance(i, dict) and type(i.get('end_ms')) is int]
+        statuses = {}
+        for i in ivs:
+            if isinstance(i, dict):
+                st = str(i.get('status') or 'unknown')
+                statuses[st] = statuses.get(st, 0) + 1
+        out['coverage_summary'] = {
+            'interval_count': len(ivs),
+            'covered_start_ms': min(starts) if starts else None,
+            'covered_end_ms': max(ends) if ends else None,
+            'statuses': statuses,
+        }
+    gaps = card.get('gaps')
+    if isinstance(gaps, list):
+        unres = 0
+        res_cnt = 0
+        reasons = {}
+        g_starts = []
+        g_ends = []
+        for g in gaps:
+            if not isinstance(g, dict):
+                continue
+            if g.get('resolved'):
+                res_cnt += 1
+            else:
+                unres += 1
+            r = str(g.get('reason') or 'unknown')
+            reasons[r] = reasons.get(r, 0) + 1
+            if type(g.get('start_ms')) is int:
+                g_starts.append(g['start_ms'])
+            if type(g.get('end_ms')) is int:
+                g_ends.append(g['end_ms'])
+        out['gap_summary'] = {
+            'total_gaps': len(gaps),
+            'unresolved_gaps': unres,
+            'resolved_gaps': res_cnt,
+            'reasons': reasons,
+            'earliest_start_ms': min(g_starts) if g_starts else None,
+            'latest_end_ms': max(g_ends) if g_ends else None,
+        }
+    return out
+
+
 class C04Workspace:
-    def __init__(self,case_root,*,run_id,cutoff_ms,handover_sha256,decision_ms,reader=None,snapshot=None,chart_dir=None,authorized_handles=(),direct_image_transport_verified=False,require_two_book=False,release_version=None,native_client=None,collector_v4_path=None,live_output_dir=None,live_clock=None):
+    def __init__(self,case_root,*,run_id,cutoff_ms,handover_sha256,decision_ms,reader=None,snapshot=None,chart_dir=None,authorized_handles=(),direct_image_transport_verified=False,require_two_book=False,release_version=None,native_client=None,collector_v4_path=None,live_output_dir=None,live_clock=None,clock_mode=None,config_path=None):
         if type(require_two_book) is not bool:raise ValueError('require_two_book must be boolean (owner-bound)')
         self.require_two_book=require_two_book;self.release_version=release_version
         if type(decision_ms) is not int or decision_ms<cutoff_ms:raise ValueError('invalid bound decision clock')
@@ -31,6 +98,9 @@ class C04Workspace:
         self.case_root=Path(case_root).resolve();self.reader=reader;self.snapshot=snapshot
         self.chart_dir=Path(chart_dir).resolve() if chart_dir is not None else None
         if self.chart_dir is not None and (self.chart_dir==self.case_root or self.case_root in self.chart_dir.parents):raise ValueError('chart output must be outside inherited case')
+        self.anchor_cutoff_ms=cutoff_ms
+        self.initial_decision_ms=decision_ms
+        self.effective_decision_ms=decision_ms
         self.decision_ms=decision_ms
         self.direct_image_transport_verified=bool(direct_image_transport_verified)
         self.context=prepare(self.case_root,reader=reader,expected_run_id=run_id,expected_cutoff_ms=cutoff_ms,expected_handover_sha256=handover_sha256)
@@ -40,6 +110,24 @@ class C04Workspace:
         self.live_output_dir=Path(live_output_dir).resolve() if live_output_dir is not None else None
         if self.live_output_dir is not None and (self.live_output_dir==self.case_root or self.case_root in self.live_output_dir.parents):
             raise ValueError('live_output_dir must be outside inherited case')
+        self._config_path=Path(config_path).resolve() if config_path is not None else (
+            (self.live_output_dir.parent/'c04_config.json') if (self.live_output_dir is not None and (self.live_output_dir.parent/'c04_config.json').is_file()) else None
+        )
+        eff_cm=clock_mode
+        if eff_cm is None and self._config_path is not None and self._config_path.is_file():
+            try:
+                _cfg_obj=json.loads(self._config_path.read_text(encoding='utf-8-sig'))
+                if isinstance(_cfg_obj,dict) and _cfg_obj.get('run_id')==run_id and _cfg_obj.get('cutoff_ms')==cutoff_ms:
+                    eff_cm=_cfg_obj.get('clock_mode')
+                    if type(_cfg_obj.get('initial_decision_ms')) is int:
+                        self.initial_decision_ms=_cfg_obj['initial_decision_ms']
+            except (OSError,ValueError,TypeError):
+                pass
+        if eff_cm is None:
+            eff_cm='historical_fixed'
+        if eff_cm not in ('live_advancing','historical_fixed'):
+            raise ValueError(f'invalid clock_mode: {eff_cm!r}')
+        self.clock_mode=eff_cm
         self.live_archive_run_id=re.sub(r'[^A-Za-z0-9_.-]+','-',f'c04live-{run_id}')[:80]
         self.live_registry={}
         self.live_registry_recovery=None
@@ -107,6 +195,11 @@ class C04Workspace:
                     rows=data.get('rows') or []
                     has_eval=any(isinstance(r,dict) and r.get('status') in ('evaluated','ok','complete','complete_reconciled','measured','observed','valid') for r in rows)
                     tool=prov.get('tool') or 'unknown'
+                    source_type=(
+                        prov.get('source_type')
+                        if isinstance(prov.get('source_type'),str) and prov.get('source_type').strip() and prov.get('source_type')!='unknown'
+                        else (tool if isinstance(tool,str) and tool.strip() and tool!='unknown' else None)
+                    )
                     _bad_q=frozenset(('unknown','partial','missing','stale','evicted','unavailable','quarantined','invalid'))
                     if tool=='collector_cards':
                         is_v4_auth=(
@@ -126,7 +219,7 @@ class C04Workspace:
                     else:
                         is_v4_supp=False
                     elig=('post_decision_unavailable' if not in_window else ('collector_supporting_only' if is_v4_supp else 'eligible_authoritative'))
-                    rebuilt[h]={
+                    rebuilt_entry={
                         'archive_run_id':self.live_archive_run_id,
                         'source_path':f'results/{h}.json',
                         'sha256':_digest(fp),
@@ -140,6 +233,9 @@ class C04Workspace:
                         'tool':tool,
                         'dependencies':list(prov.get('dependencies') or ()),
                     }
+                    if source_type is not None:
+                        rebuilt_entry['source_type']=source_type
+                    rebuilt[h]=rebuilt_entry
                 except (OSError,ValueError,TypeError):
                     skipped+=1
         _write_json(self._live_reg_path,rebuilt)
@@ -161,35 +257,97 @@ class C04Workspace:
             raise ValueError('as_of_ms cannot exceed bound decision_ms')
         return as_of_ms
 
-    def _register_live_artifact(self, rows, tool, *, symbol=None, lane=None, observed_ms=None, available_ms=None, authoritative=True, dependencies=(), extra_prov=None):
+    def _advance_effective_decision_ms(self, target_ms):
+        """Monotonically advance effective_decision_ms in live_advancing mode only."""
+        if self.clock_mode != 'live_advancing':
+            raise ValueError('cannot advance decision clock outside live_advancing mode')
+        if type(target_ms) is not int or target_ms < self.effective_decision_ms:
+            return self.effective_decision_ms
+        prev = self.effective_decision_ms
+        self.effective_decision_ms = target_ms
+        self.decision_ms = target_ms
+        if self.reader is not None:
+            self.reader.decision_ms = target_ms
+        if self._config_path is not None and self._config_path.is_file():
+            try:
+                import comp01_core as _core
+                cfg_obj = json.loads(self._config_path.read_text(encoding='utf-8-sig'))
+                if isinstance(cfg_obj, dict) and cfg_obj.get('clock_mode') == 'live_advancing':
+                    cfg_obj.setdefault('initial_decision_ms', prev)
+                    cfg_obj.setdefault('anchor_cutoff_ms', self.anchor_cutoff_ms)
+                    cfg_obj['decision_ms'] = max(int(cfg_obj.get('decision_ms', prev)), target_ms)
+                    cfg_obj['effective_decision_ms'] = cfg_obj['decision_ms']
+                    tmp = self._config_path.with_name(f'.{uuid.uuid4().hex[:12]}.tmp')
+                    try:
+                        with tmp.open('x', encoding='utf-8', newline='\n') as fh:
+                            fh.write(json.dumps(cfg_obj, indent=2, ensure_ascii=False, allow_nan=False) + '\n')
+                            fh.flush()
+                            import os as _os
+                            _os.fsync(fh.fileno())
+                        _core.atomic_replace_with_retry(tmp, self._config_path)
+                    finally:
+                        tmp.unlink(missing_ok=True)
+            except (OSError, ValueError, TypeError):
+                pass
+        return self.effective_decision_ms
+
+    def _register_live_artifact(self, rows, tool, *, symbol=None, lane=None, observed_ms=None, available_ms=None, authoritative=True, dependencies=(), extra_prov=None, allow_clock_advance=False):
         """Persist a fresh C04 observation through ResultStore + locked live_registry/EvidenceReader.
 
-        Frozen comparative snapshots are never touched. If available_ms exceeds
-        decision_ms, eligibility is explicitly marked post_decision_unavailable
-        rather than back-dated.
+        Frozen comparative snapshots are never touched. Distinguishes:
+        - anchor_cutoff_ms (original research cutoff)
+        - observation_end_ms (market event / bar close timestamp)
+        - available_ms (when evidence actually became available locally)
+        - initial_decision_ms / effective_decision_ms (decision context boundary)
+        In `historical_fixed` mode, `decision_ms` is strictly frozen and any
+        evidence with `available_ms > decision_ms` is marked `post_decision_unavailable`.
+        In `live_advancing` mode, genuinely available newer evidence (`obs <= avail <= wall_now`)
+        advances `effective_decision_ms` monotonically into an updated decision context;
+        genuinely future or clock-inconsistent evidence remains `post_decision_unavailable`.
         """
         import c03_acquisition as _acq
         if self._live_store is None or self.live_output_dir is None:
             raise ValueError('live_output_dir required to persist live C04 evidence')
-        now = int(self._now_ms()) if available_ms is None else int(available_ms)
+        wall_now = int(self._now_ms())
+        now = wall_now if available_ms is None else int(available_ms)
         obs = int(observed_ms) if observed_ms is not None else now
         cutoff = self.context['source_cutoff_ms']
+        source_type = _resolve_live_source_type(tool, extra_prov)
+        previous_decision_ms = self.effective_decision_ms
+        clock_advanced = False
+        if (
+            allow_clock_advance
+            and self.clock_mode == 'live_advancing'
+            and now > self.effective_decision_ms
+            and obs <= now
+            and now <= wall_now
+        ):
+            self._advance_effective_decision_ms(now)
+            clock_advanced = True
         in_window = (now <= self.decision_ms and obs <= self.decision_ms)
         deps = list(dict.fromkeys(d for d in (dependencies or ()) if isinstance(d, str)))
         eff_elig = (
             'eligible_authoritative' if (authoritative and in_window)
             else ('collector_supporting_only' if (not authoritative and in_window) else 'post_decision_unavailable')
         )
-        tinfo = _ev_timing(obs, now, decision_ms=self.decision_ms, now_ms=now)
+        tinfo = _ev_timing(obs, now, decision_ms=self.decision_ms, now_ms=wall_now)
         prov = {
             'tool': tool,
+            'source_type': source_type,
             'run_id': self.live_archive_run_id,
             'source_run_id': self.context['source_run_id'],
             'cutoff_ms': cutoff,
+            'anchor_cutoff_ms': self.anchor_cutoff_ms,
             'observed_ms': max(cutoff, obs) if in_window else obs,
+            'observation_end_ms': obs,
             'live_observed_ms': obs if obs >= cutoff else None,
             'retrieved_ms': now,
             'available_ms': now,
+            'initial_decision_ms': self.initial_decision_ms,
+            'effective_decision_ms': self.effective_decision_ms,
+            'previous_decision_ms': previous_decision_ms,
+            'decision_context_advanced': clock_advanced,
+            'clock_mode': self.clock_mode,
             'timing': tinfo,
             'dependencies': deps,
             'observation_timing': 'live_post_cutoff' if obs > cutoff else 'at_or_before_cutoff',
@@ -208,13 +366,19 @@ class C04Workspace:
             'source_path': f'results/{h}.json',
             'sha256': _digest(art_path),
             'cutoff_ms': cutoff,
+            'anchor_cutoff_ms': self.anchor_cutoff_ms,
             'observed_ms': max(cutoff, obs) if in_window else obs,
             'live_observed_ms': obs if obs >= cutoff else None,
             'available_ms': now,
             'retrieved_ms': now,
+            'initial_decision_ms': self.initial_decision_ms,
+            'effective_decision_ms': self.effective_decision_ms,
+            'decision_context_advanced': clock_advanced,
+            'clock_mode': self.clock_mode,
             'status': 'evaluated' if has_eval else 'unavailable',
             'eligibility': eff_elig,
             'tool': tool,
+            'source_type': source_type,
             'dependencies': deps,
         }
         self.live_output_dir.mkdir(parents=True, exist_ok=True)
@@ -238,8 +402,8 @@ class C04Workspace:
 
     def capabilities(self):
         return {'mode':('live_and_frozen' if (self.native_client is not None or self.collector_v4_path is not None) else 'offline_draft_only'),
-                'decision_ms':self.decision_ms,'source_run_id':self.context['source_run_id'],'require_two_book':self.require_two_book,'release_version':self.release_version,
-                'methods':['capabilities','context','candidate','report','evidence_status','artifact','artifact_unqualified','geometry','carry','settlements','friction','adjusted','bps_to_pct','pct_to_bps','count_claim','watermark','frozen_measures','frozen_measures_batch','frozen_microstructure','frozen_bars','frozen_chart','handoff_freshness','build_c1_packet','record_c2_adjudication','validate_draft','live_price_and_bars','live_positioning','live_l2_depth','live_v4_cards','live_v4_primitives'],
+                'decision_ms':self.decision_ms,'initial_decision_ms':self.initial_decision_ms,'effective_decision_ms':self.effective_decision_ms,'anchor_cutoff_ms':self.anchor_cutoff_ms,'clock_mode':self.clock_mode,'source_run_id':self.context['source_run_id'],'require_two_book':self.require_two_book,'release_version':self.release_version,
+                'methods':['capabilities','context','candidate','report','evidence_status','artifact','artifact_unqualified','geometry','carry','settlements','friction','adjusted','evaluate_scenarios_batch','bps_to_pct','pct_to_bps','count_claim','watermark','frozen_measures','frozen_measures_batch','frozen_microstructure','frozen_bars','frozen_chart','handoff_freshness','build_c1_packet','record_c2_adjudication','validate_draft','live_price_and_bars','live_positioning','live_l2_depth','live_v4_cards','live_v4_primitives'],
                 'exact_artifacts_available':self.reader is not None,'permitted_handle_count':len(self.permitted_handles),
                 'frozen_bars_available':self.snapshot is not None,'local_render_available':self.snapshot is not None and self.chart_dir is not None,
                 'live_native_enabled':self.native_client is not None,'live_v4_enabled':self.collector_v4_path is not None,
@@ -278,7 +442,7 @@ class C04Workspace:
                 result['data']=project(result['data'],handle=h,meta=self.reader.inspect(h),**opts)
                 return result
             return project(self.reader.artifact(h),handle=h,meta=self.reader.inspect(h),**opts)
-        funcs={'geometry':geometry,'carry':carry_sensitivity,'settlements':settlements_for_horizon,'friction':reference_friction,'adjusted':adjusted_geometry,'bps_to_pct':bps_to_pct,'pct_to_bps':pct_to_bps,'count_claim':count_claim,'watermark':watermark_relation,'record_c2_adjudication':record_c2_adjudication}
+        funcs={'geometry':geometry,'carry':carry_sensitivity,'settlements':settlements_for_horizon,'friction':reference_friction,'adjusted':adjusted_geometry,'evaluate_scenarios_batch':evaluate_scenarios_batch,'bps_to_pct':bps_to_pct,'pct_to_bps':pct_to_bps,'count_claim':count_claim,'watermark':watermark_relation,'record_c2_adjudication':record_c2_adjudication}
         if method in funcs:return funcs[method](**a)
         if method=='build_c1_packet':
             chart_records=a.get('chart_records')
@@ -329,7 +493,10 @@ class C04Workspace:
             lane=a.get('lane','15m')
             lim=int(a.get('limit',48))
             if not 1<=lim<=500:raise ValueError('limit must be 1..500')
-            eff_as_of=self._eff_as_of(a.get('as_of_ms'))
+            explicit_as_of = a.get('as_of_ms') is not None
+            eff_as_of = self._eff_as_of(a.get('as_of_ms')) if explicit_as_of else (
+                max(self.effective_decision_ms, self._now_ms()) if self.clock_mode == 'live_advancing' else self.decision_ms
+            )
             raw=_core.fetch_klines(self.native_client,sym,lane,end_time=eff_as_of,limit=lim) if hasattr(_core,'fetch_klines') else self.native_client.get('/fapi/v1/klines',{'symbol':sym,'interval':lane,'endTime':eff_as_of,'limit':lim},tag=f'c04_{sym}_{lane}')
             bars_ret_ms=self._now_ms()
             parsed=[{'t':int(b[0]),'o':float(b[1]),'h':float(b[2]),'l':float(b[3]),'c':float(b[4]),'v':float(b[5]),'ct':int(b[6]),'qv':float(b[7]),'tb':float(b[9]),'tq':float(b[10])} for b in (raw or []) if isinstance(b,(list,tuple)) and len(b)>=11 and int(b[6])<=eff_as_of]
@@ -349,7 +516,7 @@ class C04Workspace:
             obs_ms=max(obs_candidates) if obs_candidates else bars_ret_ms
             avail_ms=max(ret_candidates) if ret_candidates else bars_ret_ms
             row={'symbol':sym,'lane':lane,'status':'evaluated' if parsed else 'unavailable','bars':parsed,'bar_count':len(parsed),'last_close_ms':parsed[-1]['ct'] if parsed else None,'last_close':parsed[-1]['c'] if parsed else None,'bars_retrieved_ms':bars_ret_ms,'ticker':ticker}
-            obj,entry,tinfo=self._register_live_artifact([row],'live_price_and_bars',symbol=sym,lane=lane,observed_ms=obs_ms,available_ms=avail_ms,extra_prov={'as_of_ms':eff_as_of,'bars_observed_ms':bars_obs_ms,'ticker_observed_ms':ticker_obs_ms,'bars_retrieved_ms':bars_ret_ms,'ticker_retrieved_ms':ticker_ret_ms})
+            obj,entry,tinfo=self._register_live_artifact([row],'live_price_and_bars',symbol=sym,lane=lane,observed_ms=obs_ms,available_ms=avail_ms,extra_prov={'as_of_ms':eff_as_of,'bars_observed_ms':bars_obs_ms,'ticker_observed_ms':ticker_obs_ms,'bars_retrieved_ms':bars_ret_ms,'ticker_retrieved_ms':ticker_ret_ms},allow_clock_advance=(not explicit_as_of))
             return {'handle':obj['handle'],'eligibility':entry['eligibility'],'coverage':obj['coverage'],'timing':tinfo,'row':row}
         if method=='live_positioning':
             if self.native_client is None:raise ValueError('live_native_enabled is false in this C04 workspace')
@@ -357,7 +524,10 @@ class C04Workspace:
             sym=a['symbol']
             if not _acq.valid_symbol(sym):raise ValueError(f'invalid symbol: {sym}')
             kind=a.get('kind','oi')
-            eff_as_of=self._eff_as_of(a.get('as_of_ms'))
+            explicit_as_of=a.get('as_of_ms') is not None
+            eff_as_of=self._eff_as_of(a.get('as_of_ms')) if explicit_as_of else (
+                max(self.effective_decision_ms, self._now_ms()) if self.clock_mode == 'live_advancing' else self.decision_ms
+            )
             period=a.get('period')
             lim=int(a.get('limit',48))
             rec=_acq.positioning(self.native_client,sym,kind,eff_as_of,limit=lim,period=period,start_ms=a.get('start_ms'))
@@ -391,7 +561,7 @@ class C04Workspace:
             row={'symbol':sym,'kind':kind,'period':period,'status':'evaluated' if rec['rows'] else 'unavailable','rows':rec['rows'],'received':rec['received'],'as_of_ms':eff_as_of,'retrieved_from_cache':rec.get('retrieved_from_cache',False),'freshness_basis':'evaluated_relative_to_as_of_ms_not_source_cutoff'}
             if snap is not None:row['indicative_snapshot']=snap
             if settled is not None:row['settled_funding']=settled
-            obj,entry,tinfo=self._register_live_artifact([row],tool_name,symbol=sym,lane=period,observed_ms=obs_ms,available_ms=combined_avail,extra_prov={'kind':kind,'as_of_ms':eff_as_of,'period':period,'funding_snapshot_available_ms':(snap or {}).get('retrieved_ms')})
+            obj,entry,tinfo=self._register_live_artifact([row],tool_name,symbol=sym,lane=period,observed_ms=obs_ms,available_ms=combined_avail,extra_prov={'kind':kind,'as_of_ms':eff_as_of,'period':period,'funding_snapshot_available_ms':(snap or {}).get('retrieved_ms')},allow_clock_advance=(not explicit_as_of))
             return {'handle':obj['handle'],'eligibility':entry['eligibility'],'coverage':obj['coverage'],'timing':tinfo,'row':row}
         if method=='live_l2_depth':
             if self.native_client is None:raise ValueError('live_native_enabled is false in this C04 workspace')
@@ -401,23 +571,38 @@ class C04Workspace:
             res=_acq.native_l2_depth_snapshot(self.native_client,sym,limit=int(a.get('limit',100)),notionals_usd=tiers,operating_size_usd=float(a['operating_size_usd']) if a.get('operating_size_usd') is not None else None,cutoff_ms=self.context['source_cutoff_ms'])
             obs_ms=res.get('observed_ms') or self._now_ms()
             row=dict(res,depth_status=res.get('status'),status='evaluated' if res.get('status')=='measured' else ('invalid' if res.get('status')=='invalid' else 'unavailable'))
-            obj,entry,tinfo=self._register_live_artifact([row],'native_l2_depth',symbol=sym,observed_ms=obs_ms,available_ms=obs_ms,extra_prov={'limit':int(a.get('limit',100))})
+            obj,entry,tinfo=self._register_live_artifact([row],'native_l2_depth',symbol=sym,observed_ms=obs_ms,available_ms=obs_ms,extra_prov={'limit':int(a.get('limit',100))},allow_clock_advance=True)
             return {'handle':obj['handle'],'eligibility':entry['eligibility'],'coverage':obj['coverage'],'timing':tinfo,'row':row}
         if method=='live_v4_cards':
             if self.collector_v4_path is None:raise ValueError('collector_v4_path is not configured in this C04 workspace')
             from collector_v4 import CollectorV4Reader
             syms=list(a['symbols']);lane=a.get('lane','profile')
-            eff_as_of=self._eff_as_of(a.get('as_of_ms'))
-            cards=CollectorV4Reader(self.collector_v4_path).summarize_window(scope=syms,lane=lane,start_ms=int(a['start_ms']),end_ms=int(a['end_ms']),cutoff_ms=eff_as_of,detail=bool(a.get('detail',False)))
+            full_detail=bool(a.get('detail',False))
+            explicit_as_of=a.get('as_of_ms') is not None
+            eff_as_of=self._eff_as_of(a.get('as_of_ms')) if explicit_as_of else (
+                max(self.effective_decision_ms, self._now_ms()) if self.clock_mode == 'live_advancing' else self.decision_ms
+            )
+            cards=CollectorV4Reader(self.collector_v4_path).summarize_window(scope=syms,lane=lane,start_ms=int(a['start_ms']),end_ms=int(a['end_ms']),cutoff_ms=eff_as_of,detail=full_detail)
             obs_ms=max((c.get('observation_end_ms') for c in cards if type(c.get('observation_end_ms')) is int),default=int(a['end_ms']))
             avails=[c.get('availability_ms') for c in cards if type(c.get('availability_ms')) is int]
             all_avail_known=bool(cards) and all(c.get('availability_known') is True and type(c.get('availability_ms')) is int for c in cards)
             avail_ms=max(avails) if all_avail_known else self._now_ms()
             all_ok=bool(cards) and all(c.get('status')=='evaluated' and c.get('quality') not in ('partial','missing','unknown','stale','evicted','unavailable') for c in cards)
             is_auth=(lane in ('profile','daily') and all_ok and all_avail_known)
-            obj,entry,tinfo=self._register_live_artifact(cards,'collector_cards',lane=lane,observed_ms=obs_ms,available_ms=avail_ms,authoritative=is_auth,extra_prov={'start_ms':int(a['start_ms']),'end_ms':int(a['end_ms']),'as_of_ms':eff_as_of,'source_class':'collector_v4_wal','availability_known':all_avail_known})
-            preview=[{k:v for k,v in c.items() if k not in ('levels','cvd','proof','proof_first','proof_last')} for c in cards[:16]]
-            return {'handle':obj['handle'],'eligibility':entry['eligibility'],'coverage':obj['coverage'],'timing':tinfo,'preview':preview}
+            obj,entry,tinfo=self._register_live_artifact(cards,'collector_cards',lane=lane,observed_ms=obs_ms,available_ms=avail_ms,authoritative=is_auth,extra_prov={'start_ms':int(a['start_ms']),'end_ms':int(a['end_ms']),'as_of_ms':eff_as_of,'source_class':'collector_v4_wal','availability_known':all_avail_known},allow_clock_advance=(not explicit_as_of))
+            if full_detail:
+                preview=[{k:v for k,v in c.items() if k not in ('levels','cvd','proof','proof_first','proof_last')} for c in cards[:16]]
+                return {'handle':obj['handle'],'eligibility':entry['eligibility'],'coverage':obj['coverage'],'timing':tinfo,'detail':'full','preview':preview}
+            preview=[_compact_v4_card(c) for c in cards[:16]]
+            return {
+                'handle':obj['handle'],
+                'eligibility':entry['eligibility'],
+                'coverage':obj['coverage'],
+                'timing':tinfo,
+                'detail':'compact',
+                'detail_hint':'Pass detail=true (or call artifact with full=true) for full coverage_intervals, gaps, proof, cvd, and levels.',
+                'preview':preview,
+            }
         if method=='live_v4_primitives':
             import analytical_microstructure as am
             op=a['op'];h=a.get('handle_id');sym=a.get('symbol')

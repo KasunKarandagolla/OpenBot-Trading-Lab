@@ -38,7 +38,7 @@ def _make_plan(bundle_id, oid, sym, dec, *, direction='long', style='breakout_ac
                order_type='market', region_low=100.0, region_high=101.0,
                inv_level=98.0, stop_level=98.0, target_level=108.0,
                max_chase=104.0, min_rem_r=None, entry_hours=4, horizon_hours=24,
-               risk_usd=100.0, notional_usd=5000.0, fallback_open='hold_protective_stop',
+               risk_usd=100.0, notional_usd=2500.0, fallback_open='hold_protective_stop',
                cooldown_ms=60_000, v4_metric=False, mgmt_when=None):
     metrics = [
         {'id': 'px', 'capability': 'live.last', 'symbol': sym, 'lane': None, 'params': {}, 'max_age_ms': 60000, 'required': True},
@@ -259,7 +259,7 @@ class P05AdaptiveRuntimeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             app = rt.C05Runtime(Path(td) / 'c05.sqlite3')
             ho = _handover('c04b-sh', [{'opportunity_id': 'o1', 'symbol': 'BTCUSDT', 'direction': 'long'}], dec)
-            pid = app.ingest_handover(ho, compiler_fn=lambda b: [_make_plan(b['bundle_id'], 'o1', 'BTCUSDT', dec, risk_usd=50.0, notional_usd=5000.0)], ts_ms=dec)['plan_ids'][0]
+            pid = app.ingest_handover(ho, compiler_fn=lambda b: [_make_plan(b['bundle_id'], 'o1', 'BTCUSDT', dec, risk_usd=50.0, notional_usd=1500.0)], ts_ms=dec)['plan_ids'][0]
             filled = app.shadow.open_or_fill_position(plan_id=pid, event_id='fill1', fill_price=100.0, fill_notional_usd=5000.0, target_notional_usd=5000.0, stop_level=99.0, is_maker=False, ts_ms=dec + 1000)
             pos_id = filled['position']['position_id']
             # Idempotent funding accrual
@@ -379,7 +379,7 @@ class P05AdaptiveRuntimeTests(unittest.TestCase):
             p_open, p_pre, p_rival = app.ingest_handover(ho, compiler_fn=lambda b: [
                 _make_plan(b['bundle_id'], 'o_open', 'BTCUSDT', dec, risk_usd=100.0, fallback_open='tighten_to_breakeven', priority_rank=1),
                 _make_plan(b['bundle_id'], 'o_pre', 'ETHUSDT', dec, risk_usd=100.0, conflict_group='eth_2sided', priority_rank=2),
-                _make_plan(b['bundle_id'], 'o_rival', 'ETHUSDT', dec, direction='short', risk_usd=100.0, conflict_group='eth_2sided', priority_rank=3),
+                _make_plan(b['bundle_id'], 'o_rival', 'ETHUSDT', dec, direction='short', inv_level=103.0, stop_level=103.0, target_level=90.0, max_chase=96.0, risk_usd=100.0, conflict_group='eth_2sided', priority_rank=3),
             ], ts_ms=dec)['plan_ids']
             app.hub.ingest_tick('BTCUSDT', last=100.5, ts_ms=dec + 1000)
             app.hub.ingest_tick('ETHUSDT', last=100.5, ts_ms=dec + 1000)

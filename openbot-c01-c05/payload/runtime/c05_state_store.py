@@ -32,6 +32,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+import c05_decision_evidence as dec_ev_mod
+
 DAY_MS = 86_400_000
 
 TERMINAL_STATES = frozenset((
@@ -86,6 +88,26 @@ class RiskInvariantError(C05StateError):
 
 def _dumps(obj: Any) -> str:
     return json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(',', ':'), allow_nan=False)
+
+
+def extract_thread_id_from_meta(*sources: Optional[Dict[str, Any]]) -> Optional[str]:
+    """Extract a real host-supplied thread_id without fabricating one (RC5 D-19)."""
+    keys = ('thread_id', 'threadId', 'conversation_id', 'conversationId')
+    for src in sources:
+        if not isinstance(src, dict):
+            continue
+        for k in keys:
+            val = src.get(k)
+            if isinstance(val, str):
+                cleaned = val.strip()
+                if cleaned:
+                    return cleaned
+        nested = src.get('shared_c05_thread')
+        if isinstance(nested, dict):
+            val = nested.get('thread_id')
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return None
 
 
 def _now_ms() -> int:
@@ -248,6 +270,23 @@ CREATE TABLE IF NOT EXISTS runtime_meta (
     value_json TEXT NOT NULL,
     updated_ms INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS decision_evidence (
+    evidence_id TEXT PRIMARY KEY,
+    plan_id TEXT,
+    plan_revision INTEGER,
+    decision_kind TEXT NOT NULL,
+    symbol TEXT,
+    ts_ms INTEGER NOT NULL,
+    evaluation_ms INTEGER,
+    observation_end_ms INTEGER,
+    available_ms INTEGER,
+    reason TEXT,
+    price_ref REAL,
+    payload_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_dec_ev_plan ON decision_evidence(plan_id, ts_ms);
+CREATE INDEX IF NOT EXISTS idx_dec_ev_ts ON decision_evidence(ts_ms);
 """
 
 
@@ -338,6 +377,27 @@ class C05StateStore:
                 conn.execute("ALTER TABLE handover_intake ADD COLUMN last_error TEXT")
             if 'updated_ms' not in icols:
                 conn.execute("ALTER TABLE handover_intake ADD COLUMN updated_ms INTEGER")
+            # RC5 §39 additive table for compact material-decision evidence (safe on RC4 copies)
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS decision_evidence (
+                    evidence_id TEXT PRIMARY KEY,
+                    plan_id TEXT,
+                    plan_revision INTEGER,
+                    decision_kind TEXT NOT NULL,
+                    symbol TEXT,
+                    ts_ms INTEGER NOT NULL,
+                    evaluation_ms INTEGER,
+                    observation_end_ms INTEGER,
+                    available_ms INTEGER,
+                    reason TEXT,
+                    price_ref REAL,
+                    payload_json TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute('CREATE INDEX IF NOT EXISTS idx_dec_ev_plan ON decision_evidence(plan_id, ts_ms)')
+            conn.execute('CREATE INDEX IF NOT EXISTS idx_dec_ev_ts ON decision_evidence(ts_ms)')
             conn.commit()
         finally:
             conn.close()
@@ -472,24 +532,35 @@ class C05StateStore:
         context_compact_after_turns: Optional[int] = None,
         ts_ms: Optional[int] = None,
     ) -> Dict[str, Any]:
-        """Persist or rotate the single shared Jackal C05 thread metadata atomically."""
+        """Persist or rotate the single shared Jackal C05 thread metadata atomically.
+
+        Never fabricates thread IDs; ignores empty/whitespace-only `thread_id`.
+        """
         now = _now_ms() if ts_ms is None else int(ts_ms)
         cur = self.get_c05_thread_state()
+        clean_tid: Optional[str] = None
+        if thread_id is not None:
+            cand = str(thread_id).strip()
+            clean_tid = cand if cand else None
         if agent_id is not None:
-            cur['agent_id'] = str(agent_id)
+            clean_aid = str(agent_id).strip()
+            if clean_aid:
+                cur['agent_id'] = clean_aid
         if agent_name is not None:
-            cur['agent_name'] = str(agent_name)
+            clean_name = str(agent_name).strip()
+            if clean_name:
+                cur['agent_name'] = clean_name
         if context_compact_after_turns is not None:
             cur['context_compact_after_turns'] = max(1, int(context_compact_after_turns))
         if rotate_reason is not None:
             cur['thread_generation'] = int(cur.get('thread_generation') or 0) + 1
-            cur['thread_id'] = thread_id
+            cur['thread_id'] = clean_tid
             cur['turn_count'] = 0
             cur['rotation_reason'] = str(rotate_reason)
-        elif thread_id is not None:
-            if cur.get('thread_id') != thread_id:
+        elif clean_tid is not None:
+            if cur.get('thread_id') != clean_tid:
                 cur['thread_generation'] = int(cur.get('thread_generation') or 0) + 1
-            cur['thread_id'] = str(thread_id)
+            cur['thread_id'] = clean_tid
         if increment_turns:
             cur['turn_count'] = int(cur.get('turn_count') or 0) + 1
             cur['last_turn_ms'] = now
@@ -717,6 +788,111 @@ class C05StateStore:
             )
             return cur.rowcount == 1
 
+    def _insert_decision_evidence(
+        self,
+        conn: sqlite3.Connection,
+        evidence: Dict[str, Any],
+        *,
+        evidence_id: Optional[str] = None,
+        ts_ms: int,
+        max_rows: int = 10_000,
+    ) -> str:
+        eid = evidence_id or f'de-{uuid.uuid4().hex[:16]}'
+        ts_map = evidence.get('evidence_timestamps') if isinstance(evidence.get('evidence_timestamps'), dict) else {}
+        px = evidence.get('price_ref')
+        px_val = float(px) if isinstance(px, (int, float)) and not isinstance(px, bool) and math.isfinite(float(px)) else None
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO decision_evidence (
+                evidence_id, plan_id, plan_revision, decision_kind, symbol,
+                ts_ms, evaluation_ms, observation_end_ms, available_ms,
+                reason, price_ref, payload_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                eid,
+                evidence.get('plan_id'),
+                evidence.get('plan_revision'),
+                str(evidence.get('decision_kind') or 'state_transition')[:64],
+                evidence.get('symbol'),
+                int(ts_ms),
+                ts_map.get('evaluation_ms'),
+                ts_map.get('observation_end_ms'),
+                ts_map.get('available_ms'),
+                str(evidence.get('reason') or '')[:280],
+                px_val,
+                _dumps(evidence),
+            ),
+        )
+        # Bounded retention: prune oldest rows when exceeding max_rows
+        if max_rows > 0:
+            cnt = int(conn.execute('SELECT COUNT(*) FROM decision_evidence').fetchone()[0])
+            if cnt > max_rows:
+                drop = cnt - max_rows
+                conn.execute(
+                    'DELETE FROM decision_evidence WHERE rowid IN ('
+                    'SELECT rowid FROM decision_evidence ORDER BY ts_ms ASC, rowid ASC LIMIT ?'
+                    ')',
+                    (drop,),
+                )
+        return eid
+
+    def record_decision_evidence(
+        self,
+        evidence: Dict[str, Any],
+        *,
+        evidence_id: Optional[str] = None,
+        max_rows: int = 10_000,
+        ts_ms: Optional[int] = None,
+    ) -> str:
+        """Persist a compact material-decision evidence snapshot with bounded retention (RC5 §39)."""
+        now = _now_ms() if ts_ms is None else int(ts_ms)
+        if not isinstance(evidence, dict):
+            raise C05StateError('decision evidence must be a dict')
+        with self._tx() as conn:
+            return self._insert_decision_evidence(conn, evidence, evidence_id=evidence_id, ts_ms=now, max_rows=max_rows)
+
+    def list_decision_evidence(
+        self,
+        *,
+        plan_id: Optional[str] = None,
+        decision_kind: Optional[str] = None,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        """Query persisted material-decision evidence snapshots (newest last or bounded)."""
+        clauses: List[str] = []
+        params: List[Any] = []
+        if plan_id is not None:
+            clauses.append('plan_id=?')
+            params.append(plan_id)
+        if decision_kind is not None:
+            clauses.append('decision_kind=?')
+            params.append(decision_kind)
+        where = (' WHERE ' + ' AND '.join(clauses)) if clauses else ''
+        lim = max(1, min(1000, int(limit)))
+        with self._ro() as conn:
+            rows = conn.execute(
+                f'SELECT * FROM decision_evidence{where} ORDER BY ts_ms ASC, rowid ASC LIMIT ?',
+                [*params, lim],
+            ).fetchall()
+        out: List[Dict[str, Any]] = []
+        for r in rows:
+            out.append({
+                'evidence_id': r['evidence_id'],
+                'plan_id': r['plan_id'],
+                'plan_revision': r['plan_revision'],
+                'decision_kind': r['decision_kind'],
+                'symbol': r['symbol'],
+                'ts_ms': r['ts_ms'],
+                'evaluation_ms': r['evaluation_ms'],
+                'observation_end_ms': r['observation_end_ms'],
+                'available_ms': r['available_ms'],
+                'reason': r['reason'],
+                'price_ref': r['price_ref'],
+                'payload': json.loads(r['payload_json']),
+            })
+        return out
+
     def transition_plan(
         self,
         plan_id: str,
@@ -727,6 +903,8 @@ class C05StateStore:
         profile_tier: Optional[str] = None,
         epistemic_class: str = 'observed_live_shadow_decision',
         event_id: Optional[str] = None,
+        evidence: Optional[Dict[str, Any]] = None,
+        evaluation_ms: Optional[int] = None,
         ts_ms: Optional[int] = None,
     ) -> Dict[str, Any]:
         if new_state not in ALL_PLAN_STATES:
@@ -774,6 +952,30 @@ class C05StateStore:
                 (eid, plan_id, now, f'STATE_{new_state}', epistemic_class,
                  _dumps({'from': cur_state, 'to': new_state, 'reason': reason})),
             )
+            dec_kind = dec_ev_mod.STATE_TO_DECISION_KIND.get(new_state, 'state_transition')
+            ev_payload = dict(evidence) if isinstance(evidence, dict) else {}
+            ev_ts = dict(ev_payload.get('evidence_timestamps')) if isinstance(ev_payload.get('evidence_timestamps'), dict) else {}
+            ev_snap = dec_ev_mod.build_decision_evidence(
+                ev_payload.get('decision_kind') or dec_kind,
+                plan_id=plan_id,
+                plan_revision=new_rev,
+                symbol=row['symbol'],
+                state_from=cur_state,
+                state_to=new_state,
+                reason=reason or ev_payload.get('reason'),
+                price=ev_payload.get('price_ref'),
+                price_snapshot=ev_payload.get('price_snapshot'),
+                metrics=ev_payload.get('metrics'),
+                observation_end_ms=ev_ts.get('observation_end_ms'),
+                available_ms=ev_ts.get('available_ms'),
+                evaluation_ms=evaluation_ms if evaluation_ms is not None else ev_ts.get('evaluation_ms'),
+                transition_ms=now,
+                dispatch_ms=ev_ts.get('dispatch_ms'),
+                response_ms=ev_ts.get('response_ms'),
+                source_refs=ev_payload.get('source_refs'),
+                extra=ev_payload.get('extra'),
+            )
+            self._insert_decision_evidence(conn, ev_snap, evidence_id=f'ev:{eid}', ts_ms=now)
             updated = conn.execute('SELECT * FROM plans WHERE plan_id=?', (plan_id,)).fetchone()
             return self._row_to_plan(updated)
 
@@ -786,6 +988,8 @@ class C05StateStore:
         reason: str,
         is_protective: bool = False,
         max_cluster_risk_usd: Optional[float] = None,
+        evidence: Optional[Dict[str, Any]] = None,
+        evaluation_ms: Optional[int] = None,
         ts_ms: Optional[int] = None,
     ) -> Dict[str, Any]:
         """In-place revision incrementing plan_revision with CAS, position-stop integrity,
@@ -925,6 +1129,32 @@ class C05StateStore:
                 (f'rev:{plan_id}:{new_rev}', plan_id, now, 'PLAN_REVISED', 'observed_live_shadow_decision',
                  _dumps({'rev': new_rev, 'reason': reason, 'keys': sorted(updates.keys())})),
             )
+            ev_payload = dict(evidence) if isinstance(evidence, dict) else {}
+            ev_ts = dict(ev_payload.get('evidence_timestamps')) if isinstance(ev_payload.get('evidence_timestamps'), dict) else {}
+            ev_extra = {'updated_keys': ','.join(sorted(updates.keys()))[:160], 'strictly_risk_reducing': strictly_risk_reducing}
+            if isinstance(ev_payload.get('extra'), dict):
+                ev_extra.update(ev_payload['extra'])
+            ev_snap = dec_ev_mod.build_decision_evidence(
+                'material_revision',
+                plan_id=plan_id,
+                plan_revision=new_rev,
+                symbol=row['symbol'],
+                state_from=row['state'],
+                state_to=row['state'],
+                reason=reason,
+                price=ev_payload.get('price_ref'),
+                price_snapshot=ev_payload.get('price_snapshot'),
+                metrics=ev_payload.get('metrics'),
+                observation_end_ms=ev_ts.get('observation_end_ms'),
+                available_ms=ev_ts.get('available_ms'),
+                evaluation_ms=evaluation_ms if evaluation_ms is not None else ev_ts.get('evaluation_ms'),
+                transition_ms=now,
+                dispatch_ms=ev_ts.get('dispatch_ms'),
+                response_ms=ev_ts.get('response_ms'),
+                source_refs=ev_payload.get('source_refs'),
+                extra=ev_extra,
+            )
+            self._insert_decision_evidence(conn, ev_snap, evidence_id=f'ev:rev:{plan_id}:{new_rev}', ts_ms=now)
             return self._row_to_plan(conn.execute('SELECT * FROM plans WHERE plan_id=?', (plan_id,)).fetchone())
 
     def fork_plan_with_position_continuity(
@@ -1519,6 +1749,34 @@ class C05StateStore:
             )
             row = conn.execute('SELECT * FROM host_requests WHERE request_id=?', (req_id,)).fetchone()
             return {'enqueued': True, 'duplicate': False, 'request': self._row_to_host_request(row)}
+
+    def get_active_host_request(
+        self,
+        kind: str,
+        *,
+        plan_id: Optional[str] = None,
+        bundle_id: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Return any active (`pending`, `claimed`, `response_queued`) request matching `(kind, plan_id|bundle_id)`.
+
+        Used BEFORE consultation budget reservation to avoid churn (RC5 D-18/A4).
+        """
+        with self._ro() as conn:
+            if plan_id is not None:
+                row = conn.execute(
+                    "SELECT * FROM host_requests WHERE kind=? AND plan_id=? "
+                    "AND status IN ('pending','claimed','response_queued') LIMIT 1",
+                    (kind, plan_id),
+                ).fetchone()
+                return self._row_to_host_request(row) if row else None
+            if bundle_id is not None:
+                row = conn.execute(
+                    "SELECT * FROM host_requests WHERE kind=? AND bundle_id=? "
+                    "AND status IN ('pending','claimed','response_queued') LIMIT 1",
+                    (kind, bundle_id),
+                ).fetchone()
+                return self._row_to_host_request(row) if row else None
+        return None
 
     def get_host_request(self, request_id: str) -> Optional[Dict[str, Any]]:
         with self._ro() as conn:

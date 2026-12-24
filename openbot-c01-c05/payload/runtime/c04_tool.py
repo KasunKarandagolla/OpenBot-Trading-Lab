@@ -31,6 +31,7 @@ TOOL_SPECS = [
     ('settlements', 'Compute cadence-matched funding settlement count bounds (min/max/expected) for a holding horizon.'),
     ('friction', 'Compute reference-notional slippage/fee/spread/carry sensitivity in bps and pct.'),
     ('adjusted', 'Compute separate favorable/adverse path cost-adjusted net R geometry.'),
+    ('evaluate_scenarios_batch', 'Batch deterministic scenario economics (geometry, carry, friction, adjusted, multi-target partial exits, sizing, comparative entries) using c05_semantics parity.'),
     ('bps_to_pct', 'Convert basis points to percentage (12 bps = 0.12%).'),
     ('pct_to_bps', 'Convert percentage to basis points (0.12% = 12 bps).'),
     ('count_claim', 'Check matched-anchor above/below count claim against measurement.'),
@@ -137,6 +138,8 @@ def _build_workspace(cfg):
         native_client=native_client,
         collector_v4_path=v4_path,
         live_output_dir=live_out,
+        clock_mode=cfg.get('clock_mode'),
+        config_path=cfg.get('_config_path'),
     )
     return ws, snapshot
 
@@ -157,20 +160,231 @@ def _safe_args(tool,args):
     return out
 
 
-def _append_trace(cfg, tool, is_err, err_msg, elapsed_ms, out_bytes, args):
+_STAGE_BY_TOOL = {
+    'live_price_and_bars': 'native_acquisition',
+    'live_positioning': 'native_acquisition',
+    'live_l2_depth': 'native_acquisition',
+    'context': 'evidence_retrieval',
+    'candidate': 'evidence_retrieval',
+    'report': 'evidence_retrieval',
+    'evidence_status': 'evidence_retrieval',
+    'artifact': 'evidence_retrieval',
+    'artifact_unqualified': 'evidence_retrieval',
+    'live_v4_cards': 'evidence_retrieval',
+    'frozen_bars': 'evidence_retrieval',
+    'geometry': 'local_compute',
+    'carry': 'local_compute',
+    'settlements': 'local_compute',
+    'friction': 'local_compute',
+    'adjusted': 'local_compute',
+    'evaluate_scenarios_batch': 'local_compute',
+    'bps_to_pct': 'local_compute',
+    'pct_to_bps': 'local_compute',
+    'count_claim': 'local_compute',
+    'watermark': 'local_compute',
+    'handoff_freshness': 'local_compute',
+    'frozen_measures': 'local_compute',
+    'frozen_measures_batch': 'local_compute',
+    'frozen_microstructure': 'local_compute',
+    'live_v4_primitives': 'local_compute',
+    'frozen_chart': 'artifact_generation',
+    'build_c1_packet': 'artifact_generation',
+    'record_c2_adjudication': 'artifact_generation',
+    'validate_draft': 'publication',
+    'write-bundle': 'handover',
+}
+
+# Only immutable, hash-bound read calls are eligible for safe session memoization.
+# Live network calls, chart renders, validation, and bundle writes are never cached.
+_CACHEABLE_READ_TOOLS = frozenset((
+    'artifact',
+    'evidence_status',
+    'candidate',
+    'context',
+    'report',
+    'frozen_measures',
+    'frozen_measures_batch',
+))
+
+
+def classify_tool_stage(tool):
+    """Map a tool name to its performance instrumentation stage."""
+    return _STAGE_BY_TOOL.get(tool, 'tool_execution')
+
+
+def _read_cache_scope_key(cfg):
+    return {
+        'run_id': cfg.get('run_id'),
+        'c04_run_id': cfg.get('c04_run_id'),
+        'cutoff_ms': cfg.get('cutoff_ms'),
+        'decision_ms': cfg.get('decision_ms'),
+        'handover_sha256': cfg.get('handover_sha256'),
+        'snapshot_sha256': cfg.get('snapshot_sha256'),
+        'pinned_registry_sha256': cfg.get('pinned_registry_sha256'),
+    }
+
+
+def _read_cache_lookup(cfg, tool, args):
+    """Return (cache_key, cached_text) for a fresh compatible read hit, else (cache_key, None)."""
+    if tool not in _CACHEABLE_READ_TOOLS or cfg.get('enable_read_cache', True) is False:
+        return None, None
+    # Without a pinned registry digest, artifact/evidence_status must inspect live registry state.
+    if tool in ('artifact', 'evidence_status') and not cfg.get('pinned_registry_sha256'):
+        return None, None
+    if tool in ('frozen_measures', 'frozen_measures_batch') and not cfg.get('snapshot_sha256'):
+        return None, None
+    norm = _safe_args(tool, args)
+    key_obj = {'scope': _read_cache_scope_key(cfg), 'tool': tool, 'arg_sha256': norm['argument_sha256']}
+    cache_key = hashlib.sha256(json.dumps(key_obj, sort_keys=True, ensure_ascii=False).encode('utf-8')).hexdigest()
+    out_dir = cfg.get('output_dir')
+    if not out_dir:
+        return cache_key, None
+    cpath = Path(out_dir).resolve() / 'c04_read_cache' / f'{cache_key}.json'
+    if not cpath.is_file():
+        return cache_key, None
+    try:
+        rec = json.loads(cpath.read_text(encoding='utf-8'))
+        if rec.get('cache_key') == cache_key and isinstance(rec.get('output_text'), str):
+            return cache_key, rec['output_text']
+    except (OSError, ValueError, TypeError):
+        return cache_key, None
+    return cache_key, None
+
+
+def _read_cache_store(cfg, cache_key, tool, out_text):
+    if not cache_key or tool not in _CACHEABLE_READ_TOOLS or cfg.get('enable_read_cache', True) is False:
+        return
+    out_dir = cfg.get('output_dir')
+    if not out_dir:
+        return
+    # Avoid caching oversized blobs redundantly on disk.
+    if len(out_text.encode('utf-8')) > 2 * 1024 * 1024:
+        return
+    cdir = Path(out_dir).resolve() / 'c04_read_cache'
+    try:
+        cdir.mkdir(parents=True, exist_ok=True)
+        cpath = cdir / f'{cache_key}.json'
+        payload = json.dumps({'cache_key': cache_key, 'tool': tool, 'ts_ms': int(time.time() * 1000), 'output_text': out_text}, ensure_ascii=False)
+        cpath.write_text(payload, encoding='utf-8')
+    except OSError:
+        pass
+
+
+def _find_duplicate_ts(trace_path, tool, arg_sha256):
+    if not trace_path.is_file():
+        return None
+    try:
+        with open(trace_path, 'r', encoding='utf-8') as rtf:
+            for line in rtf:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    prev = json.loads(line)
+                except ValueError:
+                    continue
+                if prev.get('tool') == tool and (prev.get('arguments') or {}).get('argument_sha256') == arg_sha256:
+                    return prev.get('ts_ms')
+    except OSError:
+        return None
+    return None
+
+
+def _append_trace(cfg, tool, is_err, err_msg, elapsed_ms, out_bytes, args, *, cache_hit=False):
     out_dir = Path(cfg['output_dir']).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     trace_path = out_dir / 'c04_tool_trace.jsonl'
+    safe = _safe_args(tool, args)
+    dup_of_ts = _find_duplicate_ts(trace_path, tool, safe['argument_sha256'])
     with open(trace_path, 'a', encoding='utf-8') as tf:
         tf.write(json.dumps({
             'ts_ms': int(time.time() * 1000),
             'tool': tool,
+            'stage': classify_tool_stage(tool),
             'is_error': is_err,
             'error_msg': err_msg,
             'elapsed_ms': elapsed_ms,
             'output_bytes': out_bytes,
-            'arguments': _safe_args(tool,args),
+            'cache_hit': bool(cache_hit),
+            'is_duplicate_query': dup_of_ts is not None,
+            'duplicate_of_ts_ms': dup_of_ts,
+            'arguments': safe,
         }, ensure_ascii=False) + '\n')
+
+
+def summarize_tool_trace(trace_path):
+    """Aggregate stage-level performance telemetry from c04_tool_trace.jsonl.
+
+    Never invents unavailable LLM token or USD cost telemetry.
+    """
+    p = Path(trace_path)
+    if not p.is_file():
+        return {'status': 'missing', 'total_calls': 0}
+    rows = []
+    with open(p, 'r', encoding='utf-8') as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rows.append(json.loads(line))
+            except ValueError:
+                continue
+    by_stage = {}
+    by_tool = {}
+    bytes_by_tool = {}
+    seen_sigs = set()
+    dupes = 0
+    cache_hits = 0
+    errors = 0
+    total_ms = 0.0
+    total_bytes = 0
+    for r in rows:
+        t = r.get('tool') or 'unknown'
+        st = r.get('stage') or classify_tool_stage(t)
+        ms = float(r.get('elapsed_ms') or 0.0)
+        ob = int(r.get('output_bytes') or 0)
+        total_ms += ms
+        total_bytes += ob
+        by_tool[t] = by_tool.get(t, 0) + 1
+        bytes_by_tool[t] = bytes_by_tool.get(t, 0) + ob
+        st_rec = by_stage.setdefault(st, {'calls': 0, 'elapsed_ms': 0.0, 'output_bytes': 0, 'errors': 0, 'cache_hits': 0})
+        st_rec['calls'] += 1
+        st_rec['elapsed_ms'] = round(st_rec['elapsed_ms'] + ms, 2)
+        st_rec['output_bytes'] += ob
+        if r.get('is_error'):
+            errors += 1
+            st_rec['errors'] += 1
+        if r.get('cache_hit'):
+            cache_hits += 1
+            st_rec['cache_hits'] += 1
+        sig = (t, (r.get('arguments') or {}).get('argument_sha256'))
+        if sig[1] is not None:
+            if sig in seen_sigs:
+                dupes += 1
+            else:
+                seen_sigs.add(sig)
+    span_ms = (rows[-1]['ts_ms'] - rows[0]['ts_ms']) if len(rows) >= 2 and isinstance(rows[0].get('ts_ms'), int) and isinstance(rows[-1].get('ts_ms'), int) else None
+    return {
+        'schema': 'openbot-tool-trace-summary-v1',
+        'status': 'measured',
+        'total_calls': len(rows),
+        'error_count': errors,
+        'duplicate_calls': dupes,
+        'cache_hits': cache_hits,
+        'total_elapsed_ms': round(total_ms, 2),
+        'wall_span_ms': span_ms,
+        'total_output_bytes': total_bytes,
+        'by_stage': by_stage,
+        'by_tool': by_tool,
+        'bytes_by_tool': bytes_by_tool,
+        'llm_usage': {
+            'prompt_tokens': None,
+            'completion_tokens': None,
+            'estimated_usd': None,
+            'usage_source': 'unavailable_from_openbot_host',
+        },
+    }
 
 
 def main(argv=None):
@@ -199,13 +413,23 @@ def main(argv=None):
 
     cfg = read_json(a.config)
     args = _load_args(a, p)
-    ws, snap = _build_workspace(cfg)
     t0 = time.monotonic()
     tool_label = a.tool if a.cmd == 'call' else 'write-bundle'
+    cache_key = None
+    if a.cmd == 'call':
+        cache_key, cached_text = _read_cache_lookup(cfg, a.tool, args)
+        if cached_text is not None:
+            elapsed_ms = round((time.monotonic() - t0) * 1000, 2)
+            _append_trace(cfg, tool_label, False, None, elapsed_ms, len(cached_text.encode('utf-8')), args, cache_hit=True)
+            print(cached_text, end='' if cached_text.endswith('\n') else '\n')
+            return
+    ws, snap = _build_workspace(cfg)
     try:
         if a.cmd == 'call':
             res = ws.dispatch(a.tool, args)
             out_text = res if isinstance(res, str) else dump(res)
+            if cache_key is not None:
+                _read_cache_store(cfg, cache_key, a.tool, out_text)
         else:
             draft = args.get('draft', args)
             receipt = ws.dispatch('validate_draft', {'draft': draft,'full_receipt':True})
@@ -219,7 +443,7 @@ def main(argv=None):
             manifest = write_bundle(dest, draft, receipt)
             out_text = dump({'bundle_dir': str(dest), 'manifest': manifest, 'validation': compact_receipt(receipt)})
         elapsed_ms = round((time.monotonic() - t0) * 1000, 2)
-        _append_trace(cfg, tool_label, False, None, elapsed_ms, len(out_text.encode('utf-8')), args)
+        _append_trace(cfg, tool_label, False, None, elapsed_ms, len(out_text.encode('utf-8')), args, cache_hit=False)
         print(out_text, end='' if out_text.endswith('\n') else '\n')
     except Exception as exc:
         elapsed_ms = round((time.monotonic() - t0) * 1000, 2)

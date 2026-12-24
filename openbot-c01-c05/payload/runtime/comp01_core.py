@@ -39,6 +39,37 @@ CORE_VERSION = "1.2.1"
 IV_MS = {"15m": 15 * 60 * 1000, "1h": 3600 * 1000, "4h": 4 * 3600 * 1000, "1d": 24 * 3600 * 1000}
 BASIS_LOOKBACK_ENUM = (300, 500, 1000, 1500)
 BASIS_UNIVERSE_ENUM = (20, 50, 100, 200)
+TRANSIENT_WINERRORS = frozenset({5, 32, 33})
+
+
+def atomic_replace_with_retry(src, dst, *, max_attempts=6, base_delay_s=0.05, max_delay_s=1.0, sleep=time.sleep):
+    """Atomically replace `dst` with `src`, retrying only transient Windows lock errors.
+
+    Retries on PermissionError or OSError with winerror in {5, 32, 33} (ACCESS_DENIED,
+    SHARING_VIOLATION, LOCK_VIOLATION) using bounded exponential backoff. Never copies
+    over or truncates `dst`, and re-raises the final error if contention persists.
+    """
+    if type(max_attempts) is not int or max_attempts < 1:
+        raise ValueError("max_attempts must be integer >= 1")
+    src_p = Path(src)
+    dst_p = Path(dst)
+    last_exc = None
+    for attempt in range(max_attempts):
+        try:
+            os.replace(src_p, dst_p)
+            return
+        except OSError as exc:
+            winerr = getattr(exc, "winerror", None)
+            is_transient = isinstance(exc, PermissionError) or winerr in TRANSIENT_WINERRORS
+            if not is_transient:
+                raise
+            last_exc = exc
+            if attempt + 1 < max_attempts:
+                delay = min(max_delay_s, float(base_delay_s) * (2 ** attempt))
+                if delay > 0:
+                    sleep(delay)
+    if last_exc is not None:
+        raise last_exc
 
 
 # ---------------------------------------------------------------- utilities
@@ -246,7 +277,7 @@ def save_klines_csv(path, rows, cutoff_ms=None):
                 ])
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp_path, dst)
+        atomic_replace_with_retry(tmp_path, dst)
     finally:
         tmp_path.unlink(missing_ok=True)
     return {"written": len(to_write), "forming_excluded": forming_excluded}

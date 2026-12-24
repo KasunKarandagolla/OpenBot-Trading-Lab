@@ -17,6 +17,34 @@ import comp01_core as core
 import comp01_acquire as acquire
 
 BINANCE_SPOT_BASE = 'https://api.binance.com'
+SQLITE_MAGIC = b'SQLite format 3\x00'
+SQLITE_EXTENSIONS = frozenset({'.sqlite', '.sqlite3', '.db', '.db-wal', '.db-shm', '.sqlite-wal', '.sqlite-shm'})
+
+
+def validate_ledger_path(path):
+    """Validate that a path is a JSON acquisition ledger, not a SQLite bandwidth ledger.
+
+    Raises an actionable ValueError if the extension or file header indicates SQLite/binary.
+    """
+    p = Path(path)
+    suffix = p.suffix.lower()
+    if suffix in SQLITE_EXTENSIONS or any(p.name.lower().endswith(ext) for ext in SQLITE_EXTENSIONS):
+        raise ValueError(
+            f"invalid acquisition_ledger path '{p}': expected a 'c03-acquisition-ledger-v1' JSON file, "
+            f"not a SQLite database (DailyBandwidthLedger uses SQLite separately; pass a run-specific .json path)"
+        )
+    if p.exists() and p.is_file():
+        try:
+            with p.open('rb') as fh:
+                head = fh.read(len(SQLITE_MAGIC))
+        except OSError as exc:
+            raise ValueError(f"cannot inspect acquisition_ledger '{p}': {type(exc).__name__}: {exc}") from exc
+        if head.startswith(SQLITE_MAGIC):
+            raise ValueError(
+                f"invalid acquisition_ledger '{p}': file is a binary SQLite database (magic header 'SQLite format 3'), "
+                f"not a 'c03-acquisition-ledger-v1' JSON ledger"
+            )
+    return p
 
 ENDPOINT_DOMAIN = {
     '/fapi/v1/time': 'binance_fapi_weight',
@@ -147,11 +175,18 @@ class SharedLedger:
     # weight/denial accounting remains persisted per dispatch as before.
     _TRANSFER_FLUSH_EVERY = 32
     _TRANSFER_FLUSH_BYTES = 1024 * 1024
+    _LARGE_TRANSFER_FLUSH_BYTES = 65_536
 
-    def __init__(self, path, run_id=None, max_attempts=None, caps=None, clock=time.time):
-        self.path = Path(path).resolve()
+    def __init__(self, path, run_id=None, max_attempts=None, caps=None, clock=time.time,
+                 *, transfer_flush_every=None, transfer_flush_bytes=None, large_transfer_flush_bytes=None,
+                 persist_transfers_immediately=False):
+        self.path = validate_ledger_path(path).resolve()
         self.lock_path = self.path.with_name(self.path.name + '.lock')
         self.clock = clock
+        self._persist_transfers_immediately = bool(persist_transfers_immediately)
+        self._flush_every = int(transfer_flush_every) if transfer_flush_every is not None else self._TRANSFER_FLUSH_EVERY
+        self._flush_bytes = int(transfer_flush_bytes) if transfer_flush_bytes is not None else self._TRANSFER_FLUSH_BYTES
+        self._large_flush_bytes = int(large_transfer_flush_bytes) if large_transfer_flush_bytes is not None else self._LARGE_TRANSFER_FLUSH_BYTES
         self._thread_lock = threading.Lock()
         self._pending_lock = threading.Lock()
         self._pending_transfers = {}  # domain -> [count, bytes, latency_ms]
@@ -212,7 +247,31 @@ class SharedLedger:
         }
 
     def _read_unlocked(self):
-        return json.loads(self.path.read_text(encoding='utf-8'))
+        raw = self.path.read_bytes()
+        if raw.startswith(SQLITE_MAGIC):
+            raise ValueError(
+                f"invalid acquisition_ledger '{self.path}': file is a binary SQLite database "
+                f"(magic header 'SQLite format 3'), expected 'c03-acquisition-ledger-v1' JSON ledger"
+            )
+        try:
+            text = raw.decode('utf-8')
+        except UnicodeDecodeError as exc:
+            raise ValueError(
+                f"invalid acquisition_ledger '{self.path}': file is not valid UTF-8 JSON "
+                f"(expected 'c03-acquisition-ledger-v1' JSON ledger, not binary/SQLite): {exc}"
+            ) from exc
+        try:
+            obj = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise ValueError(
+                f"invalid acquisition_ledger '{self.path}': malformed JSON "
+                f"(expected 'c03-acquisition-ledger-v1'): {exc}"
+            ) from exc
+        if not isinstance(obj, dict):
+            raise ValueError(
+                f"invalid acquisition_ledger '{self.path}': expected JSON object with schema 'c03-acquisition-ledger-v1'"
+            )
+        return obj
 
     def _write_unlocked(self, data):
         data['updated_ms'] = int(self.clock() * 1000)
@@ -222,7 +281,7 @@ class SharedLedger:
                 fh.write(json.dumps(data, ensure_ascii=False, allow_nan=False, indent=1) + '\n')
                 fh.flush()
                 os.fsync(fh.fileno())
-            os.replace(tmp, self.path)
+            core.atomic_replace_with_retry(tmp, self.path)
         finally:
             tmp.unlink(missing_ok=True)
 
@@ -484,15 +543,16 @@ class SharedLedger:
         with self._pending_lock:
             return self._pending_count
 
-    def record_transfer(self, domain, response_bytes=None, latency_ms=None):
+    def record_transfer(self, domain, response_bytes=None, latency_ms=None, *, flush_immediate=False):
         """Record measured response bytes/latency for one completed dispatch.
 
         Bytes are measured at the transport (actual received payload), never
         estimated from weights. Unknown sizes stay uncounted (not zero-filled
         into a fabricated total): transfers with response_bytes=None increment
         only the transfer count and latency when provided. Persistence is
-        batched (see _TRANSFER_FLUSH_EVERY); call summary() or
-        flush_transfers() to force the merged write.
+        batched (see _TRANSFER_FLUSH_EVERY) for small high-rate calls, while
+        large transfers (>= _large_flush_bytes, e.g. fundingInfo) or explicit
+        `flush_immediate=True` flush right away to remain restart-safe.
         """
         if response_bytes is not None and (type(response_bytes) is not int or response_bytes < 0):
             raise ValueError('invalid response_bytes')
@@ -506,8 +566,13 @@ class SharedLedger:
             cur[2] += float(latency_ms) if latency_ms is not None else 0.0
             self._pending_count += 1
             self._pending_bytes += response_bytes or 0
-            should_flush = (self._pending_count >= self._TRANSFER_FLUSH_EVERY
-                            or self._pending_bytes >= self._TRANSFER_FLUSH_BYTES)
+            should_flush = (
+                flush_immediate
+                or self._persist_transfers_immediately
+                or (response_bytes is not None and response_bytes >= self._large_flush_bytes)
+                or self._pending_count >= self._flush_every
+                or self._pending_bytes >= self._flush_bytes
+            )
         if should_flush:
             self.flush_transfers()
 

@@ -44,7 +44,7 @@ def _d(v):
 def _plan(bundle_id, oid, sym, dec, *, direction='long', btc_sens='high_positive',
           eth_sens='moderate_positive', region_low=100.0, region_high=101.0,
           inv_level=98.0, stop_level=98.0, target_level=108.0,
-          max_chase=104.0, min_rem_r=1.0, risk_usd=100.0, notional_usd=5000.0,
+          max_chase=104.0, min_rem_r=1.0, risk_usd=100.0, notional_usd=2500.0,
           fallback_open='tighten_to_breakeven', v4_metric=False):
     metrics = [
         {'id': 'px', 'capability': 'live.last', 'symbol': sym, 'lane': None, 'params': {}, 'max_age_ms': 60000, 'required': True},

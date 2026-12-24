@@ -697,9 +697,13 @@ def validate_draft(obj, context, *, reader=None, known_prior_ids=(), authorized_
     else:
         if require_two_book or any(isinstance(o_item.get('horizon_profile'),dict) for o_item in items) or obj.get('require_book_views') is True:
             raise ValueError('v1.3 draft must declare book_views explicitly (owner-enforced Two-Book)' if require_two_book else 'v1.3 draft with horizon_profile must declare book_views explicitly')
-    return {'schema':'openbot-c04-offline-validation-v1','valid_shape':True,'require_two_book':require_two_book,'source_run_id':context['source_run_id'],'c04_run_id':obj['c04_run_id'],
+    res={'schema':'openbot-c04-offline-validation-v1','valid_shape':True,'require_two_book':require_two_book,'source_run_id':context['source_run_id'],'c04_run_id':obj['c04_run_id'],
             'decision_ms':decision,'requested_preparation_count':requested,'opportunities':derived,'book_views':norm_book_views,
             'production_routable':False,'status':'offline_draft_only','limitation':'No active state commit, complete host routing verification, professional acceptance or execution authorization.'}
+    for _ck in ('anchor_cutoff_ms','initial_decision_ms','effective_decision_ms','clock_mode'):
+        if _ck in obj and obj[_ck] is not None:
+            res[_ck]=obj[_ck]
+    return res
 
 
 def render_report(obj, receipt):
