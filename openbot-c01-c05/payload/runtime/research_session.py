@@ -470,19 +470,42 @@ def observe_published(s,run_id,symbols,lanes=None,depth=None,authorized=False):
     cfg=read(config_path(run,'c03'));e=Evidence(cfg['manifest'],receipt=cfg['acquisition_receipt'],expected_run_id=run_id);e.scope(symbols)
     return _run_scoped_observation(run,run_id,cfg,e,symbols,lanes,depth,post_publication=True)
 
-def _maybe_auto_prepare_c04(s,run_id):
+def _maybe_auto_prepare_c04(s,run_id,*,c04_invoker=None):
     """Opt-in Session1->2 automation (settings auto_prepare_c04_session).
 
     Runs prepare_c04_session immediately after durable C03 publication so
-    C04 starts without an operator-triggered stall. Never raises: a
-    preparation failure is reported in run state and publication stands.
+    C04 starts without an operator-triggered stall, using the same Market
+    Researcher identity with fresh context. If `c04_invoker` is supplied,
+    invokes it with the generated invocation spec. Never raises: a
+    preparation/invocation failure is reported in run state and publication stands.
     """
     try:
         from c04_orchestrator import prepare_c04_session
-        res=prepare_c04_session(runs_dir=s['runs_dir'],state_dir=_state_dir(s),run_id=run_id,release_dir=s.get('c04_release_dir'))
-        return {'status':'prepared','c04_dir':res.get('c04_dir'),'c04_handoff_path':res.get('c04_handoff_path'),
-                'candidate_dossier_count':res.get('candidate_dossier_count'),
-                'candidate_dossier_synthesis':res.get('candidate_dossier_synthesis')}
+        res=prepare_c04_session(
+            runs_dir=s['runs_dir'],
+            state_dir=_state_dir(s),
+            run_id=run_id,
+            release_dir=s.get('c04_release_dir'),
+            live_native_enabled=bool(s.get('c04_live_native_enabled', s.get('native_enabled', False))),
+            collector_v4_path=s.get('collector_v4_path'),
+            acquisition_ledger=s.get('acquisition_ledger'),
+            market_researcher_identity=s.get('market_researcher_identity','market_researcher'),
+        )
+        out={'status':'prepared','c04_dir':res.get('c04_dir'),'c04_handoff_path':res.get('c04_handoff_path'),
+             'c04_invocation_path':res.get('c04_invocation_path'),
+             'clock_mode':res.get('clock_mode'),
+             'market_researcher_identity':res.get('market_researcher_identity'),
+             'candidate_dossier_count':res.get('candidate_dossier_count'),
+             'candidate_dossier_synthesis':res.get('candidate_dossier_synthesis')}
+        if callable(c04_invoker) and res.get('c04_invocation_path'):
+            try:
+                inv_spec=json.loads(Path(res['c04_invocation_path']).read_text(encoding='utf-8'))
+                out['invocation_result']=c04_invoker(inv_spec)
+                out['status']='prepared_and_invoked'
+            except Exception as exc:
+                out['invocation_status']='failed'
+                out['invocation_error']=f'{type(exc).__name__}: {exc}'[:300]
+        return out
     except Exception as exc:
         return {'status':'failed','error':f'{type(exc).__name__}: {exc}'[:300]}
 
@@ -500,7 +523,7 @@ def _maybe_record_bandwidth(s,run_id,out):
     except Exception as exc:
         return {'status':'failed','error':f'{type(exc).__name__}: {exc}'[:240]}
 
-def finish(s,run_id,partial=False,degraded=False,*,release_lease_on_finish=None):
+def finish(s,run_id,partial=False,degraded=False,*,release_lease_on_finish=None,c04_invoker=None):
     run=run_dir(s,run_id);owner=run/'owner';research=run/'research'
     with acq._file_lock(owner/'lifecycle.lock',timeout_s=120):
         st=read(state_path(run))
@@ -765,7 +788,7 @@ def finish(s,run_id,partial=False,degraded=False,*,release_lease_on_finish=None)
         st=update(run,status=status,finished_ms=now_ms(),report_sha256=digest(report),report_evidence_sha256=digest(out/'report_evidence.json'),report=str(report),observations=observations,handover=handover_info,run_manifest='run_manifest.json' if (snapshot_manifest or (run/'run_manifest.json').is_file()) else None,intelligence_state=state_pub_info,limitations_note='Publication integrity only; prose accuracy, capability scope and market relevance require evaluation.')
         auto_prepared=None
         if s.get('auto_prepare_c04_session') is True:
-            auto_prepared=_maybe_auto_prepare_c04(s,run_id)
+            auto_prepared=_maybe_auto_prepare_c04(s,run_id,c04_invoker=c04_invoker)
             st=update(run,c04_auto_prepare=auto_prepared)
         bw_recorded=_maybe_record_bandwidth(s,run_id,out)
         if bw_recorded is not None:

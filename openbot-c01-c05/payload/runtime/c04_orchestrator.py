@@ -47,7 +47,8 @@ def verify_release_manifest(release_dir=None):
         if rel not in fp.parents or fp.is_symlink() or not fp.is_file():
             raise ValueError(f'missing or unsafe release file: {rel_path}')
         actual = hashlib.sha256(fp.read_bytes()).hexdigest()
-        if actual != expected_sha:
+        exp = expected_sha['sha256'] if isinstance(expected_sha, dict) else expected_sha
+        if actual != exp:
             raise ValueError(f'release file digest mismatch: {rel_path}')
     return {
         'version': man.get('version'),
@@ -81,6 +82,22 @@ def _write_json_atomic(path, obj):
         tmp.unlink(missing_ok=True)
 
 
+def advance_live_decision_clock(c04_config_path, *, new_decision_ms=None):
+    """Monotonically advance decision_ms on a live C04 session (refuses historical_fixed runs)."""
+    cfg_p = Path(c04_config_path).resolve()
+    cfg = _read_json_nosym(cfg_p)
+    if cfg.get('clock_mode') == 'historical_fixed':
+        raise ValueError('cannot advance decision_ms on a historical_fixed replay run')
+    cur = int(cfg['decision_ms'])
+    nxt = int(time.time() * 1000) if new_decision_ms is None else int(new_decision_ms)
+    if nxt < cur:
+        raise ValueError(f'new_decision_ms ({nxt}) precedes current decision_ms ({cur})')
+    cfg['decision_ms'] = nxt
+    cfg['clock_mode'] = 'live_advancing'
+    _write_json_atomic(cfg_p, cfg)
+    return {'c04_config_path': str(cfg_p), 'previous_decision_ms': cur, 'decision_ms': nxt, 'clock_mode': 'live_advancing'}
+
+
 def prepare_c04_session(
     *,
     runs_dir,
@@ -89,12 +106,17 @@ def prepare_c04_session(
     c04_root=None,
     c04_run_id=None,
     decision_ms=None,
+    clock_mode=None,
     direct_image_transport_verified=True,
     authorized_handles=(),
     handoff_notes=None,
     release_dir=None,
     c04_skill_name=DEFAULT_C04_SKILL_NAME,
     c04_skill_id=DEFAULT_C04_SKILL_ID,
+    live_native_enabled=False,
+    collector_v4_path=None,
+    acquisition_ledger=None,
+    market_researcher_identity='market_researcher',
 ):
     """Prepare isolated owner-bound c04_config.json and compact C03->C04 handoff.
 
@@ -156,6 +178,9 @@ def prepare_c04_session(
     ist.validate_intelligence_state(state_obj, runs_root=runs_root, require_disk_verification=True)
     base_rev = state_obj['revision']
 
+    eff_clock_mode = clock_mode or ('live_advancing' if decision_ms is None else 'historical_fixed')
+    if eff_clock_mode not in ('live_advancing', 'historical_fixed'):
+        raise ValueError(f'invalid clock_mode: {eff_clock_mode!r}')
     dec_ms = max(rs.now_ms(), cutoff_ms) if decision_ms is None else decision_ms
     if type(dec_ms) is not int or dec_ms < cutoff_ms:
         raise ValueError('decision_ms must be int >= cutoff_ms')
@@ -203,12 +228,14 @@ def prepare_c04_session(
             phase='c04_running',
         )
 
+    live_out_dir = c04_dir / 'live'
     c04_config = {
         'case_root': str(run_dir),
         'run_id': run_id,
         'cutoff_ms': cutoff_ms,
         'handover_sha256': handover_sha,
         'decision_ms': dec_ms,
+        'clock_mode': eff_clock_mode,
         'c04_session_start_ms': session_start_ms,
         'base_state_revision': base_rev,
         'registry_path': str(state_path),
@@ -220,6 +247,11 @@ def prepare_c04_session(
         'snapshot_sha256': snap_sha,
         'chart_dir': str(chart_dir),
         'output_dir': str(output_dir),
+        'live_output_dir': str(live_out_dir),
+        'live_native_enabled': bool(live_native_enabled),
+        'collector_v4_path': (str(Path(collector_v4_path).resolve()) if collector_v4_path else None),
+        'acquisition_ledger': (str(Path(acquisition_ledger).resolve()) if acquisition_ledger else None),
+        'market_researcher_identity': str(market_researcher_identity),
         'authorized_handles': auth_list,
         'direct_image_transport_verified': bool(direct_image_transport_verified),
         'lease_token': lease_token,
@@ -352,18 +384,44 @@ def prepare_c04_session(
             'transcript_inherited': False,
             'state_publication_enabled': False,
             'production_routable': False,
-            'public_network_enabled': False,
+            'public_network_enabled': bool(live_native_enabled),
+            'collector_v4_enabled': bool(collector_v4_path),
             'execution_authorized': False,
         },
+        'clock_mode': eff_clock_mode,
+        'market_researcher_identity': str(market_researcher_identity),
     }
     handoff_path = c04_dir / 'c04_handoff.json'
     _write_json_atomic(handoff_path, handoff_obj)
+    invocation_obj = {
+        'schema': 'openbot-c04-invocation-v1',
+        'c04_run_id': c04_run_id,
+        'source_run_id': run_id,
+        'market_researcher_identity': str(market_researcher_identity),
+        'fresh_context': True,
+        'transcript_inherited': False,
+        'clock_mode': eff_clock_mode,
+        'decision_ms': dec_ms,
+        'c04_config_path': str(config_path),
+        'c04_handoff_path': str(handoff_path),
+        'c04_skill_name': c04_skill_name,
+        'c04_skill_id': c04_skill_id,
+        'candidate_dossier_count': len(candidate_dossiers),
+        'candidate_dossier_synthesis': dossier_synthesis,
+        'task_brief': render_c04_task_brief(handoff_path),
+        'execution_authorized': False,
+    }
+    invocation_path = c04_dir / 'c04_invocation.json'
+    _write_json_atomic(invocation_path, invocation_obj)
     return {
         'schema': HANDOFF_SCHEMA,
         'c04_run_id': c04_run_id,
         'c04_dir': str(c04_dir),
         'c04_config_path': str(config_path),
         'c04_handoff_path': str(handoff_path),
+        'c04_invocation_path': str(invocation_path),
+        'market_researcher_identity': str(market_researcher_identity),
+        'clock_mode': eff_clock_mode,
         'source_run_id': run_id,
         'source_cutoff_ms': cutoff_ms,
         'decision_ms': dec_ms,
@@ -466,6 +524,14 @@ def publish_c04_bundle(
     reg = _read_json_nosym(cfg['registry_path'])
     from c04_context import EvidenceReader
     reader = EvidenceReader(reg.get('evidence_registry', reg), cfg['runs_root'], int(cfg['decision_ms']))
+    live_out = Path(cfg['live_output_dir']).resolve() if cfg.get('live_output_dir') else None
+    live_auth = list(cfg.get('authorized_handles') or ())
+    if live_out is not None and (live_out / 'live_evidence_registry.json').is_file():
+        live_reg = _read_json_nosym(live_out / 'live_evidence_registry.json')
+        for _lh, _le in (live_reg or {}).items():
+            reader.register_live(_lh, _le, live_out)
+            if _lh not in live_auth:
+                live_auth.append(_lh)
     snap = None
     if cfg.get('snapshot_dir'):
         snap = FrozenSnapshot(
@@ -571,8 +637,41 @@ def publish_c04_bundle(
         'c04_run_id': draft['c04_run_id'],
         'source_run_id': draft['source_run_id'],
         'requested_preparation_count': pub_receipt['requested_preparation_count'],
+        'execution_authorized': False,
         'production_routable': False,
     }
+    bundle_identity = {
+        'c04_run_id': draft['c04_run_id'],
+        'source_run_id': draft['source_run_id'],
+        'draft_sha256': files['c04_handover.draft.json'],
+        'receipt_sha256': files['validation_receipt.json'],
+        'state_revision': pub_state['revision'],
+    }
+    bundle_id = 'c04b-' + hashlib.sha256(json.dumps(bundle_identity, sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest()[:24]
+    c05_handover = {
+        'schema': 'openbot-c05-wp2-handover-v1',
+        'bundle_id': bundle_id,
+        'bundle_identity': bundle_identity,
+        'published_ms': published_ms,
+        'state_path': result['state_path'],
+        'state_revision': pub_state['revision'],
+        'c04_run_id': draft['c04_run_id'],
+        'source_run_id': draft['source_run_id'],
+        'source_cutoff_ms': int(cfg['cutoff_ms']),
+        'decision_ms': int(cfg['decision_ms']),
+        'clock_mode': cfg.get('clock_mode', 'historical_fixed'),
+        'live_output_dir': (str(live_out) if live_out is not None else None),
+        'live_handles': live_auth,
+        'opportunities': draft.get('opportunities') or [],
+        'book_views': draft.get('book_views'),
+        'bundle_dir': str(bdir),
+        'execution_authorized': False,
+        'preserves_surviving_c05_state': True,
+    }
+    c05_ho_path = bdir / 'c05_wp2_handover.json'
+    _write_json_atomic(c05_ho_path, c05_handover)
+    result['bundle_id'] = bundle_id
+    result['c05_wp2_handover_path'] = str(c05_ho_path)
     _write_json_atomic(bdir / 'publication_receipt.json', result)
     if cfg.get('lease_token') is not None and type(cfg.get('fencing_generation')) is int:
         from active_research_lock import release_lease
@@ -596,6 +695,90 @@ def publish_c04_bundle(
         if _last_exc is not None:
             raise _last_exc
     return result
+
+
+def consume_c05_handover(handover_path, *, ledger_path, c05_consumer=None):
+    """Idempotent crash-recoverable C05 WP2 handover consumer keyed by bundle_id.
+
+    Never creates duplicate plans on retry and never terminates/overwrites
+    surviving C05 monitoring state or open simulated positions.
+    """
+    import c03_acquisition as _acq
+    ho = _read_json_nosym(handover_path)
+    if ho.get('schema') != 'openbot-c05-wp2-handover-v1':
+        raise ValueError(f"unexpected C05 handover schema: {ho.get('schema')!r}")
+    if ho.get('execution_authorized') is not False:
+        raise ValueError('hard lock violation: execution_authorized must be false')
+    bid = ho.get('bundle_id')
+    if not isinstance(bid, str) or not SAFE_ID_RE.fullmatch(bid):
+        raise ValueError('invalid bundle_id')
+    lp = Path(ledger_path).resolve()
+    lp.parent.mkdir(parents=True, exist_ok=True)
+    lock_p = lp.with_suffix(lp.suffix + '.lock')
+    with _acq._file_lock(lock_p, timeout_s=30):
+        state = _read_json_nosym(lp) if lp.is_file() else {'schema': 'openbot-c05-intake-v1', 'consumed': {}}
+        if bid in state.get('consumed', {}):
+            return {'status': 'duplicate_ignored', 'bundle_id': bid, 'previous': state['consumed'][bid], 'execution_authorized': False}
+        consumer_result = c05_consumer(ho) if callable(c05_consumer) else None
+        rec = {
+            'bundle_id': bid,
+            'c04_run_id': ho.get('c04_run_id'),
+            'state_revision': ho.get('state_revision'),
+            'consumed_ms': int(time.time() * 1000),
+            'opportunity_count': len(ho.get('opportunities') or ()),
+            'consumer_result': consumer_result,
+            'execution_authorized': False,
+        }
+        state.setdefault('consumed', {})[bid] = rec
+        _write_json_atomic(lp, state)
+        return {'status': 'consumed', 'bundle_id': bid, 'record': rec, 'execution_authorized': False}
+
+
+def auto_publish_and_handoff(
+    c04_config_path,
+    *,
+    bundle_dir=None,
+    expected_revision=None,
+    at_ms=None,
+    release_dir=None,
+    c05_inbox_dir=None,
+    c05_ledger_path=None,
+    c05_consumer=None,
+    reassessment_bars_by_symbol=None,
+    reassessment_observations=None,
+    allow_invalidated_publication=False,
+):
+    """Automatic authoritative C04 publication -> research lease release -> idempotent C05 WP2 handover."""
+    pub = publish_c04_bundle(
+        c04_config_path,
+        bundle_dir=bundle_dir,
+        expected_revision=expected_revision,
+        at_ms=at_ms,
+        release_dir=release_dir,
+        reassessment_bars_by_symbol=reassessment_bars_by_symbol,
+        reassessment_observations=reassessment_observations,
+        allow_invalidated_publication=allow_invalidated_publication,
+    )
+    ho_src = Path(pub['c05_wp2_handover_path'])
+    ho_delivered = ho_src
+    if c05_inbox_dir is not None:
+        inbox = Path(c05_inbox_dir).resolve()
+        inbox.mkdir(parents=True, exist_ok=True)
+        dest = inbox / f"{pub['bundle_id']}.json"
+        if not dest.exists():
+            _write_json_atomic(dest, _read_json_nosym(ho_src))
+        ho_delivered = dest
+    intake = None
+    if c05_ledger_path is not None:
+        intake = consume_c05_handover(ho_delivered, ledger_path=c05_ledger_path, c05_consumer=c05_consumer)
+    elif callable(c05_consumer):
+        intake = {'status': 'invoked_without_ledger', 'consumer_result': c05_consumer(_read_json_nosym(ho_delivered)), 'execution_authorized': False}
+    return {
+        **pub,
+        'c05_handover_delivered_path': str(ho_delivered),
+        'c05_intake': intake,
+        'execution_authorized': False,
+    }
 
 
 def stamp_operator_delivery(bundle_dir, *, delivered_ms=None, force=False):

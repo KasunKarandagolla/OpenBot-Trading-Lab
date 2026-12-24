@@ -28,7 +28,7 @@ SCHEMAS={
  'live_positioning':spec({'symbol':S},{'kind':{'type':'string','enum':['oi','oi_live','funding','global_account_ls','top_pos_ls','taker_ls']},'period':S,'limit':I,'as_of_ms':I,'start_ms':I,'include_snapshot':B}),
  'live_l2_depth':spec({'symbol':S},{'limit':I,'notionals_usd':{'type':'array','items':N},'operating_size_usd':N}),
  'live_v4_cards':spec({'symbols':{'type':'array','items':S},'start_ms':I,'end_ms':I},{'lane':{'type':'string','enum':['profile','flow','benchmark','daily']},'detail':B,'as_of_ms':I}),
- 'live_v4_primitives':spec({'op':{'type':'string','enum':['flow_breadth','delta_displacement','poc_migration','lvn_zones','developing_structure','flow_oi_co_movement']}},{'handle_id':S,'handles':{'type':'array','items':S},'symbol':S,'lane':WINDOW['lane'],'cohorts':O,'low_volume_fraction':N,'recent_bars':I,'oi_handle':S,'bucket_ms':I,'first_open':N,'last_close':N}),
+ 'live_v4_primitives':spec({'op':{'type':'string','enum':['flow_breadth','delta_displacement','poc_migration','lvn_zones','developing_structure','flow_oi_co_movement']}},{'handle_id':S,'handles':{'type':'array','items':S},'symbol':S,'lane':WINDOW['lane'],'cohorts':O,'low_volume_fraction':N,'recent_bars':I,'oi_handle':S,'bucket_ms':I,'first_open':N,'last_close':N,'persist':B}),
 }
 
 def normalize(method,args):

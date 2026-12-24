@@ -42,21 +42,95 @@ class C04Workspace:
             raise ValueError('live_output_dir must be outside inherited case')
         self.live_archive_run_id=re.sub(r'[^A-Za-z0-9_.-]+','-',f'c04live-{run_id}')[:80]
         self.live_registry={}
+        self.live_registry_recovery=None
         self._live_reg_path=(self.live_output_dir/'live_evidence_registry.json') if self.live_output_dir is not None else None
+        self._live_reg_lock=(self.live_output_dir/'live_evidence_registry.lock') if self.live_output_dir is not None else None
         self._live_store=(ResultStore(self.live_output_dir/self.live_archive_run_id/'results') if self.live_output_dir is not None else None)
-        if self._live_reg_path is not None and self._live_reg_path.is_file():
-            try:
-                loaded=json.loads(self._live_reg_path.read_text(encoding='utf-8'))
-                if isinstance(loaded,dict):
-                    self.live_registry=dict(loaded)
-                    if self.reader is None:
-                        self.reader=EvidenceReader({},self.live_output_dir,self.decision_ms)
-                    for _h,_e in self.live_registry.items():
-                        self.reader.register_live(_h,_e,self.live_output_dir)
-            except (OSError,ValueError,TypeError):
-                pass
+        if self._live_reg_path is not None:
+            self._load_or_recover_live_registry()
         self.authorized_handles=tuple(dict.fromkeys(list(authorized_handles or ())+list(self.live_registry.keys())))
         self.permitted_handles=permitted_evidence_scope(self.context,reader=self.reader,authorized_handles=self.authorized_handles)
+
+    def _load_or_recover_live_registry(self):
+        import c03_acquisition as _acq
+        if self._live_reg_path is None:
+            return
+        needs_recover=False
+        loaded=None
+        if self._live_reg_path.is_file():
+            try:
+                raw=json.loads(self._live_reg_path.read_text(encoding='utf-8'))
+                if isinstance(raw,dict):
+                    loaded=dict(raw)
+                else:
+                    needs_recover=True
+            except (OSError,ValueError,TypeError) as exc:
+                self.live_registry_recovery={'status':'corrupt_rebuilt','error':f'{type(exc).__name__}: {exc}'[:200]}
+                needs_recover=True
+        elif self._live_store is not None and self._live_store.root.is_dir() and any(self._live_store.root.glob('*.json')):
+            needs_recover=True
+            self.live_registry_recovery={'status':'missing_rebuilt'}
+        if needs_recover:
+            self.live_output_dir.mkdir(parents=True,exist_ok=True)
+            with _acq._file_lock(self._live_reg_lock,timeout_s=30):
+                rebuilt=self.recover_live_registry()
+            loaded=rebuilt
+        if loaded:
+            self.live_registry=dict(loaded)
+            if self.reader is None:
+                self.reader=EvidenceReader({},self.live_output_dir,self.decision_ms)
+            for _h,_e in self.live_registry.items():
+                self.reader.register_live(_h,_e,self.live_output_dir)
+
+    def recover_live_registry(self):
+        """Rebuild live_evidence_registry.json from immutable live_results/*.json artifacts."""
+        if self._live_store is None or self.live_output_dir is None:
+            return {}
+        cutoff=self.context['source_cutoff_ms']
+        rebuilt={}
+        skipped=0
+        if self._live_store.root.is_dir():
+            for fp in sorted(self._live_store.root.glob('*.json')):
+                h=fp.stem
+                if not re.fullmatch(r'[a-f0-9]{32}',h):
+                    continue
+                try:
+                    data=json.loads(fp.read_text(encoding='utf-8-sig'))
+                    if not isinstance(data,dict) or data.get('handle')!=h:
+                        skipped+=1;continue
+                    prov=data.get('provenance') or {}
+                    obs=prov.get('observed_ms') if type(prov.get('observed_ms')) is int else cutoff
+                    avail=prov.get('available_ms') if type(prov.get('available_ms')) is int else prov.get('retrieved_ms')
+                    if type(avail) is not int:
+                        avail=int(fp.stat().st_mtime*1000)
+                    in_window=(avail<=self.decision_ms and obs<=self.decision_ms)
+                    rows=data.get('rows') or []
+                    has_eval=any(isinstance(r,dict) and r.get('status') in ('evaluated','ok','complete','complete_reconciled','measured','observed','valid') for r in rows)
+                    tool=prov.get('tool') or 'unknown'
+                    is_v4_supp=(tool=='collector_cards' and prov.get('lane') not in ('profile','daily'))
+                    elig=('post_decision_unavailable' if not in_window else ('collector_supporting_only' if is_v4_supp else 'eligible_authoritative'))
+                    rebuilt[h]={
+                        'archive_run_id':self.live_archive_run_id,
+                        'source_path':f'results/{h}.json',
+                        'sha256':_digest(fp),
+                        'cutoff_ms':cutoff,
+                        'observed_ms':max(cutoff,obs) if in_window else obs,
+                        'live_observed_ms':prov.get('live_observed_ms'),
+                        'available_ms':avail,
+                        'retrieved_ms':avail,
+                        'status':'evaluated' if has_eval else 'unavailable',
+                        'eligibility':elig,
+                        'tool':tool,
+                        'dependencies':list(prov.get('dependencies') or ()),
+                    }
+                except (OSError,ValueError,TypeError):
+                    skipped+=1
+        _write_json(self._live_reg_path,rebuilt)
+        self.live_registry=dict(rebuilt)
+        if self.live_registry_recovery is None:
+            self.live_registry_recovery={'status':'rebuilt'}
+        self.live_registry_recovery.update(recovered_handles=len(rebuilt),skipped_files=skipped)
+        return rebuilt
 
     def _now_ms(self):
         return int(self.live_clock())
@@ -70,19 +144,21 @@ class C04Workspace:
             raise ValueError('as_of_ms cannot exceed bound decision_ms')
         return as_of_ms
 
-    def _register_live_artifact(self, rows, tool, *, symbol=None, lane=None, observed_ms=None, available_ms=None, authoritative=True, extra_prov=None):
-        """Persist a fresh C04 observation through ResultStore + register in live_registry/EvidenceReader.
+    def _register_live_artifact(self, rows, tool, *, symbol=None, lane=None, observed_ms=None, available_ms=None, authoritative=True, dependencies=(), extra_prov=None):
+        """Persist a fresh C04 observation through ResultStore + locked live_registry/EvidenceReader.
 
         Frozen comparative snapshots are never touched. If available_ms exceeds
         decision_ms, eligibility is explicitly marked post_decision_unavailable
         rather than back-dated.
         """
+        import c03_acquisition as _acq
         if self._live_store is None or self.live_output_dir is None:
             raise ValueError('live_output_dir required to persist live C04 evidence')
         now = int(self._now_ms()) if available_ms is None else int(available_ms)
         obs = int(observed_ms) if observed_ms is not None else now
         cutoff = self.context['source_cutoff_ms']
         in_window = (now <= self.decision_ms and obs <= self.decision_ms)
+        deps = list(dict.fromkeys(d for d in (dependencies or ()) if isinstance(d, str)))
         eff_elig = (
             'eligible_authoritative' if (authoritative and in_window)
             else ('collector_supporting_only' if (not authoritative and in_window) else 'post_decision_unavailable')
@@ -98,6 +174,7 @@ class C04Workspace:
             'retrieved_ms': now,
             'available_ms': now,
             'timing': tinfo,
+            'dependencies': deps,
             'observation_timing': 'live_post_cutoff' if obs > cutoff else 'at_or_before_cutoff',
             **(extra_prov or {}),
         }
@@ -121,10 +198,19 @@ class C04Workspace:
             'status': 'evaluated' if has_eval else 'unavailable',
             'eligibility': eff_elig,
             'tool': tool,
-            'dependencies': [],
+            'dependencies': deps,
         }
-        self.live_registry[h] = entry
-        _write_json(self._live_reg_path, self.live_registry)
+        self.live_output_dir.mkdir(parents=True, exist_ok=True)
+        with _acq._file_lock(self._live_reg_lock, timeout_s=30):
+            if self._live_reg_path.is_file():
+                try:
+                    existing = json.loads(self._live_reg_path.read_text(encoding='utf-8'))
+                    if isinstance(existing, dict):
+                        self.live_registry.update(existing)
+                except (OSError, ValueError, TypeError):
+                    pass
+            self.live_registry[h] = entry
+            _write_json(self._live_reg_path, self.live_registry)
         if self.reader is None:
             self.reader = EvidenceReader({}, self.live_output_dir, self.decision_ms)
         self.reader.register_live(h, entry, self.live_output_dir)
@@ -254,27 +340,34 @@ class C04Workspace:
             obs_ms=(rec.get('timing') or {}).get('observation_end_ms') or rec.get('retrieved_ms') or self._now_ms()
             # Optionally pair indicative premiumIndex + fundingInfo cadence so _reconcile_funding succeeds directly.
             snap=None;settled=None
+            snap_avails=[rec.get('retrieved_ms')] if type(rec.get('retrieved_ms')) is int else []
             if kind=='funding' or a.get('include_snapshot'):
-                prem=None;finfo=None
+                prem=None;finfo=None;prem_ms=None;finfo_ms=None
                 try:
                     p_raw=self.native_client.get('/fapi/v1/premiumIndex',{'symbol':sym},tag=f'c04_prem_{sym}')
+                    prem_ms=self._now_ms()
                     if isinstance(p_raw,dict):prem=p_raw
                 except Exception:prem=None
                 try:
                     fi_raw=self.native_client.get('/fapi/v1/fundingInfo',{},tag='c04_funding_info')
+                    finfo_ms=self._now_ms()
                     if isinstance(fi_raw,list):
                         finfo=next((x for x in fi_raw if isinstance(x,dict) and x.get('symbol')==sym),None)
                 except Exception:finfo=None
+                for _t in (prem_ms,finfo_ms):
+                    if type(_t) is int:snap_avails.append(_t)
                 cad=finfo.get('fundingIntervalHours') if isinstance(finfo,dict) else None
                 ind_pct=(float(prem['lastFundingRate'])*100.0) if (isinstance(prem,dict) and prem.get('lastFundingRate') is not None) else None
-                snap={'cadence_verified':cad is not None,'funding_interval_hours':cad,'indicative_funding_rate_pct':ind_pct,'rateType':'indicative_last_funding_rate' if ind_pct is not None else None}
+                snap_avail=max([t for t in (prem_ms,finfo_ms) if type(t) is int],default=None)
+                snap={'cadence_verified':cad is not None,'funding_interval_hours':cad,'indicative_funding_rate_pct':ind_pct,'rateType':'indicative_last_funding_rate' if ind_pct is not None else None,'retrieved_ms':snap_avail}
                 if kind=='funding':
                     settled={'status':'evaluated' if rec['rows'] else 'unavailable','rows':[{'symbol':sym,'observation':r} for r in rec['rows']]}
+            combined_avail=max(snap_avails) if snap_avails else self._now_ms()
             tool_name='targeted_positioning' if (snap is not None and kind=='funding') else 'positioning_raw'
             row={'symbol':sym,'kind':kind,'period':period,'status':'evaluated' if rec['rows'] else 'unavailable','rows':rec['rows'],'received':rec['received'],'as_of_ms':eff_as_of,'retrieved_from_cache':rec.get('retrieved_from_cache',False),'freshness_basis':'evaluated_relative_to_as_of_ms_not_source_cutoff'}
             if snap is not None:row['indicative_snapshot']=snap
             if settled is not None:row['settled_funding']=settled
-            obj,entry,tinfo=self._register_live_artifact([row],tool_name,symbol=sym,lane=period,observed_ms=obs_ms,available_ms=rec.get('retrieved_ms'),extra_prov={'kind':kind,'as_of_ms':eff_as_of,'period':period})
+            obj,entry,tinfo=self._register_live_artifact([row],tool_name,symbol=sym,lane=period,observed_ms=obs_ms,available_ms=combined_avail,extra_prov={'kind':kind,'as_of_ms':eff_as_of,'period':period,'funding_snapshot_available_ms':(snap or {}).get('retrieved_ms')})
             return {'handle':obj['handle'],'eligibility':entry['eligibility'],'coverage':obj['coverage'],'timing':tinfo,'row':row}
         if method=='live_l2_depth':
             if self.native_client is None:raise ValueError('live_native_enabled is false in this C04 workspace')
@@ -303,29 +396,44 @@ class C04Workspace:
         if method=='live_v4_primitives':
             import analytical_microstructure as am
             op=a['op'];h=a.get('handle_id');sym=a.get('symbol')
+            input_handles=list(dict.fromkeys(([h] if h else [])+list(a.get('handles') or ())+([a['oi_handle']] if a.get('oi_handle') else [])))
             def _load(hid):
                 if hid not in self.permitted_handles:raise ValueError('handle outside bound evidence scope')
                 if self.reader is None:raise ValueError('evidence reader unavailable')
                 return self.reader.artifact_unqualified(hid)['data']
+            def _lineage_finish(res):
+                in_metas=[self.reader.inspect(hid) for hid in input_handles] if (self.reader and input_handles) else []
+                in_avails=[m.get('available_ms') for m in in_metas if type(m.get('available_ms')) is int]
+                in_obs=[m.get('observed_ms') for m in in_metas if type(m.get('observed_ms')) is int]
+                all_elig=bool(in_metas) and all(m.get('eligible') for m in in_metas)
+                max_avail=max(in_avails) if in_avails else self._now_ms()
+                max_obs=max(in_obs) if in_obs else max_avail
+                lin={'dependencies':input_handles,'all_inputs_eligible':all_elig,'input_availability_ms':max_avail,'eligible_at_decision':bool(all_elig and max_avail<=self.decision_ms)}
+                out=dict(res,derived_lineage=lin)
+                if a.get('persist') and self._live_store is not None:
+                    row_out=dict(out,symbol=sym or 'MARKET',status='evaluated' if out.get('status')=='ok' else 'unavailable')
+                    obj,entry,_t=self._register_live_artifact([row_out],'live_v4_primitives',symbol=sym,lane=a.get('lane'),observed_ms=max_obs,available_ms=max_avail,authoritative=all_elig,dependencies=input_handles,extra_prov={'op':op})
+                    out['handle']=obj['handle'];out['eligibility']=entry['eligibility']
+                return out
             if op=='flow_breadth':
                 if not h:raise ValueError('flow_breadth requires handle_id')
-                return am.v4_flow_breadth(_load(h).get('rows') or [],cohorts=a.get('cohorts'))
+                return _lineage_finish(am.v4_flow_breadth(_load(h).get('rows') or [],cohorts=a.get('cohorts')))
             if op=='delta_displacement':
                 if not h or a.get('first_open') is None or a.get('last_close') is None:raise ValueError('delta_displacement requires handle_id, first_open, last_close')
                 rows=_load(h).get('rows') or []
                 card=next((r for r in rows if not sym or r.get('symbol')==sym),None)
                 if card is None:raise ValueError('no matching card in handle')
-                return am.v4_delta_displacement(card,a['first_open'],a['last_close'])
+                return _lineage_finish(am.v4_delta_displacement(card,a['first_open'],a['last_close']))
             if op=='poc_migration':
                 if not a.get('handles'):raise ValueError('poc_migration requires handles list')
                 profs=[r for hid in a['handles'] for r in (_load(hid).get('rows') or []) if not sym or r.get('symbol')==sym]
-                return am.poc_migration_velocity(profs)
+                return _lineage_finish(am.poc_migration_velocity(profs))
             if op=='lvn_zones':
                 if not h:raise ValueError('lvn_zones requires handle_id')
                 rows=_load(h).get('rows') or []
                 card=next((r for r in rows if not sym or r.get('symbol')==sym),None)
                 if card is None:raise ValueError('no matching card in handle')
-                return am.lvn_zones(card.get('levels') or [],low_volume_fraction=a.get('low_volume_fraction',0.4))
+                return _lineage_finish(am.lvn_zones(card.get('levels') or [],low_volume_fraction=a.get('low_volume_fraction',0.4)))
             if op=='developing_structure':
                 if not sym:raise ValueError('developing_structure requires symbol')
                 loaded=_load(h) if h else None
@@ -340,7 +448,7 @@ class C04Workspace:
                 else:
                     cut=self.decision_ms
                 prof=next((r for r in (loaded.get('rows') or []) if r.get('symbol')==sym),None) if (loaded and (loaded.get('provenance') or {}).get('tool')!='live_price_and_bars') else None
-                return am.developing_structure(bars,profile=prof,cutoff_ms=cut,recent_bars=a.get('recent_bars'))
+                return _lineage_finish(am.developing_structure(bars,profile=prof,cutoff_ms=cut,recent_bars=a.get('recent_bars')))
             if op=='flow_oi_co_movement':
                 if not h or not a.get('oi_handle'):raise ValueError('flow_oi_co_movement requires handle_id and oi_handle')
                 frows=[r for r in (_load(h).get('rows') or []) if not sym or r.get('symbol')==sym]
@@ -348,7 +456,7 @@ class C04Workspace:
                 orows=[r for r in (o_art.get('rows') or []) if not sym or r.get('symbol')==sym]
                 # Unwrap live_positioning nested rows if present
                 if len(orows)==1 and isinstance(orows[0].get('rows'),list):orows=orows[0]['rows']
-                return am.flow_oi_co_movement(frows,orows,bucket_ms=a.get('bucket_ms'))
+                return _lineage_finish(am.flow_oi_co_movement(frows,orows,bucket_ms=a.get('bucket_ms')))
             raise ValueError(f'unsupported live_v4_primitives op: {op!r}')
         if method=='validate_draft':
             d=a['draft']

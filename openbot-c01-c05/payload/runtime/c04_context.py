@@ -163,9 +163,10 @@ class EvidenceReader:
             registry_ok=e.get('eligibility') in ('eligible_authoritative','complete_reconciled') and e.get('status') not in ist.INELIGIBLE_STATUSES
             dep_results={d:self.inspect(d)['eligible'] for d in deps}
             eligible=bool(registry_ok and valid_status and rows_ok and (not profile or status=='complete_reconciled') and all(dep_results.values()))
+            avail_ms = e.get('available_ms') if e.get('available_ms') is not None else (prov.get('available_ms') if prov.get('available_ms') is not None else prov.get('retrieved_ms'))
             result={'status':status,'eligible':eligible,'profile':profile,'dependencies':deps,'dependency_eligibility':dep_results,
                     'archive_run_id':e['archive_run_id'],'source_path':e['source_path'],'sha256':e['sha256'],
-                    'cutoff_ms':clocks[0],'observed_ms':clocks[1],
+                    'cutoff_ms':clocks[0],'observed_ms':clocks[1],'available_ms':avail_ms,
                     'live_observed_ms':live_obs,'post_cutoff_live':bool(live_obs is not None and live_obs > clocks[0])}
             if not eligible: result['limitation']='not authoritative; do not use as validated decision boundary'
         except (KeyError,ValueError,OSError,TypeError,AttributeError) as exc:

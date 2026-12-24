@@ -1,0 +1,395 @@
+"""C05 Architecture D individualized strategy compilation contract & batch planner (P04, Blueprint §3.1).
+
+Preserves WP1 `c05_schema.py` (`openbot-c05-plan-v1`) untouched for backward
+compatibility while introducing `openbot-c05-plan-v2`:
+- Configurable batching of related/correlated/same-book opportunities (default 2-4 per call).
+- Dispositions: prepare | monitor_only | suspend | reject (never forces a trade plan).
+- Flexible entry styles + justified elastic tolerances + missed-move cancellation guard.
+- Three independent clocks: entry_expiry_ts, reassessment_deadline_ts, position_management_horizon_ts.
+- Liquidity-sensitive reference_notional_usd within configured [min, max] bounds (no forced buckets).
+- Revisable market_dependency_profile (btc_sensitivity, eth_sensitivity, regime_assumptions, shock_routing_hints).
+- Strategy-specific worker autonomy, wake triggers (adaptive cooldowns, no fixed per-plan cap),
+  and deterministic fallback behavior (including open-position protective action).
+- Structured Kleene 3-valued expressions reused from c05_schema (zero arbitrary executable code).
+- Hard structural lock: execution_authorized=False.
+
+Continuous Tier 1/2/3 runtime, portfolio coordinator, and shadow execution
+lifecycle are deferred to P05.
+"""
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import re
+from decimal import Decimal
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+
+import c05_schema as ws1
+
+PLAN_V2_SCHEMA = 'openbot-c05-plan-v2'
+BATCH_SCHEMA = 'openbot-c05-compilation-batch-v1'
+DISPOSITIONS_V2 = frozenset(('prepare', 'monitor_only', 'suspend', 'reject'))
+ENTRY_STYLES = frozenset(('limit', 'confirmation', 'breakout_acceptance', 'retest', 'staged', 'adaptive'))
+ORDER_TYPES = frozenset(('limit', 'market', 'stop_limit', 'staged'))
+SENSITIVITIES = frozenset(('high_positive', 'moderate_positive', 'inverse', 'low_idiosyncratic'))
+MANAGEMENT_ACTIONS = frozenset(('HOLD', 'PARTIAL_EXIT', 'MOVE_PROTECTION', 'REDUCE', 'EXIT', 'REASSESS', 'TIME_STOP'))
+FALLBACK_OPEN_ACTIONS = frozenset(('hold_protective_stop', 'tighten_to_breakeven', 'reduce_position', 'exit_position'))
+DEFAULT_CONFIG = {
+    'batch_size_min': 2,
+    'batch_size_max': 4,
+    'min_notional_usd': 100.0,
+    'max_notional_usd': 250_000.0,
+    'assumed_maker_bps': 2.0,
+    'assumed_taker_bps': 5.0,
+    'execution_authorized': False,
+}
+_HANDLE32 = re.compile(r'^[a-f0-9]{32}$')
+
+
+def _finite_pos(val: Any, name: str) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or not (val > 0) or val != val or val == float('inf'):
+        raise ValueError(f'{name} must be positive finite number')
+    return float(val)
+
+
+def _finite_nonneg(val: Any, name: str) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or val < 0 or val != val or val == float('inf'):
+        raise ValueError(f'{name} must be nonnegative finite number')
+    return float(val)
+
+
+def _plan_key(bundle_id: str, opportunity_id: str, scenario_id: Optional[str]) -> str:
+    raw = json.dumps({'b': bundle_id, 'o': opportunity_id, 's': scenario_id}, sort_keys=True, separators=(',', ':'))
+    return 'c05p-' + hashlib.sha256(raw.encode('utf-8')).hexdigest()[:24]
+
+
+def normalize_compiler_config(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    out = dict(DEFAULT_CONFIG)
+    if cfg:
+        for k in ('batch_size_min', 'batch_size_max', 'min_notional_usd', 'max_notional_usd',
+                  'assumed_maker_bps', 'assumed_taker_bps'):
+            if k in cfg and cfg[k] is not None:
+                out[k] = cfg[k]
+    if cfg and cfg.get('execution_authorized') is True:
+        raise ValueError('hard lock violation: execution_authorized must remain false')
+    out['execution_authorized'] = False
+    bmin = int(out['batch_size_min'])
+    bmax = int(out['batch_size_max'])
+    if bmin < 1 or bmax < bmin:
+        raise ValueError('invalid batch_size_min/batch_size_max')
+    out['batch_size_min'], out['batch_size_max'] = bmin, bmax
+    if _finite_pos(out['min_notional_usd'], 'min_notional_usd') > _finite_pos(out['max_notional_usd'], 'max_notional_usd'):
+        raise ValueError('min_notional_usd cannot exceed max_notional_usd')
+    _finite_nonneg(out['assumed_maker_bps'], 'assumed_maker_bps')
+    _finite_nonneg(out['assumed_taker_bps'], 'assumed_taker_bps')
+    return out
+
+
+def plan_compilation_batches(
+    handover: Dict[str, Any],
+    *,
+    config: Optional[Dict[str, Any]] = None,
+    shared_regime_context: Optional[Dict[str, Any]] = None,
+    surviving_plans_summary: Optional[List[Dict[str, Any]]] = None,
+) -> List[Dict[str, Any]]:
+    """Group related C04 opportunities into configurable batches (default 2-4 per call).
+
+    Groups by shared cluster_id/book first so correlated opportunities share
+    BTC/ETH regime and portfolio context once per call while preserving
+    individualized per-opportunity compilation.
+    """
+    if handover.get('schema') != 'openbot-c05-wp2-handover-v1':
+        raise ValueError(f"unexpected handover schema: {handover.get('schema')!r}")
+    if handover.get('execution_authorized') is not False:
+        raise ValueError('hard lock violation: execution_authorized must be false')
+    cfg = normalize_compiler_config(config)
+    max_sz = cfg['batch_size_max']
+    bundle_id = handover['bundle_id']
+
+    # Group by primary cluster_id (or book/horizon fallback), deterministic ordering.
+    groups: Dict[str, List[Dict[str, Any]]] = {}
+    for opp in handover.get('opportunities') or ():
+        if not isinstance(opp, dict):
+            continue
+        clusters = opp.get('cluster_ids') or []
+        hp = opp.get('horizon_profile') or {}
+        if clusters:
+            gkey = f'cluster:{clusters[0]}'
+        elif hp.get('book'):
+            gkey = f"book:{hp['book']}"
+        else:
+            gkey = f"horizon:{opp.get('horizon') or 'general'}"
+        groups.setdefault(gkey, []).append(opp)
+
+    batches: List[Dict[str, Any]] = []
+    idx = 0
+    for gkey in sorted(groups.keys()):
+        items = sorted(groups[gkey], key=lambda o: (o.get('symbol') or '', o.get('opportunity_id') or ''))
+        for i in range(0, len(items), max_sz):
+            chunk = items[i:i + max_sz]
+            idx += 1
+            batches.append({
+                'schema': BATCH_SCHEMA,
+                'batch_id': f'{bundle_id}-b{idx:03d}',
+                'bundle_id': bundle_id,
+                'group_key': gkey,
+                'opportunity_ids': [o.get('opportunity_id') for o in chunk],
+                'opportunities': copy.deepcopy(chunk),
+                'shared_context': {
+                    'source_run_id': handover.get('source_run_id'),
+                    'c04_run_id': handover.get('c04_run_id'),
+                    'state_revision': handover.get('state_revision'),
+                    'decision_ms': handover.get('decision_ms'),
+                    'live_output_dir': handover.get('live_output_dir'),
+                    'live_handles': list(handover.get('live_handles') or ()),
+                    'regime_context': copy.deepcopy(shared_regime_context or {}),
+                    'surviving_plans_summary': copy.deepcopy(surviving_plans_summary or []),
+                },
+                'compiler_config': cfg,
+                'execution_authorized': False,
+            })
+    return batches
+
+
+def validate_plan_v2(
+    plan: Dict[str, Any],
+    *,
+    bundle_id: str,
+    decision_ms: int,
+    config: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Validate an individualized Architecture D (`openbot-c05-plan-v2`) strategy plan.
+
+    Enforces correctness invariants (no arbitrary executable code, hard
+    execution_authorized=False, three independent clocks, notional bounds,
+    explicit fallback, structured AST expressions) without imposing rigid
+    R:R cutoffs, universal 8h expiry, uniform templates, or per-plan caps.
+    """
+    cfg = normalize_compiler_config(config)
+    errors: List[Dict[str, str]] = []
+
+    def err(path: str, msg: str):
+        errors.append({'path': path, 'message': msg})
+
+    if not isinstance(plan, dict):
+        return {'valid': False, 'errors': [{'path': 'plan', 'message': 'must be dict'}], 'execution_authorized': False}
+    if plan.get('execution_authorized') is not False:
+        err('execution_authorized', 'hard lock: must be strictly false')
+    if plan.get('schema') != PLAN_V2_SCHEMA:
+        err('schema', f'expected {PLAN_V2_SCHEMA}')
+    disp = plan.get('disposition')
+    if disp not in DISPOSITIONS_V2:
+        err('disposition', f'must be one of {sorted(DISPOSITIONS_V2)}')
+    if plan.get('bundle_id') != bundle_id:
+        err('bundle_id', 'must match authoritative handover bundle_id')
+    oid = plan.get('opportunity_id')
+    sym = plan.get('symbol')
+    if not isinstance(oid, str) or not oid.strip():
+        err('opportunity_id', 'required nonempty string')
+    if not isinstance(sym, str) or not ws1.SYMBOL.fullmatch(sym):
+        err('symbol', 'canonical symbol required')
+    if not isinstance(plan.get('rationale'), str) or not plan['rationale'].strip():
+        err('rationale', 'nonempty rationale required')
+
+    # Live evidence handles that C05 independently fetched (optional list of 32-hex handles).
+    for i, h in enumerate(plan.get('live_evidence_handles') or ()):
+        if not isinstance(h, str) or not _HANDLE32.fullmatch(h):
+            err(f'live_evidence_handles.{i}', 'must be 32-hex handle')
+
+    # Reject any code-execution escape hatches outright.
+    for forbidden_k in ('code', 'python_code', 'eval', 'exec', 'script', 'shell_cmd', 'sql'):
+        if forbidden_k in plan:
+            err(forbidden_k, 'arbitrary executable code is prohibited in V1/P04 plans')
+
+    # Non-prepare dispositions (monitor_only / suspend / reject) need rationale, not forced trade fields.
+    if disp in ('suspend', 'reject'):
+        return {
+            'valid': not errors,
+            'plan_id': _plan_key(bundle_id, oid or '', plan.get('scenario_id')),
+            'disposition': disp,
+            'errors': errors,
+            'execution_authorized': False,
+        }
+
+    # --- Three independent clocks (NO universal 8h expiry!) ---
+    clocks = plan.get('clocks')
+    if not isinstance(clocks, dict):
+        err('clocks', 'required object with entry_expiry_ts, reassessment_deadline_ts, position_management_horizon_ts')
+    else:
+        for ck in ('entry_expiry_ts', 'reassessment_deadline_ts', 'position_management_horizon_ts'):
+            cv = clocks.get(ck)
+            if type(cv) is not int or cv <= decision_ms:
+                err(f'clocks.{ck}', f'must be integer ms > decision_ms ({decision_ms})')
+        # Independence invariant: position_management_horizon_ts is explicitly allowed
+        # to exceed entry_expiry_ts (never blindly closing an active winner on entry expiry!).
+
+    # --- Revisable market dependency profile ---
+    dep = plan.get('market_dependency_profile')
+    if not isinstance(dep, dict):
+        err('market_dependency_profile', 'required object')
+    else:
+        if dep.get('btc_sensitivity') not in SENSITIVITIES:
+            err('market_dependency_profile.btc_sensitivity', f'must be one of {sorted(SENSITIVITIES)}')
+        if dep.get('eth_sensitivity') not in SENSITIVITIES:
+            err('market_dependency_profile.eth_sensitivity', f'must be one of {sorted(SENSITIVITIES)}')
+        if not isinstance(dep.get('regime_assumptions'), str) or not dep['regime_assumptions'].strip():
+            err('market_dependency_profile.regime_assumptions', 'nonempty text required')
+        if type(dep.get('dependency_revision', 1)) is not int or dep.get('dependency_revision', 1) < 1:
+            err('market_dependency_profile.dependency_revision', 'positive integer required')
+
+    # --- Strategy-specific worker autonomy, wake triggers & deterministic fallback ---
+    auto = plan.get('worker_autonomy')
+    if not isinstance(auto, dict) or not isinstance(auto.get('authorized_actions'), list):
+        err('worker_autonomy', 'required object with authorized_actions list')
+    wakes = plan.get('wake_triggers')
+    if not isinstance(wakes, dict):
+        err('wake_triggers', 'required object')
+    else:
+        if 'max_consultations_per_plan' in wakes:
+            err('wake_triggers.max_consultations_per_plan', 'fixed per-plan consultation caps are prohibited; use adaptive_cooldown_ms')
+        cd = wakes.get('adaptive_cooldown_ms')
+        if cd is not None and (type(cd) is not int or cd < 0):
+            err('wake_triggers.adaptive_cooldown_ms', 'nonnegative integer ms required')
+    fb = plan.get('fallback_behavior')
+    if not isinstance(fb, dict):
+        err('fallback_behavior', 'required deterministic fallback object')
+    else:
+        if fb.get('open_position_protective_action') not in FALLBACK_OPEN_ACTIONS:
+            err('fallback_behavior.open_position_protective_action', f'must be one of {sorted(FALLBACK_OPEN_ACTIONS)}')
+        if not isinstance(fb.get('pre_entry_rule'), str) or not fb['pre_entry_rule'].strip():
+            err('fallback_behavior.pre_entry_rule', 'nonempty deterministic rule text required')
+
+    # --- Structured metrics & expressions (reuse c05_schema AST validator!) ---
+    metrics_map: Dict[str, Any] = {}
+    for i, m in enumerate(plan.get('metrics') or ()):
+        try:
+            ws1.validate_metric(m, f'metrics.{i}')
+            metrics_map[m['id']] = m
+        except ws1.ContractError as exc:
+            err(exc.item['path'], exc.item['message'])
+    count = [0]
+    for expr_field in ('confirmation_expr', 'invalidation_expr'):
+        expr = plan.get(expr_field)
+        if expr is not None:
+            try:
+                ws1.expression(expr, metrics_map, expr_field, count)
+            except ws1.ContractError as exc:
+                err(exc.item['path'], exc.item['message'])
+
+    if disp == 'monitor_only':
+        return {
+            'valid': not errors,
+            'plan_id': _plan_key(bundle_id, oid or '', plan.get('scenario_id')),
+            'disposition': disp,
+            'errors': errors,
+            'execution_authorized': False,
+        }
+
+    # --- Full `prepare` plan checks ---
+    if not isinstance(plan.get('hypothesis'), str) or not plan['hypothesis'].strip():
+        err('hypothesis', 'nonempty hypothesis required')
+    ep = plan.get('entry_policy')
+    if not isinstance(ep, dict):
+        err('entry_policy', 'required object for prepare disposition')
+    else:
+        if ep.get('style') not in ENTRY_STYLES:
+            err('entry_policy.style', f'must be one of {sorted(ENTRY_STYLES)}')
+        try:
+            rlo = _finite_pos(ep.get('region_low'), 'entry_policy.region_low')
+            rhi = _finite_pos(ep.get('region_high'), 'entry_policy.region_high')
+            if rlo > rhi:
+                err('entry_policy.region_low', 'region_low must be <= region_high')
+        except ValueError as exc:
+            err('entry_policy', str(exc))
+        et = ep.get('elastic_tolerance')
+        if et is not None:
+            if not isinstance(et, dict) or not et.get('rationale'):
+                err('entry_policy.elastic_tolerance', 'must include justification rationale')
+        mmc = ep.get('missed_move_cancel')
+        if not isinstance(mmc, dict) or not (mmc.get('max_chase_level') is not None or mmc.get('min_remaining_r_ratio') is not None):
+            err('entry_policy.missed_move_cancel', 'explicit missed_move_cancel guard (max_chase_level or min_remaining_r_ratio) required')
+        if not isinstance(ep.get('remaining_opportunity_eval'), str) or not ep['remaining_opportunity_eval'].strip():
+            err('entry_policy.remaining_opportunity_eval', 'explicit remaining-opportunity evaluation required')
+
+    sz = plan.get('sizing_and_costs')
+    if not isinstance(sz, dict):
+        err('sizing_and_costs', 'required object for prepare disposition')
+    else:
+        try:
+            notional = _finite_pos(sz.get('reference_notional_usd'), 'reference_notional_usd')
+            if not (cfg['min_notional_usd'] <= notional <= cfg['max_notional_usd']):
+                err('sizing_and_costs.reference_notional_usd',
+                    f"outside configured bounds [{cfg['min_notional_usd']}, {cfg['max_notional_usd']}]")
+        except ValueError as exc:
+            err('sizing_and_costs.reference_notional_usd', str(exc))
+        try:
+            _finite_pos(sz.get('max_dollar_risk_usd'), 'max_dollar_risk_usd')
+        except ValueError as exc:
+            err('sizing_and_costs.max_dollar_risk_usd', str(exc))
+        if sz.get('order_type') not in ORDER_TYPES:
+            err('sizing_and_costs.order_type', f'must be one of {sorted(ORDER_TYPES)}')
+        if sz.get('fee_source') != 'assumed_config':
+            err('sizing_and_costs.fee_source', 'must be "assumed_config"')
+        if sz.get('verified_account_fees') is not None:
+            err('sizing_and_costs.verified_account_fees', 'must remain null until real account fees are verified')
+
+    mgmt = plan.get('management_rules')
+    if not isinstance(mgmt, list) or not mgmt:
+        err('management_rules', 'nonempty list of individualized management rules required (REVIEW-only retired)')
+    else:
+        for i, mr in enumerate(mgmt):
+            if not isinstance(mr, dict) or mr.get('action') not in MANAGEMENT_ACTIONS:
+                err(f'management_rules.{i}', f'action must be one of {sorted(MANAGEMENT_ACTIONS)}')
+
+    return {
+        'valid': not errors,
+        'plan_id': _plan_key(bundle_id, oid or '', plan.get('scenario_id')),
+        'disposition': disp,
+        'errors': errors,
+        'execution_authorized': False,
+    }
+
+
+def compile_batch(
+    batch: Dict[str, Any],
+    *,
+    compiler_fn: Callable[[Dict[str, Any]], List[Dict[str, Any]]],
+    existing_plan_ids: Optional[Iterable[str]] = None,
+) -> Dict[str, Any]:
+    """Run an LLM compiler callback on one batch and validate each plan individually.
+
+    Preserves individualized reasoning per opportunity and prevents duplicate
+    plan emission on handover recovery via `existing_plan_ids`.
+    """
+    if batch.get('schema') != BATCH_SCHEMA or batch.get('execution_authorized') is not False:
+        raise ValueError('invalid or unauthorized compilation batch')
+    cfg = normalize_compiler_config(batch.get('compiler_config'))
+    bundle_id = batch['bundle_id']
+    decision_ms = int(batch['shared_context']['decision_ms'])
+    seen = set(existing_plan_ids or ())
+    proposals = compiler_fn(copy.deepcopy(batch))
+    if not isinstance(proposals, list):
+        raise ValueError('compiler_fn must return a list of plan objects')
+    accepted = []
+    rejected = []
+    skipped_duplicates = []
+    for prop in proposals:
+        res = validate_plan_v2(prop, bundle_id=bundle_id, decision_ms=decision_ms, config=cfg)
+        pid = res.get('plan_id')
+        if pid in seen:
+            skipped_duplicates.append(pid)
+            continue
+        if res['valid']:
+            seen.add(pid)
+            accepted.append({**copy.deepcopy(prop), 'plan_id': pid, 'execution_authorized': False})
+        else:
+            rejected.append({'plan_id': pid, 'opportunity_id': (prop or {}).get('opportunity_id'), 'errors': res['errors']})
+    return {
+        'batch_id': batch['batch_id'],
+        'bundle_id': bundle_id,
+        'accepted_plans': accepted,
+        'rejected_plans': rejected,
+        'skipped_duplicates': skipped_duplicates,
+        'execution_authorized': False,
+    }
