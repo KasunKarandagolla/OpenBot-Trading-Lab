@@ -30,7 +30,9 @@ from pathlib import Path
 
 import comp01_core as core
 
-DEFAULT_DAILY_TARGET_BYTES = 150 * 1024 * 1024
+# Original mobile-data requirement is decimal 150 MB/day (150,000,000 B = 143.05 MiB/day),
+# matching Collector V4's runbook (`<= 150 MB OS-measured`, `120 MB` soft / `135 MB` hard app).
+DEFAULT_DAILY_TARGET_BYTES = 150_000_000
 
 
 def _ms(value, name):
@@ -139,7 +141,8 @@ def _measured_bytes(value, name):
 
 def combined_bandwidth(v4_summary=None, native_summary=None, llm_bytes=None,
                        daily_target_bytes=DEFAULT_DAILY_TARGET_BYTES,
-                       native_window_ms=None, llm_window_ms=None):
+                       native_window_ms=None, llm_window_ms=None,
+                       estimated_overhead_bytes=None):
     """Measured-only bandwidth across V4 plugin, native REST and LLM.
 
     Sources must be disjoint for the caller (e.g. do not pass both a ledger
@@ -163,6 +166,7 @@ def combined_bandwidth(v4_summary=None, native_summary=None, llm_bytes=None,
         if native_rx is None and isinstance(native_summary.get('domains'), dict):
             native_rx = sum(int(v.get('bytes_rx', 0)) for v in native_summary['domains'].values())
     llm = _measured_bytes(llm_bytes, 'llm_bytes')
+    est_overhead = _measured_bytes(estimated_overhead_bytes, 'estimated_overhead_bytes')
     parts = {'collector_v4_rx_bytes': v4_rx, 'native_rx_bytes': native_rx, 'llm_bytes': llm}
     windows = {
         'collector_v4_rx_bytes': (v4_summary or {}).get('window_ms'),
@@ -175,6 +179,9 @@ def combined_bandwidth(v4_summary=None, native_summary=None, llm_bytes=None,
     return {
         **parts,
         'bytes_basis': 'measured_only_unknown_sizes_excluded',
+        'measured_payload_bytes': total,
+        'estimated_overhead_bytes': est_overhead,
+        'llm_usage_status': 'measured' if llm is not None else 'unavailable_from_host',
         'total_measured_bytes': total,
         'total_measured_mb': round(total / 1_000_000, 6),
         'total_measured_mib': round(total / 1_048_576, 6),

@@ -200,6 +200,8 @@ CREATE TABLE IF NOT EXISTS host_requests (
     completed_ms INTEGER,
     deadline_ms INTEGER,
     claimant TEXT,
+    claim_epoch INTEGER NOT NULL DEFAULT 0,
+    attempt_count INTEGER NOT NULL DEFAULT 0,
     staleness_snapshot_json TEXT,
     packet_json TEXT NOT NULL,
     response_json TEXT,
@@ -291,7 +293,12 @@ class C05StateStore:
             cols = {r[1] for r in conn.execute('PRAGMA table_info(consultation_budget)').fetchall()}
             if 'usage_basis' not in cols:
                 conn.execute("ALTER TABLE consultation_budget ADD COLUMN usage_basis TEXT NOT NULL DEFAULT 'estimated_unmeasured_host'")
-                conn.commit()
+            hcols = {r[1] for r in conn.execute('PRAGMA table_info(host_requests)').fetchall()}
+            if 'claim_epoch' not in hcols:
+                conn.execute("ALTER TABLE host_requests ADD COLUMN claim_epoch INTEGER NOT NULL DEFAULT 0")
+            if 'attempt_count' not in hcols:
+                conn.execute("ALTER TABLE host_requests ADD COLUMN attempt_count INTEGER NOT NULL DEFAULT 0")
+            conn.commit()
         finally:
             conn.close()
 
@@ -973,6 +980,8 @@ class C05StateStore:
             'completed_ms': row['completed_ms'],
             'deadline_ms': row['deadline_ms'],
             'claimant': row['claimant'],
+            'claim_epoch': int(row['claim_epoch']) if 'claim_epoch' in row.keys() else 0,
+            'attempt_count': int(row['attempt_count']) if 'attempt_count' in row.keys() else 0,
             'staleness_snapshot': json.loads(row['staleness_snapshot_json']) if row['staleness_snapshot_json'] else None,
             'packet': json.loads(row['packet_json']),
             'response': json.loads(row['response_json']) if row['response_json'] else None,
@@ -1064,8 +1073,64 @@ class C05StateStore:
         now = _now_ms() if ts_ms is None else int(ts_ms)
         with self._tx() as conn:
             cur = conn.execute(
-                "UPDATE host_requests SET status='claimed', claimed_ms=?, claimant=? WHERE request_id=? AND status='pending'",
+                "UPDATE host_requests SET status='claimed', claimed_ms=?, claimant=?, "
+                "claim_epoch=claim_epoch+1, attempt_count=attempt_count+1 "
+                "WHERE request_id=? AND status='pending'",
                 (now, str(claimant), request_id),
+            )
+            if cur.rowcount != 1:
+                return None
+            row = conn.execute('SELECT * FROM host_requests WHERE request_id=?', (request_id,)).fetchone()
+            return self._row_to_host_request(row)
+
+    def requeue_stale_claims(
+        self, *, lease_timeout_ms: int = 300_000, now_ms: Optional[int] = None
+    ) -> List[Dict[str, Any]]:
+        """Recover interrupted host requests stuck in `claimed` past lease_timeout_ms.
+
+        Only requeues claims that have NOT expired past `deadline_ms`, increments
+        `claim_epoch` to fence off late responses from the crashed claimant, and
+        preserves `budget_id` and `staleness_snapshot` intact.
+        """
+        now = _now_ms() if now_ms is None else int(now_ms)
+        cutoff = now - int(lease_timeout_ms)
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT request_id FROM host_requests "
+                "WHERE status='claimed' AND claimed_ms IS NOT NULL AND claimed_ms < ? "
+                "AND (deadline_ms IS NULL OR deadline_ms >= ?)",
+                (cutoff, now),
+            ).fetchall()
+            requeued = []
+            for r in rows:
+                conn.execute(
+                    "UPDATE host_requests SET status='pending', claimant=NULL, claimed_ms=NULL, "
+                    "claim_epoch=claim_epoch+1, error='requeued_stale_claim' WHERE request_id=?",
+                    (r['request_id'],),
+                )
+                requeued.append(self._row_to_host_request(
+                    conn.execute('SELECT * FROM host_requests WHERE request_id=?', (r['request_id'],)).fetchone()
+                ))
+            return requeued
+
+    def release_host_request(
+        self, request_id: str, *, claimant: Optional[str] = None,
+        expected_claim_epoch: Optional[int] = None, reason: str = 'released_by_claimant',
+    ) -> Optional[Dict[str, Any]]:
+        """Explicitly return a claimed request to pending (fenced by claim_epoch if supplied)."""
+        with self._tx() as conn:
+            clauses = ["request_id=?", "status='claimed'"]
+            params: List[Any] = [request_id]
+            if claimant is not None:
+                clauses.append("claimant=?")
+                params.append(str(claimant))
+            if expected_claim_epoch is not None:
+                clauses.append("claim_epoch=?")
+                params.append(int(expected_claim_epoch))
+            cur = conn.execute(
+                f"UPDATE host_requests SET status='pending', claimant=NULL, claimed_ms=NULL, "
+                f"claim_epoch=claim_epoch+1, error=? WHERE {' AND '.join(clauses)}",
+                [str(reason)[:240], *params],
             )
             if cur.rowcount != 1:
                 return None
@@ -1080,33 +1145,45 @@ class C05StateStore:
         usage: Optional[Dict[str, Any]] = None,
         host_meta: Optional[Dict[str, Any]] = None,
         status: str = 'completed',
+        expected_claim_epoch: Optional[int] = None,
         ts_ms: Optional[int] = None,
     ) -> Dict[str, Any]:
         now = _now_ms() if ts_ms is None else int(ts_ms)
         with self._tx() as conn:
+            clauses = ["request_id=?", "status IN ('pending','claimed')"]
+            params: List[Any] = [request_id]
+            if expected_claim_epoch is not None:
+                clauses.append("claim_epoch=?")
+                params.append(int(expected_claim_epoch))
             cur = conn.execute(
-                "UPDATE host_requests SET status=?, completed_ms=?, response_json=?, usage_json=?, host_meta_json=? "
-                "WHERE request_id=? AND status IN ('pending','claimed')",
-                (
+                f"UPDATE host_requests SET status=?, completed_ms=?, response_json=?, usage_json=?, host_meta_json=? "
+                f"WHERE {' AND '.join(clauses)}",
+                [
                     status, now, _dumps(response),
                     _dumps(usage) if usage is not None else None,
                     _dumps(host_meta) if host_meta is not None else None,
-                    request_id,
-                ),
+                    *params,
+                ],
             )
             if cur.rowcount != 1:
-                raise C05StateError(f'host_request not pending/claimed: {request_id}')
+                raise C05StateError(f'host_request not pending/claimed or claim_epoch mismatch: {request_id}')
             row = conn.execute('SELECT * FROM host_requests WHERE request_id=?', (request_id,)).fetchone()
             return self._row_to_host_request(row)
 
     def fail_host_request(
-        self, request_id: str, *, error: str, status: str = 'failed', ts_ms: Optional[int] = None
+        self, request_id: str, *, error: str, status: str = 'failed',
+        expected_claim_epoch: Optional[int] = None, ts_ms: Optional[int] = None,
     ) -> Optional[Dict[str, Any]]:
         now = _now_ms() if ts_ms is None else int(ts_ms)
         with self._tx() as conn:
+            clauses = ["request_id=?", "status IN ('pending','claimed')"]
+            params: List[Any] = [request_id]
+            if expected_claim_epoch is not None:
+                clauses.append("claim_epoch=?")
+                params.append(int(expected_claim_epoch))
             cur = conn.execute(
-                "UPDATE host_requests SET status=?, completed_ms=?, error=? WHERE request_id=? AND status IN ('pending','claimed')",
-                (status, now, str(error)[:500], request_id),
+                f"UPDATE host_requests SET status=?, completed_ms=?, error=? WHERE {' AND '.join(clauses)}",
+                [status, now, str(error)[:500], *params],
             )
             if cur.rowcount != 1:
                 return None

@@ -29,14 +29,17 @@ import argparse
 from collections import deque
 import concurrent.futures
 import copy
+from datetime import datetime, timezone
 import hashlib
 import hmac
 import json
+import os
 from pathlib import Path
 import threading
 import time
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 import urllib.request
+import uuid
 
 import c03_acquisition as acq
 import c05_compiler as compiler
@@ -223,12 +226,23 @@ class C05WorkerLoop:
     def current_tick_interval_s(self) -> float:
         return float(self.tier_intervals_s.get(self.current_monitoring_tier(), 15.0))
 
-    def _notify_webhook(self, req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        """Best-effort signed webhook nudge to an OpenBot webhook routine (never blocks Tier 1)."""
+    def _notify_webhook(self, req: Dict[str, Any], *, delivery_id: Optional[str] = None, now_s: Optional[int] = None) -> Optional[Dict[str, Any]]:
+        """Signed webhook nudge matching OpenBot's exact webhook-routine HMAC contract.
+
+        Headers:
+          - `x-openbot-timestamp`: Unix seconds (within 300s of host clock)
+          - `x-openbot-delivery-id`: unique ID per event (letter/digit first)
+          - `x-openbot-signature`: `sha256=<HMAC-SHA256("<ts>.<delivery_id>.<body_bytes>")>`
+        Never blocks Tier 1 execution and never logs the signing secret.
+        """
         if not self.webhook_url:
             return None
-        payload = json.dumps({
+        ts_s = int(time.time()) if now_s is None else int(now_s)
+        occ_iso = datetime.fromtimestamp(ts_s, tz=timezone.utc).isoformat(timespec='seconds').replace('+00:00', 'Z')
+        did = delivery_id or f"c05-{req['request_id']}-{uuid.uuid4().hex[:8]}"
+        body_obj = {
             'type': f"c05.{req['kind']}",
+            'occurredAt': occ_iso,
             'data': {
                 'request_id': req['request_id'],
                 'kind': req['kind'],
@@ -237,19 +251,26 @@ class C05WorkerLoop:
                 'bundle_id': req.get('bundle_id'),
                 'db_path': str(self.runtime.store.path),
                 'deadline_ms': req.get('deadline_ms'),
+                'attempt_count': int(req.get('attempt_count') or 0),
                 'execution_authorized': False,
             },
-        }, separators=(',', ':')).encode('utf-8')
-        headers = {'Content-Type': 'application/json'}
+        }
+        payload = json.dumps(body_obj, separators=(',', ':')).encode('utf-8')
+        headers = {
+            'Content-Type': 'application/json',
+            'x-openbot-timestamp': str(ts_s),
+            'x-openbot-delivery-id': did,
+        }
         if self.webhook_secret:
-            sig = hmac.new(self.webhook_secret.encode('utf-8'), payload, hashlib.sha256).hexdigest()
-            headers['X-OpenBot-Signature'] = f'sha256={sig}'
+            msg = f'{ts_s}.{did}.'.encode('utf-8') + payload
+            sig = hmac.new(self.webhook_secret.encode('utf-8'), msg, hashlib.sha256).hexdigest()
+            headers['x-openbot-signature'] = f'sha256={sig}'
         try:
             r = urllib.request.Request(self.webhook_url, data=payload, headers=headers, method='POST')
             with urllib.request.urlopen(r, timeout=5.0) as resp:
-                return {'delivered': 200 <= resp.status < 300, 'status': resp.status}
+                return {'delivered': 200 <= resp.status < 300, 'status': resp.status, 'delivery_id': did}
         except Exception as exc:
-            return {'delivered': False, 'error': f'{type(exc).__name__}:{str(exc)[:120]}'}
+            return {'delivered': False, 'error': f'{type(exc).__name__}:{str(exc)[:120]}', 'delivery_id': did}
 
     # --- Host Request Queue Producers (Non-blocking!) ---
     def enqueue_handover_for_host(self, handover_path: Any, *, c05_decision_ms: Optional[int] = None, now_ms: Optional[int] = None) -> Dict[str, Any]:
@@ -359,6 +380,7 @@ class C05WorkerLoop:
         *,
         usage: Optional[Dict[str, Any]] = None,
         host_meta: Optional[Dict[str, Any]] = None,
+        expected_claim_epoch: Optional[int] = None,
         now_ms: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Validate and commit a real OpenBot host response for c05_compile, tier2_shock, or tier3_consult."""
@@ -368,6 +390,14 @@ class C05WorkerLoop:
             raise C05StateError(f'unknown host_request: {request_id}')
         if req['status'] not in ('pending', 'claimed'):
             return {'status': 'already_finalized', 'request_status': req['status'], 'request_id': request_id, 'execution_authorized': False}
+        if expected_claim_epoch is not None and int(req['claim_epoch']) != int(expected_claim_epoch):
+            return {
+                'status': 'stale_claim_rejected',
+                'request_id': request_id,
+                'expected_claim_epoch': int(expected_claim_epoch),
+                'actual_claim_epoch': int(req['claim_epoch']),
+                'execution_authorized': False,
+            }
         lat_ms = float(now - int(req['claimed_ms'] or req['created_ms']))
         kind = req['kind']
         pkt = req['packet']
@@ -409,7 +439,8 @@ class C05WorkerLoop:
                 self.runtime.store.fail_host_request(request_id, error=f"compile_validation_failed:{res.get('rejected_plans')}", ts_ms=now)
                 return {'status': 'validation_failed', 'request_id': request_id, 'compile_result': res, 'execution_authorized': False}
             self.runtime.store.complete_host_request(
-                request_id, response=response, usage=usage, host_meta=host_meta, ts_ms=now,
+                request_id, response=response, usage=usage, host_meta=host_meta,
+                expected_claim_epoch=expected_claim_epoch, ts_ms=now,
             )
             return {'status': 'committed', 'kind': kind, 'request_id': request_id, 'compile_result': res, 'execution_authorized': False}
 
@@ -453,7 +484,8 @@ class C05WorkerLoop:
                     pid, reason='tier2_routed', episode_key=f'shock:{regime_rev}', now_ms=now,
                 ))
             self.runtime.store.complete_host_request(
-                request_id, response=response, usage=usage, host_meta=host_meta, ts_ms=now,
+                request_id, response=response, usage=usage, host_meta=host_meta,
+                expected_claim_epoch=expected_claim_epoch, ts_ms=now,
             )
             return {
                 'status': 'committed', 'kind': kind, 'request_id': request_id,
@@ -485,7 +517,8 @@ class C05WorkerLoop:
                 now_ms=now,
             )
             self.runtime.store.complete_host_request(
-                request_id, response=response, usage=usage, host_meta=host_meta, ts_ms=now,
+                request_id, response=response, usage=usage, host_meta=host_meta,
+                expected_claim_epoch=expected_claim_epoch, ts_ms=now,
             )
             return {'status': 'committed', 'kind': kind, 'request_id': request_id, 'consultation_result': res, 'execution_authorized': False}
 
@@ -631,7 +664,11 @@ class C05WorkerLoop:
                     acq_info['v4_refreshed'].append(s)
             self._last_v4_refresh_ms = now
 
-        # 3. Expire stale host requests & execute deterministic fallbacks for timed-out consultations
+        # 3. Recover interrupted stale claims, then expire past-deadline host requests
+        requeued_claims = self.runtime.store.requeue_stale_claims(lease_timeout_ms=300_000, now_ms=now)
+        if requeued_claims and self.webhook_url:
+            for rq in requeued_claims:
+                self._executor.submit(self._notify_webhook, rq)
         expired_reqs = self.runtime.store.expire_stale_host_requests(now_ms=now)
         expired_fallbacks = []
         for er in expired_reqs:
@@ -680,6 +717,7 @@ class C05WorkerLoop:
             'dispatched_wakes': dispatched_wakes,
             'shock_event': shock,
             'inbox_events': inbox_events,
+            'requeued_claims': [r['request_id'] for r in requeued_claims],
             'expired_fallbacks': expired_fallbacks,
             'pending_bg_keys': self.pending_bg_keys(),
             'execution_authorized': False,
@@ -766,6 +804,17 @@ def render_host_prompt(req: Dict[str, Any]) -> str:
     )
 
 
+def _load_webhook_secret(args: argparse.Namespace) -> Optional[str]:
+    sf = getattr(args, 'webhook_secret_file', None)
+    if sf:
+        p = Path(sf)
+        if p.is_file():
+            return p.read_text(encoding='utf-8').strip() or None
+    env_name = getattr(args, 'webhook_secret_env', None) or 'C05_WEBHOOK_SECRET'
+    val = os.environ.get(env_name, '').strip()
+    return val or None
+
+
 def _build_worker_from_args(args: argparse.Namespace) -> C05WorkerLoop:
     native_client = None
     if getattr(args, 'enable_public_network', False):
@@ -786,6 +835,7 @@ def _build_worker_from_args(args: argparse.Namespace) -> C05WorkerLoop:
         enable_ws=bool(getattr(args, 'enable_ws', False)),
         v4_refresh_interval_s=float(getattr(args, 'v4_refresh_s', 60.0)),
         webhook_url=getattr(args, 'webhook_url', None),
+        webhook_secret=_load_webhook_secret(args),
     )
 
 
@@ -802,6 +852,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     sp_run.add_argument('--enable-ws', action='store_true')
     sp_run.add_argument('--v4-refresh-s', type=float, default=60.0)
     sp_run.add_argument('--webhook-url')
+    sp_run.add_argument('--webhook-secret-env', default='C05_WEBHOOK_SECRET')
+    sp_run.add_argument('--webhook-secret-file')
     sp_run.add_argument('--max-ticks', type=int)
     sp_run.add_argument('--duration-s', type=float)
 
@@ -828,6 +880,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     sp_pr.add_argument('--db', required=True)
     sp_pr.add_argument('--request-id', required=True)
 
+    sp_rq = sub.add_parser('requeue-stale-claims', help='Recover interrupted claimed requests back to pending')
+    sp_rq.add_argument('--db', required=True)
+    sp_rq.add_argument('--lease-timeout-s', type=float, default=300.0)
+
     sp_sub = sub.add_parser('submit-response', help='Validate and commit a host LLM JSON response')
     sp_sub.add_argument('--db', required=True)
     sp_sub.add_argument('--request-id', required=True)
@@ -835,6 +891,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     sp_sub.add_argument('--bandwidth-ledger')
     sp_sub.add_argument('--model')
     sp_sub.add_argument('--claimant')
+    sp_sub.add_argument('--claim-epoch', type=int)
 
     a = p.parse_args(argv)
     worker = _build_worker_from_args(a)
@@ -865,10 +922,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                 raise C05StateError(f'unknown request_id: {a.request_id}')
             print(render_host_prompt(req))
             return 0
+        elif a.cmd == 'requeue-stale-claims':
+            rq = worker.runtime.store.requeue_stale_claims(lease_timeout_ms=int(a.lease_timeout_s * 1000))
+            out = {'requeued_count': len(rq), 'request_ids': [r['request_id'] for r in rq], 'requests': rq, 'execution_authorized': False}
         elif a.cmd == 'submit-response':
             resp = json.loads(Path(a.response_file).read_text(encoding='utf-8'))
             host_meta = {'claimant': a.claimant, 'model': a.model, 'usage_source': 'unavailable_from_openbot_host'}
-            out = worker.submit_host_response(a.request_id, resp, host_meta=host_meta)
+            out = worker.submit_host_response(a.request_id, resp, host_meta=host_meta, expected_claim_epoch=a.claim_epoch)
         else:
             raise ValueError(f'unknown command: {a.cmd}')
         print(json.dumps(out, indent=2, ensure_ascii=False))

@@ -290,8 +290,8 @@
       "bytes": 7239
     },
     "runtime/c05_runtime.py": {
-      "sha256": "f80d319aff029216dab7664428b8df92fe0b6d04ca272a00e792185c13986506",
-      "bytes": 86284
+      "sha256": "7d4c748b2295d2b1f9ece59b43a56a4a6b8cc8eb19d472925a767170ae71f1ee",
+      "bytes": 86303
     },
     "runtime/c05_schema.py": {
       "sha256": "0000d3ba7a5ecd17b723b2112099bb5cc6f031b2528a9c5cebed41494beddb2e",
@@ -302,16 +302,16 @@
       "bytes": 30418
     },
     "runtime/c05_state_store.py": {
-      "sha256": "c2c62b3048b1dd2b883e9283af313fc7e47e2b8d2204c86218df4cbb90cdcaeb",
-      "bytes": 56292
+      "sha256": "7f16fb6894cbc346ea53da3d65fbdfa1a52fa99c86d5b22543acb7a63f2f2228",
+      "bytes": 60372
     },
     "runtime/c05_store.py": {
       "sha256": "68343a7c56a449c97e9974e11fce7769ce7bef98ea61e3461b2aa2c86e87c2a3",
       "bytes": 37038
     },
     "runtime/c05_worker.py": {
-      "sha256": "f97811091c2a12d51fe2a5b75e1847529f9a34c77f41d295b96d7cea8ea9bbfa",
-      "bytes": 45754
+      "sha256": "30591b9740aa1c055dec96d2a0926c0dc9e68230d8903c0bb6789cd8ee120abc",
+      "bytes": 48955
     },
     "runtime/chart_renderer.py": {
       "sha256": "20a0cd720f40a5042a81351428ef5bb41339c55b54771b6d43298673fd960a5e",
@@ -374,16 +374,16 @@
       "bytes": 67694
     },
     "runtime/shared_evidence.py": {
-      "sha256": "f66db8bc73b3cbed8d2c145151da80a1c752011ca9abba77e5c02a1b03087768",
-      "bytes": 22087
+      "sha256": "2f0c7b74331ea0471e8e64a63162ffca757772dedbdb682d358ebcd1daadb4c1",
+      "bytes": 22590
     },
     "runtime/visual_worker.py": {
       "sha256": "4f3aa3aec829820750deecdf1529e31579d89eab82482128c875aa027202f35f",
       "bytes": 7393
     },
     "skills/openbot-c01-c04-orchestration/SKILL.md": {
-      "sha256": "4d3b711e530541300d95a600220b2ad4278f15e2fc30a5e6a30a3e789eda2b5a",
-      "bytes": 3710
+      "sha256": "85a0f654d704f548242c0c8e7ea17fe71308a89f1e3f81092fc87080c944fd88",
+      "bytes": 4018
     },
     "skills/openbot-integrated-market-research/SKILL.md": {
       "sha256": "de08d72da8b12cea55770f9c4b2c2844483efbb99b9c4ab222dafe27ba1d1042",
@@ -472,6 +472,10 @@
     "tests/test_p06a_operational_integration.py": {
       "sha256": "dc5bd533869e61a7489765cd86e2e01d385e12fc331ab553e4d9d7d33bd8f18c",
       "bytes": 24928
+    },
+    "tests/test_p06b_qualification.py": {
+      "sha256": "fe0716efd52219a979f48b996d08cbdf9d38dc1eee38e981d21304e1604cfe65",
+      "bytes": 13419
     },
     "tests/test_v11.py": {
       "sha256": "f8d22c3297daa92b10da3a4046e04cecdee0e59a480477f37f7bfd2856c160f4",

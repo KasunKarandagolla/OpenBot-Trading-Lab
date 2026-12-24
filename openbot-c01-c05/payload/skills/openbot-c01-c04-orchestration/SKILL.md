@@ -15,8 +15,10 @@ Preserve the same Market Researcher identity across Session 1 (C01–C03) and fr
 
 ## 2. C05 Strategy Compilation & Tier 2 / Tier 3 Host Consultation Bridge
 When the continuous C05 worker (`c05_worker.py run --db <c05_db> ...`) enqueues pending `host_requests` (`c05_compile`, `tier2_shock`, `tier3_consult`):
-1. Poll pending requests: `c05_worker.py poll-requests --db <c05_db> --status pending`.
-2. Claim a request atomically: `c05_worker.py claim-request --db <c05_db> --request-id <id> --claimant <agent_id>`.
-3. Render the compact JSON-only prompt: `c05_worker.py host-prompt --db <c05_db> --request-id <id>`.
-4. Invoke a fresh OpenBot host reasoning session (`start_task` or `send_message` to the configured reasoning agent) with that prompt. While waiting, Tier 1 continues continuous deterministic monitoring and protective management without blocking.
-5. Persist the returned JSON response and commit it through `c05_worker.py submit-response --db <c05_db> --request-id <id> --response-file <path> --claimant <agent_id> [--model <model>]`. Code validates contracts, 6-field staleness, cumulative exposure-lineage risk, and CAS revisions before committing, and records `usage_source="unavailable_from_openbot_host"` whenever host billing metadata is unavailable.
+1. Recover interrupted claims: `c05_worker.py requeue-stale-claims --db <c05_db> --lease-timeout-s 300`.
+2. Poll pending requests: `c05_worker.py poll-requests --db <c05_db> --status pending`.
+3. Claim a request atomically: `c05_worker.py claim-request --db <c05_db> --request-id <id> --claimant <agent_id>` (record returned `claim_epoch`).
+4. Render the compact JSON-only prompt: `c05_worker.py host-prompt --db <c05_db> --request-id <id>`.
+5. Invoke a fresh OpenBot host reasoning session (`start_task`, `send_message`, or signed webhook routine) with that prompt. While waiting, Tier 1 continues continuous deterministic monitoring and protective management without blocking.
+6. Persist the returned JSON response and commit it through `c05_worker.py submit-response --db <c05_db> --request-id <id> --response-file <path> --claimant <agent_id> --claim-epoch <epoch> [--model <model>]`. Code validates contracts, 6-field staleness, `claim_epoch` fencing, cumulative exposure-lineage risk, and CAS revisions before committing, and records `usage_source="unavailable_from_openbot_host"` whenever host billing metadata is unavailable.
+7. If a `tier2_shock` commit returns `enqueued_tier3` items, claim and process those follow-up `tier3_consult` requests immediately.

@@ -222,7 +222,7 @@ class SharedEvidenceHub:
                 'source_lineage': copy.deepcopy(source_lineage or {'source': 'collector_v4', 'symbol': symbol, 'lane': lane}),
             }
 
-    _V4_LANE_MS = {'benchmark': 60_000, 'flow': 300_000, 'profile': 900_000, 'daily': 86_400_000}
+    _V4_LANE_MS = {'benchmark': 900_000, 'flow': 300_000, 'profile': 900_000, 'focus': 300_000, 'daily': 86_400_000}
 
     def read_v4_live_card(
         self, symbol: str, lane: str, start_ms: int, end_ms: int, cutoff_ms: Optional[int] = None, *, now_ms: Optional[int] = None
