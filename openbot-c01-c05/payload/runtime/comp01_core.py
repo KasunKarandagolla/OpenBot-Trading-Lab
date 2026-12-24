@@ -21,6 +21,7 @@ Core semantics:
 - Taker-buy share: base-volume (`taker_buy_base_pct`, legacy `taker_buy_share_pct`)
   and quote-volume (`taker_buy_quote_pct`) are both exposed when `tq` is present.
 """
+import copy
 import csv
 import inspect
 import json
@@ -1361,6 +1362,54 @@ class BoundedClient:
         self.last_used_weight_1m = None
         self._lock = threading.Lock()
         self._transport_lock = threading.Lock()
+        # P02: in-process identical-request dedup (singleflight + success memo).
+        # Keyed by (path, canonical params); only successful responses are cached
+        # for this client's lifetime, so a deliberate later re-fetch after a
+        # failure or a new client instance still hits the network.
+        self._response_cache = {}
+        self._key_locks = {}
+        self._cache_lock = threading.Lock()
+        self._stats = {"requests_completed": 0, "dedup_hits": 0, "response_bytes": 0, "latency_ms_total": 0, "errors": 0}
+
+    @staticmethod
+    def _cache_key(path, params):
+        try:
+            return path + "\x00" + json.dumps(params or {}, sort_keys=True, default=str)
+        except (TypeError, ValueError):
+            return None
+
+    def stats(self):
+        with self._cache_lock:
+            out = dict(self._stats)
+        out.update(attempts=self.attempts, recorded_calls=len(self.calls), stopped=self.stopped)
+        return out
+
+    def _pop_transport_meta(self):
+        pop = getattr(self.transport, "pop_response_meta", None)
+        if callable(pop):
+            try:
+                meta = pop()
+            except Exception:
+                return None
+            return meta if isinstance(meta, dict) else None
+        return None
+
+    def _record_meta(self, rec, meta):
+        if not meta:
+            return
+        b = meta.get("bytes")
+        lat = meta.get("latency_ms")
+        if type(b) is int and b >= 0:
+            rec["response_bytes"] = b
+        if isinstance(lat, (int, float)) and not isinstance(lat, bool) and lat >= 0:
+            rec["latency_ms"] = float(lat)
+        if meta.get("status") is not None:
+            rec.setdefault("status", meta.get("status"))
+        with self._cache_lock:
+            if type(b) is int and b >= 0:
+                self._stats["response_bytes"] += b
+            if isinstance(lat, (int, float)) and not isinstance(lat, bool) and lat >= 0:
+                self._stats["latency_ms_total"] += float(lat)
 
     def _reserve_attempt(self, rec):
         with self._lock:
@@ -1378,7 +1427,37 @@ class BoundedClient:
             rec["attempts"] += 1
             return True
 
+    # Only closed historical windows are deduped; live snapshots (OI, tickers,
+    # depth, premium) must always be fetched fresh.
+    _DEDUP_PATHS = frozenset(('/fapi/v1/klines', '/api/v3/klines', '/fapi/v1/fundingRate',
+                              '/futures/data/openInterestHist', '/futures/data/globalLongShortAccountRatio',
+                              '/futures/data/topLongShortPositionRatio', '/futures/data/takerlongshortRatio'))
+
     def get(self, path, params=None, tag=""):
+        # Dedup only closed anchored windows (params carry endTime); an
+        # unanchored kline request may include the forming bar and must
+        # always be fetched fresh.
+        key = self._cache_key(path, params) if path in self._DEDUP_PATHS and params and 'endTime' in params else None
+        if key is None:
+            return self._fetch(path, params, tag)
+        with self._cache_lock:
+            cached = self._response_cache.get(key)
+            if cached is not None:
+                self._stats["dedup_hits"] += 1
+                return copy.deepcopy(cached)
+            key_lock = self._key_locks.setdefault(key, threading.Lock())
+        with key_lock:
+            with self._cache_lock:
+                cached = self._response_cache.get(key)
+                if cached is not None:
+                    self._stats["dedup_hits"] += 1
+                    return copy.deepcopy(cached)
+            res = self._fetch(path, params, tag)
+            with self._cache_lock:
+                self._response_cache[key] = copy.deepcopy(res)
+            return res
+
+    def _fetch(self, path, params=None, tag=""):
         if self.max_used_weight_1m is not None and not getattr(self.transport, "weight_metadata_request_local", False):
             with self._transport_lock:
                 return self._get(path, params, tag)
@@ -1401,6 +1480,9 @@ class BoundedClient:
                 raise BudgetExhausted("attempt budget exhausted")
             try:
                 res = self.transport(path, params or {})
+                self._record_meta(rec, self._pop_transport_meta())
+                with self._cache_lock:
+                    self._stats["requests_completed"] += 1
                 # Built-in transport metadata is request-local. Injected transports must
                 # provide request-local metadata when used concurrently.
                 w = getattr(self.transport, "last_used_weight_1m", None)
@@ -1412,6 +1494,9 @@ class BoundedClient:
                             self.stopped = True
                 return res
             except HttpStatusError as e:
+                self._record_meta(rec, self._pop_transport_meta())
+                with self._cache_lock:
+                    self._stats["errors"] += 1
                 last = e
                 rec["status"] = e.status
                 weight = next((v for k, v in e.headers.items() if k.lower() == "x-mbx-used-weight-1m"), None)
@@ -1430,10 +1515,14 @@ class BoundedClient:
                 if attempt_idx == 0 and self.retry_backoff_s > 0:
                     time.sleep(self.retry_backoff_s)
             except ProviderDenied:
+                self._record_meta(rec, self._pop_transport_meta())
                 with self._lock:
                     self.stopped = True
                 raise
             except (OSError, TimeoutError) as e:
+                self._record_meta(rec, self._pop_transport_meta())
+                with self._cache_lock:
+                    self._stats["errors"] += 1
                 last = e
                 if attempt_idx == 0 and self.retry_backoff_s > 0:
                     time.sleep(self.retry_backoff_s)

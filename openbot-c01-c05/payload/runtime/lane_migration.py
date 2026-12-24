@@ -227,9 +227,13 @@ def revision_safe_backup(target_path: str | Path) -> Path | None:
     if not target.is_file():
         return None
     backup = target.with_suffix(target.suffix + '.bak')
-    tmp = backup.with_suffix(f'{backup.suffix}.tmp.{uuid.uuid4().hex[:8]}')
-    shutil.copy2(target, tmp)
-    os.replace(tmp, backup)
+    # Short independent temp sibling: never extend the (possibly long) target name.
+    tmp = backup.with_name(f'.{uuid.uuid4().hex[:12]}.tmp')
+    try:
+        shutil.copy2(target, tmp)
+        os.replace(tmp, backup)
+    finally:
+        tmp.unlink(missing_ok=True)
     return backup
 
 
@@ -275,7 +279,10 @@ def revision_safe_recover(
             'backup_revision': b_rev,
             'expected_min_revision': expected_min_revision,
         }
-    tmp = target.with_suffix(f'{target.suffix}.restore.{uuid.uuid4().hex[:8]}')
-    shutil.copy2(backup, tmp)
-    os.replace(tmp, target)
+    tmp = target.with_name(f'.{uuid.uuid4().hex[:12]}.tmp')
+    try:
+        shutil.copy2(backup, tmp)
+        os.replace(tmp, target)
+    finally:
+        tmp.unlink(missing_ok=True)
     return {'recovered': True, 'reason': 'restored_corrupt_or_missing_target', 'restored_revision': b_rev}

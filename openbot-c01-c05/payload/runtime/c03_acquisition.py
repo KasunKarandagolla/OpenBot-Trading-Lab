@@ -417,6 +417,30 @@ class SharedLedger:
                     ba['failures'] += 1
             self._write_unlocked(data)
 
+    def record_transfer(self, domain, response_bytes=None, latency_ms=None):
+        """Record measured response bytes/latency for one completed dispatch.
+
+        Bytes are measured at the transport (actual received payload), never
+        estimated from weights. Unknown sizes stay uncounted (not zero-filled
+        into a fabricated total): transfers with response_bytes=None increment
+        only the transfer count and latency when provided.
+        """
+        if response_bytes is not None and (type(response_bytes) is not int or response_bytes < 0):
+            raise ValueError('invalid response_bytes')
+        if latency_ms is not None and (isinstance(latency_ms, bool) or not isinstance(latency_ms, (int, float)) or latency_ms < 0):
+            raise ValueError('invalid latency_ms')
+        with self._thread_lock, _file_lock(self.lock_path):
+            data = self._read_unlocked()
+            d = data['domains'].setdefault(domain, {'window_s': 0, 'cap': None, 'events': [], 'inflight': {},
+                'last_observed_weight': None, 'last_observed_minute': None, 'attempts': 0, 'retries': 0,
+                'denials': 0, 'total_weight': 0, 'by_path': {}})
+            d['transfers'] = int(d.get('transfers', 0)) + 1
+            if response_bytes is not None:
+                d['bytes_rx'] = int(d.get('bytes_rx', 0)) + response_bytes
+            if latency_ms is not None:
+                d['latency_ms_total'] = float(d.get('latency_ms_total', 0.0)) + float(latency_ms)
+            self._write_unlocked(data)
+
     def record_basis_cache_hit(self, label='orderflow_read'):
         """Track cache reuse separately; cache hits are NEVER HTTP attempts."""
         with self._thread_lock, _file_lock(self.lock_path):
@@ -441,6 +465,25 @@ class SharedLedger:
                 'alias': ba.get('alias'),
                 'by_label': dict(ba.get('by_label') or {}),
             }
+            domains = {
+                k: {
+                    'cap': v['cap'],
+                    'window_s': v['window_s'],
+                    'attempts': v['attempts'],
+                    'retries': v['retries'],
+                    'denials': v['denials'],
+                    'stopped': bool(v.get('stopped')),
+                    'stop_reason': v.get('stop_reason'),
+                    'total_weight': v['total_weight'],
+                    'last_observed_weight': v['last_observed_weight'],
+                    'by_path': v['by_path'],
+                    'transfers': int(v.get('transfers', 0)),
+                    'bytes_rx': int(v.get('bytes_rx', 0)),
+                    'latency_ms_total': float(v.get('latency_ms_total', 0.0)),
+                }
+                for k, v in data['domains'].items()
+                if v['attempts'] > 0 or v['denials'] > 0 or v.get('transfers')
+            }
             return {
                 'schema': data['schema'],
                 'run_id': data['run_id'],
@@ -449,22 +492,10 @@ class SharedLedger:
                 'stopped': data['stopped'],
                 'stop_reason': data['stop_reason'],
                 'basis_accounting': basis_summary,
-                'domains': {
-                    k: {
-                        'cap': v['cap'],
-                        'window_s': v['window_s'],
-                        'attempts': v['attempts'],
-                        'retries': v['retries'],
-                        'denials': v['denials'],
-                        'stopped': bool(v.get('stopped')),
-                        'stop_reason': v.get('stop_reason'),
-                        'total_weight': v['total_weight'],
-                        'last_observed_weight': v['last_observed_weight'],
-                        'by_path': v['by_path'],
-                    }
-                    for k, v in data['domains'].items()
-                    if v['attempts'] > 0 or v['denials'] > 0
-                },
+                'bytes_rx_total': sum(v['bytes_rx'] for v in domains.values()),
+                'latency_ms_total': sum(v['latency_ms_total'] for v in domains.values()),
+                'transfers_total': sum(v['transfers'] for v in domains.values()),
+                'domains': domains,
             }
 
 
@@ -606,8 +637,22 @@ class PooledPublicTransport:
     def last_used_weight_1m(self):
         return getattr(self.local, 'weight', None)
 
+    def pop_response_meta(self):
+        """Request-local measured transfer metadata for BoundedClient (P02).
+
+        Returns {'bytes': int|None, 'latency_ms': float, 'status': int|None}
+        once, then clears. Bytes are the actual received payload length;
+        error bodies are not read, so their byte count stays None (uncounted,
+        never estimated or zero-filled).
+        """
+        meta = getattr(self.local, 'meta', None)
+        self.local.meta = None
+        return meta
+
     def __call__(self, path, params):
         self.local.weight = None
+        self.local.meta = {'bytes': None, 'latency_ms': None, 'status': None}
+        _t0 = time.perf_counter()
         w = request_weight(path, params)
         domain = ENDPOINT_DOMAIN[path]
         if 'symbol' in params and not valid_symbol(params['symbol']):
@@ -634,6 +679,7 @@ class PooledPublicTransport:
                 header = r.headers.get('X-MBX-USED-WEIGHT-1M', '')
                 if header.isdigit():
                     self.local.weight = int(header)
+                self.local.meta['status'] = r.status_code
                 if not 200 <= r.status_code < 300:
                     if r.status_code in (401, 403, 418, 429, 451):
                         denied = True
@@ -648,10 +694,13 @@ class PooledPublicTransport:
                     raw.extend(chunk)
                     if len(raw) > 12 * 1024 * 1024:
                         raise ValueError('response size limit')
+                self.local.meta['bytes'] = len(raw)
                 return json.loads(raw)
         except self.requests.exceptions.RequestException as e:
             raise OSError('public HTTPS transport failed') from e
         finally:
+            if getattr(self.local, 'meta', None) is not None:
+                self.local.meta['latency_ms'] = round((time.perf_counter() - _t0) * 1000.0, 3)
             obs = self.local.weight if domain in ('binance_fapi_weight', 'binance_spot_weight') else None
             pacer.finish(unit, obs, rid=rid, denied=denied, stop_reason=stop_reason)
             if fapi_reserved:
@@ -666,6 +715,25 @@ class C03BoundedClient(core.BoundedClient):
     def __init__(self, transport, max_attempts=200, retry_backoff_s=0.0, max_used_weight_1m=None, ledger=None):
         super().__init__(transport, max_attempts=max_attempts, retry_backoff_s=retry_backoff_s, max_used_weight_1m=max_used_weight_1m)
         self.ledger = ledger
+
+    def _record_meta(self, rec, meta):
+        # P02 shared bandwidth accounting: persist measured native-transfer
+        # bytes/latency into the run ledger alongside exchange weight.
+        # Best-effort: a ledger write failure must not fail a completed fetch.
+        super()._record_meta(rec, meta)
+        if self.ledger is None or not meta:
+            return
+        domain = ENDPOINT_DOMAIN.get(rec.get('path'))
+        if domain is None:
+            return
+        try:
+            self.ledger.record_transfer(
+                domain,
+                response_bytes=meta.get('bytes') if type(meta.get('bytes')) is int else None,
+                latency_ms=meta.get('latency_ms'),
+            )
+        except Exception:
+            pass
 
     def _reserve_attempt(self, rec):
         if not super()._reserve_attempt(rec):
@@ -791,9 +859,12 @@ def positioning(client, symbol, kind, cutoff_ms, limit=100, period=None, start_m
         raw = client.get(path, {'symbol': symbol}, tag=f'{kind}_{symbol}')
         if not isinstance(raw, dict) or raw.get('symbol', symbol) != symbol or type(raw.get('time')) is not int:
             raise ValueError('invalid oi_live response')
+        from shared_evidence import timing as _timing
+        _retrieved = int(time.time() * 1000)
         return {
             'kind': kind, 'symbol': symbol, 'source': 'Binance USD-M public REST', 'path': path,
-            'params': {'symbol': symbol}, 'retrieved_ms': int(time.time() * 1000), 'cutoff_ms': cutoff_ms,
+            'params': {'symbol': symbol}, 'retrieved_ms': _retrieved, 'cutoff_ms': cutoff_ms,
+            'timing': _timing(raw['time'], _retrieved, decision_ms=cutoff_ms, now_ms=_retrieved),
             'rows': [raw], 'received': 1, 'availability': 'instantaneous live OI snapshot; separate from closed anchor',
         }
     core._integer(limit, 'limit')
@@ -818,9 +889,14 @@ def positioning(client, symbol, kind, cutoff_ms, limit=100, period=None, start_m
     rows = sorted([r for r in raw if int(r[key]) <= cutoff_ms and (start_ms is None or int(r[key]) >= start_ms)], key=lambda r: int(r[key]))
     if len({int(r[key]) for r in rows}) != len(rows):
         raise ValueError('duplicate observation times')
+    from shared_evidence import timing as _timing
+    _retrieved = int(time.time() * 1000)
+    _obs_end = max((int(r[key]) for r in rows), default=None)
     return {
         'kind': kind, 'symbol': symbol, 'source': 'Binance USD-M public REST', 'path': path, 'params': params,
-        'retrieved_ms': int(time.time() * 1000), 'cutoff_ms': cutoff_ms, 'rows': rows, 'received': len(raw),
+        'retrieved_ms': _retrieved, 'cutoff_ms': cutoff_ms,
+        'timing': _timing(_obs_end, _retrieved, decision_ms=cutoff_ms, now_ms=_retrieved),
+        'rows': rows, 'received': len(raw),
         'availability': 'retrieved after/before cutoff as recorded; not proven historical as-of',
     }
 

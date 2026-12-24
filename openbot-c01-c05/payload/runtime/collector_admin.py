@@ -7,7 +7,7 @@ import subprocess
 import sys
 from active_research_lock import inspect_lease
 from c03_acquisition import _file_lock
-from collector_evidence import bind,cache_path
+from collector_evidence import bind,cache_path,detect_schema
 from research_session import settings,_state_dir
 
 def main():
@@ -18,6 +18,10 @@ def main():
     a=p.parse_args();cfg=settings(a.settings);state=_state_dir(cfg);db=cache_path(state)
     if a.cmd=='status':
         print(json.dumps(dict(enabled=cfg.get('collector_enabled',False),**bind(db))));return
+    if detect_schema(db)=='v4':
+        # The V4 Rust plugin owns sync/replication itself; the legacy V3 client
+        # must never be pointed at a V4 database. Focus lane stays disabled.
+        print(json.dumps({'status':'not_applicable_v4_plugin_managed','reason':'collector_v4_database_present; sync is owned by collector-plugin.exe and focus lane is disabled','production_routable':False}));return 2
     if cfg.get('collector_enabled') is not True or cfg.get('public_network_authorized') is not True or not a.authorize_public_network:
         raise PermissionError('explicit owner collector and public-network authorization required')
     if a.cmd=='sync' and not 1<=a.limit<=16:raise ValueError('sync limit 1..16')

@@ -1,6 +1,7 @@
 """Operator-supplied explicit history scope; fixed cutoff; immutable run-local result handles."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import time
 import uuid
@@ -15,9 +16,19 @@ def digest(path):return hashlib.sha256(path.read_bytes()).hexdigest()
 def json_text(value):return json.dumps(value,ensure_ascii=False,allow_nan=False,indent=1)
 def write_json(path,value):
     # Keep the temporary sibling independent of the potentially long destination name.
+    # Exclusive create + fsync + bounded replace retries mirror the other P01 atomic
+    # writers so transient Windows locks cannot corrupt or wedge shared state files.
     path=Path(path);tmp=path.with_name('.'+uuid.uuid4().hex+'.tmp')
     try:
-        tmp.write_text(json_text(value)+'\n',encoding='utf-8');tmp.replace(path)
+        with tmp.open('x',encoding='utf-8',newline='\n') as fh:
+            fh.write(json_text(value)+'\n');fh.flush();os.fsync(fh.fileno())
+        last_err=None
+        for attempt in range(5):
+            try:
+                tmp.replace(path);last_err=None;break
+            except PermissionError as exc:
+                last_err=exc;time.sleep(0.05*(attempt+1))
+        if last_err is not None:raise last_err
     finally:
         tmp.unlink(missing_ok=True)
 

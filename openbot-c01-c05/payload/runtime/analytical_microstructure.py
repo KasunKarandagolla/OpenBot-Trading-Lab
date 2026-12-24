@@ -14,6 +14,7 @@ Fixes Finding 06:
 from __future__ import annotations
 
 import math
+import statistics as st
 
 import comp01_core as core
 import c03_math as cm
@@ -406,4 +407,205 @@ def candle_taker_delta_proxy(
         'positive_delta_bars': pos_bars,
         'negative_delta_bars': neg_bars,
         'limitations': lims,
+    }
+
+
+# --- P02 reusable objective primitives (measurements only, no intent labels) ---
+
+def participation_breadth(rows_by_symbol, *, cutoff_ms=None, window_bars=32):
+    """Cross-sectional taker-delta breadth/dispersion over closed bars.
+
+    Reuses candle_taker_delta_proxy per symbol. Symbols without measured
+    taker-buy coverage are counted as unevaluated, never as zero flow.
+    """
+    per_symbol = {}
+    evaluated = []
+    for sym, rows in (rows_by_symbol or {}).items():
+        res = candle_taker_delta_proxy(rows, window_bars=window_bars, cutoff_ms=cutoff_ms)
+        per_symbol[sym] = res
+        if res.get('status') == 'bar_approximated' and res.get('measured_quote_volume'):
+            evaluated.append((sym, res))
+    if not evaluated:
+        return {'status': 'insufficient', 'construct_type': 'participation_breadth',
+                'evaluated_symbols': 0, 'supplied_symbols': len(rows_by_symbol or {}),
+                'limitations': ['No symbol had measured taker-buy coverage in the closed window.']}
+    pcts = [r['net_delta_pct_of_measured_volume'] for _, r in evaluated]
+    total_delta = sum(r['cumulative_delta_quote'] for _, r in evaluated)
+    total_meas_q = sum(r['measured_quote_volume'] for _, r in evaluated)
+    return {
+        'status': 'ok', 'construct_type': 'participation_breadth',
+        'evaluated_symbols': len(evaluated), 'supplied_symbols': len(rows_by_symbol or {}),
+        'positive_delta_symbols': sum(1 for p in pcts if p > 0),
+        'negative_delta_symbols': sum(1 for p in pcts if p < 0),
+        'flat_delta_symbols': sum(1 for p in pcts if p == 0),
+        'breadth_positive_share': round(sum(1 for p in pcts if p > 0) / len(pcts), 6),
+        'mean_net_delta_pct': round(st.mean(pcts), 4),
+        'median_net_delta_pct': round(st.median(pcts), 4),
+        'dispersion_stdev_pct': round(st.pstdev(pcts), 4) if len(pcts) > 1 else 0.0,
+        'quote_weighted_net_delta_pct': round(100.0 * total_delta / total_meas_q, 4) if total_meas_q else None,
+        'per_symbol_net_delta_pct': {s: r['net_delta_pct_of_measured_volume'] for s, r in evaluated},
+        'limitations': ['Bar taker-buy proxy breadth; missing taker-buy coverage is unevaluated, not zero flow.'],
+    }
+
+
+def effort_vs_result(rows, *, cutoff_ms=None):
+    """Traded effort vs price result over closed bars (objective ratios).
+
+    effort = measured taker delta and total quote volume; result =
+    first-open to last-close displacement. Ratios are None when the
+    displacement is zero (no division by a flat result).
+    """
+    seg = core.closed_bars(rows, cutoff_ms)
+    if len(seg) < 2:
+        return {'status': 'insufficient', 'construct_type': 'effort_vs_result',
+                'limitations': ['At least 2 closed bars required.']}
+    first_open = float(seg[0]['o'])
+    last_close = float(seg[-1]['c'])
+    if first_open <= 0 or not math.isfinite(first_open + last_close):
+        return {'status': 'invalid', 'construct_type': 'effort_vs_result',
+                'limitations': ['Invalid first/last prices.']}
+    displacement_pct = round(100.0 * (last_close / first_open - 1.0), 6)
+    path_pct = 0.0
+    path_price = 0.0
+    prev = first_open
+    for r in seg:
+        c = float(r['c'])
+        if prev > 0:
+            path_pct += abs(c / prev - 1.0) * 100.0
+        path_price += abs(c - prev)
+        prev = c
+    delta = candle_taker_delta_proxy(seg, window_bars=len(seg), cutoff_ms=cutoff_ms)
+    cum_delta_q = delta.get('cumulative_delta_quote') if delta.get('status') == 'bar_approximated' else None
+    total_qv = sum(max(0.0, float(r.get('qv') or 0.0)) for r in seg)
+    return {
+        'status': 'ok', 'construct_type': 'effort_vs_result',
+        'bar_count': len(seg), 'from_open_ms': seg[0]['t'], 'to_close_ms': seg[-1]['ct'],
+        'displacement_pct': displacement_pct,
+        'path_pct': round(path_pct, 6),
+        'signed_efficiency': round((last_close - first_open) / path_price, 6) if path_price > 0 else None,
+        'total_quote_volume': round(total_qv, 4),
+        'cumulative_delta_quote': cum_delta_q,
+        'delta_quote_per_pct_displacement': (
+            round(cum_delta_q / displacement_pct, 4) if cum_delta_q is not None and displacement_pct != 0 else None),
+        'quote_volume_per_pct_displacement': (
+            round(total_qv / abs(displacement_pct), 4) if displacement_pct != 0 else None),
+        'limitations': ['Ratios describe traded volume/delta relative to displacement; they do not identify intent or absorption.'],
+    }
+
+
+def _level_shift(current, prior):
+    if current is None or prior is None:
+        return None, None
+    try:
+        cur, pri = float(current), float(prior)
+    except (TypeError, ValueError):
+        return None, None
+    if pri <= 0 or not (math.isfinite(cur) and math.isfinite(pri)):
+        return None, None
+    return round((cur - pri) / pri * 10000.0, 4), ('higher' if cur > pri else 'lower' if cur < pri else 'unchanged')
+
+
+def value_migration(profile_current, profile_prior):
+    """POC/VAH/VAL migration between two profiles (bps + direction)."""
+    shifts, dirs = {}, {}
+    for lvl in ('poc', 'vah', 'val'):
+        shifts[lvl], dirs[lvl] = _level_shift(
+            (profile_current or {}).get(lvl), (profile_prior or {}).get(lvl))
+    if all(v is None for v in shifts.values()):
+        return {'status': 'insufficient', 'construct_type': 'value_migration',
+                'limitations': ['Both profiles must carry poc/vah/val numeric levels.']}
+    return {'status': 'ok', 'construct_type': 'value_migration',
+            'shift_bps': shifts, 'direction': dirs,
+            'limitations': ['Level migration measurements only; no acceptance/rejection interpretation.']}
+
+
+def profile_position(price, profile):
+    """Factual position/distances of a price vs a profile's POC/VAH/VAL."""
+    try:
+        p = float(price)
+    except (TypeError, ValueError):
+        return {'status': 'invalid', 'construct_type': 'profile_position', 'limitations': ['Invalid price.']}
+    if p <= 0 or not math.isfinite(p):
+        return {'status': 'invalid', 'construct_type': 'profile_position', 'limitations': ['Invalid price.']}
+    dist = {}
+    for lvl in ('poc', 'vah', 'val'):
+        v = (profile or {}).get(lvl)
+        try:
+            fv = float(v)
+        except (TypeError, ValueError):
+            dist[lvl] = None
+            continue
+        dist[lvl] = round((p - fv) / fv * 10000.0, 4) if fv > 0 else None
+    vah, val = (profile or {}).get('vah'), (profile or {}).get('val')
+    try:
+        fv, fl = float(vah), float(val)
+        pos = 'inside_value_area' if fl <= p <= fv else ('above_value_area' if p > fv else 'below_value_area')
+    except (TypeError, ValueError):
+        pos = None
+    return {'status': 'ok' if any(v is not None for v in dist.values()) else 'insufficient',
+            'construct_type': 'profile_position', 'price': p,
+            'distance_bps': dist, 'position_vs_value_area': pos,
+            'limitations': ['Geometric position vs profile levels only.']}
+
+
+def _series_time(r):
+    for k in ('t', 'timestamp', 'start_ms', 'time'):
+        v = r.get(k)
+        if type(v) is int:
+            return v
+    return None
+
+
+def flow_oi_co_movement(flow_rows, oi_rows, *, bucket_ms=None):
+    """Signed delta alongside base-OI change on aligned timestamps.
+
+    Flow rows: {t|timestamp|start_ms, delta_quote|delta}. OI rows:
+    {timestamp|t, sumOpenInterest|open_interest|oi}. Exact alignment
+    unless bucket_ms floors both series to the same bucket.
+    """
+    def key(t):
+        return (t // bucket_ms) * bucket_ms if bucket_ms else t
+    deltas = {}
+    for r in flow_rows or []:
+        t = _series_time(r)
+        d = r.get('delta_quote', r.get('delta'))
+        if t is None or d is None:
+            continue
+        try:
+            deltas[key(t)] = deltas.get(key(t), 0.0) + float(d)
+        except (TypeError, ValueError):
+            continue
+    ois = {}
+    for r in oi_rows or []:
+        t = _series_time(r)
+        v = r.get('sumOpenInterest', r.get('open_interest', r.get('oi')))
+        if t is None or v is None:
+            continue
+        try:
+            ois[key(t)] = float(v)
+        except (TypeError, ValueError):
+            continue
+    common = sorted(set(deltas) & set(ois))
+    if len(common) < 3:
+        return {'status': 'insufficient', 'construct_type': 'flow_oi_co_movement',
+                'aligned_points': len(common),
+                'limitations': ['At least 3 aligned flow/OI points required.']}
+    d_series = [deltas[t] for t in common]
+    o_series = [ois[t] for t in common]
+    corr = None
+    if st.pstdev(d_series) > 0 and st.pstdev(o_series) > 0:
+        corr = round(st.correlation(d_series, o_series), 6)
+    oi_change_pct = None
+    if o_series[0] > 0:
+        oi_change_pct = round(100.0 * (o_series[-1] / o_series[0] - 1.0), 6)
+    return {
+        'status': 'ok', 'construct_type': 'flow_oi_co_movement',
+        'aligned_points': len(common),
+        'from_ms': common[0], 'to_ms': common[-1],
+        'sum_delta_quote': round(sum(d_series), 6),
+        'oi_first': o_series[0], 'oi_last': o_series[-1],
+        'oi_change_pct': oi_change_pct,
+        'pearson_delta_oi': corr,
+        'bucket_ms': bucket_ms,
+        'limitations': ['Co-movement measurements only; correlation does not identify positioning intent or causality.'],
     }
