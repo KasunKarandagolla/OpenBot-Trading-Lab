@@ -354,5 +354,174 @@ class TestRC5PatchF08F09F10F11F12(unittest.TestCase):
         self.assertEqual(a, b)
 
 
+class TestRC5MicroCorrectionsP01P02(unittest.TestCase):
+    def test_p01_partial_fill_notional_usd_used_in_elastic_reprice(self):
+        dec = 1_800_000_000_000
+        with tempfile.TemporaryDirectory() as td:
+            app = rt.C05Runtime(Path(td) / 'c05.sqlite3')
+            p = _plan('p01', 'o1', 'BTCUSDT', dec, rlo=99.0, rhi=100.0, lp=100.0, ie=100.0,
+                      stop=98.0, inv=98.0, targets=(110.0,), dest=110.0, chase=105.0, min_r=1.0,
+                      notional=10000.0, risk=210.0, allow_elastic=True, elastic_bps=100.0,
+                      allow_qty_red=True, qty_step=0.1, min_notional=100.0)
+            pid = app.ingest_handover(
+                _ho('p01', [{'opportunity_id': 'o1', 'symbol': 'BTCUSDT', 'direction': 'long'}], dec),
+                compiler_fn=lambda b: [p], ts_ms=dec,
+            )['plan_ids'][0]
+
+            # Activate passive working order
+            app.hub.ingest_tick('BTCUSDT', last=100.0, bid=99.99, ask=100.01, ts_ms=dec + 1000)
+            app.step_tick(now_ms=dec + 1000)
+
+            # Record a $4,000 partial fill (positions.notional_usd = 4000.0; plan -> SIM_PARTIAL_FILL)
+            fres = app.shadow.open_or_fill_position(
+                plan_id=pid, event_id='partial-fill-1', fill_price=100.0,
+                fill_notional_usd=4000.0, target_notional_usd=10000.0,
+                stop_level=98.0, is_maker=True, ts_ms=dec + 1500,
+            )
+            self.assertEqual(fres['plan_state'], 'SIM_PARTIAL_FILL')
+            pos = app.store.get_open_position(pid)
+            self.assertAlmostEqual(pos['notional_usd'], 4000.0, places=6)
+            self.assertNotIn('filled_notional_usd', pos)
+
+            # Compute what the buggy code (filled_notional_usd=0.0) would have proposed
+            buggy = sem.propose_reprice(
+                p, direction='long', current_price=100.8, working_limit=100.0,
+                tick_size=0.01, best_bid=100.79, best_ask=100.81, bbo_fresh=True,
+                notional_usd=10000.0, filled_notional_usd=0.0, qty_step=0.1, min_notional_usd=100.0,
+            )
+
+            # Ensure remainder working order re-enters SIM_ORDER_SUBMITTED while keeping open partial position
+            with app.store._tx() as conn:
+                conn.execute("UPDATE plans SET state='SIM_ORDER_SUBMITTED' WHERE plan_id=?", (pid,))
+                conn.execute("UPDATE portfolio_reservations SET status='ACTIVE' WHERE plan_id=?", (pid,))
+
+            # Reprice on fresh BBO at 100.8
+            app.hub.ingest_tick('BTCUSDT', last=100.8, bid=100.79, ask=100.81, ts_ms=dec + 2000)
+            out = app.step_tick(now_ms=dec + 2000)
+            reps = [a for a in out['actions'] if a.get('action') == 'ELASTIC_REPRICE']
+            self.assertEqual(len(reps), 1)
+            rep = reps[0]
+            self.assertAlmostEqual(rep['filled_notional_usd'], 4000.0, places=6)
+            self.assertLessEqual(rep['new_loss_usd'], 210.0 + 1e-6)
+            self.assertGreater(rep['new_notional_usd'], 4000.0)
+            self.assertLess(rep['new_notional_usd'], 10000.0)
+            # Must include the already-filled $4,000 exposure at 100.0, so target notional differs from filled=0
+            self.assertGreater(rep['new_notional_usd'], buggy['adjusted_notional_usd'] + 100.0)
+            self.assertTrue(rep['quantity_reduced'])
+            self.assertAlmostEqual(
+                rep['new_notional_usd'],
+                4000.0 + rep['adjusted_rem_notional_usd'],
+                places=4,
+            )
+            # Portfolio reservation stays ACTIVE while partial position is open
+            cap = app.portfolio.risk_capacity_summary()
+            self.assertEqual(cap['active_reservation_count'], 1)
+            # Persisted decision evidence records filled exposure
+            evs = app.store.list_decision_evidence(plan_id=pid, decision_kind='elastic_reprice')
+            self.assertEqual(len(evs), 1)
+            self.assertAlmostEqual(evs[0]['payload']['metrics']['filled_notional_usd'], 4000.0, places=6)
+
+            # Subsequent bar fills ONLY the remaining notional (no double counting above adjusted total)
+            bar_t = dec + 2500
+            app.hub.ingest_tick(
+                'BTCUSDT', last=rep['new_limit'], bid=rep['new_limit'] - 0.01, ask=rep['new_limit'] + 0.01,
+                ts_ms=bar_t + 100,
+                bar={'t': bar_t, 'ct': bar_t + 60_000, 'o': 100.8, 'h': 100.85,
+                     'l': rep['new_limit'] - 0.05, 'c': rep['new_limit'], 'v': 10.0, 'evidence_kind': 'executed_bar'},
+            )
+            app.step_tick(now_ms=bar_t + 100)
+            pos_after = app.store.get_open_position(pid)
+            self.assertAlmostEqual(pos_after['notional_usd'], rep['new_notional_usd'], places=4)
+            # Protective stop management still protects the open position
+            app.hub.ingest_tick('BTCUSDT', last=97.9, bid=97.89, ask=97.91, ts_ms=bar_t + 2000)
+            out_stop = app.step_tick(now_ms=bar_t + 2000)
+            self.assertTrue(any(a.get('action') == 'stop_exit' for a in out_stop['actions']))
+            self.assertIsNone(app.store.get_open_position(pid))
+
+    def test_p01_partial_fill_protective_management_active(self):
+        dec = 1_800_000_000_000
+        with tempfile.TemporaryDirectory() as td:
+            app = rt.C05Runtime(Path(td) / 'c05.sqlite3')
+            p = _plan('p01s', 'o1', 'BTCUSDT', dec, notional=10000.0, risk=210.0)
+            pid = app.ingest_handover(
+                _ho('p01s', [{'opportunity_id': 'o1', 'symbol': 'BTCUSDT', 'direction': 'long'}], dec),
+                compiler_fn=lambda b: [p], ts_ms=dec,
+            )['plan_ids'][0]
+            app.shadow.open_or_fill_position(
+                plan_id=pid, event_id='pf-stop', fill_price=100.0,
+                fill_notional_usd=4000.0, target_notional_usd=10000.0,
+                stop_level=98.0, is_maker=True, ts_ms=dec + 1000,
+            )
+            self.assertEqual(app.store.get_plan(pid)['state'], 'SIM_PARTIAL_FILL')
+            app.hub.ingest_tick('BTCUSDT', last=97.9, bid=97.89, ask=97.91, ts_ms=dec + 2000)
+            out = app.step_tick(now_ms=dec + 2000)
+            self.assertTrue(any(a.get('action') == 'stop_exit' for a in out['actions']))
+            self.assertEqual(app.store.get_plan(pid)['state'], 'SIM_CLOSED')
+
+    def test_p02_bbo_freshness_rejects_missing_invalid_future_and_stale_timestamps(self):
+        dec = 1_800_000_000_000
+
+        def _setup():
+            td = tempfile.TemporaryDirectory()
+            app = rt.C05Runtime(Path(td.name) / 'c05.sqlite3')
+            p = _plan('p02', 'o1', 'BTCUSDT', dec, notional=10000.0, risk=210.0, qty_step=0.1, min_notional=100.0)
+            pid = app.ingest_handover(
+                _ho('p02', [{'opportunity_id': 'o1', 'symbol': 'BTCUSDT', 'direction': 'long'}], dec),
+                compiler_fn=lambda b: [p], ts_ms=dec,
+            )['plan_ids'][0]
+            app.hub.ingest_tick('BTCUSDT', last=100.0, bid=99.99, ask=100.01, ts_ms=dec + 1000)
+            app.step_tick(now_ms=dec + 1000)
+            return td, app, pid
+
+        now = dec + 20_000
+        # 1. Fresh BBO via available_ms -> reprices
+        td, app, _ = _setup()
+        try:
+            app.hub.ingest_tick('BTCUSDT', last=100.8, bid=100.79, ask=100.81, ts_ms=now - 2000)
+            out = app.step_tick(now_ms=now)
+            self.assertTrue(any(a.get('action') == 'ELASTIC_REPRICE' for a in out['actions']))
+        finally:
+            td.cleanup()
+
+        # 2. Fresh BBO via ts_ms when available_ms is None -> reprices
+        td, app, _ = _setup()
+        try:
+            app.hub._live_ticks['BTCUSDT'] = {
+                'symbol': 'BTCUSDT', 'last': 100.8, 'bid': 100.79, 'ask': 100.81,
+                'available_ms': None, 'ts_ms': now - 1000, 'observation_end_ms': now - 1000,
+            }
+            out = app.step_tick(now_ms=now)
+            self.assertTrue(any(a.get('action') == 'ELASTIC_REPRICE' for a in out['actions']))
+        finally:
+            td.cleanup()
+
+        # 3. Stale, missing, invalid, and future timestamps -> MUST defer/reassess, never treat fresh
+        bad_cases = [
+            ('stale', {'available_ms': now - 20_000, 'ts_ms': now - 20_000}),
+            ('missing_both', {}),
+            ('none_both', {'available_ms': None, 'ts_ms': None}),
+            ('str_ts', {'available_ms': str(now - 1000), 'ts_ms': now - 1000}),
+            ('bool_ts', {'available_ms': True, 'ts_ms': now - 1000}),
+            ('zero_ts', {'available_ms': 0, 'ts_ms': now - 1000}),
+            ('negative_ts', {'available_ms': -5000, 'ts_ms': now - 1000}),
+            ('float_ts', {'available_ms': float(now - 1000), 'ts_ms': now - 1000}),
+            ('future_ts', {'available_ms': now + 5000, 'ts_ms': now + 5000}),
+        ]
+        for label, ts_fields in bad_cases:
+            with self.subTest(case=label):
+                td, app, _ = _setup()
+                try:
+                    tick = {'symbol': 'BTCUSDT', 'last': 100.8, 'bid': 100.79, 'ask': 100.81, 'observation_end_ms': now}
+                    tick.update(ts_fields)
+                    app.hub._live_ticks['BTCUSDT'] = tick
+                    out = app.step_tick(now_ms=now)
+                    self.assertFalse(any(a.get('action') == 'ELASTIC_REPRICE' for a in out['actions']), f'{label} must not reprice')
+                    deferred = [a for a in out['actions'] if a.get('action') == 'ELASTIC_REPRICE_DEFERRED']
+                    self.assertEqual(len(deferred), 1, f'{label} must defer/reassess')
+                    self.assertEqual(deferred[0]['reason'], 'bbo_missing_or_stale_for_passive_reprice')
+                finally:
+                    td.cleanup()
+
+
 if __name__ == '__main__':
     unittest.main()

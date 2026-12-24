@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import threading
 import time
 import uuid
@@ -2956,7 +2957,8 @@ class Tier1Worker:
                         'plan_id': pid, 'reason': 'confirmation_contradicted', 'episode_key': 'conf_contradicted',
                     })
                     if conf_mode != 'advisory':
-                        self.store.release_portfolio_risk(pid, ts_ms=now)
+                        if self.store.get_open_position(pid) is None:
+                            self.store.release_portfolio_risk(pid, ts_ms=now)
                         actions.append({
                             'plan_id': pid, 'action': 'FILL_BLOCKED_CONFIRMATION_CONTRADICTED',
                             'confirmation_mode': conf_mode,
@@ -3050,9 +3052,25 @@ class Tier1Worker:
                                 vol_bps = tk_sym.get('volatility_bps')
                                 bb = tk_sym.get('bid')
                                 ba = tk_sym.get('ask')
+                                # RC5-P02: Require a valid explicit integer timestamp (never fall back to `now`
+                                # or accept bool/float/str/<=0/future timestamps as fresh BBO evidence).
+                                raw_ts = tk_sym.get('available_ms') if tk_sym.get('available_ms') is not None else tk_sym.get('ts_ms')
+                                max_age_raw = ep.get('max_bbo_age_ms')
+                                max_bbo_age = max_age_raw if (type(max_age_raw) is int and max_age_raw >= 0) else 15_000
+                                ts_valid = type(raw_ts) is int and raw_ts > 0
+                                bbo_age_ms = (now - raw_ts) if ts_valid else None
+                                try:
+                                    bb_f = float(bb) if (bb is not None and not isinstance(bb, bool)) else None
+                                    ba_f = float(ba) if (ba is not None and not isinstance(ba, bool)) else None
+                                except (TypeError, ValueError):
+                                    bb_f = None
+                                    ba_f = None
                                 bbo_age_ok = (
-                                    bb is not None and ba is not None and float(bb) > 0 and float(ba) > 0
-                                    and (now - int(tk_sym.get('available_ms') or tk_sym.get('ts_ms') or now)) <= int(ep.get('max_bbo_age_ms') or 15_000)
+                                    bb_f is not None and ba_f is not None
+                                    and math.isfinite(bb_f) and math.isfinite(ba_f)
+                                    and bb_f > 0 and ba_f > 0
+                                    and bbo_age_ms is not None
+                                    and 0 <= bbo_age_ms <= max_bbo_age
                                 )
                                 cap_sum = self.portfolio.risk_capacity_summary() if self.portfolio is not None else {}
                                 cl_id = prec.get('cluster_id')
@@ -3060,15 +3078,16 @@ class Tier1Worker:
                                     ((cap_sum.get('cluster_risk') or {}).get(cl_id) or {}).get('remaining_risk_usd', cap_sum.get('max_cluster_risk_usd'))
                                     if cl_id and cap_sum.get('max_cluster_risk_usd') is not None else None
                                 )
+                                # RC5-P01: Read actual `positions.notional_usd` column (not nonexistent `filled_notional_usd`).
                                 pos_cur = self.store.get_open_position(prec['plan_id'])
-                                filled_not = float((pos_cur or {}).get('filled_notional_usd') or 0.0)
+                                filled_not = float((pos_cur or {}).get('notional_usd') or 0.0)
                                 rprop = sem.propose_reprice(
                                     plan, direction=prec['direction'], current_price=price,
                                     working_limit=lim_px,
                                     tick_size=(float(tick_sz) if tick_sz else None),
                                     volatility_bps=(float(vol_bps) if vol_bps else None),
-                                    best_bid=(float(bb) if bb is not None else None),
-                                    best_ask=(float(ba) if ba is not None else None),
+                                    best_bid=bb_f,
+                                    best_ask=ba_f,
                                     bbo_fresh=bbo_age_ok,
                                     notional_usd=notional,
                                     filled_notional_usd=filled_not,
@@ -3094,6 +3113,8 @@ class Tier1Worker:
                                         'plan_id': prec['plan_id'], 'action': 'ELASTIC_REPRICE',
                                         'old_limit': old_lim, 'new_limit': lim_px,
                                         'old_notional_usd': old_not, 'new_notional_usd': notional,
+                                        'filled_notional_usd': filled_not,
+                                        'adjusted_rem_notional_usd': rprop.get('adjusted_rem_notional_usd'),
                                         'quantity_reduced': bool(rprop.get('quantity_reduced')),
                                         'original_loss_usd': rprop.get('original_loss_usd'),
                                         'new_loss_usd': rprop.get('new_loss_usd'),
@@ -3155,7 +3176,8 @@ class Tier1Worker:
                                                 triggered = True
                                                 break
                                 if not triggered:
-                                    self.store.release_portfolio_risk(prec['plan_id'], ts_ms=now)
+                                    if self.store.get_open_position(prec['plan_id']) is None:
+                                        self.store.release_portfolio_risk(prec['plan_id'], ts_ms=now)
                                     actions.append({'plan_id': prec['plan_id'], 'action': 'stop_limit_waiting_trigger', 'stop_trigger_price': trig_px})
                                     continue
                                 wo['stop_triggered_ms'] = now
@@ -3164,7 +3186,8 @@ class Tier1Worker:
                             effective_activation_ms = int(wo['stop_triggered_ms'])
 
                         if not cand_bars:
-                            self.store.release_portfolio_risk(prec['plan_id'], ts_ms=now)
+                            if self.store.get_open_position(prec['plan_id']) is None:
+                                self.store.release_portfolio_risk(prec['plan_id'], ts_ms=now)
                             actions.append({
                                 'plan_id': prec['plan_id'],
                                 'action': 'limit_waiting_bar_evidence',
@@ -3190,11 +3213,17 @@ class Tier1Worker:
                                 lres = r_try
                                 break
                         if lres is None or not lres['filled']:
-                            self.store.release_portfolio_risk(prec['plan_id'], ts_ms=now)
+                            if self.store.get_open_position(prec['plan_id']) is None:
+                                self.store.release_portfolio_risk(prec['plan_id'], ts_ms=now)
                             actions.append({'plan_id': prec['plan_id'], 'action': last_status, 'working_limit_price': lim_px})
                             continue
                         fill_px, is_maker, sl_model, sl_bps, f_conf = lres['fill_price'], True, 'passive_limit', 0.0, lres['fill_confidence']
-                        fill_notional = notional
+                        pos_open = self.store.get_open_position(prec['plan_id'])
+                        filled_cur = float((pos_open or {}).get('notional_usd') or 0.0)
+                        fill_notional = round(max(0.0, notional - filled_cur), 6) if filled_cur > 0 else notional
+                        if filled_cur > 0 and fill_notional <= 1e-6:
+                            actions.append({'plan_id': prec['plan_id'], 'action': 'already_filled_target', 'working_limit_price': lim_px})
+                            continue
                         bar_id = matched_bar.get('t') if matched_bar.get('t') is not None else now
                         fill_event_id = f't1fill:{prec["plan_id"]}:{effective_activation_ms}:{bar_id}'
                     else:
