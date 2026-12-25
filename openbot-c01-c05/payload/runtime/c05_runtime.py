@@ -514,12 +514,17 @@ class SharedEvidenceHub:
         max_bars: int = 2000,
         max_pages_per_gap: int = 6,
         priority: str = 'critical',
+        target_intervals_by_symbol: Optional[Dict[str, List[List[int]]]] = None,
+        priority_by_symbol: Optional[Dict[str, str]] = None,
+        allow_native_by_symbol: Optional[Dict[str, bool]] = None,
     ) -> Dict[str, List[Dict[str, Any]]]:
         """Acquire missing historical bars over `[last_seen_ms, now_ms]` with interval-level coverage & pagination.
 
         - Reuses Collector V4 WAL rows wherever valid/complete (0 MB network).
         - Assesses actual leading, internal, and terminal missing intervals per symbol (never letting
           1 V4 bar suppress 59 minutes of native backfill!).
+        - Supports selective `target_intervals_by_symbol`, per-symbol `priority_by_symbol`, and
+          budget-aware `allow_native_by_symbol` so unresolved retries never exhaust critical capacity.
         - Paginates bounded native `/fapi/v1/klines` beyond 500 bars for prolonged (12-24h) outages
           up to `max_bars` per symbol and `max_pages_per_gap` per gap.
         - Deduplicates overlapping evidence and returns chronologically ordered valid closed bars.
@@ -528,6 +533,13 @@ class SharedEvidenceHub:
         syms = sorted({str(s) for s in symbols if s})
         v4_bars_by_sym: Dict[str, List[Dict[str, Any]]] = {s: [] for s in syms}
         v4_ok = not self._v4_outage and self.collector_v4_path is not None
+        fetch_meta: Dict[str, Any] = {
+            'native_attempts': 0,
+            'native_denied': 0,
+            'skipped_budget_symbols': [],
+            'skipped_covered_symbols': [],
+        }
+        self._last_gap_fetch_meta = fetch_meta
 
         # 1. Reuse retained Collector V4 WAL rows first (0 MB network)
         if v4_ok:
@@ -599,10 +611,46 @@ class SharedEvidenceHub:
                 local_bars, start_ms=last_seen_ms, end_ms=now_ms, v4_integrity_ok=(v4_ok or bool(cache_bars)), boundary_tolerance_ms=step_ms,
             )
             missing_intervals = cov['unresolved_intervals']
+            if target_intervals_by_symbol is not None:
+                req_ivs = target_intervals_by_symbol.get(sym)
+                if not req_ivs:
+                    missing_intervals = []
+                    fetch_meta['skipped_covered_symbols'].append(sym)
+                else:
+                    clipped: List[List[int]] = []
+                    for ms, me in missing_intervals:
+                        for rs, re_ in req_ivs:
+                            cs, ce = max(int(ms), int(rs)), min(int(me), int(re_))
+                            if (ce - cs) >= step_ms:
+                                clipped.append([cs, ce])
+                    # Merge overlapping clipped sub-intervals
+                    clipped.sort()
+                    merged_clip: List[List[int]] = []
+                    for cs, ce in clipped:
+                        if merged_clip and cs <= merged_clip[-1][1] + 1000:
+                            merged_clip[-1][1] = max(merged_clip[-1][1], ce)
+                        else:
+                            merged_clip.append([cs, ce])
+                    missing_intervals = merged_clip
+            sym_allow_native = (
+                bool(allow_native_by_symbol.get(sym, True))
+                if allow_native_by_symbol is not None
+                else True
+            )
+            sym_priority = (
+                str(priority_by_symbol.get(sym) or priority)
+                if priority_by_symbol is not None
+                else priority
+            )
             native_bars: List[Dict[str, Any]] = []
-            if missing_intervals and self.native_client is not None:
+            if missing_intervals and not sym_allow_native:
+                fetch_meta['skipped_budget_symbols'].append(sym)
+            elif missing_intervals and self.native_client is not None:
                 fetched_total = 0
+                budget_blocked = False
                 for gap_s, gap_e in missing_intervals:
+                    if budget_blocked:
+                        break
                     cursor = int(gap_s)
                     pages = 0
                     while cursor < int(gap_e) and fetched_total < int(max_bars) and pages < int(max_pages_per_gap):
@@ -610,13 +658,18 @@ class SharedEvidenceHub:
                         if req_limit <= 0:
                             break
                         try:
+                            fetch_meta['native_attempts'] += 1
                             raw = self._native_get(
                                 '/fapi/v1/klines',
                                 {'symbol': sym, 'interval': lane, 'startTime': cursor, 'endTime': int(gap_e), 'limit': req_limit},
                                 tag=f'c05_gap_{sym}_{lane}_p{pages}',
-                                priority=priority,
+                                priority=sym_priority,
                             )
-                        except Exception:
+                        except Exception as exc:
+                            emsg = str(exc).lower()
+                            if 'budget' in emsg or 'stopped' in emsg or 'cap' in emsg or 'exhaust' in emsg or 'rate' in emsg:
+                                fetch_meta['native_denied'] += 1
+                                budget_blocked = True
                             break
                         pages += 1
                         any_native_fetched = True
@@ -4834,7 +4887,8 @@ class C05Runtime:
     def recover_from_offline(self, *, now_ms: int, bars_by_symbol: Dict[str, List[Dict[str, Any]]],
                              v4_integrity_ok: bool = True, btc_eth_move_bps: Optional[float] = None,
                              has_1m_disambiguation: Optional[bool] = None,
-                             benchmark_coverage: Optional[Dict[str, Dict[str, Any]]] = None) -> Dict[str, Any]:
+                             benchmark_coverage: Optional[Dict[str, Dict[str, Any]]] = None,
+                             prior_verified_intervals: Optional[Dict[str, List[List[int]]]] = None) -> Dict[str, Any]:
         last_seen = self.store.get_meta('last_seen_ms', now_ms)
         rec_wm = self.store.get_meta('recovery_watermark_ms')
         eff_start = min(int(last_seen), int(rec_wm)) if rec_wm is not None else int(last_seen)
@@ -4843,6 +4897,7 @@ class C05Runtime:
             bars_by_symbol=bars_by_symbol, v4_integrity_ok=v4_integrity_ok,
             btc_eth_move_bps=btc_eth_move_bps, has_1m_disambiguation=has_1m_disambiguation,
             benchmark_coverage=benchmark_coverage,
+            prior_verified_intervals=prior_verified_intervals,
         )
 
     def status(self) -> Dict[str, Any]:

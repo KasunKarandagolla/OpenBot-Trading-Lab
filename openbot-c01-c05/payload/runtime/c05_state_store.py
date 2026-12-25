@@ -2068,6 +2068,15 @@ class C05StateStore:
                 return self._row_to_host_request(row) if row else None
         return None
 
+    def get_host_request_by_bundle(self, kind: str, bundle_id: str) -> Optional[Dict[str, Any]]:
+        """Return the latest host_request for `(kind, bundle_id)` regardless of status (origin dedup across restarts)."""
+        with self._ro() as conn:
+            row = conn.execute(
+                "SELECT * FROM host_requests WHERE kind=? AND bundle_id=? ORDER BY created_ms DESC, rowid DESC LIMIT 1",
+                (kind, bundle_id),
+            ).fetchone()
+            return self._row_to_host_request(row) if row else None
+
     def get_host_request(self, request_id: str) -> Optional[Dict[str, Any]]:
         with self._ro() as conn:
             row = conn.execute('SELECT * FROM host_requests WHERE request_id=?', (request_id,)).fetchone()

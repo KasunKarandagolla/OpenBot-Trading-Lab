@@ -1368,6 +1368,52 @@ class C05WorkerLoop:
             self.reconcile_webhook_notifications(now_ms=now)
         return {'status': 'enqueued' if enq['enqueued'] else 'already_pending', 'request_id': enq['request']['request_id'], 'bundle_id': bid, 'batch_count': len(batches), 'execution_authorized': False}
 
+    RECOVERY_BACKOFF_STEPS_MS = (30_000, 60_000, 120_000, 300_000, 600_000, 900_000)
+
+    @staticmethod
+    def _unresolved_episode_signature(unresolved_by_symbol: Dict[str, List[List[int]]]) -> str:
+        """Stable fingerprint over unresolved symbol names and interval START anchors (ignores moving trailing edge)."""
+        import hashlib
+        canonical = [
+            [str(sym), sorted(int(iv[0]) for iv in (ivs or ()) if len(iv) >= 1)]
+            for sym, ivs in sorted((unresolved_by_symbol or {}).items())
+            if ivs
+        ]
+        return hashlib.sha256(json.dumps(canonical, separators=(',', ':')).encode('utf-8')).hexdigest()[:12]
+
+    def _recovery_episode_state(self) -> Optional[Dict[str, Any]]:
+        st = self.runtime.store.get_meta('offline_recovery_episode_state')
+        return dict(st) if isinstance(st, dict) else None
+
+    def _read_rest_budget_state(self) -> Dict[str, Any]:
+        cli = getattr(self.runtime.hub, 'native_client', None)
+        fn = getattr(cli, 'budget_status', None) if cli is not None else None
+        if not callable(fn):
+            return {
+                'available': False,
+                'stopped': False,
+                'normal_remaining': None,
+                'critical_remaining': None,
+                'emergency_remaining': None,
+            }
+        try:
+            st = fn() or {}
+            return {
+                'available': True,
+                'stopped': bool(st.get('stopped')),
+                'normal_remaining': st.get('normal_remaining_in_window'),
+                'critical_remaining': st.get('critical_remaining_in_window'),
+                'emergency_remaining': st.get('emergency_remaining_in_window'),
+            }
+        except Exception:
+            return {
+                'available': False,
+                'stopped': False,
+                'normal_remaining': None,
+                'critical_remaining': None,
+                'emergency_remaining': None,
+            }
+
     def enqueue_tier2_for_host(
         self,
         *,
@@ -1375,15 +1421,53 @@ class C05WorkerLoop:
         btc_move_bps: Optional[float],
         eth_move_bps: Optional[float],
         now_ms: Optional[int] = None,
+        event_kind: str = 'market_shock',
+        dedup_bundle_id: Optional[str] = None,
+        bump_regime_revision: bool = True,
+        extra_packet: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """Register shock at DETECTION time (bumping regime_revision immediately), then enqueue Tier 2 host request."""
+        """Enqueue a Tier 2 host review while separating genuine market shocks from coverage uncertainty.
+
+        - Genuine `market_shock` events bump `regime_revision` immediately at detection time.
+        - `coverage_uncertainty` events (`bump_regime_revision=False`) NEVER bump `regime_revision`,
+          NEVER pollute `market_bulletins`, and deduplicate at origin by `dedup_bundle_id`
+          across ticks, reconnects, and restarts (including already-completed reviews).
+        """
         now = store_mod._now_ms() if now_ms is None else int(now_ms)
         btc_val = round(float(btc_move_bps), 3) if btc_move_bps is not None else None
         eth_val = round(float(eth_move_bps), 3) if eth_move_bps is not None else None
-        regime_rev = self.runtime.store.register_market_shock(shock_summary, detected_ms=now)
+        eff_kind = str(event_kind or 'market_shock')
+        eff_bump = bool(bump_regime_revision and eff_kind == 'market_shock')
+        if dedup_bundle_id is not None:
+            prior = self.runtime.store.get_host_request_by_bundle('tier2_shock', dedup_bundle_id)
+            if prior is not None:
+                if prior.get('status') in ('pending', 'claimed', 'response_queued'):
+                    return {
+                        'status': 'duplicate_in_flight',
+                        'event_kind': eff_kind,
+                        'regime_revision': self.runtime.store.current_regime_revision(),
+                        'regime_revision_bumped': False,
+                        'request_id': prior['request_id'],
+                        'execution_authorized': False,
+                    }
+                if eff_kind == 'coverage_uncertainty':
+                    return {
+                        'status': 'duplicate_episode_suppressed',
+                        'event_kind': eff_kind,
+                        'regime_revision': self.runtime.store.current_regime_revision(),
+                        'regime_revision_bumped': False,
+                        'request_id': prior['request_id'],
+                        'execution_authorized': False,
+                    }
+        if eff_bump:
+            regime_rev = self.runtime.store.register_market_shock(shock_summary, detected_ms=now)
+        else:
+            regime_rev = self.runtime.store.current_regime_revision()
         active = self.runtime.store.list_plans(states=ACTIVE_PRE_ENTRY_STATES | OPEN_POSITION_STATES)
         packet = {
             'regime_revision': regime_rev,
+            'regime_revision_bumped': eff_bump,
+            'event_kind': eff_kind,
             'detected_ms': now,
             'shock_summary': shock_summary,
             'btc_move_bps': btc_val,
@@ -1398,20 +1482,26 @@ class C05WorkerLoop:
             'shared_c05_thread': self.runtime.store.get_c05_thread_state(),
             'execution_authorized': False,
         }
+        if isinstance(extra_packet, dict):
+            for k, v in extra_packet.items():
+                if k not in ('regime_revision', 'regime_revision_bumped', 'event_kind', 'execution_authorized'):
+                    packet[k] = v
+        eff_bundle_id = dedup_bundle_id or f'shock-rev-{regime_rev}'
         enq = self.runtime.store.enqueue_host_request(
-            kind='tier2_shock', bundle_id=f'shock-rev-{regime_rev}', priority='P1',
+            kind='tier2_shock', bundle_id=eff_bundle_id, priority='P1',
             packet=packet, deadline_ms=now + 300_000, ts_ms=now,
         )
+        ev_dec_kind = 'shock_detected' if eff_kind == 'market_shock' else 'coverage_uncertainty_detected'
         try:
             self.runtime.store.record_decision_evidence(
                 dec_ev_mod.build_decision_evidence(
-                    'shock_detected',
+                    ev_dec_kind,
                     reason=shock_summary,
                     evaluation_ms=now,
                     dispatch_ms=now,
-                    source_refs=[{'request_id': enq['request']['request_id'], 'kind': 'tier2_shock'}],
+                    source_refs=[{'request_id': enq['request']['request_id'], 'kind': 'tier2_shock', 'event_kind': eff_kind}],
                     metrics={'btc_move_bps': btc_val, 'eth_move_bps': eth_val},
-                    extra={'regime_revision': regime_rev, 'active_plan_count': len(active)},
+                    extra={'regime_revision': regime_rev, 'regime_revision_bumped': eff_bump, 'active_plan_count': len(active)},
                 ),
                 ts_ms=now,
             )
@@ -1419,8 +1509,11 @@ class C05WorkerLoop:
             pass
         if self.logger is not None:
             self.logger.info(
-                'shock_detected',
+                ev_dec_kind,
                 regime_revision=regime_rev,
+                regime_revision_bumped=eff_bump,
+                event_kind=eff_kind,
+                bundle_id=eff_bundle_id,
                 request_id=enq['request']['request_id'],
                 btc_move_bps=btc_val,
                 eth_move_bps=eth_val,
@@ -1428,7 +1521,15 @@ class C05WorkerLoop:
             )
         if enq['enqueued'] and self.webhook_url and not self._in_tick_batch:
             self.reconcile_webhook_notifications(now_ms=now)
-        return {'status': 'enqueued', 'regime_revision': regime_rev, 'request_id': enq['request']['request_id'], 'execution_authorized': False}
+        return {
+            'status': 'enqueued' if enq['enqueued'] else 'duplicate_in_flight',
+            'event_kind': eff_kind,
+            'regime_revision': regime_rev,
+            'regime_revision_bumped': eff_bump,
+            'bundle_id': eff_bundle_id,
+            'request_id': enq['request']['request_id'],
+            'execution_authorized': False,
+        }
 
     def enqueue_tier3_for_host(
         self,
@@ -1815,8 +1916,10 @@ class C05WorkerLoop:
                         is_idio = (dep.get('btc_sensitivity') == 'low_idiosyncratic' and dep.get('eth_sensitivity') == 'low_idiosyncratic')
                         if not is_idio or response.get('override_idiosyncratic_reason'):
                             routed_tier3.append(pid)
+                is_coverage_review = (pkt.get('event_kind') == 'coverage_uncertainty')
                 bulletin = {
                     'regime_revision': regime_rev,
+                    'event_kind': pkt.get('event_kind') or 'market_shock',
                     'detected_ms': pkt['detected_ms'],
                     'what_changed': response.get('what_changed') or pkt['shock_summary'],
                     'why_it_matters': response.get('why_it_matters') or '',
@@ -1824,7 +1927,13 @@ class C05WorkerLoop:
                     'per_plan_routing': routing,
                     'routed_tier3_plan_ids': sorted(routed_tier3),
                 }
-                self.runtime.store.publish_market_bulletin(regime_rev, bulletin, published_ms=now)
+                if is_coverage_review:
+                    # Never overwrite a genuine market regime bulletin with a coverage-uncertainty review.
+                    self.runtime.store.set_meta('last_coverage_uncertainty_bulletin', bulletin, ts_ms=now)
+                    t3_ep_key = f"cov:{pkt.get('recovery_episode_id') or regime_rev}"
+                else:
+                    self.runtime.store.publish_market_bulletin(regime_rev, bulletin, published_ms=now)
+                    t3_ep_key = f'shock:{regime_rev}'
                 enqueued_t3 = []
                 for pid in sorted(routed_tier3):
                     # D-18 / A4: check active in-flight request BEFORE reserving consultation budget
@@ -1833,7 +1942,8 @@ class C05WorkerLoop:
                         enqueued_t3.append({'status': 'duplicate_in_flight', 'request_id': existing_t3['request_id'], 'execution_authorized': False})
                         continue
                     prep = self.runtime.tier3.prepare_async_consultation(
-                        pid, reason='tier2_routed', episode_key=f'shock:{regime_rev}', now_ms=now,
+                        pid, reason=('coverage_uncertainty_routed' if is_coverage_review else 'tier2_routed'),
+                        episode_key=t3_ep_key, now_ms=now,
                     )
                     if not prep.get('ready'):
                         enqueued_t3.append(prep)
@@ -2239,39 +2349,120 @@ class C05WorkerLoop:
         now_ms: Optional[int] = None,
         gap_threshold_ms: Optional[int] = None,
         bars_by_symbol: Optional[Dict[str, List[Dict[str, Any]]]] = None,
+        respect_backoff: bool = False,
     ) -> Optional[Dict[str, Any]]:
-        """Detect meaningful offline/disconnect observation gaps (or unresolved recovery intervals) and run deterministic recovery."""
+        """Detect meaningful offline/disconnect observation gaps and reconcile persistent recovery episodes.
+
+        - Persists `offline_recovery_episode_state` across ticks, WS reconnects, and restarts.
+        - Uses selective sub-interval retries and budget-aware REST priorities (`critical` ONLY for
+          open-position symbols; `normal` for pre-entry/benchmark symbols) with exponential backoff.
+        - Separates incomplete data coverage (`coverage_uncertainty`, zero `regime_revision` bump)
+          from genuine material market shocks (`market_shock`, immediate `regime_revision` bump).
+        - Deduplicates escalations at origin and closes the episode cleanly once intervals verify complete.
+        """
         now = store_mod._now_ms() if now_ms is None else int(now_ms)
         last_seen = self.runtime.store.get_meta('last_seen_ms')
         rec_wm = self.runtime.store.get_meta('recovery_watermark_ms')
         unresolved_prev = self.runtime.store.get_meta('unresolved_recovery_intervals') or {}
+        ep_prev = self._recovery_episode_state()
         if last_seen is None and rec_wm is None:
             return None
         last_seen_i = min(int(last_seen), int(rec_wm)) if (last_seen is not None and rec_wm is not None) else int(last_seen if last_seen is not None else rec_wm)
         thresh = int(gap_threshold_ms if gap_threshold_ms is not None else self.offline_gap_threshold_ms)
         if not unresolved_prev and (now - last_seen_i) < thresh:
+            if ep_prev and ep_prev.get('status') == 'open':
+                closed_ep = {**ep_prev, 'status': 'closed', 'closed_ms': now, 'unresolved_by_symbol': {}, 'next_retry_ms': None}
+                self.runtime.store.set_meta('offline_recovery_episode_state', closed_ep, ts_ms=now)
             return None
         active_plans = self.runtime.store.list_plans(states=ACTIVE_PRE_ENTRY_STATES | OPEN_POSITION_STATES)
         if not active_plans:
             self.runtime.store.set_meta('last_seen_ms', now, ts_ms=now)
             self.runtime.store.set_meta('recovery_watermark_ms', now, ts_ms=now)
             self.runtime.store.set_meta('unresolved_recovery_intervals', {}, ts_ms=now)
+            if ep_prev and ep_prev.get('status') == 'open':
+                closed_ep = {**ep_prev, 'status': 'closed', 'closed_ms': now, 'unresolved_by_symbol': {}, 'next_retry_ms': None}
+                self.runtime.store.set_meta('offline_recovery_episode_state', closed_ep, ts_ms=now)
             return None
+
+        # Preserve the open episode identity across partial recovery progress (when recovery_watermark_ms advances).
+        is_same_open_ep = bool(
+            ep_prev
+            and ep_prev.get('status') == 'open'
+            and unresolved_prev
+            and last_seen_i >= int(ep_prev.get('gap_start_ms') or last_seen_i)
+        )
+        episode_id = str(ep_prev['episode_id']) if (is_same_open_ep and ep_prev.get('episode_id')) else f'gap:{last_seen_i}'
+        if respect_backoff and is_same_open_ep:
+            next_due = ep_prev.get('next_retry_ms')
+            if next_due is not None and now < int(next_due):
+                return None
+
+        open_pos_syms = {p['symbol'] for p in self.runtime.store.list_positions(status='OPEN')}
         affected_syms = sorted({p['symbol'] for p in active_plans} | {'BTCUSDT', 'ETHUSDT'})
+        # Snap live recovery bar endpoint to latest closed 1m bar so forming minutes never look missing.
+        bar_end_ms = (now // 60_000) * 60_000 if (now_ms is None and (now - last_seen_i) >= 60_000) else now
+        if bar_end_ms < last_seen_i:
+            bar_end_ms = now
+
+        bstat = self._read_rest_budget_state()
+        allow_native_by_symbol: Dict[str, bool] = {}
+        priority_by_symbol: Dict[str, str] = {}
+        for sym in affected_syms:
+            if sym in open_pos_syms:
+                priority_by_symbol[sym] = 'critical'
+                allow_native_by_symbol[sym] = (not bstat['stopped']) and (
+                    bstat['critical_remaining'] is None or int(bstat['critical_remaining']) > 0
+                )
+            else:
+                priority_by_symbol[sym] = 'normal'
+                allow_native_by_symbol[sym] = (not bstat['stopped']) and (
+                    bstat['normal_remaining'] is None or int(bstat['normal_remaining']) > 0
+                )
+
+        # Selective sub-interval fetch on retries (never re-fetch already verified symbols or intervals!)
+        target_intervals_by_symbol: Optional[Dict[str, List[List[int]]]] = None
+        if is_same_open_ep and isinstance(unresolved_prev, dict) and unresolved_prev:
+            prev_target_end = int(ep_prev.get('target_end_ms') or last_seen_i)
+            prev_known_syms = set(ep_prev.get('affected_symbols') or ())
+            prev_bench_unres = dict(ep_prev.get('bench_unresolved_intervals') or {})
+            target_intervals_by_symbol = {}
+            for sym in affected_syms:
+                if sym not in prev_known_syms:
+                    target_intervals_by_symbol[sym] = [[last_seen_i, bar_end_ms]]
+                else:
+                    ivs = [list(iv) for iv in (unresolved_prev.get(sym) or prev_bench_unres.get(sym) or ())]
+                    if bar_end_ms > prev_target_end + 60_000:
+                        ivs.append([prev_target_end, bar_end_ms])
+                    if ivs:
+                        target_intervals_by_symbol[sym] = ivs
+
+        gap_fetch_meta: Dict[str, Any] = {'native_attempts': 0, 'native_denied': 0, 'skipped_budget_symbols': [], 'skipped_covered_symbols': []}
         if bars_by_symbol is None:
-            gap_bars = self.runtime.hub.fetch_gap_bars(affected_syms, last_seen_ms=last_seen_i, now_ms=now, lane='1m')
+            gap_bars = self.runtime.hub.fetch_gap_bars(
+                affected_syms,
+                last_seen_ms=last_seen_i,
+                now_ms=bar_end_ms,
+                lane='1m',
+                target_intervals_by_symbol=target_intervals_by_symbol,
+                priority_by_symbol=priority_by_symbol,
+                allow_native_by_symbol=allow_native_by_symbol,
+            )
+            gap_fetch_meta = dict(getattr(self.runtime.hub, '_last_gap_fetch_meta', None) or gap_fetch_meta)
         else:
             gap_bars = dict(bars_by_symbol)
         v4_ok = not getattr(self.runtime.hub, '_v4_outage', False)
         # Reconstruct benchmark move across the gap WITH explicit interval coverage verification
         # and local Collector V4 benchmark (1m) / flow (5m) fallback (WP2 2.13/2.14: never fake +0.0 bps!).
         import c05_shadow as _sh
+        prior_verified = dict((ep_prev or {}).get('verified_intervals') or {}) if is_same_open_ep else {}
         bench_moves: Dict[str, Optional[float]] = {}
         bench_coverage: Dict[str, Dict[str, Any]] = {}
         bench_sources: Dict[str, str] = {}
         for bsym in ('BTCUSDT', 'ETHUSDT'):
             bb = [b for b in (gap_bars.get(bsym) or ()) if _sh._is_valid_closed_recovery_bar(b, v4_integrity_ok=v4_ok)]
-            bcov = _sh.assess_interval_coverage(bb, start_ms=last_seen_i, end_ms=now, v4_integrity_ok=v4_ok)
+            bcov = _sh.assess_interval_coverage(bb, start_ms=last_seen_i, end_ms=bar_end_ms, v4_integrity_ok=v4_ok)
+            if prior_verified.get(bsym):
+                bcov = _sh.merge_verified_coverage(bcov, prior_verified[bsym], start_ms=last_seen_i, end_ms=bar_end_ms)
             bench_coverage[bsym] = bcov
             mv_found: Optional[float] = None
             if bb:
@@ -2285,7 +2476,7 @@ class C05WorkerLoop:
                         bench_sources[bsym] = 'gap_bars'
             # Local V4 benchmark/flow fallback when native gap bars are missing or incomplete
             if mv_found is None or not bcov.get('complete'):
-                v4_bm = self.runtime.hub.local_benchmark_move_bps(bsym, start_ms=last_seen_i, end_ms=now, now_ms=now)
+                v4_bm = self.runtime.hub.local_benchmark_move_bps(bsym, start_ms=last_seen_i, end_ms=bar_end_ms, now_ms=now)
                 if v4_bm.get('available') and v4_bm.get('move_bps') is not None:
                     if mv_found is None or (v4_bm.get('coverage_complete') and not bcov.get('complete')):
                         mv_found = float(v4_bm['move_bps'])
@@ -2297,49 +2488,254 @@ class C05WorkerLoop:
         numeric_moves = [abs(v) for v in bench_moves.values() if v is not None]
         max_bench_bps = max(numeric_moves) if numeric_moves else None
         rec = self.runtime.recover_from_offline(
-            now_ms=now,
+            now_ms=bar_end_ms,
             bars_by_symbol=gap_bars,
             v4_integrity_ok=v4_ok,
             btc_eth_move_bps=max_bench_bps,
             has_1m_disambiguation=None,
             benchmark_coverage=bench_coverage,
+            prior_verified_intervals=(prior_verified or None),
         )
-        # Enqueue Tier 2 shock if benchmarks moved materially or benchmark coverage was incomplete across a long gap
-        # Refresh wall clock after potentially slow gap-bar backfill when live (prevents stale decision_ms vs WS ticks!)
+        merged_verified: Dict[str, List[List[int]]] = {
+            s: list(ivs) for s, ivs in (rec.get('verified_intervals') or {}).items() if ivs
+        }
+        for bsym in ('BTCUSDT', 'ETHUSDT'):
+            b_ivs = (bench_coverage.get(bsym) or {}).get('verified_intervals') or []
+            if b_ivs and bsym not in merged_verified:
+                merged_verified[bsym] = [list(x) for x in b_ivs]
+        bench_unresolved_map: Dict[str, List[List[int]]] = {
+            bsym: [list(x) for x in (bench_coverage[bsym].get('unresolved_intervals') or ())]
+            for bsym in ('BTCUSDT', 'ETHUSDT')
+            if bench_coverage.get(bsym) and not bench_coverage[bsym].get('complete') and (bench_coverage[bsym].get('unresolved_intervals'))
+        }
+
+        # Reconcile persistent recovery episode state & backoff BEFORE any LLM escalation.
         enq_now = store_mod._now_ms() if now_ms is None else now
-        if rec.get('tier2_sentinel_check_recommended'):
-            cov_note = 'complete' if all(c.get('complete') for c in bench_coverage.values()) else 'incomplete_coverage'
-            btc_disp = f'{bench_moves["BTCUSDT"]:+.1f} bps' if bench_moves.get('BTCUSDT') is not None else 'unavailable (incomplete_coverage)'
-            eth_disp = f'{bench_moves["ETHUSDT"]:+.1f} bps' if bench_moves.get('ETHUSDT') is not None else 'unavailable (incomplete_coverage)'
-            self.enqueue_tier2_for_host(
-                shock_summary=f'Offline gap benchmark check ({cov_note}): BTC {btc_disp}, ETH {eth_disp}',
-                btc_move_bps=bench_moves.get('BTCUSDT'),
-                eth_move_bps=bench_moves.get('ETHUSDT'),
-                now_ms=enq_now,
+        is_closed = (not rec['unresolved_intervals']) and (
+            rec['coverage_completeness'] in ('complete', 'complete_via_native_fallback')
+        )
+        cur_sig = self._unresolved_episode_signature(rec['unresolved_intervals'])
+        prev_wm = int(ep_prev.get('recovery_watermark_ms') or last_seen_i) if is_same_open_ep else last_seen_i
+        prev_unres = (ep_prev.get('unresolved_by_symbol') or {}) if is_same_open_ep else {}
+        prev_iv_count = sum(len(v) for v in prev_unres.values())
+        cur_iv_count = sum(len(v) for v in (rec['unresolved_intervals'] or {}).values())
+        made_progress = bool(
+            is_same_open_ep and (
+                int(rec['recovery_watermark_ms']) > prev_wm
+                or len(rec['unresolved_intervals']) < len(prev_unres)
+                or cur_iv_count < prev_iv_count
             )
-        # Enqueue Tier 3 wakes for surviving plans whose deadlines passed offline or history remained incomplete
+        )
+        budget_deferred = bool(
+            gap_fetch_meta.get('skipped_budget_symbols')
+            or gap_fetch_meta.get('native_denied', 0) > 0
+            or (bstat['available'] and bstat['stopped'])
+        )
+
+        ep_gap_start = int(ep_prev.get('gap_start_ms') or last_seen_i) if is_same_open_ep else last_seen_i
+        if is_closed:
+            ep_state: Dict[str, Any] = {
+                'episode_id': episode_id,
+                'gap_start_ms': ep_gap_start,
+                'target_end_ms': bar_end_ms,
+                'opened_ms': int((ep_prev or {}).get('opened_ms') or enq_now) if is_same_open_ep else enq_now,
+                'last_attempt_ms': enq_now,
+                'next_retry_ms': None,
+                'retry_count': int((ep_prev or {}).get('retry_count') or 0) + 1 if is_same_open_ep else 1,
+                'consecutive_no_progress': 0,
+                'budget_deferred_count': int((ep_prev or {}).get('budget_deferred_count') or 0) if is_same_open_ep else 0,
+                'recovery_watermark_ms': int(rec['recovery_watermark_ms']),
+                'unresolved_sig': cur_sig,
+                'unresolved_by_symbol': {},
+                'verified_intervals': merged_verified,
+                'affected_symbols': affected_syms,
+                'last_coverage_completeness': rec['coverage_completeness'],
+                'uncertainty_escalated': bool((ep_prev or {}).get('uncertainty_escalated')) if is_same_open_ep else False,
+                'uncertainty_escalated_sig': (ep_prev or {}).get('uncertainty_escalated_sig') if is_same_open_ep else None,
+                'last_v4_ok': bool(v4_ok),
+                'open_pos_unresolved': [],
+                'last_shock_ms': (ep_prev or {}).get('last_shock_ms') if is_same_open_ep else None,
+                'last_shock_bucket': (ep_prev or {}).get('last_shock_bucket') if is_same_open_ep else None,
+                'last_max_bench_bps': (ep_prev or {}).get('last_max_bench_bps') if is_same_open_ep else None,
+                'tier3_woken_plan_ids': list((ep_prev or {}).get('tier3_woken_plan_ids') or ()) if is_same_open_ep else [],
+                'status': 'closed',
+                'closed_ms': enq_now,
+            }
+        else:
+            consec_np = 0 if (not is_same_open_ep or made_progress) else (int(ep_prev.get('consecutive_no_progress') or 0) + 1)
+            step_idx = min(len(self.RECOVERY_BACKOFF_STEPS_MS) - 1, consec_np)
+            backoff_ms = self.RECOVERY_BACKOFF_STEPS_MS[step_idx]
+            if budget_deferred and not made_progress:
+                backoff_ms = max(120_000, backoff_ms)
+            ep_state = {
+                'episode_id': episode_id,
+                'gap_start_ms': ep_gap_start,
+                'target_end_ms': bar_end_ms,
+                'opened_ms': int((ep_prev or {}).get('opened_ms') or enq_now) if is_same_open_ep else enq_now,
+                'last_attempt_ms': enq_now,
+                'next_retry_ms': enq_now + backoff_ms,
+                'retry_count': (int(ep_prev.get('retry_count') or 0) + 1) if is_same_open_ep else 1,
+                'consecutive_no_progress': consec_np,
+                'budget_deferred_count': (int(ep_prev.get('budget_deferred_count') or 0) + (1 if budget_deferred else 0)) if is_same_open_ep else (1 if budget_deferred else 0),
+                'recovery_watermark_ms': int(rec['recovery_watermark_ms']),
+                'unresolved_sig': cur_sig,
+                'unresolved_by_symbol': rec['unresolved_intervals'],
+                'bench_unresolved_intervals': bench_unresolved_map,
+                'verified_intervals': merged_verified,
+                'affected_symbols': affected_syms,
+                'last_coverage_completeness': rec['coverage_completeness'],
+                'uncertainty_escalated': bool(ep_prev.get('uncertainty_escalated')) if is_same_open_ep else False,
+                'uncertainty_escalated_sig': ep_prev.get('uncertainty_escalated_sig') if is_same_open_ep else None,
+                'last_v4_ok': bool(ep_prev.get('last_v4_ok', True)) if is_same_open_ep else bool(v4_ok),
+                'open_pos_unresolved': list(ep_prev.get('open_pos_unresolved') or ()) if is_same_open_ep else [],
+                'last_shock_ms': ep_prev.get('last_shock_ms') if is_same_open_ep else None,
+                'last_shock_bucket': ep_prev.get('last_shock_bucket') if is_same_open_ep else None,
+                'last_max_bench_bps': ep_prev.get('last_max_bench_bps') if is_same_open_ep else None,
+                'tier3_woken_plan_ids': list(ep_prev.get('tier3_woken_plan_ids') or ()) if is_same_open_ep else [],
+                'status': 'open',
+                'closed_ms': None,
+            }
+
+        # Origin-gated Tier 2 escalation:
+        # 1) Genuine material market shock -> bump regime_revision & enqueue P1 market_shock (deduped by episode+direction+severity).
+        # 2) Incomplete coverage without shock -> NEVER bump regime_revision; escalate ONCE per episode
+        #    (or on materially worsened uncertainty/open-position risk) as coverage_uncertainty.
+        tier2_action: Optional[Dict[str, Any]] = None
+        material_shock = bool(rec.get('material_market_shock'))
+        tier2_reason = rec.get('tier2_reason')
+        if material_shock and max_bench_bps is not None:
+            btc_m = bench_moves.get('BTCUSDT')
+            eth_m = bench_moves.get('ETHUSDT')
+            dom_dir = (
+                ('up' if (btc_m or 0.0) >= 0 else 'down')
+                if (eth_m is None or (btc_m is not None and abs(btc_m) >= abs(eth_m)))
+                else ('up' if (eth_m or 0.0) >= 0 else 'down')
+            )
+            sev_bucket = int(abs(max_bench_bps) // 100)
+            shock_bucket = f'{dom_dir}:{sev_bucket}'
+            prev_sb = ep_state.get('last_shock_bucket')
+            prev_dir = prev_sb.split(':', 1)[0] if isinstance(prev_sb, str) and ':' in prev_sb else None
+            prev_mag = float(ep_state.get('last_max_bench_bps') or 0.0)
+            shock_is_material_new = (
+                prev_sb is None
+                or dom_dir != prev_dir
+                or shock_bucket != prev_sb
+                or abs(max_bench_bps) >= prev_mag + 100.0
+            )
+            if shock_is_material_new:
+                cov_note = 'complete' if all(c.get('complete') for c in bench_coverage.values()) else 'incomplete_coverage'
+                btc_disp = f'{btc_m:+.1f} bps' if btc_m is not None else 'unavailable (incomplete_coverage)'
+                eth_disp = f'{eth_m:+.1f} bps' if eth_m is not None else 'unavailable (incomplete_coverage)'
+                tier2_action = self.enqueue_tier2_for_host(
+                    shock_summary=f'Offline gap benchmark check ({cov_note}): BTC {btc_disp}, ETH {eth_disp}',
+                    btc_move_bps=btc_m,
+                    eth_move_bps=eth_m,
+                    now_ms=enq_now,
+                    event_kind='market_shock',
+                    bump_regime_revision=True,
+                    dedup_bundle_id=f'gap-shock:{episode_id}:{shock_bucket}',
+                    extra_packet={
+                        'recovery_episode_id': episode_id,
+                        'benchmark_coverage': bench_coverage,
+                        'evidence_uncertainty': rec.get('evidence_uncertainty'),
+                    },
+                )
+                ep_state['last_shock_ms'] = enq_now
+                ep_state['last_shock_bucket'] = shock_bucket
+                ep_state['last_max_bench_bps'] = round(float(abs(max_bench_bps)), 3)
+        elif tier2_reason == 'incomplete_benchmark_coverage' and not is_closed:
+            import hashlib
+            open_pos_unres = sorted(s for s in open_pos_syms if s in rec['unresolved_intervals'])
+            prev_open_unres = set(ep_state.get('open_pos_unresolved') or ())
+            new_open_risk = bool(set(open_pos_unres) - prev_open_unres)
+            v4_degraded = bool(ep_state.get('last_v4_ok', True) and not v4_ok)
+            should_escalate_cov = (not ep_state.get('uncertainty_escalated')) or new_open_risk or v4_degraded
+            if should_escalate_cov:
+                fp_raw = json.dumps(
+                    {'ep': episode_id, 'v4_ok': bool(v4_ok), 'open_pos_unresolved': open_pos_unres},
+                    sort_keys=True, separators=(',', ':'),
+                ).encode('utf-8')
+                cov_fp = hashlib.sha256(fp_raw).hexdigest()[:12]
+                btc_m = bench_moves.get('BTCUSDT')
+                eth_m = bench_moves.get('ETHUSDT')
+                btc_disp = f'{btc_m:+.1f} bps' if btc_m is not None else 'unavailable (incomplete_coverage)'
+                eth_disp = f'{eth_m:+.1f} bps' if eth_m is not None else 'unavailable (incomplete_coverage)'
+                tier2_action = self.enqueue_tier2_for_host(
+                    shock_summary=f'Offline gap benchmark check (incomplete_coverage): BTC {btc_disp}, ETH {eth_disp}',
+                    btc_move_bps=btc_m,
+                    eth_move_bps=eth_m,
+                    now_ms=enq_now,
+                    event_kind='coverage_uncertainty',
+                    bump_regime_revision=False,
+                    dedup_bundle_id=f'gap-cov:{episode_id}:{cov_fp}',
+                    extra_packet={
+                        'recovery_episode_id': episode_id,
+                        'benchmark_coverage': bench_coverage,
+                        'evidence_uncertainty': rec.get('evidence_uncertainty'),
+                    },
+                )
+                ep_state['uncertainty_escalated'] = True
+                ep_state['uncertainty_escalated_sig'] = cov_fp
+                ep_state['open_pos_unresolved'] = open_pos_unres
+                ep_state['last_v4_ok'] = bool(v4_ok)
+        elif not is_closed:
+            ep_state['last_v4_ok'] = bool(v4_ok)
+
+        # Origin-deduped Tier 3 wakes for surviving plans whose deadlines passed offline or history stayed incomplete
+        woken_set = set(ep_state.get('tier3_woken_plan_ids') or ())
+        tier3_dispatched: List[str] = []
+        open_pos_unres_now = {s for s in open_pos_syms if s in rec['unresolved_intervals']}
         for pid in rec.get('tier3_wake_plan_ids') or ():
+            if is_same_open_ep and pid in woken_set and not made_progress:
+                prec_w = self.runtime.store.get_plan(pid)
+                if prec_w is None or prec_w['symbol'] not in open_pos_unres_now:
+                    continue
+                if prec_w['symbol'] in set((ep_prev or {}).get('open_pos_unresolved') or ()):
+                    continue
+            ep_key = f'offline:{episode_id}'
             if callable(self.runtime.tier3.tier3_llm_fn):
                 self._dispatch_bg(
                     f'tier3:{pid}',
-                    lambda _pid=pid, _ep=f'offline:{last_seen_i}', _now=(None if now_ms is None else now): self.runtime.tier3.consult(
+                    lambda _pid=pid, _ep=ep_key, _now=(None if now_ms is None else now): self.runtime.tier3.consult(
                         _pid, reason='offline_gap_deadline_or_uncertainty', episode_key=_ep, now_ms=_now,
                     ),
                 )
             else:
                 self.enqueue_tier3_for_host(
-                    pid, reason='offline_gap_deadline_or_uncertainty', episode_key=f'offline:{last_seen_i}',
+                    pid, reason='offline_gap_deadline_or_uncertainty', episode_key=ep_key,
                     now_ms=(None if now_ms is None else now),
                 )
+            woken_set.add(pid)
+            tier3_dispatched.append(pid)
+        ep_state['tier3_woken_plan_ids'] = sorted(woken_set)
+        self.runtime.store.set_meta('offline_recovery_episode_state', ep_state, ts_ms=enq_now)
+
+        rec['episode'] = ep_state
+        rec['budget_deferred'] = budget_deferred
+        rec['made_progress'] = made_progress
+        rec['gap_fetch_meta'] = gap_fetch_meta
+        rec['tier2_action'] = tier2_action
+        rec['tier3_dispatched_plan_ids'] = tier3_dispatched
+
         self.runtime.store.set_meta('last_recovery_summary', {
-            'last_seen_ms': last_seen_i, 'now_ms': now, 'gap_ms': rec['gap_ms'],
+            'episode_id': episode_id,
+            'episode_status': ep_state['status'],
+            'last_seen_ms': last_seen_i, 'now_ms': now, 'target_end_ms': bar_end_ms, 'gap_ms': rec['gap_ms'],
             'recovery_watermark_ms': rec['recovery_watermark_ms'],
             'coverage_completeness': rec['coverage_completeness'],
             'unresolved_intervals': rec['unresolved_intervals'],
             'outcome': rec['outcome'], 'reason': rec['reason'],
-            'outcomes_count': len(rec['outcomes']), 'tier2_recommended': rec['tier2_sentinel_check_recommended'],
+            'outcomes_count': len(rec['outcomes']),
+            'tier2_recommended': rec['tier2_sentinel_check_recommended'],
+            'tier2_reason': tier2_reason,
+            'tier2_escalated': tier2_action is not None,
+            'budget_deferred': budget_deferred,
+            'made_progress': made_progress,
+            'retry_count': ep_state['retry_count'],
+            'next_retry_ms': ep_state['next_retry_ms'],
             'tier3_wakes': rec['tier3_wake_plan_ids'],
-        }, ts_ms=now)
+            'tier3_dispatched': tier3_dispatched,
+        }, ts_ms=enq_now)
         self.last_recovery_summary = rec
         return rec
 
@@ -2447,25 +2843,52 @@ class C05WorkerLoop:
 
     def _run_once_body(self, *, fixed_now: Optional[int], now_start: int) -> Dict[str, Any]:
         now = now_start
-        # 0. Automatic offline-gap recovery on startup, WS reconnect, clock jump, or unresolved intervals (F-06/S4-01..03)
+        # 0. Automatic offline-gap recovery on startup, WS reconnect, clock jump, or unresolved intervals
+        # Honoring persisted `offline_recovery_episode_state.next_retry_ms` prevents retry storms across
+        # ticks, WS reconnects, and worker restarts while leaving Tier 1 protection unblocked.
         recovery_res = None
         ws_reconnected = (self._ws_client is not None and self._ws_client.reconnect_count > self._last_ws_reconnect_seen)
         clock_gap = (self._last_tick_now_ms is not None and (now - self._last_tick_now_ms) >= self.offline_gap_threshold_ms)
         has_unresolved = bool(self.runtime.store.get_meta('unresolved_recovery_intervals'))
-        retry_unresolved = has_unresolved and (now - self._last_recovery_retry_ms) >= 30_000
-        if not self._startup_recovery_checked or ws_reconnected or clock_gap or retry_unresolved:
+        ep_cur = self._recovery_episode_state()
+        ep_open = bool(ep_cur and ep_cur.get('status') == 'open')
+        ep_due = (not ep_open) or (ep_cur.get('next_retry_ms') is None) or (now >= int(ep_cur['next_retry_ms']))
+        retry_unresolved = has_unresolved and ep_due and (now - self._last_recovery_retry_ms) >= 30_000
+        want_recovery = (
+            (not self._startup_recovery_checked and ep_due)
+            or (ws_reconnected and ep_due)
+            or (clock_gap and ep_due)
+            or retry_unresolved
+        )
+        if not self._startup_recovery_checked:
             self._startup_recovery_checked = True
+        if ws_reconnected and self._ws_client is not None:
+            self._last_ws_reconnect_seen = self._ws_client.reconnect_count
+        if want_recovery:
             self._last_recovery_retry_ms = now
-            if self._ws_client is not None:
-                self._last_ws_reconnect_seen = self._ws_client.reconnect_count
-            recovery_res = self.recover_if_gap(now_ms=fixed_now)
+            recovery_res = self.recover_if_gap(now_ms=fixed_now, respect_backoff=True)
             if recovery_res is not None and self.logger is not None:
-                self.logger.warning(
+                is_material_log = bool(
+                    recovery_res.get('made_progress')
+                    or recovery_res.get('tier2_action') is not None
+                    or (recovery_res.get('episode') or {}).get('status') == 'closed'
+                    or (recovery_res.get('episode') or {}).get('retry_count') == 1
+                )
+                log_fn = self.logger.warning if is_material_log else self.logger.info
+                log_fn(
                     'offline_recovery',
+                    episode_id=(recovery_res.get('episode') or {}).get('episode_id'),
+                    episode_status=(recovery_res.get('episode') or {}).get('status'),
                     outcome=recovery_res.get('outcome'),
                     reason=recovery_res.get('reason'),
                     gap_ms=recovery_res.get('gap_ms'),
                     coverage_completeness=recovery_res.get('coverage_completeness'),
+                    retry_count=(recovery_res.get('episode') or {}).get('retry_count'),
+                    next_retry_ms=(recovery_res.get('episode') or {}).get('next_retry_ms'),
+                    budget_deferred=recovery_res.get('budget_deferred'),
+                    made_progress=recovery_res.get('made_progress'),
+                    tier2_reason=recovery_res.get('tier2_reason'),
+                    tier2_escalated=recovery_res.get('tier2_action') is not None,
                     ws_reconnected=ws_reconnected,
                 )
         # WP5: Refresh wall clock AFTER potentially slow offline recovery so REST acquisition

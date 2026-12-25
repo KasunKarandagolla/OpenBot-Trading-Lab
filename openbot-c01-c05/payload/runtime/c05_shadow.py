@@ -669,6 +669,62 @@ def _bar_has_1m_disambiguation(bar: Dict[str, Any], global_override: Optional[bo
     return bool(global_override)
 
 
+def merge_verified_coverage(
+    cov: Dict[str, Any],
+    prior_spans: Optional[List[List[int]]],
+    *,
+    start_ms: int,
+    end_ms: int,
+    boundary_tolerance_ms: int = 60_000,
+) -> Dict[str, Any]:
+    """Combine newly assessed coverage with previously verified closed spans from the same recovery episode.
+
+    Prevents selective retries from losing already-verified intervals (and re-fetching them) while keeping
+    truly uncovered sub-intervals strictly unresolved.
+    """
+    if not prior_spans:
+        return cov
+    s0, e0 = int(start_ms), int(end_ms)
+    if e0 <= s0:
+        return cov
+    spans: List[Tuple[int, int]] = []
+    for raw in list(prior_spans) + list(cov.get('verified_intervals') or ()):
+        if len(raw) < 2:
+            continue
+        ps, pe = max(s0, int(raw[0])), min(e0, int(raw[1]))
+        if pe > ps:
+            spans.append((ps, pe))
+    if not spans:
+        return cov
+    spans.sort()
+    merged: List[List[int]] = [[spans[0][0], spans[0][1]]]
+    for ps, pe in spans[1:]:
+        if ps <= merged[-1][1] + 1000:
+            merged[-1][1] = max(merged[-1][1], pe)
+        else:
+            merged.append([ps, pe])
+    unresolved: List[List[int]] = []
+    cursor = s0
+    for ms, me in merged:
+        if ms > cursor:
+            unresolved.append([cursor, ms])
+        cursor = max(cursor, me)
+    if cursor < e0:
+        unresolved.append([cursor, e0])
+    material_unresolved = [[us, ue] for us, ue in unresolved if (ue - us) >= int(boundary_tolerance_ms)]
+    covered_ms = sum(me - ms for ms, me in merged)
+    cov_frac = round(min(1.0, covered_ms / float(max(1, e0 - s0))), 6)
+    verified_wm = max(s0, min(e0, material_unresolved[0][0])) if material_unresolved else e0
+    return {
+        **cov,
+        'complete': not material_unresolved,
+        'coverage_fraction': cov_frac,
+        'verified_intervals': merged,
+        'unresolved_intervals': material_unresolved,
+        'verified_watermark_ms': verified_wm,
+    }
+
+
 def recover_offline_gap(
     store: C05StateStore,
     *,
@@ -680,6 +736,7 @@ def recover_offline_gap(
     btc_eth_shock_threshold_bps: float = 200.0,
     has_1m_disambiguation: Optional[bool] = None,
     benchmark_coverage: Optional[Dict[str, Dict[str, Any]]] = None,
+    prior_verified_intervals: Optional[Dict[str, List[List[int]]]] = None,
 ) -> Dict[str, Any]:
     """Laptop shutdown & disconnect recovery with interval-level coverage & watermark integrity.
 
@@ -725,6 +782,10 @@ def recover_offline_gap(
         ordered_bars = [seen_keys[k] for k in sorted(seen_keys.keys())]
         valid_bars_by_symbol[sym] = ordered_bars
         cov = assess_interval_coverage(ordered_bars, start_ms=last_seen_ms, end_ms=now_ms, v4_integrity_ok=v4_integrity_ok)
+        if prior_verified_intervals and prior_verified_intervals.get(sym):
+            cov = merge_verified_coverage(
+                cov, prior_verified_intervals[sym], start_ms=last_seen_ms, end_ms=now_ms,
+            )
         coverage_by_symbol[sym] = cov
         if cov['unresolved_intervals']:
             unresolved_by_symbol[sym] = cov['unresolved_intervals']
@@ -867,7 +928,10 @@ def recover_offline_gap(
             recovery_outcome = 'partial_v4_integrity_failed'
             recovery_reason = 'v4_integrity_failed_without_complete_native_coverage'
     else:
-        any_covered = any(coverage_by_symbol[s]['bar_count'] > 0 for s in affected_syms)
+        any_covered = any(
+            (coverage_by_symbol[s]['bar_count'] > 0 or bool(coverage_by_symbol[s]['verified_intervals']))
+            for s in affected_syms
+        )
         completeness = 'partial' if any_covered else 'unavailable'
         recovery_wm = min(coverage_by_symbol[s]['verified_watermark_ms'] for s in affected_syms)
         if not v4_integrity_ok and not any_covered:
@@ -886,10 +950,18 @@ def recover_offline_gap(
             if not bcov.get('complete'):
                 bench_cov_incomplete = True
                 evidence_uncertainty.append(f'benchmark_coverage_incomplete:{bsym}')
-    tier2_needed = bool(
-        (btc_eth_move_bps is not None and abs(btc_eth_move_bps) >= btc_eth_shock_threshold_bps)
-        or (bench_cov_incomplete and bool(still_active_syms) and (now_ms - last_seen_ms) >= 300_000)
+    material_market_shock = bool(
+        btc_eth_move_bps is not None and abs(btc_eth_move_bps) >= btc_eth_shock_threshold_bps
     )
+    incomplete_bench_trigger = bool(
+        bench_cov_incomplete and bool(still_active_syms) and (now_ms - last_seen_ms) >= 300_000
+    )
+    tier2_reason: Optional[str] = (
+        'market_shock'
+        if material_market_shock
+        else ('incomplete_benchmark_coverage' if incomplete_bench_trigger else None)
+    )
+    tier2_needed = tier2_reason is not None
 
     store.set_meta('live_observation_cursor_ms', now_ms, ts_ms=now_ms)
     store.set_meta('recovery_watermark_ms', recovery_wm, ts_ms=now_ms)
@@ -915,6 +987,9 @@ def recover_offline_gap(
         'v4_integrity_ok': bool(v4_integrity_ok),
         'outcomes': outcomes,
         'missed_discretionary_decisions': missed_discretionary,
+        'material_market_shock': material_market_shock,
+        'benchmark_coverage_incomplete': bench_cov_incomplete,
+        'tier2_reason': tier2_reason,
         'tier2_sentinel_check_recommended': tier2_needed,
         'tier3_wake_plan_ids': sorted(set(tier3_wake_plan_ids)),
         'execution_authorized': False,
