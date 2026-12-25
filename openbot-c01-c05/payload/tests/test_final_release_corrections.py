@@ -214,7 +214,8 @@ class FinalReleaseCorrectionsTests(unittest.TestCase):
                 _plan(b['bundle_id'], 'o1', 'BTCUSDT', dec, order_type='market', risk_usd=160.0, notional_usd=5000.0, stop_level=98.0)
             ], ts_ms=dec)['plan_ids'][0]
 
-            # Consultation packet MUST include portfolio_risk_capacity + exposure_lineage_risk
+            # Consultation packet MUST include portfolio_risk_capacity + exposure_lineage_risk (with fresh evidence!)
+            app.hub.ingest_tick('BTCUSDT', last=100.0, observation_ms=dec + 500, available_ms=dec + 500)
             prep = app.tier3.prepare_async_consultation(pid, reason='imminent_entry', episode_key='ep1', now_ms=dec + 500)
             self.assertTrue(prep['ready'])
             self.assertIn('portfolio_risk_capacity', prep['packet'])

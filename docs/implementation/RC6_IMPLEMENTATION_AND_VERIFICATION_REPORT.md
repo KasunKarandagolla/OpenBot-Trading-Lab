@@ -202,3 +202,103 @@ Following independent Gemini verification (CONDITIONAL GO on `1e92dda0ac2fbbd773
 - **Complete `openbot-c01-c05/payload/tests` suite:** **`738 passed, 1 skipped, 27 subtests passed`** (`164.45s`), including **`25/25 passed`** in `test_rc6_integrated_verification.py` (14 WP1–WP6 tests + 11 `RC6-V01`–`RC6-V10` & Windows Scheduled Task corrective-patch regression tests).
 - **Portable vs. host-fixture distinction:** All `738` passing tests run cleanly without private host operational data. The sole skipped test (`test_v13_wp1_foundation.py::test_15_rc3_baseline_files_remain_untouched`) skips cleanly (`1 skipped`) when the private host-only RC3 baseline `PACKAGE_SHA256SUMS.txt` is absent from the portable repository. Untracked local host fixture directory `openbot-c01-c05/payload/tests/fixtures/c05_real/` is preserved untouched and excluded from Git commits, manifests, and release verification.
 - **Actual live qualification (still pending explicit deployment authorization):** OpenBot reload survival under Windows Task Scheduler, consecutive live C01–C05 runs, initial 2–3h `--enable-ws` soak, and extended 12–15h shadow monitoring.
+
+---
+
+## 7. Live Operational Corrective Patch (`WP1`–`WP8`, Post-`b7fc922`)
+
+Initial live operation of `1.4.0-rc6` (`b7fc9228d88f15f10fefac0cf8a95018bc622f28`, `execution_authorized=false`) on Jackal exposed consultation lifecycle, webhook fan-out, reassessment scheduling, acquisition efficiency, and log-volume defects. All confirmed defect classes have been resolved in one coordinated corrective patch while preserving release version `1.4.0-rc6`, `execution_authorized=false`, and all previously verified `RC6-V01`–`RC6-V10` guarantees.
+
+### 7.1 Confirmed Root Causes & Affected Source Pathways
+
+1. **Guaranteed Post-LLM `data_freshness_failed` Rejections & Live Clock Skew (`WP1` / `WP5`):**
+   - `c05_runtime.py`: `prepare_async_consultation()` snapshotted `data_freshness_ok=False` and still reserved consultation budget and enqueued `host_requests` even though `validate_6_fields()` unconditionally rejects `snap['data_freshness_ok'] is False` (8 of 9 live `data_freshness_failed` rejections had `snap_fresh=False` at dispatch; all 10 rejected requests billed `estimated_unmeasured_host`).
+   - `c05_worker.py` (`run_once`, `recover_if_gap`) & `c05_runtime.py` (`poll_native_ticks`, `evidence_freshness`): `run_once()` passed the tick-start timestamp `now_start` (captured *before* a 7–11s offline gap recovery) into `poll_native_ticks(..., now_ms=now)` and `recover_if_gap(..., now_ms=now)`. Binance REST ticks returned current exchange `observation_end_ms` 4–12s ahead of stale `now_start`, producing negative `delivery_latency_ms` (`-4021` to `-12886 ms`, `clock_inconsistent=True`) on all 6 `MONITOR_ONLY` plans (`hreq-5c6cd604`..`hreq-cd4c6ca6`). Meanwhile, concurrent WebSocket frames ingested while recovery ran had `available_ms > now_start`, triggering `received_after_decision=True` on `WLDUSDT` (`hreq-4546f3f5`, `hreq-0cd8189c`, `hreq-711eaf96`).
+2. **Open-Position `reassessment_deadline_reached` Re-Firing Loop (`WP2`):**
+   - `c05_runtime.py` (`should_throttle_wake`): `prec['state'] not in OPEN_POSITION_STATES` bypassed ALL cooldown and episode deduplication for open positions. Overdue `WLDUSDT` (`simpos-52afd06617ec4b88`) re-fired 4 times in 2.5 minutes (`17:23:43`–`17:26:11 IST`) across rejected and `continue` responses until the 4th call returned `revise_plan`.
+3. **One-Request-to-One-Webhook Fan-Out & Queued Empty Invocations (`WP3`):**
+   - `c05_worker.py` (`enqueue_tier3_for_host`, `enqueue_tier2_for_host`, `enqueue_handover_for_host`): Dispatched one HTTP POST per enqueued row without tick-level or queue-level coalescing. Six simultaneously overdue `MONITOR_ONLY` plans at `17:24:08.640 IST` generated 6 simultaneous webhooks and queued redundant Thread 3 routine invocations that woke into an already-drained SQLite queue.
+4. **Unadvanced Reassessment Schedules After `continue` (`WP4`):**
+   - `c05_runtime.py` (`apply_response('continue')`, `Tier1Worker.step`): `continue` returned without recording a reassessment schedule, leaving `now >= clocks['reassessment_deadline_ts']` permanently true on every subsequent ~1.5s tick.
+5. **Acquisition Budget Exhaustion (`normal`, `critical`, and `emergency`) (`WP5`):**
+   - **`@markPrice@1s` vs. REST `bookTicker` feedback loop:** `c05_worker.py` (`run_once`) applied the global `decision_critical` interval (`1.5s * 1.5 = 2.25s`) to *all* 9 symbols, while `c05_runtime.py` (`ingest_tick(..., mark_index_only=True)`) skipped updating top-level `available_ms` when `bbo_genuine=True` and `avail - bbo_available_ms <= 5s`. This caused all 8 `@markPrice@1s` symbols to fail the 2.25s check and hammer REST `/fapi/v1/ticker/bookTicker` every ~2.3s (~208 calls/min), exhausting the 240/hr normal budget in **106 seconds** (`10:27:31` → `10:29:17 IST`).
+   - **Open-position L2 polling storm:** `c05_worker.py` (`run_once`) polled `/fapi/v1/depth?symbol=WLDUSDT&limit=50` (~2,336 B/call) every 10 seconds at `priority='critical'` with `priority='emergency'` fallback even when `WLDUSDT` had no explicit L2 metric and was far from stop/target—burning all 60 critical attempts and 14 of 15 emergency attempts between `17:30:05` and `17:32:42 IST`.
+   - **Misleading `status` bandwidth output:** `c05_worker.py status` omitted auto-discovery of `<db_dir>/bandwidth_ledger.sqlite3` and did not distinguish unavailable accounting from genuine zero consumption.
+6. **Excessive Tick-by-Tick Log Volume & Missing Freshness Provenance (`WP6`):**
+   - `c05_worker.log` accumulated 8,200 lines dominated by 7,007 `tier1_transition` lines (`5,843` × `MONITOR_ONLY_WAKE:reassessment_deadline_reached`, `604` × `MONITOR_ONLY_WAKE:trigger_expr_true`, `384` × `not_reached`) and 1,026 repeated `acquisition_budget_degraded` warnings every ~2s tick, with no per-component provenance on `data_freshness_failed` rejections.
+7. **Operational Continuity (`WP7`):**
+   - Verified from diagnostics that the 23,438-second offline gap (`10:48:38`–`17:18:41 IST`) was a user-initiated Windows shutdown/Fast Startup hibernation, not a supervisor defect; Windows Task Scheduler restarted PID `7540` 8 seconds after logon. Existing Windows Scheduled Task supervision, hidden execution, singleton PID lock (exit code 10), and additive SQLite persistence are preserved unchanged.
+
+### 7.2 Implemented Corrections
+
+| WP | Files Modified | Implemented Changes |
+|---|---|---|
+| **WP1** | `c05_runtime.py`, `c05_state_store.py`, `c05_worker.py` | Added `SharedEvidenceHub.evaluate_freshness_eligibility()` with component-level provenance; added pre-dispatch eligibility gate in `prepare_async_consultation()` *before* budget reservation (terminal/missing, pre-entry expiry, in-flight dedup, episode throttling, freshness check + selective single-symbol refresh + bounded exponential deferral with zero budget charge); added pre-claim & housekeeping obsolete cancellation (`reconcile_obsolete_pending_requests()`, `claim_host_request()`) releasing unbilled budget while preserving deadline expiration fallbacks and all apply-time `validate_6_fields()` guards. |
+| **WP2** | `c05_runtime.py`, `c05_worker.py` | Persisted per-episode outcome/backoff state (`tier3_episode_state` in `runtime_meta`) covering BOTH pre-entry and `OPEN_POSITION_STATES`; added `record_episode_outcome()` with bounded exponential backoff on `deferred_evidence`, `rejected`, and `expired` (recorded post-fallback so `tighten_to_breakeven` revision bumps never bypass expiration backoff); preserved immediate override on genuinely new urgent triggers, material price moves, regime shocks, or critical stop proximity; deterministic Tier 1 stops/management continue uninterrupted. |
+| **WP3** | `c05_state_store.py`, `c05_worker.py` | Decoupled SQLite request enqueueing from webhook delivery via tick-batched `reconcile_webhook_notifications()` and persisted `webhook_notification_state` in `runtime_meta`; coalesces simultaneous pending requests into **one** signed webhook carrying `queue_summary` (`pending_count`, `highest_priority`, `request_ids`, `kinds`, `coalesced`); suppresses redundant nudges while Thread 3 has an active `claimed` request (while escalating `P0` immediately); detects post-completion boundary arrivals (`max(submitted_ms, completed_ms) > last_delivered_ms`) to prevent stranded work; applies distinct backoff for HTTP `503`/transient (`15s..300s`) vs `401`/`403` auth errors (`60s..600s`); `poll-requests` reconciles obsolete pending rows and returns `queue_empty` + `action_hint` for cheap host no-op exits. |
+| **WP4** | `c05_state_store.py`, `c05_runtime.py` | Separated internal reassessment schedules (`runtime_meta['reassessment_schedule']`) from strategy-authored clocks and retry backoff; `apply_response('continue')` honors explicit LLM-authored `next_reassessment_ts`, `next_reassessment_in_ms`, or `reassess_on_material_change_only: true`, or applies a context-sensitive bounded fallback (`15m–60m` open, `30m–120m` `MONITOR_ONLY`, `15m–90m` pre-entry), strictly capped by `entry_expiry_ts`/`position_management_horizon_ts` without ever extending expiry/horizon or altering trading rules; `revise_plan` clears prior snooze when `clocks.reassessment_deadline_ts` changes; `Tier1Worker._is_reassessment_due()` suppresses overdue loops until scheduled time or material change. |
+| **WP5** | `c05_runtime.py`, `c05_worker.py` | Refreshed live wall clocks after offline recovery and passed `now_ms=None` to live REST polls; sampled `now_ms` inside `SharedEvidenceHub._lock` in `evidence_freshness()` to eliminate WS-thread `received_after_decision` races; updated `ingest_tick(..., mark_index_only=True)` to advance top-level liveness timestamps without touching `bbo_*` fields (preserving `RC6-V06`); applied per-symbol tier-appropriate REST staleness thresholds (`5s` bookTicker/open, `15s` benchmarks/armed, `30s` `MONITOR_ONLY`); decoupled idle open-position L2 polling (`180s`, `priority='normal'`, zero `emergency` consumption) with proximity-aware escalation (`<=150 bps` from stop/target) and single on-demand `critical` L2 fetch on actual Tier 1 exits; restricted mid-bar 1m kline polling to active `SIM_ORDER_SUBMITTED` passive limits; reused `market_cache_v2.sqlite` in `fetch_gap_bars()`; extended `fundingInfo` TTL from `6h` to `12h`; auto-discovered `<db_dir>/bandwidth_ledger.sqlite3` and added `accounting_available`/`accounting_status` + read-only `native_rest_budget` (`by_path`) in `c05_worker.py status`. |
+| **WP6** | `c05_runtime.py`, `c05_state_store.py`, `c05_worker.py` | Edge-latched `MONITOR_ONLY_WAKE` (`trigger_expr_true` and `reassessment_deadline_reached`) and suppressed unchanged non-material wait states (`not_reached`, `stop_limit_waiting_trigger`, `limit_waiting_bar_evidence`) in `tier1_transition`; logged `acquisition_budget_degraded` on state transitions and periodic summaries (plus `acquisition_budget_recovered`); added structured `consultation_deferred`, `consultation_obsolete`, `webhook_coalesced`, `webhook_dispatched`, `webhook_delivery_failed`, `webhook_auth_error`, and `lifecycle_counters` in `health_heartbeat`; included component-level `freshness_diagnostics` (`stage`, component, source, timestamps, threshold) on deferrals and rejections; added `host_telemetry_available` to `budget_summary_24h()` keeping measured (`None` when unavailable) strictly separate from estimated budget counters. |
+| **WP7** | Unchanged (verified) | Preserved Windows Scheduled Task supervision (`register_c05_windows_task.ps1`), hidden execution, singleton PID lock, `c05_monitor.cmd`, and strictly additive SQLite schema compatibility with existing operational databases and positions. |
+| **WP8** | `openbot-strategy-compilation/SKILL.md`, `openbot-c01-c04-orchestration/SKILL.md`, `ORCHESTRATION_SKILL.template.md`, `c05_worker.py` (`render_host_prompt`) | Updated consultation, reassessment scheduling (`continue` fields + bounded fallback), pre-dispatch eligibility deferral, routine-vs-urgent distinction, coalesced queue-aware webhook draining, and cheap empty-queue exit instructions. |
+
+### 7.3 Consultation & Notification Lifecycle Design
+
+```
+Wake detected (Tier 1 / recovery / shock)
+  -> Pre-dispatch eligibility gate (BEFORE budget reservation):
+     - terminal/missing or expired pre-entry? -> skip (0 budget, 0 hreq)
+     - active in-flight hreq exists?          -> duplicate_in_flight (0 budget)
+     - episode throttled/backed off?          -> throttled (0 budget; material change overrides)
+     - evidence fresh? if not, selective refresh -> still bad -> deferred_ineligible_evidence
+       (bounded exponential backoff, component diagnostics, 0 budget, Tier 1 stops continue)
+  -> Reserve budget + snapshot 6 fields (data_freshness_ok=True) + enqueue SQLite `host_requests`
+  -> End-of-tick `reconcile_webhook_notifications()`:
+     - purge non-expiration obsolete pending rows -> release unbilled budget
+     - 0 pending -> no webhook
+     - host actively processing (`claimed`) -> coalesce (unless urgent P0 escalation)
+     - recent nudge already queued -> coalesce (unless priority escalation or post-turn boundary arrival)
+     - HTTP 503/401 failure -> bounded backoff (15s..300s transient / 60s..600s auth), auto-recovers
+     - otherwise -> ONE signed webhook carrying `queue_summary` covering all pending IDs
+  -> Host Thread 3 wakes -> `poll-requests --status pending` (cancels obsolete/expired)
+     - `queue_empty: true` -> exit immediately (cheap no-op)
+     - else drain P0 -> P1 -> P2 via `claim-request` (pre-claim eligibility check) -> `submit-response`
+  -> Running worker `_process_submitted_responses()` applies via warm hub + full `validate_6_fields()`
+     - applied `continue` -> persist bounded/LLM reassessment schedule + episode state
+     - rejected/expired   -> persist episode failure backoff + freshness diagnostics (+ fallback on expire)
+```
+
+### 7.4 Reassessment Outcome Semantics
+
+- **Successful `continue`:** Honors explicit `next_reassessment_ts`, `next_reassessment_in_ms`, or `reassess_on_material_change_only: true`, else applies context-sensitive bounded fallback (`15m–60m` open position, `30m–120m` `MONITOR_ONLY`, `15m–90m` pre-entry). Always capped by `entry_expiry_ts` (pre-entry) or `position_management_horizon_ts` (open position); never extends strategy expiry, revives terminal plans, or mutates trading rules.
+- **Strategy `revise_plan`:** Preserves schema-aware deep-merge and clears any prior `continue` schedule when `clocks.reassessment_deadline_ts` is explicitly updated.
+- **Temporary evidence insufficiency (`deferred_ineligible_evidence`):** Does NOT advance strategy deadlines and does NOT reserve consultation budget; applies internal bounded retry backoff (`15s..120s` open / `15s..300s` non-open) while Tier 1 deterministic protection continues uninterrupted.
+- **Rejected or expired consultation:** Does NOT advance strategy deadlines; records internal per-episode failure backoff (`30s..300s` open / `60s..600s` non-open); expired requests still execute strategy-authored deterministic fallback (`tighten_to_breakeven`, `hold_protective_stop`, etc.).
+- **Material new evidence:** Regime revision change (for non-`low_idiosyncratic` plans), plan revision change, price move `>= material_change_bps`, or open-position proximity `<= 35 bps` to stop immediately overrides routine reassessment schedules and cooldowns.
+
+### 7.5 Acquisition Investigation Findings & Improvements
+
+- **Live Ledger Evidence (`acquisition_breakdown.json` + `c05_worker.log`):**
+  - On `2026-12-25`, C05 native REST recorded 164 events (`1.01 MB`: `c05_offline_gap_recovery` 490 KB / 3 calls, `c05_funding_info` 292 KB / 2 calls, `c05_l2_*` 152 KB / 65 calls = ~2,336 B/call, `c05_rest_tick_poll` 60 KB / 50 calls, `c05_rest_klines_1m` 19 KB / 44 calls), while WS recorded `9.57 MB` across 196 buffered flushes.
+  - `c05_native_transfers.jsonl` proved `/fapi/v1/depth` (~2,336 B) fired every ~11s against open `WLDUSDT`, exhausting both the 60/hr critical reserve and 14/15 emergency attempts within minutes (`17:30:05`–`17:32:42 IST`).
+  - `c05_worker.log` proved the normal 240/hr REST budget exhausted in 106s after PID 11008 startup due to `@markPrice@1s` ticks not advancing `available_ms` within the 2.25s `decision_critical` check window.
+- **Improvements Applied:** Eliminated the `@markPrice@1s` → REST `bookTicker` feedback loop, slowed idle open-position L2 polling to 180s `normal` (zero `emergency` L2 calls, on-demand `critical` L2 on actual exit), stopped mid-bar 1m kline REST polling for non-working plans, added `market_cache_v2` reuse in `fetch_gap_bars()`, raised `fundingInfo` TTL to 12h, and fixed `status` ledger auto-discovery and honest unavailable-accounting disclosure. No REST budget caps were inflated to hide inefficiency.
+
+### 7.6 Regression Evidence, Actual Test Results & Verification Limitations
+
+- **Complete `openbot-c01-c05/payload/tests` suite (Windows, Python 3.12.10, pytest 9.2.0):**
+  - **Collected:** `744` tests (`743 passed, 1 skipped, 0 failed, 0 errors, 27 subtests passed` in `232.51s`).
+  - **New live corrective patch suite (`test_rc6_live_corrective_patch.py`):** **`5/5 passed`** (`12.42s`) reproducing all confirmed live scenarios (`WP1`–`WP6` + `WP8` contracts).
+  - **Prior RC6 integrated verification (`test_rc6_integrated_verification.py`, `RC6-V01`–`RC6-V10` + Windows Scheduled Task):** **`25/25 passed`**.
+  - **Portable vs. host-fixture distinction:** All `743` passing tests run cleanly without private host data or live network credentials. The sole skip (`test_v13_wp1_foundation.py::test_15_rc3_baseline_files_remain_untouched`) skips cleanly when the private host-only RC3 baseline `PACKAGE_SHA256SUMS.txt` is absent. Untracked local host fixture `openbot-c01-c05/payload/tests/fixtures/c05_real/` remains untouched and excluded from Git, manifests, and release verification.
+- **Release Manifests & Clean-Checkout Installation:**
+  - `openbot-c01-c05/payload/INSTALLED_MANIFEST.json`: `165` payload entries (`0` transient/private entries).
+  - `openbot-c01-c05/SHA256SUMS.txt`: `171` package entries (`verify_bundle()` passes cleanly).
+  - Verified from a fresh clean Git checkout of the final committed candidate (fresh install + RC5→RC6 upgrade, `execution_authorized=false`, `0` manifest mismatches).
+- **Explicit Limitations & Remaining Live Qualification Requirements:**
+  - OpenBot host-side webhook routine scheduling, actual Thread 3 LLM queue depth, and provider token/USD billing cannot be exercised directly in isolated development tests (verified via faithful HTTP/CLI/SQLite contract simulations; never claimed as live host verification).
+  - **Remaining live qualification gates (pending operational deployment authorization):**
+    1. Upgrade Jackal's operational release to this committed `1.4.0-rc6` candidate (preserving live `c05.sqlite3`, existing open positions/reservations, `market_cache_v2.sqlite`, and `collector_v4.sqlite3`) and re-register updated `openbot-strategy-compilation` and `openbot-c01-c04-orchestration` skills.
+    2. Verify live OpenBot gateway reload survival under `\OpenBot-Jackal-C05-Worker`.
+    3. Run controlled multi-hour live `--enable-ws` soak verifying sustained `<5 MB/hr` native RX, `<50/hr` REST attempts, `0` normal/critical/emergency budget exhaustion, `0` guaranteed-reject dispatches, coalesced Thread 3 webhook behavior, and clean `continue` reassessment behavior on live overdue plans.
+    4. Execute consecutive live C01–C05 research runs and extended 12–15h shadow monitoring with `execution_authorized=false`.

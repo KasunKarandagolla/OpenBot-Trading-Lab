@@ -302,8 +302,9 @@ class TestRC4DurableResponseQueue(unittest.TestCase):
                     self.assertFalse(out_t2['applied'])
                     self.assertEqual(rt2.store.get_host_request(t2['request_id'])['status'], 'response_queued')
 
-                    # Warm live tick in running worker ensures follow-up Tier 3 gets data_freshness_ok=True + real price band!
-                    rt2.hub.ingest_tick('BTCUSDT', last=100.2, observation_ms=now + 1500, available_ms=now + 1500)
+                    # Warm live tick in running worker (above invalidation 98, outside [100,101] fill band)
+                    # ensures follow-up Tier 3 gets data_freshness_ok=True + real price band while plan stays ARMED rev 1!
+                    rt2.hub.ingest_tick('BTCUSDT', last=99.2, observation_ms=now + 1500, available_ms=now + 1500)
                     w.run_once(now_ms=now + 1500)
                     time.sleep(0.4)
                     t3_reqs = rt2.store.list_host_requests(statuses=('pending',), kind='tier3_consult')

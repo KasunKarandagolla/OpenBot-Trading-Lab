@@ -1933,6 +1933,7 @@ class C05StateStore:
             'calls_24h': len(rows),
             'measured_host_calls': measured_cnt,
             'estimated_unmeasured_calls': est_only_cnt,
+            'host_telemetry_available': bool(measured_cnt > 0),
             'measured_tokens_24h': measured_tok if measured_cnt else None,
             'measured_usd_24h': round(measured_usd, 6) if measured_cnt else None,
             'effective_budget_tokens_24h': effective_tok,
@@ -2080,9 +2081,92 @@ class C05StateStore:
             ).fetchall()
             return [self._row_to_host_request(r) for r in rows]
 
+    def _check_pending_request_obsolete_unlocked(
+        self, conn: sqlite3.Connection, row: sqlite3.Row, *, now_ms: int, include_expired: bool = True
+    ) -> Optional[Tuple[str, str]]:
+        """Return `(new_status, reason)` if a pending host request is already obsolete/expired before claim."""
+        if include_expired:
+            dl = row['deadline_ms']
+            if dl is not None and int(dl) < int(now_ms):
+                return ('expired', 'deadline_expired')
+        if row['kind'] != 'tier3_consult':
+            return None
+        snap = json.loads(row['staleness_snapshot_json']) if row['staleness_snapshot_json'] else {}
+        if isinstance(snap, dict) and snap.get('data_freshness_ok') is False:
+            return ('cancelled_obsolete', 'pre_claim_ineligible:data_freshness_ok_false')
+        pid = row['plan_id']
+        if not pid:
+            return None
+        prow = conn.execute('SELECT state, plan_revision, plan_json FROM plans WHERE plan_id=?', (pid,)).fetchone()
+        if prow is None:
+            return ('cancelled_obsolete', 'pre_claim_obsolete:plan_missing')
+        if prow['state'] in TERMINAL_STATES:
+            return ('cancelled_obsolete', f'pre_claim_obsolete:terminal_state:{prow["state"]}')
+        if isinstance(snap, dict) and snap.get('plan_revision') is not None:
+            if int(prow['plan_revision']) != int(snap['plan_revision']):
+                return (
+                    'cancelled_obsolete',
+                    f'pre_claim_obsolete:plan_revision_mismatch:{snap["plan_revision"]}!={prow["plan_revision"]}',
+                )
+        if prow['state'] in ACTIVE_PRE_ENTRY_STATES:
+            try:
+                pobj = json.loads(prow['plan_json'])
+                exp_ts = (pobj.get('clocks') or {}).get('entry_expiry_ts')
+                if exp_ts is not None and int(now_ms) >= int(exp_ts):
+                    return ('cancelled_obsolete', 'pre_claim_obsolete:entry_expiry_ts_reached')
+            except Exception:
+                pass
+        return None
+
+    def _finalize_obsolete_request_unlocked(
+        self, conn: sqlite3.Connection, row: sqlite3.Row, *, new_status: str, reason: str, now_ms: int
+    ) -> Dict[str, Any]:
+        conn.execute(
+            "UPDATE host_requests SET status=?, completed_ms=?, apply_outcome=?, error=? WHERE request_id=?",
+            (new_status, now_ms, new_status, str(reason)[:480], row['request_id']),
+        )
+        if row['budget_id']:
+            was_billed = (row['status'] in ('claimed', 'response_queued') or row['submitted_ms'] is not None)
+            if not was_billed:
+                basis = 'cancelled_before_dispatch' if new_status == 'cancelled_obsolete' else 'released_unbilled'
+                conn.execute(
+                    "UPDATE consultation_budget SET status='RELEASED', actual_tokens=0, actual_usd=0.0, usage_basis=? "
+                    "WHERE budget_id=? AND status='RESERVED'",
+                    (basis, row['budget_id']),
+                )
+        return self._row_to_host_request(
+            conn.execute('SELECT * FROM host_requests WHERE request_id=?', (row['request_id'],)).fetchone()
+        )
+
+    def reconcile_obsolete_pending_requests(
+        self, *, now_ms: Optional[int] = None, include_expired: bool = True
+    ) -> List[Dict[str, Any]]:
+        """Cancel/expire obsolete pending requests before host processing and release unbilled budget (WP1/WP6)."""
+        now = _now_ms() if now_ms is None else int(now_ms)
+        finalized: List[Dict[str, Any]] = []
+        with self._tx() as conn:
+            rows = conn.execute("SELECT * FROM host_requests WHERE status='pending'").fetchall()
+            for r in rows:
+                obs = self._check_pending_request_obsolete_unlocked(conn, r, now_ms=now, include_expired=include_expired)
+                if obs is not None:
+                    new_st, why = obs
+                    finalized.append(
+                        self._finalize_obsolete_request_unlocked(conn, r, new_status=new_st, reason=why, now_ms=now)
+                    )
+        return finalized
+
     def claim_host_request(self, request_id: str, *, claimant: str, ts_ms: Optional[int] = None) -> Optional[Dict[str, Any]]:
         now = _now_ms() if ts_ms is None else int(ts_ms)
         with self._tx() as conn:
+            row = conn.execute("SELECT * FROM host_requests WHERE request_id=? AND status='pending'", (request_id,)).fetchone()
+            if row is None:
+                return None
+            # WP1: Pre-claim eligibility gate prevents claiming obsolete, expired, or guaranteed-reject requests.
+            obs = self._check_pending_request_obsolete_unlocked(conn, row, now_ms=now)
+            if obs is not None:
+                new_st, why = obs
+                self._finalize_obsolete_request_unlocked(conn, row, new_status=new_st, reason=why, now_ms=now)
+                return None
             cur = conn.execute(
                 "UPDATE host_requests SET status='claimed', claimed_ms=?, claimant=?, "
                 "claim_epoch=claim_epoch+1, attempt_count=attempt_count+1 "
@@ -2491,22 +2575,76 @@ class C05StateStore:
         delivered: bool,
         error: Optional[str] = None,
         ts_ms: Optional[int] = None,
+        covered_request_ids: Optional[Iterable[str]] = None,
     ) -> None:
-        """Persist webhook delivery outcome so failed nudges are retried without stranding pending requests."""
+        """Persist webhook delivery outcome across the primary and any coalesced request IDs."""
         now = _now_ms() if ts_ms is None else int(ts_ms)
+        rids = sorted({str(x) for x in (covered_request_ids or (request_id,)) if x})
+        if not rids:
+            return
         with self._tx() as conn:
-            if delivered:
-                conn.execute(
-                    "UPDATE host_requests SET webhook_attempts=webhook_attempts+1, webhook_last_ms=?, "
-                    "webhook_delivered_ms=?, webhook_last_error=NULL WHERE request_id=?",
-                    (now, now, request_id),
-                )
-            else:
-                conn.execute(
-                    "UPDATE host_requests SET webhook_attempts=webhook_attempts+1, webhook_last_ms=?, "
-                    "webhook_last_error=? WHERE request_id=?",
-                    (now, str(error or 'delivery_failed')[:240], request_id),
-                )
+            for rid in rids:
+                if delivered:
+                    conn.execute(
+                        "UPDATE host_requests SET webhook_attempts=webhook_attempts+1, webhook_last_ms=?, "
+                        "webhook_delivered_ms=?, webhook_last_error=NULL WHERE request_id=?",
+                        (now, now, rid),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE host_requests SET webhook_attempts=webhook_attempts+1, webhook_last_ms=?, "
+                        "webhook_last_error=? WHERE request_id=?",
+                        (now, str(error or 'delivery_failed')[:240], rid),
+                    )
+
+    def get_webhook_notification_state(self) -> Dict[str, Any]:
+        st = self.get_meta('webhook_notification_state')
+        if isinstance(st, dict):
+            return copy.deepcopy(st)
+        return {
+            'last_attempt_ms': None,
+            'last_delivered_ms': None,
+            'last_error': None,
+            'last_http_status': None,
+            'consecutive_failures': 0,
+            'next_retry_ms': 0,
+            'notified_priority': None,
+            'notified_request_ids': [],
+            'notified_queue_watermark_ms': 0,
+            'coalesced_count': 0,
+            'delivered_count': 0,
+            'failed_count': 0,
+        }
+
+    def update_webhook_notification_state(self, state: Dict[str, Any], *, ts_ms: Optional[int] = None) -> Dict[str, Any]:
+        now = _now_ms() if ts_ms is None else int(ts_ms)
+        self.set_meta('webhook_notification_state', state, ts_ms=now)
+        return state
+
+    def get_reassessment_schedule(self, plan_id: Optional[str] = None) -> Dict[str, Any]:
+        all_sched = self.get_meta('reassessment_schedule')
+        if not isinstance(all_sched, dict):
+            all_sched = {}
+        if plan_id is not None:
+            rec = all_sched.get(str(plan_id))
+            return copy.deepcopy(rec) if isinstance(rec, dict) else {}
+        return copy.deepcopy(all_sched)
+
+    def set_reassessment_schedule(self, plan_id: str, schedule: Dict[str, Any], *, ts_ms: Optional[int] = None) -> Dict[str, Any]:
+        now = _now_ms() if ts_ms is None else int(ts_ms)
+        all_sched = self.get_meta('reassessment_schedule')
+        if not isinstance(all_sched, dict):
+            all_sched = {}
+        all_sched[str(plan_id)] = copy.deepcopy(schedule)
+        self.set_meta('reassessment_schedule', all_sched, ts_ms=now)
+        return copy.deepcopy(schedule)
+
+    def clear_reassessment_schedule(self, plan_id: str, *, ts_ms: Optional[int] = None) -> None:
+        now = _now_ms() if ts_ms is None else int(ts_ms)
+        all_sched = self.get_meta('reassessment_schedule')
+        if isinstance(all_sched, dict) and str(plan_id) in all_sched:
+            all_sched.pop(str(plan_id), None)
+            self.set_meta('reassessment_schedule', all_sched, ts_ms=now)
 
     def list_pending_webhook_retries(
         self,

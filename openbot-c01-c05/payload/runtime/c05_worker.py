@@ -756,6 +756,24 @@ class C05WorkerLoop:
         self._bench_history: Dict[str, deque] = {'BTCUSDT': deque(maxlen=600), 'ETHUSDT': deque(maxlen=600)}
         self.ticks_executed: int = 0
         self.last_tick_summary: Optional[Dict[str, Any]] = None
+        # WP3/WP6: Coalesced tick-batching flag, log-dedup state, and lifecycle observability counters
+        self._in_tick_batch: bool = False
+        self._last_budget_degraded_reason: Optional[str] = None
+        self._last_budget_degraded_log_ms: int = 0
+        self._budget_degraded_ticks: int = 0
+        self._last_t1_nonmaterial_log: Dict[str, Tuple[str, Optional[str]]] = {}
+        self._last_deferred_log_ms: Dict[str, int] = {}
+        self._lifecycle_counters: Dict[str, int] = {
+            'wakes_detected': 0,
+            'consults_enqueued': 0,
+            'consults_deferred': 0,
+            'consults_throttled': 0,
+            'consults_obsolete': 0,
+            'webhooks_coalesced': 0,
+            'webhooks_dispatched': 0,
+            'webhooks_delivered': 0,
+            'webhooks_failed': 0,
+        }
 
     def close(self) -> None:
         self._stop_event.set()
@@ -781,24 +799,32 @@ class C05WorkerLoop:
     def current_tick_interval_s(self) -> float:
         return float(self.tier_intervals_s.get(self.current_monitoring_tier(), 15.0))
 
-    def _notify_webhook(self, req: Dict[str, Any], *, delivery_id: Optional[str] = None, now_s: Optional[int] = None) -> Optional[Dict[str, Any]]:
+    def _notify_webhook(
+        self,
+        req: Dict[str, Any],
+        *,
+        delivery_id: Optional[str] = None,
+        now_s: Optional[int] = None,
+        pending_requests: Optional[List[Dict[str, Any]]] = None,
+    ) -> Optional[Dict[str, Any]]:
         """Signed webhook nudge matching OpenBot's exact webhook-routine HMAC contract.
 
-        Headers:
-          - `x-openbot-timestamp`: Unix seconds (within 300s of host clock)
-          - `x-openbot-delivery-id`: unique ID per event (letter/digit first)
-          - `x-openbot-signature`: `sha256=<HMAC-SHA256("<ts>.<delivery_id>.<body_bytes>")>`
+        WP3: Supports coalesced queue-aware nudges carrying a compact `queue_summary`
+        of all pending requests while keeping top-level fields compatible with existing
+        OpenBot webhook filters and routing.
         Never blocks Tier 1 execution and never logs the signing secret.
         """
         if not self.webhook_url:
             return None
         if not self.webhook_secret and not _is_loopback_webhook(self.webhook_url):
-            return {'delivered': False, 'error': 'unsigned_non_loopback_webhook_prohibited', 'delivery_id': delivery_id}
+            return {'delivered': False, 'error': 'unsigned_non_loopback_webhook_prohibited', 'delivery_id': delivery_id, 'http_status': None}
         ts_s = int(time.time()) if now_s is None else int(now_s)
         occ_iso = datetime.fromtimestamp(ts_s, tz=timezone.utc).isoformat(timespec='seconds').replace('+00:00', 'Z')
         did = delivery_id or f"c05-{req['request_id']}-{uuid.uuid4().hex[:8]}"
         thread_state = self.runtime.store.get_c05_thread_state()
         resolved_aid = self.runtime.store.resolve_c05_agent_id(self.agent_id, required=not _is_loopback_webhook(self.webhook_url))
+        all_reqs = list(pending_requests) if pending_requests else [req]
+        all_ids = [str(r['request_id']) for r in all_reqs if r.get('request_id')]
         body_obj = {
             'type': f"c05.{req['kind']}",
             'occurredAt': occ_iso,
@@ -811,6 +837,13 @@ class C05WorkerLoop:
                 'db_path': str(self.runtime.store.path),
                 'deadline_ms': req.get('deadline_ms'),
                 'attempt_count': int(req.get('attempt_count') or 0),
+                'queue_summary': {
+                    'pending_count': len(all_reqs),
+                    'highest_priority': req['priority'],
+                    'request_ids': all_ids,
+                    'kinds': sorted({str(r.get('kind') or '') for r in all_reqs if r.get('kind')}),
+                    'coalesced': len(all_reqs) > 1,
+                },
                 'shared_c05_thread': {
                     'agent_id': resolved_aid,
                     'agent_name': thread_state.get('agent_name'),
@@ -835,34 +868,241 @@ class C05WorkerLoop:
         try:
             r = urllib.request.Request(self.webhook_url, data=payload, headers=headers, method='POST')
             with urllib.request.urlopen(r, timeout=5.0) as resp:
-                return {'delivered': 200 <= resp.status < 300, 'status': resp.status, 'delivery_id': did}
+                return {'delivered': 200 <= resp.status < 300, 'status': resp.status, 'http_status': resp.status, 'delivery_id': did}
+        except urllib.error.HTTPError as exc:
+            return {'delivered': False, 'error': f'HTTPError:HTTP Error {exc.code}: {exc.reason}'[:120], 'http_status': int(exc.code), 'delivery_id': did}
         except Exception as exc:
-            return {'delivered': False, 'error': f'{type(exc).__name__}:{str(exc)[:120]}', 'delivery_id': did}
+            return {'delivered': False, 'error': f'{type(exc).__name__}:{str(exc)[:120]}', 'http_status': None, 'delivery_id': did}
 
-    def _dispatch_webhook(self, req: Dict[str, Any], *, now_ms: Optional[int] = None) -> bool:
-        """Send webhook nudge off the Tier 1 thread with in-flight overlap guard (P3)."""
+    def _dispatch_webhook(
+        self,
+        req: Dict[str, Any],
+        *,
+        now_ms: Optional[int] = None,
+        pending_requests: Optional[List[Dict[str, Any]]] = None,
+        guard_key: Optional[str] = None,
+    ) -> bool:
+        """Send webhook nudge off the Tier 1 thread with in-flight overlap guard (P3/WP3)."""
         rid = str(req['request_id'])
+        gkey = str(guard_key or rid)
+        all_reqs = list(pending_requests) if pending_requests else [req]
+        covered_ids = [str(r['request_id']) for r in all_reqs if r.get('request_id')]
         with self._webhook_lock:
-            if rid in self._inflight_webhooks:
+            if gkey in self._inflight_webhooks or rid in self._inflight_webhooks:
                 return False
-            self._inflight_webhooks.add(rid)
+            self._inflight_webhooks.add(gkey)
+
+        self._lifecycle_counters['webhooks_dispatched'] += 1
 
         def _send():
             try:
-                res = self._notify_webhook(req)
+                if pending_requests is not None:
+                    res = self._notify_webhook(req, pending_requests=all_reqs)
+                else:
+                    res = self._notify_webhook(req)
+                eff_ts = store_mod._now_ms() if now_ms is None else int(now_ms)
                 if isinstance(res, dict):
+                    ok = bool(res.get('delivered'))
+                    err = res.get('error')
+                    http_st = res.get('http_status', res.get('status'))
                     self.runtime.store.record_webhook_result(
                         rid,
-                        delivered=bool(res.get('delivered')),
-                        error=res.get('error'),
-                        ts_ms=now_ms,
+                        delivered=ok,
+                        error=err,
+                        ts_ms=eff_ts,
+                        covered_request_ids=covered_ids,
                     )
+                    nst = self.runtime.store.get_webhook_notification_state()
+                    nst['last_attempt_ms'] = eff_ts
+                    nst['last_http_status'] = http_st
+                    if ok:
+                        self._lifecycle_counters['webhooks_delivered'] += 1
+                        nst['last_delivered_ms'] = eff_ts
+                        nst['last_error'] = None
+                        nst['consecutive_failures'] = 0
+                        nst['next_retry_ms'] = 0
+                        nst['notified_priority'] = req.get('priority')
+                        nst['notified_request_ids'] = covered_ids
+                        nst['notified_queue_watermark_ms'] = max(
+                            [int(r.get('created_ms') or eff_ts) for r in all_reqs] or [eff_ts]
+                        )
+                        nst['delivered_count'] = int(nst.get('delivered_count') or 0) + 1
+                        if self.logger is not None:
+                            self.logger.info(
+                                'webhook_dispatched',
+                                primary_request_id=rid,
+                                kind=req.get('kind'),
+                                priority=req.get('priority'),
+                                pending_count=len(covered_ids),
+                                coalesced=(len(covered_ids) > 1),
+                                http_status=http_st,
+                            )
+                    else:
+                        self._lifecycle_counters['webhooks_failed'] += 1
+                        fails = int(nst.get('consecutive_failures') or 0) + 1
+                        nst['consecutive_failures'] = fails
+                        nst['last_error'] = str(err or 'delivery_failed')[:240]
+                        nst['failed_count'] = int(nst.get('failed_count') or 0) + 1
+                        is_auth = (http_st in (401, 403)) or ('401' in str(err or '') or '403' in str(err or ''))
+                        base_b = 60_000 if is_auth else 15_000
+                        cap_b = 600_000 if is_auth else 300_000
+                        backoff_ms = min(cap_b, base_b * (2 ** min(fails - 1, 5)))
+                        nst['next_retry_ms'] = eff_ts + backoff_ms
+                        if self.logger is not None:
+                            self.logger.warning(
+                                'webhook_auth_error' if is_auth else 'webhook_delivery_failed',
+                                primary_request_id=rid,
+                                priority=req.get('priority'),
+                                pending_count=len(covered_ids),
+                                http_status=http_st,
+                                error=str(err or '')[:180],
+                                consecutive_failures=fails,
+                                next_retry_ms=nst['next_retry_ms'],
+                            )
+                    self.runtime.store.update_webhook_notification_state(nst, ts_ms=eff_ts)
             finally:
                 with self._webhook_lock:
-                    self._inflight_webhooks.discard(rid)
+                    self._inflight_webhooks.discard(gkey)
 
         self._executor.submit(_send)
         return True
+
+    _PRIO_RANK = {'P0': 0, 'P1': 1, 'P2': 2}
+    _RENUDGE_MS = {'P0': 60_000, 'P1': 120_000, 'P2': 180_000}
+
+    def reconcile_webhook_notifications(self, *, now_ms: Optional[int] = None) -> Dict[str, Any]:
+        """Durable queue-aware coalesced webhook notification coordinator (WP3).
+
+        Ensures:
+        - Multiple pending requests in a tick/burst emit ONE single webhook nudge.
+        - Requests arriving while Thread 3 is actively processing (`claimed`) do not spam webhooks
+          (unless a higher-priority `P0` escalation requires immediate attention).
+        - Requests arriving while an unclaimed notification is already queued are coalesced.
+        - Requests arriving at the completion boundary of a host turn are never stranded.
+        - HTTP 401/503 failures use bounded exponential backoff and recover automatically.
+        - Worker restarts reconcile durable SQLite state cleanly without lost wakeups.
+        """
+        if not self.webhook_url:
+            return {'action': 'disabled', 'dispatched': False}
+        now = store_mod._now_ms() if now_ms is None else int(now_ms)
+        pending = [
+            r for r in self.runtime.store.list_host_requests(statuses=('pending',))
+            if r.get('deadline_ms') is None or int(r['deadline_ms']) >= now
+        ]
+        nst = self.runtime.store.get_webhook_notification_state()
+        if not pending:
+            if nst.get('notified_request_ids'):
+                nst['notified_request_ids'] = []
+                nst['notified_priority'] = None
+                self.runtime.store.update_webhook_notification_state(nst, ts_ms=now)
+            return {'action': 'queue_empty', 'pending_count': 0, 'dispatched': False}
+
+        with self._webhook_lock:
+            if '__queue_nudge__' in self._inflight_webhooks:
+                return {'action': 'inflight_coalesced', 'pending_count': len(pending), 'dispatched': False}
+
+        primary = pending[0]
+        highest_prio = str(primary.get('priority') or 'P2')
+        pending_ids = [str(r['request_id']) for r in pending]
+        next_retry_ms = int(nst.get('next_retry_ms') or 0)
+        if next_retry_ms > now:
+            return {
+                'action': 'retry_backoff', 'pending_count': len(pending),
+                'next_retry_ms': next_retry_ms, 'dispatched': False,
+            }
+
+        claimed = self.runtime.store.list_host_requests(statuses=('claimed',))
+        last_deliv = nst.get('last_delivered_ms')
+        prev_prio = nst.get('notified_priority')
+        prev_ids = set(nst.get('notified_request_ids') or ())
+        prio_escalated = (
+            prev_prio is not None
+            and self._PRIO_RANK.get(highest_prio, 2) < self._PRIO_RANK.get(str(prev_prio), 2)
+        )
+
+        # 1. If Thread 3 is actively processing a claimed request, suppress redundant nudges
+        # unless a P0 escalation arrived and no P0 nudge has been sent for it yet.
+        if claimed:
+            claimed_best_prio = min((self._PRIO_RANK.get(str(c.get('priority') or 'P2'), 2) for c in claimed), default=2)
+            urgent_p0_escalation = (highest_prio == 'P0' and claimed_best_prio > 0 and str(prev_prio) != 'P0')
+            if not urgent_p0_escalation:
+                new_ids = [rid for rid in pending_ids if rid not in prev_ids]
+                if new_ids:
+                    self._lifecycle_counters['webhooks_coalesced'] += len(new_ids)
+                    nst['coalesced_count'] = int(nst.get('coalesced_count') or 0) + len(new_ids)
+                    nst['notified_request_ids'] = sorted(prev_ids | set(new_ids))
+                    self.runtime.store.update_webhook_notification_state(nst, ts_ms=now)
+                    if self.logger is not None:
+                        self.logger.info(
+                            'webhook_coalesced',
+                            reason='host_actively_processing',
+                            pending_count=len(pending),
+                            claimed_count=len(claimed),
+                            coalesced_ids=new_ids,
+                        )
+                return {
+                    'action': 'coalesced_host_active', 'pending_count': len(pending),
+                    'claimed_count': len(claimed), 'dispatched': False,
+                }
+
+        # 2. Check if an earlier host turn completed/queued AFTER our last delivery while pending items remain
+        # (boundary arrival -> MUST re-nudge so pending work is never stranded!).
+        boundary_stranded = False
+        if last_deliv is not None:
+            recent_done = self.runtime.store.list_host_requests(
+                statuses=('response_queued', 'completed', 'rejected', 'failed')
+            )
+            latest_activity = max(
+                (max(int(r.get('submitted_ms') or 0), int(r.get('completed_ms') or 0)) for r in recent_done),
+                default=0,
+            )
+            if latest_activity > int(last_deliv):
+                boundary_stranded = True
+
+        # 3. If a recent notification is already queued and not expired/escalated/stranded, coalesce!
+        renudge_ms = self._RENUDGE_MS.get(highest_prio, 180_000)
+        if (
+            last_deliv is not None
+            and (now - int(last_deliv)) < renudge_ms
+            and not prio_escalated
+            and not boundary_stranded
+        ):
+            new_ids = [rid for rid in pending_ids if rid not in prev_ids]
+            if new_ids:
+                self._lifecycle_counters['webhooks_coalesced'] += len(new_ids)
+                nst['coalesced_count'] = int(nst.get('coalesced_count') or 0) + len(new_ids)
+                nst['notified_request_ids'] = sorted(prev_ids | set(new_ids))
+                self.runtime.store.update_webhook_notification_state(nst, ts_ms=now)
+                if self.logger is not None:
+                    self.logger.info(
+                        'webhook_coalesced',
+                        reason='notification_already_queued',
+                        pending_count=len(pending),
+                        coalesced_ids=new_ids,
+                    )
+            return {
+                'action': 'coalesced_pending_nudge', 'pending_count': len(pending),
+                'coalesced_ids': new_ids, 'dispatched': False,
+            }
+
+        # 4. Dispatch ONE coalesced webhook nudge covering ALL currently eligible pending requests!
+        if len(pending) > 1:
+            self._lifecycle_counters['webhooks_coalesced'] += (len(pending) - 1)
+            nst['coalesced_count'] = int(nst.get('coalesced_count') or 0) + (len(pending) - 1)
+            self.runtime.store.update_webhook_notification_state(nst, ts_ms=now)
+        dispatched = self._dispatch_webhook(
+            primary, now_ms=now, pending_requests=pending, guard_key='__queue_nudge__',
+        )
+        return {
+            'action': 'dispatched' if dispatched else 'inflight_coalesced',
+            'dispatched': bool(dispatched),
+            'primary_request_id': primary['request_id'],
+            'highest_priority': highest_prio,
+            'pending_count': len(pending),
+            'request_ids': pending_ids,
+            'priority_escalated': prio_escalated,
+            'boundary_recovery': boundary_stranded,
+        }
 
     # --- Host Request Queue Producers (Non-blocking!) ---
     def enqueue_handover_for_host(self, handover_path: Any, *, c05_decision_ms: Optional[int] = None, now_ms: Optional[int] = None) -> Dict[str, Any]:
@@ -901,8 +1141,8 @@ class C05WorkerLoop:
         enq = self.runtime.store.enqueue_host_request(
             kind='c05_compile', bundle_id=bid, priority='P1', packet=packet, deadline_ms=now + 600_000, ts_ms=now,
         )
-        if enq['enqueued'] and self.webhook_url:
-            self._dispatch_webhook(enq['request'], now_ms=now)
+        if enq['enqueued'] and self.webhook_url and not self._in_tick_batch:
+            self.reconcile_webhook_notifications(now_ms=now)
         return {'status': 'enqueued' if enq['enqueued'] else 'already_pending', 'request_id': enq['request']['request_id'], 'bundle_id': bid, 'batch_count': len(batches), 'execution_authorized': False}
 
     def enqueue_tier2_for_host(
@@ -963,8 +1203,8 @@ class C05WorkerLoop:
                 eth_move_bps=eth_val,
                 active_plan_count=len(active),
             )
-        if enq['enqueued'] and self.webhook_url:
-            self._dispatch_webhook(enq['request'], now_ms=now)
+        if enq['enqueued'] and self.webhook_url and not self._in_tick_batch:
+            self.reconcile_webhook_notifications(now_ms=now)
         return {'status': 'enqueued', 'regime_revision': regime_rev, 'request_id': enq['request']['request_id'], 'execution_authorized': False}
 
     def enqueue_tier3_for_host(
@@ -983,6 +1223,7 @@ class C05WorkerLoop:
         row when an active (`pending`, `claimed`, `response_queued`) Tier 3 request
         already exists for `plan_id`.
         """
+        self._lifecycle_counters['wakes_detected'] += 1
         with self.runtime.store.atomic():
             active_req = self.runtime.store.get_active_host_request('tier3_consult', plan_id=plan_id)
             if active_req is not None:
@@ -991,6 +1232,32 @@ class C05WorkerLoop:
                 plan_id, reason=reason, episode_key=episode_key, est_tokens=est_tokens, est_usd=est_usd, now_ms=now_ms,
             )
             if not prep.get('ready'):
+                st_p = prep.get('status')
+                if st_p == 'deferred_ineligible_evidence':
+                    self._lifecycle_counters['consults_deferred'] += 1
+                    d_key = f'{plan_id}:{episode_key}'
+                    d_now = store_mod._now_ms() if now_ms is None else int(now_ms)
+                    if self.logger is not None and (d_now - self._last_deferred_log_ms.get(d_key, 0)) >= 30_000:
+                        self._last_deferred_log_ms[d_key] = d_now
+                        fd = prep.get('freshness_diagnostics') or {}
+                        self.logger.warning(
+                            'consultation_deferred',
+                            plan_id=plan_id,
+                            symbol=prep.get('symbol'),
+                            priority=prep.get('priority'),
+                            stage='preparation',
+                            reason=prep.get('reason'),
+                            wake_reason=reason,
+                            episode_key=episode_key,
+                            failure_components=fd.get('failure_components'),
+                            required_max_age_ms=fd.get('required_max_age_ms'),
+                            next_retry_ms=prep.get('next_retry_ms'),
+                            recovery_action=prep.get('recovery_action'),
+                        )
+                elif st_p == 'throttled':
+                    self._lifecycle_counters['consults_throttled'] += 1
+                elif st_p in ('skipped_terminal_or_missing', 'obsolete_entry_expired'):
+                    self._lifecycle_counters['consults_obsolete'] += 1
                 return prep
             enq = self.runtime.store.enqueue_host_request(
                 kind='tier3_consult', plan_id=plan_id, budget_id=prep['budget_id'], priority=prep['priority'],
@@ -1026,6 +1293,7 @@ class C05WorkerLoop:
                 ),
                 ts_ms=prep['dispatched_ms'],
             )
+        self._lifecycle_counters['consults_enqueued'] += 1
         if self.logger is not None:
             self.logger.info(
                 'consultation_enqueued',
@@ -1036,8 +1304,8 @@ class C05WorkerLoop:
                 reason=reason,
                 episode_key=episode_key,
             )
-        if self.webhook_url:
-            self._dispatch_webhook(enq['request'], now_ms=prep['dispatched_ms'])
+        if self.webhook_url and not self._in_tick_batch:
+            self.reconcile_webhook_notifications(now_ms=prep['dispatched_ms'])
         return {
             'status': 'enqueued', 'request_id': enq['request']['request_id'],
             'priority': prep['priority'], 'budget_id': prep['budget_id'], 'execution_authorized': False,
@@ -1367,10 +1635,9 @@ class C05WorkerLoop:
                     trusted_internal_override=trusted_internal_override, ts_ms=now,
                 )
                 thread_st = self.runtime.store.update_c05_thread_state(thread_id=sup_thread_id, increment_turns=True, ts_ms=now)
-            # Dispatch webhook nudges & telemetry ONLY AFTER SQLite commit succeeded!
-            if self.webhook_url:
-                for p_req in pending_webhooks:
-                    self._dispatch_webhook(p_req, now_ms=now)
+            # Dispatch coalesced webhook nudge & telemetry ONLY AFTER SQLite commit succeeded!
+            if self.webhook_url and pending_webhooks and not self._in_tick_batch:
+                self.reconcile_webhook_notifications(now_ms=now)
             if self.runtime.hub.bandwidth_ledger is not None:
                 try:
                     self.runtime.hub.bandwidth_ledger.record_llm_call(
@@ -1483,6 +1750,7 @@ class C05WorkerLoop:
                     action=response.get('action'),
                     outcome=final_outcome,
                     rejection_reasons=(rej_reasons or None),
+                    freshness_diagnostics=(val_info.get('freshness_diagnostics') if not applied else None),
                     latency_ms=round(lat_ms, 1),
                     thread_id=thread_st.get('thread_id'),
                     turn_count=thread_st.get('turn_count'),
@@ -1498,11 +1766,13 @@ class C05WorkerLoop:
             }
             if not applied:
                 out_t3['rejection_reasons'] = rej_reasons
+                if val_info.get('freshness_diagnostics'):
+                    out_t3['freshness_diagnostics'] = val_info['freshness_diagnostics']
             return out_t3
 
         raise C05StateError(f'unhandled request kind: {kind}')
 
-    def _process_submitted_responses(self, now_ms: int) -> List[Dict[str, Any]]:
+    def _process_submitted_responses(self, now_ms: int, *, live_clock: bool = False) -> List[Dict[str, Any]]:
         """Apply durably queued CLI responses using this worker's warm Shared Evidence Hub.
 
         Runs selective live tick refresh OUTSIDE SQLite transactions only when the
@@ -1515,12 +1785,13 @@ class C05WorkerLoop:
         for req in queued:
             rid = req['request_id']
             kind = req['kind']
+            eff_now = store_mod._now_ms() if live_clock else now_ms
             try:
                 att = int(req.get('apply_attempts') or 0)
                 last_ms = req.get('apply_last_ms')
                 if att > 0 and last_ms is not None:
                     backoff_ms = min(10_000, 2_000 * (2 ** min(att - 1, 3)))
-                    if (now_ms - int(last_ms)) < backoff_ms:
+                    if (eff_now - int(last_ms)) < backoff_ms:
                         outcomes.append({'request_id': rid, 'kind': kind, 'outcome': 'deferred_backoff', 'apply_attempts': att})
                         continue
                 if kind == 'tier3_consult':
@@ -1529,28 +1800,31 @@ class C05WorkerLoop:
                     if prec is None:
                         self.runtime.store.finalize_queued_host_response(
                             rid, status='rejected', apply_outcome='rejected',
-                            error=f'unknown_plan:{pid}', expected_claim_epoch=req['claim_epoch'], ts_ms=now_ms,
+                            error=f'unknown_plan:{pid}', expected_claim_epoch=req['claim_epoch'], ts_ms=eff_now,
                         )
                         if req.get('budget_id'):
                             self.runtime.store.reconcile_consultation_budget(req['budget_id'], billed=True, usage_basis='estimated_unmeasured_host')
                         outcomes.append({'request_id': rid, 'kind': kind, 'outcome': 'rejected', 'applied': False, 'reason': 'unknown_plan'})
                         continue
                     sym = prec['symbol']
-                    fresh = self.runtime.hub.evidence_freshness(sym, now_ms=now_ms, decision_ms=now_ms)
-                    tk_ok = bool(fresh.get('tick') and fresh['tick'].get('eligible_at_decision') is True and not fresh['tick'].get('clock_inconsistent'))
+                    eval_arg = None if live_clock else eff_now
+                    fresh_eval = self.runtime.hub.evaluate_freshness_eligibility(sym, now_ms=eval_arg, decision_ms=eval_arg)
+                    tk_ok = bool(fresh_eval['ok'])
                     if not tk_ok and self.enable_public_network and self.runtime.hub.native_client is not None:
                         # Selective single-symbol refresh outside any SQLite transaction (RC6-V02 priority aware)!
                         prio_q = 'critical' if prec['state'] in OPEN_POSITION_STATES else 'normal'
-                        p_q = self.runtime.hub.poll_native_ticks([sym], include_funding=False, now_ms=now_ms, priority=prio_q)
+                        p_q = self.runtime.hub.poll_native_ticks([sym], include_funding=False, now_ms=eval_arg, priority=prio_q)
                         if not p_q.get('updated') and prio_q == 'critical':
-                            self.runtime.hub.poll_native_ticks([sym], include_funding=False, now_ms=now_ms, priority='emergency')
-                        fresh = self.runtime.hub.evidence_freshness(sym, now_ms=now_ms, decision_ms=now_ms)
-                        tk_ok = bool(fresh.get('tick') and fresh['tick'].get('eligible_at_decision') is True and not fresh['tick'].get('clock_inconsistent'))
+                            self.runtime.hub.poll_native_ticks([sym], include_funding=False, now_ms=eval_arg, priority='emergency')
+                        fresh_eval = self.runtime.hub.evaluate_freshness_eligibility(sym, now_ms=eval_arg, decision_ms=eval_arg)
+                        tk_ok = bool(fresh_eval['ok'])
+                    if live_clock and fresh_eval.get('decision_ms') is not None:
+                        eff_now = int(fresh_eval['decision_ms'])
                     if not tk_ok:
-                        reason_txt = 'live_tick_missing_or_stale' if fresh.get('tick') is None else 'live_tick_ineligible_at_decision'
+                        reason_txt = fresh_eval.get('summary') or 'live_tick_ineligible_at_decision'
                         d_res = self.runtime.store.record_response_deferred(
                             rid, error=f'{sym}:{reason_txt}', expected_claim_epoch=req['claim_epoch'],
-                            max_apply_attempts=self.max_apply_attempts, ts_ms=now_ms,
+                            max_apply_attempts=self.max_apply_attempts, ts_ms=eff_now,
                         )
                         if d_res.get('exhausted') and req.get('budget_id'):
                             self.runtime.store.reconcile_consultation_budget(req['budget_id'], billed=True, usage_basis='estimated_unmeasured_host')
@@ -1559,10 +1833,12 @@ class C05WorkerLoop:
                             'outcome': d_res.get('outcome', 'deferred'),
                             'applied': False, 'apply_attempts': d_res.get('apply_attempts'),
                             'reason': f'{sym}:{reason_txt}',
+                            'freshness_diagnostics': fresh_eval,
                         })
                         continue
                 elif kind == 'tier2_shock':
                     # Selectively warm any routed active plan symbols so follow-up Tier 3 snapshots use real fresh ticks!
+                    eval_arg = None if live_clock else eff_now
                     routing = (req.get('response') or {}).get('per_plan_routing') or {}
                     stale_syms = []
                     for pid_r, act_r in routing.items():
@@ -1572,12 +1848,13 @@ class C05WorkerLoop:
                         if pr is None:
                             continue
                         rsym = pr['symbol']
-                        rf = self.runtime.hub.evidence_freshness(rsym, now_ms=now_ms, decision_ms=now_ms)
-                        rtk_ok = bool(rf.get('tick') and rf['tick'].get('eligible_at_decision') is True and not rf['tick'].get('clock_inconsistent'))
-                        if not rtk_ok and rsym not in stale_syms:
+                        rf = self.runtime.hub.evaluate_freshness_eligibility(rsym, now_ms=eval_arg, decision_ms=eval_arg)
+                        if not rf['ok'] and rsym not in stale_syms:
                             stale_syms.append(rsym)
                     if stale_syms and self.enable_public_network and self.runtime.hub.native_client is not None:
-                        self.runtime.hub.poll_native_ticks(stale_syms, include_funding=False, now_ms=now_ms)
+                        self.runtime.hub.poll_native_ticks(stale_syms, include_funding=False, now_ms=eval_arg)
+                    if live_clock:
+                        eff_now = store_mod._now_ms()
                 sub = self.submit_host_response(
                     rid,
                     req.get('response') or {},
@@ -1585,7 +1862,7 @@ class C05WorkerLoop:
                     host_meta=req.get('host_meta'),
                     expected_claim_epoch=req['claim_epoch'],
                     expected_claimant=req.get('claimant'),
-                    now_ms=now_ms,
+                    now_ms=(None if live_clock else eff_now),
                 )
                 outcomes.append({
                     'request_id': rid, 'kind': kind,
@@ -1593,12 +1870,13 @@ class C05WorkerLoop:
                     'status': sub.get('status'),
                     'applied': bool(sub.get('applied', sub.get('status') == 'committed')),
                     'rejection_reasons': sub.get('rejection_reasons'),
+                    'freshness_diagnostics': sub.get('freshness_diagnostics'),
                 })
             except Exception as exc:
                 d_res = self.runtime.store.record_response_deferred(
                     rid, error=f'{type(exc).__name__}:{str(exc)[:180]}',
                     expected_claim_epoch=req.get('claim_epoch'),
-                    max_apply_attempts=self.max_apply_attempts, ts_ms=now_ms,
+                    max_apply_attempts=self.max_apply_attempts, ts_ms=eff_now,
                 )
                 if d_res.get('exhausted') and req.get('budget_id'):
                     self.runtime.store.reconcile_consultation_budget(req['budget_id'], billed=True, usage_basis='estimated_unmeasured_host')
@@ -1803,6 +2081,8 @@ class C05WorkerLoop:
             benchmark_coverage=bench_coverage,
         )
         # Enqueue Tier 2 shock if benchmarks moved materially or benchmark coverage was incomplete across a long gap
+        # Refresh wall clock after potentially slow gap-bar backfill when live (prevents stale decision_ms vs WS ticks!)
+        enq_now = store_mod._now_ms() if now_ms is None else now
         if rec.get('tier2_sentinel_check_recommended'):
             cov_note = 'complete' if all(c.get('complete') for c in bench_coverage.values()) else 'incomplete_coverage'
             btc_disp = f'{bench_moves["BTCUSDT"]:+.1f} bps' if bench_moves.get('BTCUSDT') is not None else 'unavailable (incomplete_coverage)'
@@ -1811,11 +2091,22 @@ class C05WorkerLoop:
                 shock_summary=f'Offline gap benchmark check ({cov_note}): BTC {btc_disp}, ETH {eth_disp}',
                 btc_move_bps=bench_moves.get('BTCUSDT'),
                 eth_move_bps=bench_moves.get('ETHUSDT'),
-                now_ms=now,
+                now_ms=enq_now,
             )
         # Enqueue Tier 3 wakes for surviving plans whose deadlines passed offline or history remained incomplete
         for pid in rec.get('tier3_wake_plan_ids') or ():
-            self.enqueue_tier3_for_host(pid, reason='offline_gap_deadline_or_uncertainty', episode_key=f'offline:{last_seen_i}', now_ms=now)
+            if callable(self.runtime.tier3.tier3_llm_fn):
+                self._dispatch_bg(
+                    f'tier3:{pid}',
+                    lambda _pid=pid, _ep=f'offline:{last_seen_i}', _now=(None if now_ms is None else now): self.runtime.tier3.consult(
+                        _pid, reason='offline_gap_deadline_or_uncertainty', episode_key=_ep, now_ms=_now,
+                    ),
+                )
+            else:
+                self.enqueue_tier3_for_host(
+                    pid, reason='offline_gap_deadline_or_uncertainty', episode_key=f'offline:{last_seen_i}',
+                    now_ms=(None if now_ms is None else now),
+                )
         self.runtime.store.set_meta('last_recovery_summary', {
             'last_seen_ms': last_seen_i, 'now_ms': now, 'gap_ms': rec['gap_ms'],
             'recovery_watermark_ms': rec['recovery_watermark_ms'],
@@ -1923,7 +2214,15 @@ class C05WorkerLoop:
         fixed_now = int(now_ms) if now_ms is not None else None
         now_start = store_mod._now_ms() if fixed_now is None else fixed_now
         now = now_start
+        prev_batch_flag = self._in_tick_batch
+        self._in_tick_batch = True
+        try:
+            return self._run_once_body(fixed_now=fixed_now, now_start=now_start)
+        finally:
+            self._in_tick_batch = prev_batch_flag
 
+    def _run_once_body(self, *, fixed_now: Optional[int], now_start: int) -> Dict[str, Any]:
+        now = now_start
         # 0. Automatic offline-gap recovery on startup, WS reconnect, clock jump, or unresolved intervals (F-06/S4-01..03)
         recovery_res = None
         ws_reconnected = (self._ws_client is not None and self._ws_client.reconnect_count > self._last_ws_reconnect_seen)
@@ -1935,7 +2234,7 @@ class C05WorkerLoop:
             self._last_recovery_retry_ms = now
             if self._ws_client is not None:
                 self._last_ws_reconnect_seen = self._ws_client.reconnect_count
-            recovery_res = self.recover_if_gap(now_ms=now)
+            recovery_res = self.recover_if_gap(now_ms=fixed_now)
             if recovery_res is not None and self.logger is not None:
                 self.logger.warning(
                     'offline_recovery',
@@ -1945,7 +2244,12 @@ class C05WorkerLoop:
                     coverage_completeness=recovery_res.get('coverage_completeness'),
                     ws_reconnected=ws_reconnected,
                 )
+        # WP5: Refresh wall clock AFTER potentially slow offline recovery so REST acquisition
+        # never stamps a 7-11s stale `now_start` as `available_ms` (causing negative delivery_latency_ms)!
+        if fixed_now is None:
+            now = store_mod._now_ms()
         self._last_tick_now_ms = now
+        poll_now_arg = None if fixed_now is None else now
 
         # Strategy-driven dependency discovery (cross-symbol, multi-TF, OI, mark/index, L2, V4 lanes)
         deps = self.runtime.hub.discover_strategy_dependencies(self.runtime.store)
@@ -1983,13 +2287,23 @@ class C05WorkerLoop:
                         acq_info['cache_warmup']['symbols'].append(f'{bsym}:{blane}:{cw_res.get("status")}:{ing}')
 
         if self.enable_public_network and self.runtime.hub.native_client is not None:
-            open_pos_syms = {p['symbol'] for p in self.runtime.store.list_positions(status='OPEN')}
+            open_positions = self.runtime.store.list_positions(status='OPEN')
+            open_pos_syms = {p['symbol'] for p in open_positions}
+            book_ticker_set = set(deps.get('book_ticker_symbols') or ())
+            mon_only_set = set(deps.get('monitor_only_symbols') or ())
             need_rest = []
             mark_idx_set = set(deps['mark_index_symbols'])
-            # WP2 2.01 + RC6-V03: Decouple quote freshness from index/mark freshness AND apply failure backoff!
+            # WP2 2.01 + WP5 + RC6-V03: Per-symbol tier-appropriate staleness threshold!
+            # Never apply global decision_critical (1.5s) threshold to @markPrice@1s / MONITOR_ONLY symbols!
             for s in syms:
                 tk = self.runtime.hub.latest_tick(s)
-                if tk is None or (now - int(tk['available_ms'])) > int(self.current_tick_interval_s() * 1500):
+                if s in open_pos_syms or s in book_ticker_set:
+                    sym_stale_ms = max(5_000, int(self.current_tick_interval_s() * 2500))
+                elif s in mon_only_set:
+                    sym_stale_ms = 30_000
+                else:
+                    sym_stale_ms = 15_000
+                if tk is None or (now - int(tk['available_ms'])) > sym_stale_ms:
                     if self._acq_can_attempt(f'rest_tick:{s}', now):
                         need_rest.append(s)
                     else:
@@ -2010,7 +2324,7 @@ class C05WorkerLoop:
                     open_pos_syms=open_pos_syms,
                     include_funding=include_fund,
                     mark_index_symbols=mark_idx_set,
-                    now_ms=now,
+                    now_ms=poll_now_arg,
                 )
                 upd_ticks = set(poll.get('updated') or ())
                 acq_info['polled_symbols'] = sorted(upd_ticks)
@@ -2046,7 +2360,7 @@ class C05WorkerLoop:
                         need_pm,
                         open_pos_syms=open_pos_syms,
                         include_funding=include_fund,
-                        now_ms=now,
+                        now_ms=poll_now_arg,
                     )
                     upd_pm = set(pm_res.get('updated') or ())
                     acq_info['premium_index_polled'] = sorted(upd_pm)
@@ -2063,6 +2377,9 @@ class C05WorkerLoop:
                 self._acq_record_attempt('funding_refresh', now, ok=funding_succeeded_this_tick, base_backoff_ms=30_000, max_backoff_ms=600_000)
 
             # Strategy-driven multi-timeframe bar warmup & incremental refresh (1m, 5m, 15m, 1h, 4h, 1d)
+            active_working_syms = {
+                p['symbol'] for p in self.runtime.store.list_plans(states=('SIM_ORDER_SUBMITTED',))
+            }
             for (bsym, blane), need_depth in sorted(deps['bar_requirements'].items()):
                 lane_ms = int(_ws1.LANES.get(blane, 60_000))
                 if blane != '1m':
@@ -2079,7 +2396,7 @@ class C05WorkerLoop:
                         req_lim = min(500, max(need_depth + 2, 5))
                         kp = self._poll_with_priority(
                             self.runtime.hub.poll_native_klines, [bsym],
-                            open_pos_syms=open_pos_syms, lane=blane, limit=req_lim, now_ms=now,
+                            open_pos_syms=open_pos_syms, lane=blane, limit=req_lim, now_ms=poll_now_arg,
                         )
                         ok_k = bool(kp.get('updated'))
                         self._acq_record_attempt(bk, now, ok=ok_k, base_backoff_ms=10_000, max_backoff_ms=300_000)
@@ -2090,10 +2407,19 @@ class C05WorkerLoop:
                                 acq_info['klines_polled'].append(bsym)
                 else:
                     lb = self.runtime.hub.latest_bar(bsym, blane, closed_only=False)
-                    # Incremental refresh: 1m passive orders every ~15s when stale; higher TFs after new bucket boundary
-                    stale_1m = (blane == '1m' and (lb is None or (now - int(lb['available_ms'])) > 15_000) and (now - last_poll) >= 5_000)
-                    new_htf_bar = (blane != '1m' and (not closed_bars or int(closed_bars[-1]['ct']) < expected_last_closed) and (now - last_poll) >= 15_000)
-                    if stale_1m or new_htf_bar:
+                    # WP5: Mid-bar 15s 1m REST polling ONLY for active SIM_ORDER_SUBMITTED passive limits
+                    # when WS @kline_1m is silent; otherwise poll ONLY after a new bar bucket actually closed!
+                    stale_1m = (
+                        blane == '1m'
+                        and bsym in active_working_syms
+                        and (lb is None or (now - int(lb['available_ms'])) > 15_000)
+                        and (now - last_poll) >= 15_000
+                    )
+                    new_bar_closed = (
+                        (not closed_bars or int(closed_bars[-1]['ct']) < expected_last_closed)
+                        and (now - last_poll) >= 15_000
+                    )
+                    if stale_1m or new_bar_closed:
                         if not self._acq_can_attempt(bk, now):
                             acq_info['backoff_skipped'].append(bk)
                             continue
@@ -2101,7 +2427,7 @@ class C05WorkerLoop:
                         inc_lim = min(500, max(3, gap_bars + 2))
                         kp = self._poll_with_priority(
                             self.runtime.hub.poll_native_klines, [bsym],
-                            open_pos_syms=open_pos_syms, lane=blane, limit=inc_lim, now_ms=now,
+                            open_pos_syms=open_pos_syms, lane=blane, limit=inc_lim, now_ms=poll_now_arg,
                         )
                         ok_k = bool(kp.get('updated'))
                         self._acq_record_attempt(bk, now, ok=ok_k, base_backoff_ms=10_000, max_backoff_ms=300_000)
@@ -2114,7 +2440,7 @@ class C05WorkerLoop:
                 if self._acq_can_attempt('oi_snapshot', now):
                     oip = self._poll_with_priority(
                         self.runtime.hub.poll_native_oi, list(deps['oi_snapshot_symbols']),
-                        open_pos_syms=open_pos_syms, now_ms=now,
+                        open_pos_syms=open_pos_syms, now_ms=poll_now_arg,
                     )
                     ok_oi = bool(oip.get('updated'))
                     self._acq_record_attempt('oi_snapshot', now, ok=ok_oi, base_backoff_ms=15_000, max_backoff_ms=300_000)
@@ -2136,29 +2462,56 @@ class C05WorkerLoop:
                         continue
                     o_lim = min(500, max(o_need + 2, 10)) if len(o_hist) < o_need else 5
                     prio_o = 'critical' if osym in open_pos_syms else 'normal'
-                    ohp = self.runtime.hub.poll_native_oi_hist(osym, olane, limit=o_lim, now_ms=now, priority=prio_o)
+                    ohp = self.runtime.hub.poll_native_oi_hist(osym, olane, limit=o_lim, now_ms=poll_now_arg, priority=prio_o)
                     ok_oh = bool(ohp.get('ok'))
                     self._acq_record_attempt(ohk, now, ok=ok_oh, base_backoff_ms=15_000, max_backoff_ms=300_000)
                     if ok_oh:
                         self._last_oih_poll_ms[(osym, olane)] = now
                         acq_info['oi_hist_polled'].append(f'{osym}:{olane}')
 
-            # WP2 2.04 + RC6-V08: Demand-driven L2 ONLY for open positions, explicit L2 metric dependencies,
-            # or active/decision_critical MARKETABLE orders; selective deeper depth ONLY when explicitly required or uncovered!
-            crit_syms = set(deps.get('l2_marketable_symbols') or ()) | set(deps['l2_symbols'])
+            # WP2 2.04 + WP5 + RC6-V08: Demand-driven L2 with proximity-aware cadence for open positions.
+            # NEVER consume `emergency` budget for background L2 polling (Tier 1 fetches on-demand on actual exit!).
+            explicit_l2_syms = set(deps['l2_symbols'])
+            crit_syms = set(deps.get('l2_marketable_symbols') or ()) | explicit_l2_syms
             l2_req_limits = deps.get('l2_depth_limits') or {}
             l2_req_notionals = deps.get('l2_required_notionals') or {}
+            # Determine which open-position symbols are close to stop/target (within 150 bps)
+            open_pos_near_exit: set = set()
+            for opos in open_positions:
+                osym_p = opos['symbol']
+                otk = self.runtime.hub.latest_tick(osym_p)
+                if not otk or not otk.get('last'):
+                    continue
+                opx = float(otk['last'])
+                oprec = self.runtime.store.get_plan(opos['plan_id'])
+                sat_o = ((oprec or {}).get('plan') or {}).get('stops_and_targets') or {}
+                levels_check = []
+                if opos.get('stop_level') is not None:
+                    levels_check.append(float(opos['stop_level']))
+                for tl in (sat_o.get('target_levels') or ()):
+                    try:
+                        levels_check.append(float(tl))
+                    except (TypeError, ValueError):
+                        pass
+                if any(lv > 0 and abs(opx - lv) / lv * 10_000.0 <= 150.0 for lv in levels_check):
+                    open_pos_near_exit.add(osym_p)
+
             for s in sorted(crit_syms):
-                if (now - self._last_l2_refresh_ms.get(s, 0)) >= int(self.l2_refresh_interval_s * 1000):
+                is_explicit = s in explicit_l2_syms
+                is_open_sym = s in open_pos_syms
+                if is_open_sym and not is_explicit and s not in open_pos_near_exit:
+                    eff_l2_interval_s = max(self.l2_refresh_interval_s, 180.0)
+                    prio_l2 = 'normal'
+                else:
+                    eff_l2_interval_s = self.l2_refresh_interval_s
+                    prio_l2 = 'critical' if is_open_sym else 'normal'
+                if (now - self._last_l2_refresh_ms.get(s, 0)) >= int(eff_l2_interval_s * 1000):
                     l2k = f'l2:{s}'
                     if not self._acq_can_attempt(l2k, now):
                         acq_info['backoff_skipped'].append(l2k)
                         continue
                     req_lim = int(l2_req_limits.get(s) or 50)
-                    prio_l2 = 'critical' if s in open_pos_syms else 'normal'
-                    book = self.runtime.hub.fetch_native_l2(s, limit=req_lim, now_ms=now, priority=prio_l2)
-                    if book is None and prio_l2 == 'critical':
-                        book = self.runtime.hub.fetch_native_l2(s, limit=req_lim, now_ms=now, priority='emergency')
+                    book = self.runtime.hub.fetch_native_l2(s, limit=req_lim, now_ms=poll_now_arg, priority=prio_l2)
                     # RC6-V08: Bounded selective deeper escalation (50 -> 100 -> 500) ONLY for a symbol whose
                     # declared strategy notional is uncovered at the initial depth (never blanket high-depth polling!).
                     if book is not None and s in l2_req_notionals and req_lim < 500:
@@ -2170,30 +2523,49 @@ class C05WorkerLoop:
                             covered = bool((t0.get('buy') or {}).get('fullyCoveredByObservedDepth') and (t0.get('sell') or {}).get('fullyCoveredByObservedDepth'))
                             if not covered:
                                 next_lim = 100 if req_lim < 100 else 500
-                                deeper = self.runtime.hub.fetch_native_l2(s, limit=next_lim, now_ms=now, priority=prio_l2)
+                                deeper = self.runtime.hub.fetch_native_l2(s, limit=next_lim, now_ms=poll_now_arg, priority=prio_l2)
                                 if deeper is not None:
                                     book = deeper
                         except Exception:
                             pass
                     ok_l2 = book is not None
-                    self._acq_record_attempt(l2k, now, ok=ok_l2, base_backoff_ms=10_000, max_backoff_ms=300_000)
+                    self._acq_record_attempt(l2k, now, ok=ok_l2, base_backoff_ms=15_000, max_backoff_ms=300_000)
                     if ok_l2:
                         self._last_l2_refresh_ms[s] = now
                         acq_info['l2_refreshed'].append(s)
 
-            # RC6-V02: Report explicit degraded budget state whenever normal/critical/emergency tiers degrade
+            # RC6-V02 + WP6: Log acquisition_budget_degraded on state transitions and periodic summary
+            # (NEVER repeating unchanged warnings every 1.5s tick!).
             b_stat = self.runtime.hub.native_budget_status()
             if b_stat is not None:
                 acq_info['budget_state'] = b_stat
-                if b_stat.get('degraded') and self.logger is not None:
-                    self.logger.warning(
-                        'acquisition_budget_degraded',
-                        reason=b_stat.get('degraded_reason'),
-                        normal_remaining_in_window=b_stat.get('normal_remaining_in_window'),
-                        critical_remaining_in_window=b_stat.get('critical_remaining_in_window'),
-                        emergency_remaining_in_window=b_stat.get('emergency_remaining_in_window'),
-                        stopped=b_stat.get('stopped'),
-                    )
+                if b_stat.get('degraded'):
+                    self._budget_degraded_ticks += 1
+                    d_reason = str(b_stat.get('degraded_reason') or 'degraded')
+                    reason_changed = (d_reason != self._last_budget_degraded_reason)
+                    periodic_due = (now - self._last_budget_degraded_log_ms) >= int(self.health_log_interval_s * 1000)
+                    if self.logger is not None and (reason_changed or periodic_due):
+                        self._last_budget_degraded_reason = d_reason
+                        self._last_budget_degraded_log_ms = now
+                        self.logger.warning(
+                            'acquisition_budget_degraded',
+                            reason=d_reason,
+                            transition=reason_changed,
+                            degraded_ticks_total=self._budget_degraded_ticks,
+                            normal_remaining_in_window=b_stat.get('normal_remaining_in_window'),
+                            critical_remaining_in_window=b_stat.get('critical_remaining_in_window'),
+                            emergency_remaining_in_window=b_stat.get('emergency_remaining_in_window'),
+                            stopped=b_stat.get('stopped'),
+                        )
+                elif self._last_budget_degraded_reason is not None:
+                    if self.logger is not None:
+                        self.logger.info(
+                            'acquisition_budget_recovered',
+                            previous_reason=self._last_budget_degraded_reason,
+                            normal_remaining_in_window=b_stat.get('normal_remaining_in_window'),
+                            critical_remaining_in_window=b_stat.get('critical_remaining_in_window'),
+                        )
+                    self._last_budget_degraded_reason = None
 
         # 2. Scheduled short-lived Collector V4 WAL refresh across required lanes (0 MB network)
         if self.runtime.hub.collector_v4_path is not None and (now - self._last_v4_refresh_ms) >= int(self.v4_refresh_interval_s * 1000):
@@ -2214,17 +2586,21 @@ class C05WorkerLoop:
                     acq_info['v4_refreshed'].append(s)
             self._last_v4_refresh_ms = now
 
-        # 3. Recover interrupted stale claims, deadline-aware exponential webhook retry, then expire past-deadline requests
+        # 3. Recover interrupted stale claims, cancel non-expiration obsolete pending requests, then expire past-deadline requests
+        # (leave deadline expiration to expire_stale_host_requests so open-position protective fallbacks always execute!)
         requeued_claims = self.runtime.store.requeue_stale_claims(lease_timeout_ms=300_000, now_ms=now)
-        retried_webhooks: List[str] = []
-        if self.webhook_url:
-            for rq in requeued_claims:
-                self._dispatch_webhook(rq, now_ms=now)
-                retried_webhooks.append(rq['request_id'])
-            for pending_rq in self.runtime.store.list_pending_webhook_retries(now_ms=now):
-                if pending_rq['request_id'] not in retried_webhooks:
-                    self._dispatch_webhook(pending_rq, now_ms=now)
-                    retried_webhooks.append(pending_rq['request_id'])
+        obsolete_pending = self.runtime.store.reconcile_obsolete_pending_requests(now_ms=now, include_expired=False)
+        for obs_r in obsolete_pending:
+            self._lifecycle_counters['consults_obsolete'] += 1
+            if self.logger is not None:
+                self.logger.info(
+                    'consultation_obsolete',
+                    request_id=obs_r.get('request_id'),
+                    plan_id=obs_r.get('plan_id'),
+                    status=obs_r.get('status'),
+                    stage='housekeeping',
+                    reason=obs_r.get('error'),
+                )
         expired_reqs = self.runtime.store.expire_stale_host_requests(now_ms=now)
         expired_fallbacks = []
         for er in expired_reqs:
@@ -2232,16 +2608,26 @@ class C05WorkerLoop:
                 # If a response had already been submitted before expiring, LLM usage occurred (reconcile once as billed).
                 self.runtime.store.reconcile_consultation_budget(er['budget_id'], billed=(er.get('submitted_ms') is not None))
             if er['kind'] == 'tier3_consult' and er.get('plan_id'):
+                ep_pkt = er.get('packet') or {}
                 prec = self.runtime.store.get_plan(er['plan_id'])
                 if prec and prec['state'] not in TERMINAL_STATES:
                     tk = self.runtime.hub.latest_tick(prec['symbol'])
                     fb = self.runtime.tier3._execute_fallback(prec, price=(tk['last'] if tk else None), reason='host_request_expired', now_ms=now)
                     expired_fallbacks.append({'request_id': er['request_id'], 'plan_id': er['plan_id'], 'fallback': fb})
+                # Record expiration outcome AFTER fallback (so tighten_to_breakeven revision bump does not bypass backoff!)
+                self.runtime.tier3.record_episode_outcome(
+                    er['plan_id'],
+                    episode_key=str(ep_pkt.get('episode_key') or 'expired_consult'),
+                    outcome='expired',
+                    price=(ep_pkt.get('live_tick') or {}).get('last'),
+                    reason=str(ep_pkt.get('wake_reason') or 'expired'),
+                    now_ms=now,
+                )
 
         # 3b. Process durably queued CLI responses promptly via this worker's warm Shared Evidence Hub
         # D-11 / A2 / §37: refresh evaluation timestamp AFTER potentially slow acquisition I/O
         now_resp = store_mod._now_ms() if fixed_now is None else fixed_now
-        submitted_outcomes = self._process_submitted_responses(now_resp)
+        submitted_outcomes = self._process_submitted_responses(now_resp, live_clock=(fixed_now is None))
 
         # 4. Run Tier 1 deterministic step with a FRESH evaluation timestamp (ALWAYS non-blocking!)
         # Prevents stale timestamps captured before blocking I/O from inverting PLAN_ARMED vs STATE_CANCELLED.
@@ -2250,15 +2636,17 @@ class C05WorkerLoop:
         t1 = self.runtime.step_tick(now_ms=now_eval, auto_consult_wakes=False)
         t1_actions = t1.get('actions') or []
 
-        # §38 / §39: log and persist compact material decision evidence for Tier 1 transitions
+        # §38 / §39 / WP6: log and persist compact material decision evidence (suppressing unchanged tick spam)
+        _NON_MATERIAL_WAIT_ACTIONS = frozenset(('not_reached', 'stop_limit_waiting_trigger', 'limit_waiting_bar_evidence'))
         if t1_actions:
             for act in t1_actions:
                 if act.get('episode_duplicate') is True:
                     continue
+                act_name = str(act.get('action') or act.get('type') or '')
+                pid_a = act.get('plan_id')
                 dec_kind = dec_ev_mod.classify_tier1_action(act)
                 if dec_kind is not None:
                     try:
-                        pid_a = act.get('plan_id')
                         prec_a = self.runtime.store.get_plan(pid_a) if pid_a else None
                         sym_a = act.get('symbol') or (prec_a or {}).get('symbol')
                         tk_a = self.runtime.hub.latest_tick(sym_a) if sym_a else None
@@ -2279,7 +2667,7 @@ class C05WorkerLoop:
                                 evaluation_ms=now_eval,
                                 transition_ms=now_eval,
                                 source_refs=tk_refs,
-                                extra={'worker_tick': self.ticks_executed + 1, 'action': str(act.get('action') or '')[:64]},
+                                extra={'worker_tick': self.ticks_executed + 1, 'action': act_name[:64]},
                             ),
                             evidence_id=f'ev:t1:{pid_a or "na"}:{(prec_a or {}).get("plan_revision") or 0}:{dec_kind}:{now_eval}',
                             ts_ms=now_eval,
@@ -2287,11 +2675,19 @@ class C05WorkerLoop:
                     except Exception:
                         pass
                 if self.logger is not None:
+                    if act_name in _NON_MATERIAL_WAIT_ACTIONS:
+                        sig = (act_name, act.get('reason'))
+                        if pid_a and self._last_t1_nonmaterial_log.get(str(pid_a)) == sig:
+                            continue
+                        if pid_a:
+                            self._last_t1_nonmaterial_log[str(pid_a)] = sig
+                    elif pid_a:
+                        self._last_t1_nonmaterial_log.pop(str(pid_a), None)
                     self.logger.info(
                         'tier1_transition',
-                        plan_id=act.get('plan_id'),
+                        plan_id=pid_a,
                         symbol=act.get('symbol'),
-                        action=act.get('action') or act.get('type'),
+                        action=act_name,
                         reason=act.get('reason'),
                         state=act.get('to') or act.get('state'),
                         evaluation_ms=now_eval,
@@ -2305,13 +2701,16 @@ class C05WorkerLoop:
             if callable(self.runtime.tier3.tier3_llm_fn):
                 ok = self._dispatch_bg(
                     f'tier3:{pid}',
-                    lambda _pid=pid, _wk=wk, _now=now_post: self.runtime.tier3.consult(
+                    lambda _pid=pid, _wk=wk, _now=(None if fixed_now is None else now_post): self.runtime.tier3.consult(
                         _pid, reason=_wk['reason'], episode_key=_wk['episode_key'], now_ms=_now,
                     ),
                 )
                 dispatched_wakes.append({'plan_id': pid, 'mode': 'bg_callback', 'dispatched': ok})
             else:
-                enq = self.enqueue_tier3_for_host(pid, reason=wk['reason'], episode_key=wk['episode_key'], now_ms=now_post)
+                enq = self.enqueue_tier3_for_host(
+                    pid, reason=wk['reason'], episode_key=wk['episode_key'],
+                    now_ms=(None if fixed_now is None else now_post),
+                )
                 dispatched_wakes.append({'plan_id': pid, 'mode': 'host_queue', **enq})
 
         # 6. Check automatic BTC/ETH shock detection
@@ -2319,6 +2718,10 @@ class C05WorkerLoop:
 
         # 7. Scan inbox for overlapping C04->C05 handovers (never interrupts surviving plans/positions!)
         inbox_events = self._scan_inbox(now_post)
+
+        # 8. WP3: Reconcile durable coalesced webhook notifications ONCE for the entire tick burst!
+        webhook_reconcile = self.reconcile_webhook_notifications(now_ms=now_post)
+        retried_webhooks = list(webhook_reconcile.get('request_ids') or ()) if webhook_reconcile.get('dispatched') else []
 
         self.ticks_executed += 1
         cur_tier = self.current_monitoring_tier()
@@ -2354,6 +2757,8 @@ class C05WorkerLoop:
                     pending_bg=len(self.pending_bg_keys()),
                     ws_connected=(bool(self._ws_client.connected) if self._ws_client else False),
                     queued_responses=len(submitted_outcomes),
+                    lifecycle_counters=dict(self._lifecycle_counters),
+                    budget_degraded_ticks=self._budget_degraded_ticks,
                 )
         summary = {
             'now_ms': now_eval,
@@ -2369,11 +2774,14 @@ class C05WorkerLoop:
             'inbox_events': inbox_events,
             'offline_recovery': recovery_res,
             'requeued_claims': [r['request_id'] for r in requeued_claims],
+            'obsolete_pending': [r['request_id'] for r in obsolete_pending],
             'retried_webhooks': retried_webhooks,
+            'webhook_reconcile': webhook_reconcile,
             'expired_fallbacks': expired_fallbacks,
             'submitted_responses': submitted_outcomes,
             'pending_bg_keys': self.pending_bg_keys(),
             'webhook_mode': self.webhook_mode,
+            'lifecycle_counters': dict(self._lifecycle_counters),
             'execution_authorized': False,
         }
         self.last_tick_summary = summary
@@ -2559,8 +2967,10 @@ def render_host_prompt(req: Dict[str, Any]) -> str:
         "You are performing C05 Tier 3 Scoped Strategy Consultation (`execution_authorized=false`).\n"
         "Reason strictly on the supplied plan, position, evidence freshness, live tick, and market bulletin. "
         "Return ONLY a single valid JSON object with one authorized `action` from: "
-        "`continue`, `confirm_qualitative`, `revise_plan`, `suspend`, `resume`, `cancel`, `shadow_manage_action`, `request_evidence`, `fork_new_plan`, "
+        "`continue`, `confirm_qualitative`, `revise_plan`, `promote_monitor_only`, `suspend`, `resume`, `cancel`, `shadow_manage_action`, `request_evidence`, `fork_new_plan`, "
         "plus a concise `reason` string (and required fields for that action, e.g. `verdict` for `confirm_qualitative`, `updates` for `revise_plan`, `manage_action` for `shadow_manage_action`).\n"
+        "When choosing `continue`, you may explicitly schedule the next reassessment using `next_reassessment_ts` (epoch ms), `next_reassessment_in_ms` (positive ms), "
+        "or `reassess_on_material_change_only: true` (bounded by strategy expiry/horizon; omitting them applies a bounded worker fallback without altering trading rules or expiry).\n"
         "Do NOT call external tools or emit prose outside the JSON object.\n\n"
         f"REQUEST_ID: {req['request_id']}\n"
         f"INPUT_PACKET_JSON:\n{json.dumps(pkt, indent=2, ensure_ascii=False)}"
@@ -2609,12 +3019,16 @@ def _build_worker_from_args(args: argparse.Namespace) -> C05WorkerLoop:
     if mc_arg is None:
         cand_mc = db_parent.parent / 'state' / 'market_cache_v2.sqlite'
         mc_arg = str(cand_mc) if cand_mc.is_file() else None
+    bw_arg = getattr(args, 'bandwidth_ledger', None)
+    if bw_arg is None:
+        cand_bw = db_parent / 'bandwidth_ledger.sqlite3'
+        bw_arg = str(cand_bw) if cand_bw.is_file() else None
     fi_arg = getattr(args, 'funding_info_cache', None) or str(db_parent / 'funding_info_cache.json')
     runtime = rt_mod.C05Runtime(
         args.db,
         collector_v4_path=getattr(args, 'collector_v4', None),
         native_client=native_client,
-        bandwidth_ledger_path=getattr(args, 'bandwidth_ledger', None),
+        bandwidth_ledger_path=bw_arg,
         funding_info_cache_path=fi_arg,
         market_cache_path=mc_arg,
     )
@@ -2760,11 +3174,51 @@ def main(argv: Optional[List[str]] = None) -> int:
                         pass
                 lock.release()
         elif a.cmd == 'status':
+            native_ledger_p = Path(a.db).resolve().parent / 'c05_native_ledger.json'
+            native_budget_info: Dict[str, Any] = {
+                'accounting_available': False,
+                'accounting_status': 'unavailable_no_native_ledger',
+            }
+            if native_ledger_p.is_file():
+                try:
+                    raw_nl = json.loads(native_ledger_p.read_text(encoding='utf-8'))
+                    if isinstance(raw_nl, dict) and raw_nl.get('schema') == 'c03-acquisition-ledger-v1':
+                        now_s = time.time()
+                        win_s = float(raw_nl.get('rolling_attempt_window_s') or 3600.0)
+                        raw_ts = [float(t) for t in (raw_nl.get('attempt_timestamps') or ()) if isinstance(t, (int, float))]
+                        em_ts = [float(t) for t in (raw_nl.get('emergency_timestamps') or ()) if isinstance(t, (int, float)) and t > (now_s - max(win_s, 60.0))]
+                        in_win = sum(1 for t in raw_ts if t > (now_s - win_s))
+                        in_day = sum(1 for t in raw_ts if t > (now_s - 86400.0))
+                        by_path: Dict[str, Any] = {}
+                        for dname, dobj in (raw_nl.get('domains') or {}).items():
+                            if isinstance(dobj, dict) and isinstance(dobj.get('by_path'), dict):
+                                by_path[dname] = dobj['by_path']
+                        native_budget_info = {
+                            'accounting_available': True,
+                            'accounting_status': 'measured_native_ledger',
+                            'ledger_path': str(native_ledger_p),
+                            'window_s': win_s,
+                            'used_in_window': in_win,
+                            'max_attempts_per_window': raw_nl.get('max_attempts_per_window'),
+                            'used_24h': in_day,
+                            'daily_max_attempts': raw_nl.get('daily_max_attempts'),
+                            'emergency_used_in_window': len(em_ts),
+                            'stopped': bool(raw_nl.get('stopped')),
+                            'stop_reason': raw_nl.get('stop_reason'),
+                            'by_path': by_path,
+                        }
+                except Exception as exc:
+                    native_budget_info = {
+                        'accounting_available': False,
+                        'accounting_status': f'unreadable_native_ledger:{type(exc).__name__}',
+                    }
             out = {
                 'runtime': worker.runtime.status(),
                 'monitoring_tier': worker.current_monitoring_tier(),
                 'budget_24h': worker.runtime.store.budget_summary_24h(),
                 'bandwidth_24h': worker.runtime.hub.shared_bandwidth_summary(),
+                'native_rest_budget': native_budget_info,
+                'webhook_notification_state': worker.runtime.store.get_webhook_notification_state(),
                 'pending_host_requests': worker.runtime.store.list_host_requests(statuses=('pending', 'claimed', 'response_queued')),
                 'queued_response_count': len(worker.runtime.store.list_queued_responses()),
                 'execution_authorized': False,
@@ -2773,8 +3227,23 @@ def main(argv: Optional[List[str]] = None) -> int:
             out = worker.enqueue_handover_for_host(a.handover)
         elif a.cmd == 'poll-requests':
             statuses = [s.strip() for s in a.status.split(',') if s.strip()]
+            reconciled_obsolete = []
+            if 'pending' in statuses:
+                reconciled_obsolete = worker.runtime.store.reconcile_obsolete_pending_requests()
             reqs = worker.runtime.store.list_host_requests(statuses=statuses, kind=a.kind)
-            out = {'count': len(reqs), 'requests': reqs, 'shared_c05_thread': worker.runtime.store.get_c05_thread_state(), 'execution_authorized': False}
+            out = {
+                'count': len(reqs),
+                'queue_empty': (len(reqs) == 0),
+                'action_hint': (
+                    'no_pending_work_exit_immediately'
+                    if len(reqs) == 0
+                    else 'claim_and_process_eligible_requests_in_priority_order'
+                ),
+                'reconciled_obsolete_count': len(reconciled_obsolete),
+                'requests': reqs,
+                'shared_c05_thread': worker.runtime.store.get_c05_thread_state(),
+                'execution_authorized': False,
+            }
         elif a.cmd == 'claim-request':
             claimed = worker.runtime.store.claim_host_request(a.request_id, claimant=a.claimant)
             out = {'claimed': claimed is not None, 'request': claimed, 'execution_authorized': False}
