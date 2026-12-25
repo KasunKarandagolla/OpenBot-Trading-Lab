@@ -1243,29 +1243,47 @@ def premium_universe_summary(rows, eligible_symbols, funding_info_rows=None, *, 
 
 
 def oi_changes(rows, steps, expected_interval_ms=None):
-    """Open interest changes from [{timestamp, sumOpenInterest, sumOpenInterestValue}].
+    """Open interest changes from [{timestamp, sumOpenInterest, sumOpenInterestValue?}].
 
     Exposes `quantity_pct` (and backward-compatible `contracts_pct`) for venue-reported
-    base-asset open interest quantity, strictly separated from `usd_pct` notional.
+    base-asset open interest quantity, strictly separated from `usd_pct` notional, plus
+    latest absolute values (`last_open_interest_qty`, `last_open_interest_value_usd`)
+    without fabricating missing `sumOpenInterestValue` entries.
     """
     if not rows:
         return {**_insufficient(0, 1)}
     try:
         rows = sorted(rows, key=lambda x: int(x["timestamp"]))
         vals = [float(x["sumOpenInterest"]) for x in rows]
-        usd = [float(x["sumOpenInterestValue"]) for x in rows]
         times = [int(x["timestamp"]) for x in rows]
+        usd = []
+        for x in rows:
+            raw_v = x.get("sumOpenInterestValue")
+            if raw_v is None or raw_v == "":
+                usd.append(None)
+            else:
+                fv = float(raw_v)
+                if not (_finite(fv) and fv >= 0):
+                    return _invalid("invalid_oi_series")
+                usd.append(fv)
     except (KeyError, TypeError, ValueError):
         return _invalid("malformed_oi_series")
-    if not all(_finite(x) and x >= 0 for x in vals + usd) or len(set(times)) != len(rows):
+    if not all(_finite(x) and x >= 0 for x in vals) or len(set(times)) != len(rows):
         return _invalid("invalid_oi_series")
 
+    missing_val_rows = sum(1 for v in usd if v is None)
+    last_usd = usd[-1]
     out = {
         "status": "ok",
         "rows": len(rows),
         "last_open": ms_iso(times[-1]),
         "last_timestamp_ms": times[-1],
         "quantity_unit_note": "venue_reported_sumOpenInterest_base_units",
+        "last_open_interest_qty": vals[-1],
+        "last_open_interest_qty_unit": "base_units",
+        "last_open_interest_value_usd": last_usd,
+        "last_open_interest_value_status": "measured" if last_usd is not None else "unavailable",
+        "missing_value_rows": missing_val_rows,
         "changes": {},
     }
     for label, s in steps.items():
@@ -1274,10 +1292,13 @@ def oi_changes(rows, steps, expected_interval_ms=None):
             step_diffs = {times[i] - times[i - 1] for i in range(len(times) - s, len(times))}
             uniform_step = next(iter(step_diffs)) if len(step_diffs) == 1 else None
             q_pct = pct_change(vals[-1], vals[-1 - s])
+            u_now = usd[-1]
+            u_prev = usd[-1 - s]
+            u_pct = pct_change(u_now, u_prev) if (u_now is not None and u_prev is not None) else None
             rec = {
                 "quantity_pct": q_pct,
                 "contracts_pct": q_pct,  # backward-compatible alias
-                "usd_pct": pct_change(usd[-1], usd[-1 - s]),
+                "usd_pct": u_pct,
                 "observed_steps": s,
                 "elapsed_ms": times[-1] - times[-1 - s],
                 "intervals": s if uniform_step is not None else None,

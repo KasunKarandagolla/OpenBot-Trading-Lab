@@ -1091,8 +1091,14 @@ class C05StateStore:
         *,
         reason: str,
         now_ms: int,
+        exclude_request_id: Optional[str] = None,
     ) -> int:
-        """Mark active pending/claimed/response_queued tier3 requests obsolete when a plan turns terminal (WP5 5.05)."""
+        """Mark active pending/claimed/response_queued tier3 requests obsolete when a plan turns terminal (WP5 5.05).
+
+        When triggered by an in-flight consultation finishing (e.g. action='cancel'), `exclude_request_id`
+        prevents self-cancellation so the completing request can still pass active-claim fencing and
+        record its terminal outcome atomically while all *other* obsolete requests are cancelled.
+        """
         rows = conn.execute(
             "SELECT request_id, status, budget_id, submitted_ms FROM host_requests "
             "WHERE plan_id=? AND kind='tier3_consult' AND status IN ('pending','claimed','response_queued')",
@@ -1100,6 +1106,8 @@ class C05StateStore:
         ).fetchall()
         cancelled = 0
         for r in rows:
+            if exclude_request_id is not None and r['request_id'] == exclude_request_id:
+                continue
             conn.execute(
                 "UPDATE host_requests SET status='cancelled_obsolete', completed_ms=?, error=?, apply_outcome='cancelled_obsolete' WHERE request_id=?",
                 (now_ms, f'plan_terminal:{reason}'[:200], r['request_id']),
@@ -1129,6 +1137,7 @@ class C05StateStore:
         evidence: Optional[Dict[str, Any]] = None,
         evaluation_ms: Optional[int] = None,
         ts_ms: Optional[int] = None,
+        exclude_request_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         if new_state not in ALL_PLAN_STATES:
             raise C05StateError(f'unknown plan state: {new_state!r}')
@@ -1168,7 +1177,10 @@ class C05StateStore:
                     "UPDATE portfolio_reservations SET status='RELEASED', updated_ms=? WHERE plan_id=? AND status='ACTIVE'",
                     (now, plan_id),
                 )
-                self._cancel_obsolete_host_requests_unlocked(conn, plan_id, reason=reason or new_state, now_ms=now)
+                self._cancel_obsolete_host_requests_unlocked(
+                    conn, plan_id, reason=reason or new_state, now_ms=now,
+                    exclude_request_id=exclude_request_id,
+                )
             eid = event_id or f'tr:{plan_id}:{new_rev}:{new_state}'
             conn.execute(
                 'INSERT OR IGNORE INTO events(event_id,plan_id,position_id,ts_ms,event_type,epistemic_class,payload_json) '

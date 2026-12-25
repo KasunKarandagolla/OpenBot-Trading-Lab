@@ -64,6 +64,14 @@ class Research:
             self.ledger=self.native.ledger
         # Basis is permanently retired; ignore any legacy basis_enabled/basis_policy config.
         self.basis_retired=True
+        # Propagate read-only Collector V4 DB path to direct v4_primitives ops using the same gate as _collector_result.
+        self.collector_db=None
+        if config.get('collector_enabled') is True and self.evidence.mode=='live_closed' and self.evidence.receipt_verified:
+            _cb=config.get('collector_binding') if isinstance(config.get('collector_binding'),dict) else {}
+            if _cb.get('status')=='v4_bound_readonly':
+                _v4p=_cb.get('db_path') or config.get('collector_v4_path') or config.get('collector_cache_path')
+                if _v4p:
+                    self.collector_db=str(_v4p)
         if self.ledger is None and self.ledger_path:
             self.ledger=acq.SharedLedger(self.ledger_path,run_id=self.run_id,max_attempts=config.get('run_max_attempts'),caps=config.get('domain_caps'))
         self.position_entries={};self.position_manifest_sha=None

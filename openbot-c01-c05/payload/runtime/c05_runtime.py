@@ -2735,6 +2735,60 @@ def entry_region_with_elastic_bounds(plan: Dict[str, Any]) -> Tuple[float, float
     return (lo, hi)
 
 
+def distance_to_entry_bps(plan: Dict[str, Any], price: Optional[float]) -> float:
+    """Canonical bps distance from `price` to the entry-region midpoint (elastic bounds honored)."""
+    if price is None:
+        return 0.0
+    ep = (plan or {}).get('entry_policy') or {}
+    if ep.get('region_low') is None or ep.get('region_high') is None:
+        return 0.0
+    try:
+        rlo, rhi = entry_region_with_elastic_bounds(plan)
+    except (KeyError, TypeError, ValueError):
+        return 0.0
+    mid = (rlo + rhi) / 2.0
+    return abs(float(price) - mid) / mid * 10_000.0 if mid > 0 else 0.0
+
+
+def _classify_revision_execution_context(
+    old_plan: Dict[str, Any],
+    merged_plan: Dict[str, Any],
+    *,
+    state: str,
+    working_order: Optional[Dict[str, Any]],
+) -> str:
+    """Classify a `revise_plan` mutation so non-execution edits, retained resting orders,
+    repricing, and new/pre-entry execution revisions are guarded accurately (`C05-WORKING-ORDER-GUARD-07`).
+    """
+    old_ep = (old_plan or {}).get('entry_policy') or {}
+    new_ep = (merged_plan or {}).get('entry_policy') or {}
+    old_sat = (old_plan or {}).get('stops_and_targets') or {}
+    new_sat = (merged_plan or {}).get('stops_and_targets') or {}
+    old_sz = (old_plan or {}).get('sizing_and_costs') or {}
+    new_sz = (merged_plan or {}).get('sizing_and_costs') or {}
+    entry_price_keys = (
+        'limit_price', 'intended_entry_price', 'region_low', 'region_high',
+        'stop_trigger_price', 'elastic_tolerance', 'allow_elastic_repricing', 'style',
+    )
+    entry_changed = any(old_ep.get(k) != new_ep.get(k) for k in entry_price_keys)
+    mmc_changed = old_ep.get('missed_move_cancel') != new_ep.get('missed_move_cancel')
+    sat_keys = (
+        'stop_level', 'invalidation_level', 'hard_wick_invalidation_level',
+        'primary_destination', 'target_levels', 'target_allocations',
+    )
+    sat_changed = any(old_sat.get(k) != new_sat.get(k) for k in sat_keys)
+    sz_keys = ('order_type', 'reference_notional_usd', 'max_dollar_risk_usd')
+    sz_changed = any(old_sz.get(k) != new_sz.get(k) for k in sz_keys)
+    exec_changed = entry_changed or mmc_changed or sat_changed or sz_changed
+    if not exec_changed:
+        return 'non_execution_revision'
+    if state == 'SIM_ORDER_SUBMITTED' and isinstance(working_order, dict) and working_order.get('working_limit_price') is not None:
+        if entry_changed:
+            return 'repricing_working_order'
+        return 'retained_working_order'
+    return 'pre_entry_execution_revision'
+
+
 def compute_profile_tier(direction: str, price: float, region_low: float, region_high: float, has_open_position: bool) -> str:
     """Dynamically adapt monitoring intensity (`sentinel` -> `developing` -> `active` -> `decision_critical`)."""
     if has_open_position:
@@ -3262,6 +3316,7 @@ class Tier3ConsultationManager:
         current_price: Optional[float],
         data_freshness_ok: bool = True,
         now_ms: Optional[int] = None,
+        request_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Atomically validate 6-field staleness + remaining opportunity + risk invariants and commit action."""
         now = store_mod._now_ms() if now_ms is None else int(now_ms)
@@ -3327,17 +3382,31 @@ class Tier3ConsultationManager:
                     'validation': {'status': 'invalid_revision_contract', 'errors': val_res['errors']},
                     'execution_authorized': False,
                 }
-            # Pre-entry economic eligibility check (NEVER bypassed by LLM-supplied is_protective=True!)
-            if prec['state'] in ACTIVE_PRE_ENTRY_STATES and current_price is not None:
+            # C05-WORKING-ORDER-GUARD-07: Distinguish non-execution revisions, retained resting orders,
+            # repricing, and pre-entry execution revisions without weakening risk or missed-move guards.
+            wo_cur = self.store.get_meta(f'working_order:{plan_id}') if prec['state'] == 'SIM_ORDER_SUBMITTED' else None
+            exec_ctx = _classify_revision_execution_context(
+                prec['plan'], merged_plan, state=prec['state'], working_order=wo_cur,
+            )
+            if prec['state'] in ACTIVE_PRE_ENTRY_STATES and current_price is not None and exec_ctx != 'non_execution_revision':
+                wo_for_guard = wo_cur if exec_ctx == 'retained_working_order' else None
                 guard_m = sem.evaluate_missed_move_guard(
                     merged_plan, direction=prec['direction'] or 'long', current_price=current_price,
+                    working_order=wo_for_guard,
                 )
                 if guard_m['breached'] is True and str(guard_m['reason']).startswith('remaining_r_below_guard'):
                     return {
                         'applied': False,
-                        'validation': {'status': 'hard_incompatible', 'hard_reasons': ['revised_remaining_r_below_guard'],
-                                       'relevance_reasons': [], 'missed_move_reason': guard_m['reason']},
+                        'validation': {
+                            'status': 'hard_incompatible',
+                            'hard_reasons': ['revised_remaining_r_below_guard'],
+                            'relevance_reasons': [],
+                            'missed_move_reason': guard_m['reason'],
+                            'execution_context': exec_ctx,
+                            'basis': (guard_m.get('detail') or {}).get('basis'),
+                        },
                         'remaining_r_ratio': guard_m['remaining_r'],
+                        'execution_context': exec_ctx,
                         'execution_authorized': False,
                     }
             # Deterministic runtime independently evaluates risk-reduction; LLM is_protective cannot bypass!
@@ -3349,9 +3418,19 @@ class Tier3ConsultationManager:
                 max_cluster_risk_usd=(self.portfolio.max_cluster_risk_usd if self.portfolio is not None else None),
                 ts_ms=now,
             )
+            # Keep working_order limit synced when an explicit repricing revision updates the resting limit price.
+            if exec_ctx == 'repricing_working_order' and isinstance(wo_cur, dict):
+                new_lim = sem.resting_price(merged_plan, prec['direction'] or 'long')
+                if new_lim is not None and float(new_lim) != float(wo_cur['working_limit_price']):
+                    wo_upd = dict(wo_cur)
+                    wo_upd['working_limit_price'] = float(new_lim)
+                    wo_upd['last_reprice_ms'] = now
+                    wo_upd['reprice_count'] = int(wo_upd.get('reprice_count') or 0) + 1
+                    wo_upd.pop('last_reprice_defer_sig', None)
+                    self.store.set_meta(f'working_order:{plan_id}', wo_upd, ts_ms=now)
             if isinstance(updates.get('clocks'), dict) and 'reassessment_deadline_ts' in updates['clocks']:
                 self.store.clear_reassessment_schedule(plan_id, ts_ms=now)
-            return {'applied': True, 'action': 'revise_plan', 'plan_revision': updated['plan_revision'], 'execution_authorized': False}
+            return {'applied': True, 'action': 'revise_plan', 'plan_revision': updated['plan_revision'], 'execution_context': exec_ctx, 'execution_authorized': False}
         if action == 'promote_monitor_only':
             # RC5 §18: Promote MONITOR_ONLY -> ARMED ONLY with valid economics, consistency & risk headroom.
             if prec['state'] != 'MONITOR_ONLY':
@@ -3481,7 +3560,11 @@ class Tier3ConsultationManager:
             updated = self.store.transition_plan(plan_id, target_st, expected_revision=snapshot['plan_revision'], reason=response.get('reason') or 'tier3_resume', ts_ms=now)
             return {'applied': True, 'action': 'resume', 'state': updated['state'], 'execution_authorized': False}
         if action == 'cancel':
-            updated = self.store.transition_plan(plan_id, 'CANCELLED', expected_revision=snapshot['plan_revision'], reason=response.get('reason') or 'tier3_cancel', ts_ms=now)
+            updated = self.store.transition_plan(
+                plan_id, 'CANCELLED', expected_revision=snapshot['plan_revision'],
+                reason=response.get('reason') or 'tier3_cancel', ts_ms=now,
+                exclude_request_id=request_id,
+            )
             return {'applied': True, 'action': 'cancel', 'state': updated['state'], 'execution_authorized': False}
         if action == 'request_evidence':
             for sym in response.get('symbols') or ():
@@ -3647,10 +3730,36 @@ class Tier3ConsultationManager:
         except Exception:
             eval_metrics = {}
         bench_ctx = {}
+        bench_max_age = max_tick_age_ms if max_tick_age_ms is not None else 300_000
         for bsym in ('BTCUSDT', 'ETHUSDT'):
+            bfresh = self.hub.evaluate_freshness_eligibility(
+                bsym, now_ms=eval_now_arg, decision_ms=eval_now_arg, max_tick_age_ms=bench_max_age,
+            )
+            if not bfresh['ok'] and allow_refresh and self.hub.native_client is not None:
+                try:
+                    self.hub.poll_native_ticks([bsym], include_funding=False, now_ms=eval_now_arg, priority='normal')
+                    if live_clock:
+                        now = store_mod._now_ms()
+                    bfresh = self.hub.evaluate_freshness_eligibility(
+                        bsym, now_ms=(None if live_clock else now), decision_ms=(None if live_clock else now),
+                        max_tick_age_ms=bench_max_age,
+                    )
+                except Exception:
+                    pass
             btk = self.hub.latest_tick(bsym)
             if btk:
-                bench_ctx[bsym] = {'last': btk.get('last'), 'mark': btk.get('mark'), 'available_ms': btk.get('available_ms')}
+                obs_ms = btk.get('observation_end_ms') if btk.get('observation_end_ms') is not None else btk.get('ts_ms')
+                age_ms = (now - int(obs_ms)) if (type(obs_ms) is int and obs_ms > 0) else None
+                bench_ctx[bsym] = {
+                    'last': btk.get('last'),
+                    'mark': btk.get('mark'),
+                    'available_ms': btk.get('available_ms'),
+                    'observation_end_ms': obs_ms,
+                    'mark_available_ms': btk.get('mark_available_ms'),
+                    'age_ms': age_ms,
+                    'stale': (not bool(bfresh.get('ok'))),
+                    'source': btk.get('last_source') or (btk.get('source_lineage') or {}).get('source'),
+                }
         packet = {
             'plan_id': plan_id, 'plan_revision': prec['plan_revision'], 'state': prec['state'],
             'original_thesis': plan_obj.get('hypothesis') or plan_obj.get('thesis'),
@@ -3694,6 +3803,7 @@ class Tier3ConsultationManager:
         latency_ms: Optional[float] = None,
         model: Optional[str] = None,
         now_ms: Optional[int] = None,
+        request_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Reconcile budget honestly, log LLM telemetry, validate 6-field staleness, and commit response."""
         live_clock = (now_ms is None)
@@ -3741,6 +3851,7 @@ class Tier3ConsultationManager:
         now_after = int(response.get('responded_ms', now)) if isinstance(response, dict) else now
         applied = self.apply_response(
             plan_id, snapshot=snapshot, response=response, current_price=px_after, data_freshness_ok=tk_ok, now_ms=now_after,
+            request_id=request_id,
         )
         if not applied.get('applied') and isinstance(applied.get('validation'), dict):
             if 'data_freshness_failed' in (applied['validation'].get('hard_reasons') or ()):
@@ -3973,9 +4084,7 @@ class Tier1Worker:
                 plan, direction=pos['direction'], current_price=price, open_position=pos,
             )
             rem_r_open = ro_open.get('r')
-            rlo_o, rhi_o = (float(ep_open.get('region_low', price)), float(ep_open.get('region_high', price)))
-            mid_o = (rlo_o + rhi_o) / 2.0
-            dist_bps_open = abs(price - mid_o) / mid_o * 10_000.0 if mid_o > 0 else 0.0
+            dist_bps_open = distance_to_entry_bps(plan, price)
             view = V2MetricView(self.hub, plan_metrics={'remaining_r_ratio': rem_r_open, 'distance_to_entry_bps': dist_bps_open})
             for mr in plan.get('management_rules') or ():
                 if mr.get('when') is None:
@@ -4174,8 +4283,7 @@ class Tier1Worker:
             )
             rem_r = mm_guard['remaining_r']
             rlo, rhi = entry_region_with_elastic_bounds(plan)
-            mid_e = (rlo + rhi) / 2.0
-            dist_bps = abs(price - mid_e) / mid_e * 10_000.0 if mid_e > 0 else 0.0
+            dist_bps = distance_to_entry_bps(plan, price)
             view = V2MetricView(self.hub, plan_metrics={'remaining_r_ratio': rem_r, 'distance_to_entry_bps': dist_bps})
 
             # Invalidation check (non-resurrectable!)
@@ -4206,10 +4314,12 @@ class Tier1Worker:
                 })
                 continue
 
-            # Authored Tier-3 wake expression
+            # Authored Tier-3 wake expression (suppress on same-tick activation transition unless opted in)
             wakes = plan.get('wake_triggers') or {}
-            if wakes.get('trigger_expr') is not None and engine.eval_expr(wakes['trigger_expr'], metrics_map, view, now) is True:
-                wake_candidates.append({'plan_id': pid, 'reason': 'authored_wake_expr', 'episode_key': 'wake_expr'})
+            pending_authored_wake = (
+                wakes.get('trigger_expr') is not None
+                and engine.eval_expr(wakes['trigger_expr'], metrics_map, view, now) is True
+            )
 
             # Dynamic monitoring profile update (persisted without burning plan_revision!)
             new_tier = compute_profile_tier(prec['direction'] or 'long', price, rlo, rhi, has_open_position=False)
@@ -4218,6 +4328,13 @@ class Tier1Worker:
                 prec['profile_tier'] = new_tier
             in_region = (rlo <= price <= rhi)
             conf_val = engine.eval_expr(plan.get('confirmation_expr'), metrics_map, view, now) if plan.get('confirmation_expr') else True
+            # Emit authored wake immediately only when the plan is NOT undergoing its initial activation transition.
+            will_activate = (prec['state'] in ('ARMED', 'CONDITION_SATISFIED') and in_region and conf_val is True)
+            if pending_authored_wake:
+                if will_activate and not bool(wakes.get('wake_on_activation', False)):
+                    actions.append({'plan_id': pid, 'action': 'WAKE_SUPPRESSED_ON_ACTIVATION', 'episode_duplicate': True})
+                else:
+                    wake_candidates.append({'plan_id': pid, 'reason': 'authored_wake_expr', 'episode_key': 'wake_expr'})
             # RC5-F02: Material contradictory confirmation on a resting order blocks unauthorized
             # new fills on the SAME tick AND subsequent ticks until validly reassessed or recovered!
             conf_mode = str(ep.get('confirmation_mode') or 'mandatory').lower()

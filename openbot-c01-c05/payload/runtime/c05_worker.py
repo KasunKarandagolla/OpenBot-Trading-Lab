@@ -402,8 +402,32 @@ TIER_INTERVAL_S = {
 }
 
 TIER_RANK = {'decision_critical': 0, 'active': 1, 'developing': 2, 'sentinel': 3}
-BINANCE_FAPI_WS_BASE = 'wss://fstream.binance.com/stream?streams='
+# Binance USD-M Futures split combined-stream endpoints:
+# - `/public/stream`: high-frequency public quote/orderbook streams (`@bookTicker`, `@depth`, etc.)
+# - `/market/stream`: market data streams (`@markPrice@1s`, `@kline_1m`, etc.)
+BINANCE_FAPI_WS_PUBLIC_BASE = 'wss://fstream.binance.com/public/stream?streams='
+BINANCE_FAPI_WS_MARKET_BASE = 'wss://fstream.binance.com/market/stream?streams='
+BINANCE_FAPI_WS_BASE = BINANCE_FAPI_WS_PUBLIC_BASE
 _LOOPBACK_HOSTS = frozenset(('127.0.0.1', 'localhost', '::1'))
+
+
+def ws_channel_for_stream(stream: str) -> str:
+    """Route a Binance USD-M stream name to `'public'` or `'market'`."""
+    s = str(stream or '').strip().lower()
+    if '@markprice' in s or '@kline' in s or '@aggtrade' in s or '@trade' in s or '@ticker' in s or '@miniticker' in s or '@forceorder' in s:
+        return 'market'
+    return 'public'
+
+
+def _ws_stream_kind(stream: str) -> str:
+    s = str(stream or '').strip().lower()
+    if '@markprice' in s:
+        return 'markPrice'
+    if '@kline' in s:
+        return 'kline_1m'
+    if '@bookticker' in s:
+        return 'bookTicker'
+    return 'other'
 
 
 def _is_loopback_webhook(url: Optional[str]) -> bool:
@@ -418,12 +442,14 @@ def _is_loopback_webhook(url: Optional[str]) -> bool:
 
 
 class BinanceBookTickerWS:
-    """Optional background daemon thread streaming Binance USD-M `@bookTicker` and targeted `@kline_1m`.
+    """Optional background daemon thread streaming Binance USD-M public and market WebSockets.
 
-    - Subscribes to `<sym>@bookTicker` for active monitoring symbols.
-    - Subscribes to `<sym>@kline_1m` ONLY for symbols returned by `kline_symbols_fn`
-      (active passive `limit`/`stop_limit` orders or plans declaring `bar.*`/`math.*` metrics).
-    - Records UTF-8 application payload bytes via buffered memory counters (zero per-frame SQLite writes).
+    - Routes `<sym>@bookTicker` to `wss://fstream.binance.com/public/stream?streams=...`.
+    - Routes `<sym>@markPrice@1s` and targeted `<sym>@kline_1m` to
+      `wss://fstream.binance.com/market/stream?streams=...`.
+    - Maintains dynamic per-channel SUBSCRIBE/UNSUBSCRIBE updates, independent reconnects,
+      per-stream-kind freshness / silence detection (preventing connected-but-silent streams
+      from appearing healthy), and buffered UTF-8 payload byte accounting (zero per-frame SQLite writes).
     """
 
     def __init__(
@@ -434,24 +460,135 @@ class BinanceBookTickerWS:
         kline_symbols_fn: Optional[Callable[[], List[str]]] = None,
         mark_price_symbols_fn: Optional[Callable[[], List[str]]] = None,
         reconnect_delay_s: float = 3.0,
+        book_ticker_silence_s: float = 20.0,
+        mark_price_silence_s: float = 15.0,
+        kline_silence_s: float = 90.0,
     ):
         self.hub = hub
         self.symbols_fn = symbols_fn
         self.kline_symbols_fn = kline_symbols_fn
         self.mark_price_symbols_fn = mark_price_symbols_fn
         self.reconnect_delay_s = float(reconnect_delay_s)
+        self.silence_timeouts_ms = {
+            'bookTicker': int(max(1.0, float(book_ticker_silence_s)) * 1000),
+            'markPrice': int(max(1.0, float(mark_price_silence_s)) * 1000),
+            'kline_1m': int(max(1.0, float(kline_silence_s)) * 1000),
+        }
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
+        self._state_lock = threading.Lock()
         self.connected = False
         self.frames_received = 0
+        self.book_ticker_frames_received = 0
         self.kline_frames_received = 0
         self.mark_price_frames_received = 0
         self.bytes_received = 0
         self.reconnect_count = 0
+        self.silent_reconnect_count = 0
         self.dynamic_sub_updates = 0
         self._sub_msg_id = 0
         self.last_error: Optional[str] = None
         self._active_streams: Tuple[str, ...] = ()
+        self._last_stream_frame_ms: Dict[str, Optional[int]] = {
+            'bookTicker': None,
+            'markPrice': None,
+            'kline_1m': None,
+        }
+        self._channels: Dict[str, Dict[str, Any]] = {
+            ch: {
+                'connected': False,
+                'connected_ms': None,
+                'active_streams': (),
+                'frames_received': 0,
+                'bytes_received': 0,
+                'last_frame_ms': None,
+                'reconnect_count': 0,
+                'silent_reconnect_count': 0,
+                'dynamic_sub_updates': 0,
+                'last_error': None,
+                'kind_subscribed_ms': {},
+            }
+            for ch in ('public', 'market')
+        }
+
+    def public_streams(self) -> Tuple[str, ...]:
+        return tuple(s for s in self.desired_streams() if ws_channel_for_stream(s) == 'public')
+
+    def market_streams(self) -> Tuple[str, ...]:
+        return tuple(s for s in self.desired_streams() if ws_channel_for_stream(s) == 'market')
+
+    def _sync_aggregate_locked(self) -> None:
+        self._active_streams = tuple(sorted(
+            set(self._channels['public']['active_streams']) | set(self._channels['market']['active_streams'])
+        ))
+        self.connected = any(bool(c['connected']) for c in self._channels.values())
+
+    def ws_health(self, *, now_ms: Optional[int] = None) -> Dict[str, Any]:
+        """Compute per-channel and per-stream-kind liveness so silent sockets never look healthy."""
+        now = store_mod._now_ms() if now_ms is None else int(now_ms)
+        with self._state_lock:
+            pub_des = self.public_streams()
+            mkt_des = self.market_streams()
+            desired_by_ch = {'public': pub_des, 'market': mkt_des}
+            silent_streams: List[str] = []
+            channels_out: Dict[str, Dict[str, Any]] = {}
+            all_required_ok = True
+            any_required = False
+            for ch in ('public', 'market'):
+                st = self._channels[ch]
+                des = desired_by_ch[ch]
+                active = st['active_streams'] or ()
+                is_req = bool(des)
+                if is_req:
+                    any_required = True
+                ch_silent: List[str] = []
+                if is_req and st['connected'] and st['connected_ms'] is not None:
+                    req_kinds = sorted({_ws_stream_kind(s) for s in (active or des)} - {'other'})
+                    for kind in req_kinds:
+                        lim_ms = self.silence_timeouts_ms.get(kind, 30_000)
+                        last_k = self._last_stream_frame_ms.get(kind)
+                        sub_k = (st.get('kind_subscribed_ms') or {}).get(kind) or st['connected_ms']
+                        ref_ms = max(int(sub_k), int(last_k)) if last_k is not None else int(sub_k)
+                        if (now - ref_ms) > lim_ms:
+                            ch_silent.append(kind)
+                silent_streams.extend(ch_silent)
+                ch_healthy = (not is_req) or (bool(st['connected']) and not ch_silent)
+                if not ch_healthy:
+                    all_required_ok = False
+                channels_out[ch] = {
+                    'required': is_req,
+                    'connected': bool(st['connected']),
+                    'healthy': ch_healthy,
+                    'subscribed_count': len(active),
+                    'desired_count': len(des),
+                    'frames_received': int(st['frames_received']),
+                    'bytes_received': int(st['bytes_received']),
+                    'last_frame_ms': st['last_frame_ms'],
+                    'silent_stream_kinds': ch_silent,
+                    'reconnect_count': int(st['reconnect_count']),
+                    'silent_reconnect_count': int(st['silent_reconnect_count']),
+                    'dynamic_sub_updates': int(st['dynamic_sub_updates']),
+                    'last_error': st['last_error'],
+                }
+            overall_healthy = bool(any_required and all_required_ok)
+            return {
+                'healthy': overall_healthy,
+                'socket_connected': bool(self._channels['public']['connected'] or self._channels['market']['connected']),
+                'public_connected': bool(self._channels['public']['connected']),
+                'market_connected': bool(self._channels['market']['connected']),
+                'silent_streams': sorted(set(silent_streams)),
+                'last_stream_frame_ms': dict(self._last_stream_frame_ms),
+                'frames_received': int(self.frames_received),
+                'book_ticker_frames_received': int(self.book_ticker_frames_received),
+                'mark_price_frames_received': int(self.mark_price_frames_received),
+                'kline_frames_received': int(self.kline_frames_received),
+                'silent_reconnect_count': int(self.silent_reconnect_count),
+                'channels': channels_out,
+            }
+
+    @property
+    def healthy(self) -> bool:
+        return bool(self.ws_health()['healthy'])
 
     def desired_streams(self) -> Tuple[str, ...]:
         quote_raw = self.symbols_fn() if callable(self.symbols_fn) else ()
@@ -489,12 +626,23 @@ class BinanceBookTickerWS:
             cmds.append({'method': 'UNSUBSCRIBE', 'params': to_rem, 'id': self._sub_msg_id})
         return cmds
 
+    def _record_stream_frame(self, channel: str, kind: str, nbytes: int, ts_avail: int) -> None:
+        with self._state_lock:
+            ch = self._channels.get(channel)
+            if ch is not None:
+                ch['frames_received'] += 1
+                ch['bytes_received'] += nbytes
+                ch['last_frame_ms'] = ts_avail
+            if kind in self._last_stream_frame_ms:
+                self._last_stream_frame_ms[kind] = ts_avail
+
     def process_frame(self, raw: Any, *, avail_ms: Optional[int] = None) -> Dict[str, Any]:
         """Process one raw Binance combined-stream WS frame (`bookTicker`, `markPrice@1s`, `kline_1m`, or control ack)."""
         ts_avail = store_mod._now_ms() if avail_ms is None else int(avail_ms)
         raw_bytes = raw.encode('utf-8') if isinstance(raw, str) else bytes(raw)
-        self.frames_received += 1
-        self.bytes_received += len(raw_bytes)
+        with self._state_lock:
+            self.frames_received += 1
+            self.bytes_received += len(raw_bytes)
         msg = json.loads(raw_bytes)
         # Dynamic SUBSCRIBE/UNSUBSCRIBE control ack: {"result": null, "id": N}
         if isinstance(msg, dict) and 'result' in msg and 'id' in msg and 'data' not in msg:
@@ -507,7 +655,9 @@ class BinanceBookTickerWS:
         # Lightweight @markPrice@1s frame (updates mark, index, and funding at 0 REST cost!)
         if data.get('e') == 'markPriceUpdate' and data.get('s') and data.get('p'):
             sym = str(data['s'])
-            self.mark_price_frames_received += 1
+            with self._state_lock:
+                self.mark_price_frames_received += 1
+            self._record_stream_frame('market', 'markPrice', len(raw_bytes), ts_avail)
             self.hub.record_ws_bytes(len(raw_bytes), ts_ms=ts_avail, note='binance_ws_markPrice_payload')
             mark_px = float(data['p'])
             idx_px = float(data['i']) if data.get('i') is not None else None
@@ -540,7 +690,9 @@ class BinanceBookTickerWS:
             k = data['k']
             sym = str(k.get('s') or data.get('s') or '')
             if sym and k.get('t') is not None and k.get('T') is not None:
-                self.kline_frames_received += 1
+                with self._state_lock:
+                    self.kline_frames_received += 1
+                self._record_stream_frame('market', 'kline_1m', len(raw_bytes), ts_avail)
                 self.hub.record_ws_bytes(len(raw_bytes), ts_ms=ts_avail, note='binance_ws_kline_1m_payload')
                 is_closed = bool(k.get('x'))
                 ev_ms = int(data['E']) if type(data.get('E')) is int and data['E'] > 0 else ts_avail
@@ -559,6 +711,9 @@ class BinanceBookTickerWS:
                 return {'kind': 'kline', 'symbol': sym, 'closed': is_closed, 'bar': bar, 'bytes': len(raw_bytes)}
         # @bookTicker quote-only frame (NEVER overwrites executed-bar history!)
         if data.get('s') and data.get('b') and data.get('a'):
+            with self._state_lock:
+                self.book_ticker_frames_received += 1
+            self._record_stream_frame('public', 'bookTicker', len(raw_bytes), ts_avail)
             self.hub.record_ws_bytes(len(raw_bytes), ts_ms=ts_avail, note='binance_ws_bookTicker_payload')
             bid = float(data['b'])
             ask = float(data['a'])
@@ -596,45 +751,113 @@ class BinanceBookTickerWS:
         import asyncio
         asyncio.run(self._loop())
 
-    async def _loop(self) -> None:
+    async def _channel_loop(
+        self,
+        channel: str,
+        base_url: str,
+        streams_fn: Callable[[], Tuple[str, ...]],
+    ) -> None:
         import asyncio
         import websockets
 
         first_connect = True
         while not self._stop.is_set():
-            streams = self.desired_streams()
-            url = BINANCE_FAPI_WS_BASE + '/'.join(streams)
-            self._active_streams = streams
+            streams = tuple(sorted(streams_fn()))
+            if not streams:
+                with self._state_lock:
+                    st = self._channels[channel]
+                    st['connected'] = False
+                    st['connected_ms'] = None
+                    st['active_streams'] = ()
+                    st['kind_subscribed_ms'] = {}
+                    self._sync_aggregate_locked()
+                await asyncio.sleep(0.5)
+                continue
+            url = base_url + '/'.join(streams)
             try:
                 async with websockets.connect(url, open_timeout=10, ping_interval=20, ping_timeout=15) as ws:
-                    if not first_connect:
-                        self.reconnect_count += 1
-                    first_connect = False
-                    self.connected = True
-                    self.last_error = None
+                    conn_ms = store_mod._now_ms()
+                    with self._state_lock:
+                        st = self._channels[channel]
+                        if not first_connect:
+                            st['reconnect_count'] += 1
+                            self.reconnect_count += 1
+                        first_connect = False
+                        st['connected'] = True
+                        st['connected_ms'] = conn_ms
+                        st['active_streams'] = streams
+                        st['kind_subscribed_ms'] = {
+                            k: conn_ms for k in ({_ws_stream_kind(s) for s in streams} - {'other'})
+                        }
+                        st['last_error'] = None
+                        self._sync_aggregate_locked()
                     while not self._stop.is_set():
-                        # WP2 2.03: Dynamically SUBSCRIBE/UNSUBSCRIBE over the live socket instead of reconnecting!
-                        want = self.desired_streams()
-                        if want != self._active_streams:
-                            cmds = self.build_stream_diff_commands(self._active_streams, want)
+                        # Dynamic per-channel SUBSCRIBE/UNSUBSCRIBE without tearing down the socket
+                        want = tuple(sorted(streams_fn()))
+                        if not want:
+                            break
+                        with self._state_lock:
+                            cur = self._channels[channel]['active_streams']
+                        if want != cur:
+                            cmds = self.build_stream_diff_commands(cur, want)
                             for cmd in cmds:
                                 await ws.send(json.dumps(cmd, separators=(',', ':')))
-                            self._active_streams = want
-                            self.dynamic_sub_updates += 1
+                            upd_ms = store_mod._now_ms()
+                            with self._state_lock:
+                                st = self._channels[channel]
+                                new_kinds = {_ws_stream_kind(s) for s in want} - {'other'}
+                                prev_ksub = dict(st.get('kind_subscribed_ms') or {})
+                                st['kind_subscribed_ms'] = {
+                                    k: prev_ksub.get(k, upd_ms) for k in new_kinds
+                                }
+                                st['active_streams'] = want
+                                st['dynamic_sub_updates'] += 1
+                                self.dynamic_sub_updates += 1
+                                self._sync_aggregate_locked()
                         try:
                             raw = await asyncio.wait_for(ws.recv(), timeout=1.0)
                         except asyncio.TimeoutError:
+                            # Connected-but-silent detection: reconnect if any subscribed stream kind went silent!
+                            h_now = self.ws_health()
+                            ch_silent = (h_now['channels'].get(channel) or {}).get('silent_stream_kinds') or []
+                            if ch_silent:
+                                err_txt = f'stream_silent:{channel}:{",".join(ch_silent)}'
+                                with self._state_lock:
+                                    st = self._channels[channel]
+                                    st['silent_reconnect_count'] += 1
+                                    self.silent_reconnect_count += 1
+                                    st['last_error'] = err_txt
+                                    self.last_error = err_txt
+                                break
                             continue
                         self.process_frame(raw)
             except Exception as exc:
-                self.connected = False
-                self.last_error = f'{type(exc).__name__}:{str(exc)[:140]}'
+                err_txt = f'{channel}:{type(exc).__name__}:{str(exc)[:130]}'
+                with self._state_lock:
+                    st = self._channels[channel]
+                    st['connected'] = False
+                    st['last_error'] = err_txt
+                    self.last_error = err_txt
+                    self._sync_aggregate_locked()
                 for _ in range(int(max(1, self.reconnect_delay_s * 5))):
                     if self._stop.is_set():
                         break
                     await asyncio.sleep(0.2)
             finally:
-                self.connected = False
+                with self._state_lock:
+                    st = self._channels[channel]
+                    st['connected'] = False
+                    st['connected_ms'] = None
+                    st['active_streams'] = ()
+                    st['kind_subscribed_ms'] = {}
+                    self._sync_aggregate_locked()
+
+    async def _loop(self) -> None:
+        import asyncio
+        await asyncio.gather(
+            self._channel_loop('public', BINANCE_FAPI_WS_PUBLIC_BASE, self.public_streams),
+            self._channel_loop('market', BINANCE_FAPI_WS_MARKET_BASE, self.market_streams),
+        )
 
 
 class C05WorkerLoop:
@@ -1108,7 +1331,7 @@ class C05WorkerLoop:
     def enqueue_handover_for_host(self, handover_path: Any, *, c05_decision_ms: Optional[int] = None, now_ms: Optional[int] = None) -> Dict[str, Any]:
         """Enqueue a C04->C05 handover for real OpenBot host compilation (never marks consumed prematurely!)."""
         now = store_mod._now_ms() if now_ms is None else int(now_ms)
-        ho = json.loads(Path(handover_path).read_text(encoding='utf-8'))
+        ho = json.loads(Path(handover_path).read_text(encoding='utf-8-sig'))
         if ho.get('schema') != 'openbot-c05-wp2-handover-v1' or ho.get('execution_authorized') is not False:
             raise C05StateError('invalid or unauthorized c05 handover file')
         bid = ho['bundle_id']
@@ -1694,6 +1917,7 @@ class C05WorkerLoop:
                     latency_ms=lat_ms,
                     model=model,
                     now_ms=now,
+                    request_id=request_id,
                 )
                 applied = bool((res.get('result') or {}).get('applied'))
                 val_info = (res.get('result') or {}).get('validation') or {}
@@ -1934,7 +2158,7 @@ class C05WorkerLoop:
         events: List[Dict[str, Any]] = []
         for fp in sorted(self.c05_inbox_dir.glob('*.json')):
             try:
-                ho = json.loads(fp.read_text(encoding='utf-8'))
+                ho = json.loads(fp.read_text(encoding='utf-8-sig'))
             except Exception:
                 continue
             if not isinstance(ho, dict) or ho.get('schema') != 'openbot-c05-wp2-handover-v1':
@@ -2743,11 +2967,19 @@ class C05WorkerLoop:
             if tier_changed or heartbeat_due:
                 self._last_health_log_ms = now_post
                 self._last_logged_tier = cur_tier
+                ws_h = self._ws_client.ws_health(now_ms=now_post) if self._ws_client else None
                 try:
                     self.runtime.store.set_meta('worker_lifecycle_heartbeat', {
                         'pid': os.getpid(), 'status': 'running', 'ts_ms': now_post,
                         'ticks_executed': self.ticks_executed,
-                        'ws_connected': (bool(self._ws_client.connected) if self._ws_client else False),
+                        'ws_connected': bool(ws_h['healthy']) if ws_h is not None else False,
+                        'ws_healthy': bool(ws_h['healthy']) if ws_h is not None else False,
+                        'ws_public_connected': bool(ws_h['public_connected']) if ws_h is not None else False,
+                        'ws_market_connected': bool(ws_h['market_connected']) if ws_h is not None else False,
+                        'ws_silent_streams': list(ws_h['silent_streams']) if ws_h is not None else [],
+                        'ws_book_ticker_frames_received': int(ws_h['book_ticker_frames_received']) if ws_h is not None else 0,
+                        'ws_mark_price_frames_received': int(ws_h['mark_price_frames_received']) if ws_h is not None else 0,
+                        'ws_kline_frames_received': int(ws_h['kline_frames_received']) if ws_h is not None else 0,
                     }, ts_ms=now_post)
                 except Exception:
                     pass
@@ -2759,7 +2991,14 @@ class C05WorkerLoop:
                     active_symbols=len(syms),
                     tier1_actions=len(t1_actions),
                     pending_bg=len(self.pending_bg_keys()),
-                    ws_connected=(bool(self._ws_client.connected) if self._ws_client else False),
+                    ws_connected=bool(ws_h['healthy']) if ws_h is not None else False,
+                    ws_healthy=bool(ws_h['healthy']) if ws_h is not None else False,
+                    ws_public_connected=bool(ws_h['public_connected']) if ws_h is not None else False,
+                    ws_market_connected=bool(ws_h['market_connected']) if ws_h is not None else False,
+                    ws_silent_streams=(list(ws_h['silent_streams']) if ws_h is not None else []),
+                    ws_book_ticker_frames=int(ws_h['book_ticker_frames_received']) if ws_h is not None else 0,
+                    ws_mark_price_frames=int(ws_h['mark_price_frames_received']) if ws_h is not None else 0,
+                    ws_kline_frames=int(ws_h['kline_frames_received']) if ws_h is not None else 0,
                     queued_responses=len(submitted_outcomes),
                     lifecycle_counters=dict(self._lifecycle_counters),
                     budget_degraded_ticks=self._budget_degraded_ticks,
@@ -2910,11 +3149,18 @@ class C05WorkerLoop:
                     ticks_executed=self.ticks_executed,
                     elapsed_s=round(time.monotonic() - t0, 3),
                 )
+        ws_h_final = self._ws_client.ws_health() if self._ws_client else None
         return {
             'ticks_executed': self.ticks_executed,
             'elapsed_s': round(time.monotonic() - t0, 3),
             'exit_reason': exit_reason,
+            'ws_healthy': bool(ws_h_final['healthy']) if ws_h_final is not None else False,
+            'ws_public_connected': bool(ws_h_final['public_connected']) if ws_h_final is not None else False,
+            'ws_market_connected': bool(ws_h_final['market_connected']) if ws_h_final is not None else False,
+            'ws_silent_streams': list(ws_h_final['silent_streams']) if ws_h_final is not None else [],
+            'ws_silent_reconnect_count': int(ws_h_final['silent_reconnect_count']) if ws_h_final is not None else 0,
             'ws_frames_received': self._ws_client.frames_received if self._ws_client else 0,
+            'ws_book_ticker_frames_received': self._ws_client.book_ticker_frames_received if self._ws_client else 0,
             'ws_kline_frames_received': self._ws_client.kline_frames_received if self._ws_client else 0,
             'ws_mark_price_frames_received': self._ws_client.mark_price_frames_received if self._ws_client else 0,
             'ws_dynamic_sub_updates': self._ws_client.dynamic_sub_updates if self._ws_client else 0,
@@ -3185,7 +3431,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             }
             if native_ledger_p.is_file():
                 try:
-                    raw_nl = json.loads(native_ledger_p.read_text(encoding='utf-8'))
+                    raw_nl = json.loads(native_ledger_p.read_text(encoding='utf-8-sig'))
                     if isinstance(raw_nl, dict) and raw_nl.get('schema') == 'c03-acquisition-ledger-v1':
                         now_s = time.time()
                         win_s = float(raw_nl.get('rolling_attempt_window_s') or 3600.0)
@@ -3223,6 +3469,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 'bandwidth_24h': worker.runtime.hub.shared_bandwidth_summary(),
                 'native_rest_budget': native_budget_info,
                 'webhook_notification_state': worker.runtime.store.get_webhook_notification_state(),
+                'worker_lifecycle_heartbeat': worker.runtime.store.get_meta('worker_lifecycle_heartbeat'),
                 'pending_host_requests': worker.runtime.store.list_host_requests(statuses=('pending', 'claimed', 'response_queued')),
                 'queued_response_count': len(worker.runtime.store.list_queued_responses()),
                 'execution_authorized': False,
@@ -3286,8 +3533,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         elif a.cmd == 'retry-handover':
             out = {**worker.runtime.store.reset_handover_for_retry(a.bundle_id), 'execution_authorized': False}
         elif a.cmd == 'submit-response':
-            resp = json.loads(Path(a.response_file).read_text(encoding='utf-8'))
-            usage_obj = json.loads(Path(a.usage_file).read_text(encoding='utf-8')) if getattr(a, 'usage_file', None) else None
+            resp = json.loads(Path(a.response_file).read_text(encoding='utf-8-sig'))
+            usage_obj = json.loads(Path(a.usage_file).read_text(encoding='utf-8-sig')) if getattr(a, 'usage_file', None) else None
             host_meta = {
                 'claimant': a.claimant,
                 'model': a.model or (usage_obj or {}).get('model'),

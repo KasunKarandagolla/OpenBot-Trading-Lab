@@ -106,8 +106,8 @@
       "bytes": 27481
     },
     "runtime/c03_research.py": {
-      "sha256": "d2f62bde908bc4a5fcfc7082e2c1a76c0a367dbc9d832d5c95ebc933f5916311",
-      "bytes": 163787
+      "sha256": "309df3e0cdc36a98418332375def71bb01de1c01ddaf86f3ac62c3c6c8081322",
+      "bytes": 164413
     },
     "runtime/C03_RESEARCH_GUIDANCE.md": {
       "sha256": "866cbd1b012db5b04ee359ac28cc1af23c827be0f0fdad139ace4c0d0bb085b1",
@@ -258,8 +258,8 @@
       "bytes": 7151
     },
     "runtime/c05_runtime.py": {
-      "sha256": "59648fac6d34bb30d6cb310f6967412976c46e35024b1a0d7e99cc2241cc2291",
-      "bytes": 267348
+      "sha256": "7f223dff0e5346fe7856bd541e4e61dca628ed9bd6d7afe42db4b9c3c3f8cebe",
+      "bytes": 273670
     },
     "runtime/c05_schema.py": {
       "sha256": "fecf2d0ecb15602a463afae17ba44b0f59d3be1210f0fadb7a5f814cca8c9309",
@@ -274,16 +274,16 @@
       "bytes": 46198
     },
     "runtime/c05_state_store.py": {
-      "sha256": "12d2faa1067cb206259a53a425a1cd4f186337112bb709396810be267cdc5dc0",
-      "bytes": 139949
+      "sha256": "d0e6abd2db1a0b3fb199ece561ce6fc45a6d276883a70f79ecef7c86d5da15ca",
+      "bytes": 140577
     },
     "runtime/c05_store.py": {
       "sha256": "a693d22c2e7cb965ea0a829b6b830d24ebb31b44575fdbfd9159a589cc6c3079",
       "bytes": 36594
     },
     "runtime/c05_worker.py": {
-      "sha256": "0735aab478679e5c5709b292ab59b454c52810001aae6d7ef3cd96418b823f6a",
-      "bytes": 180703
+      "sha256": "f17bf49a1d0090e65c63ec0903d675f75178ba2b973b821afea0f26e7f6d5417",
+      "bytes": 194283
     },
     "runtime/chart_renderer.py": {
       "sha256": "dd809f53c40480f85f2ae8d83001ec5eb0bbceaa4fa4382802ec5679ec887bdf",
@@ -310,8 +310,8 @@
       "bytes": 13790
     },
     "runtime/collector_v4.py": {
-      "sha256": "14b33d0a10b7977bdfb857e907e02adb2d8c7a7e3a77eadb3be9c1042b3c8b11",
-      "bytes": 67909
+      "sha256": "630cfc8d5fd9327a3799a1de7bc484e1850b04157610d714916b79ab9ea25a34",
+      "bytes": 69917
     },
     "runtime/COMMON_RESEARCH_MISSION.md": {
       "sha256": "278def7457ca061ce2392bea00cdfdb9e987ca2b08f2ef8bdddd075803623a34",
@@ -322,8 +322,8 @@
       "bytes": 16914
     },
     "runtime/comp01_core.py": {
-      "sha256": "c7241647338f779d208f997765610c023ade5d923dbd9d902611cb6751819786",
-      "bytes": 74042
+      "sha256": "8e38bf0126e9503388b2e8022d999fb6b8b0826b5cd6edf59488269346d0bfc8",
+      "bytes": 74995
     },
     "runtime/Dockerfile": {
       "sha256": "f381391dddf22cefdefa4317b09e83bedb78880ce60c3e9125ba15ec590106f4",
@@ -548,6 +548,10 @@
     "tests/test_rc6_live_corrective_patch.py": {
       "sha256": "e22b99eb90e7eca9dc5f2e8ef597ae6e33efbbccb2921d35054793012af8ad27",
       "bytes": 57990
+    },
+    "tests/test_rc6_live_qualification_patch.py": {
+      "sha256": "3291d0b70434e38dced1407e15a3573575f9d731916c164d2e52adfc92beb400",
+      "bytes": 43752
     },
     "tests/test_v11.py": {
       "sha256": "2524d72722a9717866bcd888f24719cb3e1bf0d7974a2976561aeb7bc6f48b96",

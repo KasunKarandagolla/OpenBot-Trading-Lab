@@ -1087,27 +1087,59 @@ class CollectorV4Reader:
             sh_gaps = [g for g in unresolved_gaps if g["shard"] in shards_seen]
             all_multipart_complete = all(r["multipart_complete"] for r in rows)
             row_qualities = {r["quality"] for r in rows}
+            quality_breakdown: dict[str, int] = {}
+            raw_quality_breakdown: dict[str, int] = {}
+            degraded_rows = []
+            for r in rows:
+                eq = r["quality"]
+                rq = r.get("raw_quality") or eq
+                quality_breakdown[eq] = quality_breakdown.get(eq, 0) + 1
+                raw_quality_breakdown[rq] = raw_quality_breakdown.get(rq, 0) + 1
+                if eq == "quarantined" or eq in _DEGRADED_QUALITIES:
+                    degraded_rows.append(r)
 
             # Contiguity check across expected windows
             expected_starts = list(range(start_ms, end_ms, step))
             observed_starts = sorted({r["start_ms"] for r in rows})
             contiguous = (observed_starts == expected_starts) and (obs_min == expected_minutes)
 
+            partial_reasons: list[str] = []
             if "quarantined" in row_qualities:
                 agg_quality = "quarantined"
-            elif (
-                not contiguous
-                or not all_multipart_complete
-                or bool(sh_gaps)
-                or bool(row_qualities & _DEGRADED_QUALITIES)
-                or grid is None
-                or res["truncated"]
-            ):
-                agg_quality = "partial"
-            elif row_qualities == {"verified_zero_trade"}:
-                agg_quality = "verified_zero_trade"
+                partial_reasons.append("quarantined_rows")
             else:
-                agg_quality = "observed_contiguous_not_reconciled"
+                if observed_starts != expected_starts:
+                    partial_reasons.append("non_contiguous_windows")
+                if obs_min != expected_minutes:
+                    partial_reasons.append("incomplete_minute_coverage")
+                if not all_multipart_complete:
+                    partial_reasons.append("multipart_incomplete")
+                if sh_gaps:
+                    partial_reasons.append("unresolved_shard_gaps")
+                if row_qualities & _DEGRADED_QUALITIES:
+                    partial_reasons.append("degraded_row_quality")
+                if grid is None:
+                    partial_reasons.append("mixed_grids")
+                if res["truncated"]:
+                    partial_reasons.append("truncated_result")
+                if partial_reasons:
+                    agg_quality = "partial"
+                elif row_qualities == {"verified_zero_trade"}:
+                    agg_quality = "verified_zero_trade"
+                else:
+                    agg_quality = "observed_contiguous_not_reconciled"
+            degraded_window_starts = [
+                {
+                    "start_ms": r["start_ms"],
+                    "end_ms": r["end_ms"],
+                    "quality": r["quality"],
+                    "raw_quality": r.get("raw_quality") or r["quality"],
+                    "quality_code": r["quality_code"],
+                    "observed_minutes": r["observed_minutes"],
+                    "multipart_complete": r["multipart_complete"],
+                }
+                for r in degraded_rows[:10]
+            ]
 
             # Merge levels across rows for profile lanes
             merged_levels: dict[int, list[int]] = {}
@@ -1179,6 +1211,11 @@ class CollectorV4Reader:
                 "profile_available": bool(profile is not None),
                 "quality": agg_quality,
                 "status": "evaluated" if agg_quality in ("observed_contiguous_not_reconciled", "verified_zero_trade") else "insufficient",
+                "quality_breakdown": quality_breakdown,
+                "raw_quality_breakdown": raw_quality_breakdown,
+                "degraded_row_count": len(degraded_rows),
+                "partial_reasons": partial_reasons,
+                "degraded_window_starts": degraded_window_starts,
                 "multipart_complete": all_multipart_complete,
                 "cross_boot_overlap": res["cross_boot_overlap"],
                 "overlapping_boot_ids": res["overlapping_boot_ids"],
