@@ -566,7 +566,7 @@ class BinanceBookTickerWS:
             obs = int(data['E']) if type(data.get('E')) is int and data['E'] > 0 else ts_avail
             sym = str(data['s'])
             self.hub.ingest_tick(
-                sym, last=mid, bid=bid, ask=ask, mark=mid,
+                sym, last=mid, bid=bid, ask=ask, mark=None,
                 observation_ms=obs, available_ms=ts_avail,
                 source_lineage={'source': 'binance_fapi_ws', 'stream': stream or f'{sym.lower()}@bookTicker'},
             )
@@ -744,7 +744,10 @@ class C05WorkerLoop:
         self._last_oih_poll_ms: Dict[Tuple[str, str], int] = {}
         self._last_recovery_retry_ms: int = 0
         self._last_funding_refresh_ms: int = 0
+        self._last_funding_attempt_ms: int = 0
         self._last_premium_index_ms: int = 0
+        self._last_premium_index_attempt_ms: int = 0
+        self._acq_backoff: Dict[str, Dict[str, int]] = {}
         self._last_shock_ms: int = 0
         self._last_ws_reconnect_seen: int = 0
         self._startup_recovery_checked: bool = False
@@ -1536,8 +1539,11 @@ class C05WorkerLoop:
                     fresh = self.runtime.hub.evidence_freshness(sym, now_ms=now_ms, decision_ms=now_ms)
                     tk_ok = bool(fresh.get('tick') and fresh['tick'].get('eligible_at_decision') is True and not fresh['tick'].get('clock_inconsistent'))
                     if not tk_ok and self.enable_public_network and self.runtime.hub.native_client is not None:
-                        # Selective single-symbol refresh outside any SQLite transaction!
-                        self.runtime.hub.poll_native_ticks([sym], include_funding=False, now_ms=now_ms)
+                        # Selective single-symbol refresh outside any SQLite transaction (RC6-V02 priority aware)!
+                        prio_q = 'critical' if prec['state'] in OPEN_POSITION_STATES else 'normal'
+                        p_q = self.runtime.hub.poll_native_ticks([sym], include_funding=False, now_ms=now_ms, priority=prio_q)
+                        if not p_q.get('updated') and prio_q == 'critical':
+                            self.runtime.hub.poll_native_ticks([sym], include_funding=False, now_ms=now_ms, priority='emergency')
                         fresh = self.runtime.hub.evidence_freshness(sym, now_ms=now_ms, decision_ms=now_ms)
                         tk_ok = bool(fresh.get('tick') and fresh['tick'].get('eligible_at_decision') is True and not fresh['tick'].get('clock_inconsistent'))
                     if not tk_ok:
@@ -1836,6 +1842,81 @@ class C05WorkerLoop:
         if len(self._last_oih_poll_ms) > 64:
             active_oih = set((deps.get('oi_period_requirements') or {}).keys())
             self._last_oih_poll_ms = {k: v for k, v in self._last_oih_poll_ms.items() if k in active_oih}
+        if len(self._acq_backoff) > 256:
+            # Prune expired backoff entries with zero consecutive failures or > 1h idle
+            self._acq_backoff = {
+                k: v for k, v in self._acq_backoff.items()
+                if v.get('failures', 0) > 0
+            }
+
+    def _acq_can_attempt(self, key: str, now_ms: int) -> bool:
+        st = self._acq_backoff.get(key)
+        if not st:
+            return True
+        return int(now_ms) >= int(st.get('next_retry_ms') or 0)
+
+    def _acq_record_attempt(
+        self,
+        key: str,
+        now_ms: int,
+        *,
+        ok: bool,
+        base_backoff_ms: int = 10_000,
+        max_backoff_ms: int = 300_000,
+    ) -> Dict[str, int]:
+        """Distinguish last attempt vs last successful observation with bounded exponential backoff (RC6-V03)."""
+        cur = self._acq_backoff.get(key) or {'last_attempt_ms': 0, 'last_success_ms': 0, 'failures': 0, 'next_retry_ms': 0}
+        cur['last_attempt_ms'] = int(now_ms)
+        if ok:
+            cur['last_success_ms'] = int(now_ms)
+            cur['failures'] = 0
+            cur['next_retry_ms'] = 0
+        else:
+            fails = int(cur.get('failures') or 0) + 1
+            cur['failures'] = fails
+            delay = min(int(max_backoff_ms), int(base_backoff_ms) * (2 ** min(fails - 1, 6)))
+            cur['next_retry_ms'] = int(now_ms) + delay
+        self._acq_backoff[key] = cur
+        return cur
+
+    def _poll_with_priority(self, fn, symbols: List[str], *, open_pos_syms: set, **kwargs) -> Dict[str, Any]:
+        """Execute a native hub poll separating open-position critical protection from normal polling (RC6-V02).
+
+        Normal symbols run at `priority='normal'` (cannot consume critical reserve).
+        Open-position symbols run at `priority='critical'`, with bounded `priority='emergency'` fallback
+        when the critical pool is exhausted (still obeying exchange rate limits & emergency backoff).
+        """
+        crit = [s for s in symbols if s in open_pos_syms]
+        norm = [s for s in symbols if s not in open_pos_syms]
+        updated: List[str] = []
+        errors: List[Dict[str, str]] = []
+        emergency_used: List[str] = []
+        if crit:
+            r_c = fn(crit, priority='critical', **kwargs)
+            upd_c = list(r_c.get('updated') or ())
+            updated.extend(upd_c)
+            err_c = list(r_c.get('errors') or ())
+            # Bounded emergency protective fallback ONLY for open-position symbols blocked by budget exhaustion!
+            missing_budget = [
+                e['symbol'] for e in err_c
+                if e.get('symbol') in crit and 'budget' in str(e.get('error') or '').lower()
+            ]
+            if missing_budget:
+                r_em = fn(missing_budget, priority='emergency', **kwargs)
+                upd_em = list(r_em.get('updated') or ())
+                updated.extend(upd_em)
+                emergency_used.extend(upd_em)
+                # Keep only still-failing errors
+                rem_errs = [e for e in err_c if e.get('symbol') not in upd_em]
+                rem_errs.extend(r_em.get('errors') or ())
+                errors.extend(rem_errs)
+            else:
+                errors.extend(err_c)
+        if norm:
+            r_n = fn(norm, priority='normal', **kwargs)
+            updated.extend(r_n.get('updated') or ())
+            errors.extend(r_n.get('errors') or ())
+        return {'ok': bool(updated) or not symbols, 'updated': updated, 'errors': errors, 'emergency_used': emergency_used}
 
     def run_once(self, *, now_ms: Optional[int] = None) -> Dict[str, Any]:
         """Execute one complete non-blocking operational cycle with fresh evaluation timestamps (RC5 D-11/§37)."""
@@ -1873,9 +1954,10 @@ class C05WorkerLoop:
 
         # 1. Targeted live acquisition (native REST fallback + strategy-driven multi-TF warmup/refresh + OI + L2)
         acq_info: Dict[str, Any] = {
-            'polled_symbols': [], 'klines_polled': [], 'bars_warmed': [],
+            'polled_symbols': [], 'premium_index_polled': [], 'klines_polled': [], 'bars_warmed': [],
             'cache_warmup': {'attempted': 0, 'ingested': 0, 'symbols': []},
             'oi_polled': [], 'oi_hist_polled': [], 'l2_refreshed': [], 'v4_refreshed': [],
+            'backoff_skipped': [], 'emergency_protective_used': [], 'budget_state': None,
         }
         import c05_schema as _ws1
         # RC5-F04: Bounded read-only compatible market-cache warmup before any native REST bar fetch
@@ -1901,24 +1983,46 @@ class C05WorkerLoop:
                         acq_info['cache_warmup']['symbols'].append(f'{bsym}:{blane}:{cw_res.get("status")}:{ing}')
 
         if self.enable_public_network and self.runtime.hub.native_client is not None:
+            open_pos_syms = {p['symbol'] for p in self.runtime.store.list_positions(status='OPEN')}
             need_rest = []
             mark_idx_set = set(deps['mark_index_symbols'])
-            # WP2 2.01: Decouple quote freshness from index/mark freshness so missing index NEVER
-            # causes redundant REST /fapi/v1/ticker/bookTicker fetches when WS quotes are fresh!
+            # WP2 2.01 + RC6-V03: Decouple quote freshness from index/mark freshness AND apply failure backoff!
             for s in syms:
                 tk = self.runtime.hub.latest_tick(s)
                 if tk is None or (now - int(tk['available_ms'])) > int(self.current_tick_interval_s() * 1500):
-                    need_rest.append(s)
-            include_fund = (now - self._last_funding_refresh_ms) >= int(self.funding_refresh_interval_s * 1000)
+                    if self._acq_can_attempt(f'rest_tick:{s}', now):
+                        need_rest.append(s)
+                    else:
+                        acq_info['backoff_skipped'].append(f'rest_tick:{s}')
+            fund_due = (now - self._last_funding_refresh_ms) >= int(self.funding_refresh_interval_s * 1000)
+            include_fund = fund_due and self._acq_can_attempt('funding_refresh', now)
+            if fund_due and not include_fund:
+                acq_info['backoff_skipped'].append('funding_refresh')
+            funding_attempted_this_tick = False
+            funding_succeeded_this_tick = False
             if need_rest:
-                poll = self.runtime.hub.poll_native_ticks(
-                    need_rest, include_funding=include_fund, mark_index_symbols=mark_idx_set, now_ms=now,
+                if include_fund:
+                    funding_attempted_this_tick = True
+                    self._last_funding_attempt_ms = now
+                poll = self._poll_with_priority(
+                    self.runtime.hub.poll_native_ticks,
+                    need_rest,
+                    open_pos_syms=open_pos_syms,
+                    include_funding=include_fund,
+                    mark_index_symbols=mark_idx_set,
+                    now_ms=now,
                 )
-                acq_info['polled_symbols'] = poll.get('updated') or []
-                if include_fund and poll.get('updated'):
+                upd_ticks = set(poll.get('updated') or ())
+                acq_info['polled_symbols'] = sorted(upd_ticks)
+                if poll.get('emergency_used'):
+                    acq_info['emergency_protective_used'].extend(f'tick:{s}' for s in poll['emergency_used'])
+                for s in need_rest:
+                    self._acq_record_attempt(f'rest_tick:{s}', now, ok=(s in upd_ticks), base_backoff_ms=5_000, max_backoff_ms=120_000)
+                if include_fund and upd_ticks:
+                    funding_succeeded_this_tick = True
                     self._last_funding_refresh_ms = now
             # Independent /fapi/v1/premiumIndex refresh ONLY for symbols with stale/missing index/mark
-            # on its own 45s timer (skips symbols already updated by @markPrice@1s or poll_native_ticks above!).
+            # on its own 45s timer with per-symbol failure backoff (RC6-V03)!
             pm_due = (now - self._last_premium_index_ms) >= int(self.premium_index_refresh_interval_s * 1000)
             if (mark_idx_set or include_fund) and (pm_due or include_fund):
                 need_pm = []
@@ -1928,14 +2032,35 @@ class C05WorkerLoop:
                     tk = self.runtime.hub.latest_tick(s)
                     idx_av = tk.get('index_available_ms') if isinstance(tk, dict) else None
                     if tk is None or tk.get('index') is None or idx_av is None or (now - int(idx_av)) >= int(self.premium_index_refresh_interval_s * 1000):
-                        need_pm.append(s)
+                        if self._acq_can_attempt(f'premium_index:{s}', now):
+                            need_pm.append(s)
+                        else:
+                            acq_info['backoff_skipped'].append(f'premium_index:{s}')
                 if need_pm:
-                    pm_res = self.runtime.hub.poll_native_premium_index(need_pm, include_funding=include_fund, now_ms=now)
-                    acq_info['premium_index_polled'] = pm_res.get('updated') or []
-                    if pm_res.get('updated'):
+                    self._last_premium_index_attempt_ms = now
+                    if include_fund:
+                        funding_attempted_this_tick = True
+                        self._last_funding_attempt_ms = now
+                    pm_res = self._poll_with_priority(
+                        self.runtime.hub.poll_native_premium_index,
+                        need_pm,
+                        open_pos_syms=open_pos_syms,
+                        include_funding=include_fund,
+                        now_ms=now,
+                    )
+                    upd_pm = set(pm_res.get('updated') or ())
+                    acq_info['premium_index_polled'] = sorted(upd_pm)
+                    if pm_res.get('emergency_used'):
+                        acq_info['emergency_protective_used'].extend(f'pm:{s}' for s in pm_res['emergency_used'])
+                    for s in need_pm:
+                        self._acq_record_attempt(f'premium_index:{s}', now, ok=(s in upd_pm), base_backoff_ms=15_000, max_backoff_ms=300_000)
+                    if upd_pm:
                         self._last_premium_index_ms = now
                         if include_fund:
+                            funding_succeeded_this_tick = True
                             self._last_funding_refresh_ms = now
+            if funding_attempted_this_tick:
+                self._acq_record_attempt('funding_refresh', now, ok=funding_succeeded_this_tick, base_backoff_ms=30_000, max_backoff_ms=600_000)
 
             # Strategy-driven multi-timeframe bar warmup & incremental refresh (1m, 5m, 15m, 1h, 4h, 1d)
             for (bsym, blane), need_depth in sorted(deps['bar_requirements'].items()):
@@ -1945,11 +2070,20 @@ class C05WorkerLoop:
                 closed_bars = self.runtime.hub.bar_history(bsym, blane, closed_only=True)
                 last_poll = self._last_bar_poll_ms.get((bsym, blane), 0)
                 expected_last_closed = (now // lane_ms) * lane_ms - 1
+                bk = f'klines:{bsym}:{blane}'
                 if len(closed_bars) < need_depth:
                     if (now - last_poll) >= 5_000:
+                        if not self._acq_can_attempt(bk, now):
+                            acq_info['backoff_skipped'].append(bk)
+                            continue
                         req_lim = min(500, max(need_depth + 2, 5))
-                        kp = self.runtime.hub.poll_native_klines([bsym], lane=blane, limit=req_lim, now_ms=now)
-                        if kp.get('updated'):
+                        kp = self._poll_with_priority(
+                            self.runtime.hub.poll_native_klines, [bsym],
+                            open_pos_syms=open_pos_syms, lane=blane, limit=req_lim, now_ms=now,
+                        )
+                        ok_k = bool(kp.get('updated'))
+                        self._acq_record_attempt(bk, now, ok=ok_k, base_backoff_ms=10_000, max_backoff_ms=300_000)
+                        if ok_k:
                             self._last_bar_poll_ms[(bsym, blane)] = now
                             acq_info['bars_warmed'].append(f'{bsym}:{blane}:{req_lim}')
                             if blane == '1m':
@@ -1960,40 +2094,106 @@ class C05WorkerLoop:
                     stale_1m = (blane == '1m' and (lb is None or (now - int(lb['available_ms'])) > 15_000) and (now - last_poll) >= 5_000)
                     new_htf_bar = (blane != '1m' and (not closed_bars or int(closed_bars[-1]['ct']) < expected_last_closed) and (now - last_poll) >= 15_000)
                     if stale_1m or new_htf_bar:
+                        if not self._acq_can_attempt(bk, now):
+                            acq_info['backoff_skipped'].append(bk)
+                            continue
                         gap_bars = int((expected_last_closed - int(closed_bars[-1]['ct'])) // lane_ms) if closed_bars else 0
                         inc_lim = min(500, max(3, gap_bars + 2))
-                        kp = self.runtime.hub.poll_native_klines([bsym], lane=blane, limit=inc_lim, now_ms=now)
-                        if kp.get('updated'):
+                        kp = self._poll_with_priority(
+                            self.runtime.hub.poll_native_klines, [bsym],
+                            open_pos_syms=open_pos_syms, lane=blane, limit=inc_lim, now_ms=now,
+                        )
+                        ok_k = bool(kp.get('updated'))
+                        self._acq_record_attempt(bk, now, ok=ok_k, base_backoff_ms=10_000, max_backoff_ms=300_000)
+                        if ok_k:
                             self._last_bar_poll_ms[(bsym, blane)] = now
                             acq_info['klines_polled'].append(f'{bsym}:{blane}')
 
             # Selective OI snapshot polling ONLY when strategies request snapshot.oi_quantity / snapshot.oi_usd
             if deps['oi_snapshot_symbols'] and (now - self._last_oi_poll_ms) >= 30_000:
-                oip = self.runtime.hub.poll_native_oi(deps['oi_snapshot_symbols'], now_ms=now)
-                if oip.get('updated'):
-                    self._last_oi_poll_ms = now
-                    acq_info['oi_polled'] = oip['updated']
+                if self._acq_can_attempt('oi_snapshot', now):
+                    oip = self._poll_with_priority(
+                        self.runtime.hub.poll_native_oi, list(deps['oi_snapshot_symbols']),
+                        open_pos_syms=open_pos_syms, now_ms=now,
+                    )
+                    ok_oi = bool(oip.get('updated'))
+                    self._acq_record_attempt('oi_snapshot', now, ok=ok_oi, base_backoff_ms=15_000, max_backoff_ms=300_000)
+                    if ok_oi:
+                        self._last_oi_poll_ms = now
+                        acq_info['oi_polled'] = oip['updated']
+                else:
+                    acq_info['backoff_skipped'].append('oi_snapshot')
 
-            # Selective OI history polling ONLY when strategies declare math.oi_change_fraction
+            # Selective OI history polling ONLY when strategies declare math.oi_change_fraction / snapshot.oi_change_pct
             for (osym, olane), o_need in sorted(deps['oi_period_requirements'].items()):
                 o_hist = self.runtime.hub.oi_period_history(osym, olane)
                 last_o = self._last_oih_poll_ms.get((osym, olane), 0)
                 o_lane_ms = int(_ws1.LANES.get(olane, 300_000))
                 if (len(o_hist) < o_need and (now - last_o) >= 15_000) or (now - last_o) >= max(60_000, o_lane_ms // 2):
+                    ohk = f'oi_hist:{osym}:{olane}'
+                    if not self._acq_can_attempt(ohk, now):
+                        acq_info['backoff_skipped'].append(ohk)
+                        continue
                     o_lim = min(500, max(o_need + 2, 10)) if len(o_hist) < o_need else 5
-                    ohp = self.runtime.hub.poll_native_oi_hist(osym, olane, limit=o_lim, now_ms=now)
-                    if ohp.get('ok'):
+                    prio_o = 'critical' if osym in open_pos_syms else 'normal'
+                    ohp = self.runtime.hub.poll_native_oi_hist(osym, olane, limit=o_lim, now_ms=now, priority=prio_o)
+                    ok_oh = bool(ohp.get('ok'))
+                    self._acq_record_attempt(ohk, now, ok=ok_oh, base_backoff_ms=15_000, max_backoff_ms=300_000)
+                    if ok_oh:
                         self._last_oih_poll_ms[(osym, olane)] = now
                         acq_info['oi_hist_polled'].append(f'{osym}:{olane}')
 
-            # WP2 2.04: Demand-driven L2 ONLY for open positions, explicit L2 metric dependencies,
-            # or active/decision_critical MARKETABLE (non-passive) orders — never unfilled passive limits!
+            # WP2 2.04 + RC6-V08: Demand-driven L2 ONLY for open positions, explicit L2 metric dependencies,
+            # or active/decision_critical MARKETABLE orders; selective deeper depth ONLY when explicitly required or uncovered!
             crit_syms = set(deps.get('l2_marketable_symbols') or ()) | set(deps['l2_symbols'])
+            l2_req_limits = deps.get('l2_depth_limits') or {}
+            l2_req_notionals = deps.get('l2_required_notionals') or {}
             for s in sorted(crit_syms):
                 if (now - self._last_l2_refresh_ms.get(s, 0)) >= int(self.l2_refresh_interval_s * 1000):
-                    if self.runtime.hub.fetch_native_l2(s, limit=50, now_ms=now) is not None:
+                    l2k = f'l2:{s}'
+                    if not self._acq_can_attempt(l2k, now):
+                        acq_info['backoff_skipped'].append(l2k)
+                        continue
+                    req_lim = int(l2_req_limits.get(s) or 50)
+                    prio_l2 = 'critical' if s in open_pos_syms else 'normal'
+                    book = self.runtime.hub.fetch_native_l2(s, limit=req_lim, now_ms=now, priority=prio_l2)
+                    if book is None and prio_l2 == 'critical':
+                        book = self.runtime.hub.fetch_native_l2(s, limit=req_lim, now_ms=now, priority='emergency')
+                    # RC6-V08: Bounded selective deeper escalation (50 -> 100 -> 500) ONLY for a symbol whose
+                    # declared strategy notional is uncovered at the initial depth (never blanket high-depth polling!).
+                    if book is not None and s in l2_req_notionals and req_lim < 500:
+                        try:
+                            import c04_economics as _econ
+                            req_not = float(l2_req_notionals[s])
+                            sl_chk = _econ.compute_native_l2_slippage(book, s, notionals_usd=(req_not,), operating_size_usd=req_not)
+                            t0 = (sl_chk.get('tiers') or [{}])[0]
+                            covered = bool((t0.get('buy') or {}).get('fullyCoveredByObservedDepth') and (t0.get('sell') or {}).get('fullyCoveredByObservedDepth'))
+                            if not covered:
+                                next_lim = 100 if req_lim < 100 else 500
+                                deeper = self.runtime.hub.fetch_native_l2(s, limit=next_lim, now_ms=now, priority=prio_l2)
+                                if deeper is not None:
+                                    book = deeper
+                        except Exception:
+                            pass
+                    ok_l2 = book is not None
+                    self._acq_record_attempt(l2k, now, ok=ok_l2, base_backoff_ms=10_000, max_backoff_ms=300_000)
+                    if ok_l2:
                         self._last_l2_refresh_ms[s] = now
                         acq_info['l2_refreshed'].append(s)
+
+            # RC6-V02: Report explicit degraded budget state whenever normal/critical/emergency tiers degrade
+            b_stat = self.runtime.hub.native_budget_status()
+            if b_stat is not None:
+                acq_info['budget_state'] = b_stat
+                if b_stat.get('degraded') and self.logger is not None:
+                    self.logger.warning(
+                        'acquisition_budget_degraded',
+                        reason=b_stat.get('degraded_reason'),
+                        normal_remaining_in_window=b_stat.get('normal_remaining_in_window'),
+                        critical_remaining_in_window=b_stat.get('critical_remaining_in_window'),
+                        emergency_remaining_in_window=b_stat.get('emergency_remaining_in_window'),
+                        stopped=b_stat.get('stopped'),
+                    )
 
         # 2. Scheduled short-lived Collector V4 WAL refresh across required lanes (0 MB network)
         if self.runtime.hub.collector_v4_path is not None and (now - self._last_v4_refresh_ms) >= int(self.v4_refresh_interval_s * 1000):
@@ -2382,15 +2582,22 @@ def _build_worker_from_args(args: argparse.Namespace) -> C05WorkerLoop:
     native_client = None
     if getattr(args, 'enable_public_network', False):
         ledger_p = Path(args.db).resolve().parent / 'c05_native_ledger.json'
-        # WP2 2.05: Renewable rolling hourly/daily REST budget replaces permanent lifetime 2000-attempt lockout!
+        # WP2 2.05 + RC6-V02: Priority-aware renewable rolling hourly/daily REST budget with protected
+        # critical reserve for open-position protection & recovery + bounded emergency tier!
+        hr_cap = int(getattr(args, 'rest_hourly_budget', 300) or 300)
+        day_cap = int(getattr(args, 'rest_daily_budget', 2400) or 2400)
         native_client = acq.public_client(
             max_attempts=None,
             weight_cap=600,
             ledger_path=ledger_p,
             run_id='c05-worker-live',
             rolling_attempt_window_s=3600.0,
-            max_attempts_per_window=int(getattr(args, 'rest_hourly_budget', 300) or 300),
-            daily_max_attempts=int(getattr(args, 'rest_daily_budget', 2400) or 2400),
+            max_attempts_per_window=hr_cap,
+            daily_max_attempts=day_cap,
+            critical_reserve_per_window=max(1, hr_cap // 5) if hr_cap >= 5 else 0,
+            critical_reserve_daily=max(1, day_cap // 5) if day_cap >= 5 else 0,
+            emergency_max_per_window=15,
+            emergency_min_interval_s=5.0,
         )
     secret = _load_webhook_secret(args)
     logger: Optional[log_mod.C05Logger] = None

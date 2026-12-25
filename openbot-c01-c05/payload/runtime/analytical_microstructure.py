@@ -929,10 +929,10 @@ def _parse_v4_levels(levels):
 
 
 def v4_footprint_imbalance(levels, *, imbalance_ratio: float = 3.0, min_level_volume_share: float = 0.005) -> dict:
-    """Objective price-level buy/sell imbalance metrics from retained V4 `levels_blob` (WP3 3.01/3.05).
+    """Objective horizontal price-level buy/sell imbalance metrics from retained V4 `levels_blob` (WP3 3.01/3.05 / RC6-V10).
 
-    Strictly describes aggregate window buy-vs-sell distribution at traded price levels;
-    does NOT claim tick-by-tick sequence or resting limit-order absorption.
+    Strictly computes horizontal same-price-level buy-vs-sell ratios across an aggregated window profile
+    (NOT diagonal bid/ask imbalance, NOT tick-by-tick chronological footprint, and NOT resting limit-order absorption).
     """
     ratio_thresh = max(1.05, float(imbalance_ratio))
     parsed = _parse_v4_levels(levels)
@@ -940,14 +940,15 @@ def v4_footprint_imbalance(levels, *, imbalance_ratio: float = 3.0, min_level_vo
     if len(parsed) < 2 or total_vol <= 0:
         return {
             'status': 'insufficient',
-            'construct_type': 'v4_footprint_imbalance',
-            'epistemic_basis': 'aggregate_window_footprint_not_tick_sequence',
+            'construct_type': 'v4_price_level_imbalance',
+            'epistemic_basis': 'aggregate_window_price_level_profile_not_tick_footprint',
+            'comparison_geometry': 'horizontal_same_price_level',
             'limitations': ['At least 2 traded price levels with positive volume required.'],
         }
     min_lv_vol = total_vol * max(0.0, float(min_level_volume_share))
     buy_imb_levels = []
     sell_imb_levels = []
-    # Diagonal/horizontal level comparison on retained aggregated price levels
+    # Horizontal same-price-level buy-vs-sell comparison on retained aggregated window price levels
     tags = []  # 'B', 'S', or None per parsed index
     for price, buy, sell, cnt in parsed:
         lv_vol = buy + sell
@@ -990,8 +991,9 @@ def v4_footprint_imbalance(levels, *, imbalance_ratio: float = 3.0, min_level_vo
     net_delta = sum(b - s for _, b, s, _ in parsed)
     return {
         'status': 'ok',
-        'construct_type': 'v4_footprint_imbalance',
-        'epistemic_basis': 'aggregate_window_footprint_not_tick_sequence',
+        'construct_type': 'v4_price_level_imbalance',
+        'epistemic_basis': 'aggregate_window_price_level_profile_not_tick_footprint',
+        'comparison_geometry': 'horizontal_same_price_level',
         'imbalance_ratio_threshold': ratio_thresh,
         'levels_analyzed': len(parsed),
         'buy_imbalance_count': len(buy_imb_levels),
@@ -1003,7 +1005,7 @@ def v4_footprint_imbalance(levels, *, imbalance_ratio: float = 3.0, min_level_vo
         'top_buy_imbalances': sorted(buy_imb_levels, key=lambda x: x['buy'], reverse=True)[:5],
         'top_sell_imbalances': sorted(sell_imb_levels, key=lambda x: x['sell'], reverse=True)[:5],
         'limitations': [
-            'Derived from window-aggregated per-price buy/sell totals (`levels_blob`), not tick-by-tick trade sequence.',
+            'Derived from window-aggregated per-price buy/sell totals (`levels_blob`) using horizontal same-level buy/sell ratios, not diagonal bid/ask or tick-by-tick orderflow footprints.',
             'Imbalance counts measure executed aggressor skew only; participant intent or resting-order absorption is not proven.',
         ],
     }
@@ -1028,7 +1030,7 @@ def v4_extreme_price_aggression(
         return {
             'status': 'insufficient',
             'construct_type': 'v4_extreme_price_aggression',
-            'epistemic_basis': 'aggregate_window_footprint_not_tick_sequence',
+            'epistemic_basis': 'aggregate_window_price_level_profile_not_tick_footprint',
             'limitations': ['At least 2 traded price levels with positive volume required.'],
         }
     p_lo = parsed[0][0]
@@ -1038,7 +1040,7 @@ def v4_extreme_price_aggression(
         return {
             'status': 'insufficient',
             'construct_type': 'v4_extreme_price_aggression',
-            'epistemic_basis': 'aggregate_window_footprint_not_tick_sequence',
+            'epistemic_basis': 'aggregate_window_price_level_profile_not_tick_footprint',
             'limitations': ['Zero price range across traded levels.'],
         }
     low_cut = p_lo + span * band
@@ -1083,7 +1085,7 @@ def v4_extreme_price_aggression(
     return {
         'status': 'ok',
         'construct_type': 'v4_extreme_price_aggression',
-        'epistemic_basis': 'aggregate_window_footprint_not_tick_sequence',
+        'epistemic_basis': 'aggregate_window_price_level_profile_not_tick_footprint',
         'price_low': p_lo,
         'price_high': p_hi,
         'extreme_band_pct': band,

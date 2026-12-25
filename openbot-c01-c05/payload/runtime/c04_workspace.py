@@ -89,9 +89,10 @@ def _compact_v4_card(card):
 
 
 class C04Workspace:
-    def __init__(self,case_root,*,run_id,cutoff_ms,handover_sha256,decision_ms,reader=None,snapshot=None,chart_dir=None,authorized_handles=(),direct_image_transport_verified=False,require_two_book=False,release_version=None,native_client=None,collector_v4_path=None,live_output_dir=None,live_clock=None,clock_mode=None,config_path=None):
+    def __init__(self,case_root,*,run_id,cutoff_ms,handover_sha256,decision_ms,reader=None,snapshot=None,chart_dir=None,authorized_handles=(),direct_image_transport_verified=False,require_two_book=False,release_version=None,native_client=None,collector_v4_path=None,live_output_dir=None,live_clock=None,clock_mode=None,config_path=None,prior_revisions_by_id=None):
         if type(require_two_book) is not bool:raise ValueError('require_two_book must be boolean (owner-bound)')
         self.require_two_book=require_two_book;self.release_version=release_version
+        self.prior_revisions_by_id=dict(prior_revisions_by_id) if prior_revisions_by_id else None
         if type(decision_ms) is not int or decision_ms<cutoff_ms:raise ValueError('invalid bound decision clock')
         if reader is not None and reader.decision_ms!=decision_ms:raise ValueError('reader clock mismatch')
         if snapshot is not None and (snapshot.run_id!=run_id or snapshot.cutoff!=cutoff_ms):raise ValueError('snapshot identity mismatch')
@@ -674,6 +675,6 @@ class C04Workspace:
             d=a['draft']
             if type(a.get('full_receipt',False)) is not bool:raise ValueError('full_receipt must be boolean')
             if d.get('decision_ms')!=self.decision_ms:raise ValueError('draft decision clock differs from bound clock')
-            receipt=validate_draft(d,self.context,reader=self.reader,authorized_handles=self.authorized_handles,chart_verifier=lambda vr,hs:verify_record(vr,hs,chart_dir=self.chart_dir,snapshot=self.snapshot,reader=self.reader),require_two_book=self.require_two_book)
+            receipt=validate_draft(d,self.context,reader=self.reader,authorized_handles=self.authorized_handles,chart_verifier=lambda vr,hs:verify_record(vr,hs,chart_dir=self.chart_dir,snapshot=self.snapshot,reader=self.reader),require_two_book=self.require_two_book,prior_revisions_by_id=self.prior_revisions_by_id)
             return receipt if a.get('full_receipt') else compact_receipt(receipt)
         raise ValueError('unsupported C04 method')

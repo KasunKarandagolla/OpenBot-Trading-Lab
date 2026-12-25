@@ -189,7 +189,7 @@ def dispatch(research,msg):
     method=msg.get('method');params=msg.get('params') or {}
     if method=='initialize':
         requested=params.get('protocolVersion');version=requested if requested in ('2024-11-05','2025-03-26','2025-06-18') else '2025-03-26'
-        return {'protocolVersion':version,'capabilities':{'tools':{}},'serverInfo':{'name':'openbot-c03','version':'1.4.0-rc5'}}
+        return {'protocolVersion':version,'capabilities':{'tools':{}},'serverInfo':{'name':'openbot-c03','version':'1.4.0-rc6'}}
     if method=='ping':return {}
     if method=='tools/list':return {'tools':[{'name':n,'description':d,'inputSchema':s,'input_schema':s} for n,(d,s) in TOOLS.items() if n not in RETIRED_TOOLS and n not in HIDDEN_COMPAT_TOOLS]}
     if method=='tools/call':

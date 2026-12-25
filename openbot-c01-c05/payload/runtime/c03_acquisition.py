@@ -184,7 +184,9 @@ class SharedLedger:
     def __init__(self, path, run_id=None, max_attempts=None, caps=None, clock=time.time,
                  *, transfer_flush_every=None, transfer_flush_bytes=None, large_transfer_flush_bytes=None,
                  persist_transfers_immediately=False,
-                 rolling_attempt_window_s=None, max_attempts_per_window=None, daily_max_attempts=None):
+                 rolling_attempt_window_s=None, max_attempts_per_window=None, daily_max_attempts=None,
+                 critical_reserve_per_window=None, critical_reserve_daily=None,
+                 emergency_max_per_window=None, emergency_min_interval_s=5.0):
         self.path = validate_ledger_path(path).resolve()
         self.lock_path = self.path.with_name(self.path.name + '.lock')
         self.transfers_wal_path = self.path.with_name(self.path.name + '.transfers.jsonl')
@@ -199,6 +201,25 @@ class SharedLedger:
         self.is_rolling_budget = bool(
             self.rolling_attempt_window_s and (self.max_attempts_per_window is not None or self.daily_max_attempts is not None)
         )
+        if critical_reserve_per_window is not None:
+            self.critical_reserve_per_window = max(0, int(critical_reserve_per_window))
+        elif self.is_rolling_budget and self.max_attempts_per_window is not None and self.max_attempts_per_window >= 5:
+            self.critical_reserve_per_window = max(1, min(self.max_attempts_per_window // 5, self.max_attempts_per_window - 1))
+        else:
+            self.critical_reserve_per_window = 0
+        if critical_reserve_daily is not None:
+            self.critical_reserve_daily = max(0, int(critical_reserve_daily))
+        elif self.is_rolling_budget and self.daily_max_attempts is not None and self.daily_max_attempts >= 5:
+            self.critical_reserve_daily = max(1, min(self.daily_max_attempts // 5, self.daily_max_attempts - 1))
+        else:
+            self.critical_reserve_daily = 0
+        if emergency_max_per_window is not None:
+            self.emergency_max_per_window = max(0, int(emergency_max_per_window))
+        elif self.is_rolling_budget and self.max_attempts_per_window is not None and self.max_attempts_per_window >= 5:
+            self.emergency_max_per_window = max(1, min(15, self.max_attempts_per_window // 10 or 1))
+        else:
+            self.emergency_max_per_window = 0
+        self.emergency_min_interval_s = max(0.0, float(emergency_min_interval_s))
         self._thread_lock = threading.Lock()
         self._pending_lock = threading.Lock()
         self._pending_transfers = {}  # fallback in-memory map: domain -> [count, bytes, latency_ms]
@@ -241,7 +262,12 @@ class SharedLedger:
             'rolling_attempt_window_s': self.rolling_attempt_window_s,
             'max_attempts_per_window': self.max_attempts_per_window,
             'daily_max_attempts': self.daily_max_attempts,
+            'critical_reserve_per_window': self.critical_reserve_per_window,
+            'critical_reserve_daily': self.critical_reserve_daily,
+            'emergency_max_per_window': self.emergency_max_per_window,
+            'emergency_min_interval_s': self.emergency_min_interval_s,
             'attempt_timestamps': [],
+            'emergency_timestamps': [],
             'total_attempts': 0,
             'stopped': False,
             'stop_reason': None,
@@ -314,12 +340,17 @@ class SharedLedger:
             if run_id and data.get('run_id') == 'unspecified':
                 data['run_id'] = run_id
             if self.is_rolling_budget:
-                # Seamless upgrade from legacy lifetime cap to renewable rolling budget (WP2 2.05).
+                # Seamless upgrade from legacy lifetime cap to renewable rolling budget (WP2 2.05 / RC6-V02).
                 data['max_attempts'] = None
                 data['rolling_attempt_window_s'] = self.rolling_attempt_window_s
                 data['max_attempts_per_window'] = self.max_attempts_per_window
                 data['daily_max_attempts'] = self.daily_max_attempts
+                data['critical_reserve_per_window'] = self.critical_reserve_per_window
+                data['critical_reserve_daily'] = self.critical_reserve_daily
+                data['emergency_max_per_window'] = self.emergency_max_per_window
+                data['emergency_min_interval_s'] = self.emergency_min_interval_s
                 data.setdefault('attempt_timestamps', [])
+                data.setdefault('emergency_timestamps', [])
             elif max_attempts is not None:
                 data['max_attempts'] = min(data['max_attempts'], max_attempts) if data.get('max_attempts') is not None else max_attempts
             for dom, cap in (caps or {}).items():
@@ -350,53 +381,162 @@ class SharedLedger:
             raw_ts = []
         pruned = [float(t) for t in raw_ts if isinstance(t, (int, float)) and float(t) > (now_s - keep_span)]
         data['attempt_timestamps'] = pruned
+        raw_em = data.get('emergency_timestamps')
+        if not isinstance(raw_em, list):
+            raw_em = []
+        em_win = max(win, 60.0)
+        data['emergency_timestamps'] = [float(t) for t in raw_em if isinstance(t, (int, float)) and float(t) > (now_s - em_win)]
         return pruned
 
-    def _check_attempt_budget_unlocked(self, data, now_s, count=1):
+    def _check_attempt_budget_unlocked(self, data, now_s, count=1, priority='normal'):
+        prio = str(priority or 'normal').lower()
+        if prio not in ('normal', 'critical', 'emergency'):
+            prio = 'normal'
         if self.is_rolling_budget or data.get('rolling_attempt_window_s'):
             pruned = self._prune_rolling_attempts(data, now_s)
             win = float(data.get('rolling_attempt_window_s') or self.rolling_attempt_window_s or 3600.0)
             max_win = data.get('max_attempts_per_window')
             if max_win is None:
                 max_win = self.max_attempts_per_window
-            if max_win is not None:
-                in_win = sum(1 for t in pruned if t > (now_s - win))
-                if in_win + count > int(max_win):
-                    raise core.BudgetExhausted(
-                        f'rolling attempt budget exhausted ({in_win}/{int(max_win)} in {int(win)}s window; renews automatically)'
-                    )
             max_day = data.get('daily_max_attempts')
             if max_day is None:
                 max_day = self.daily_max_attempts
-            if max_day is not None:
-                in_day = sum(1 for t in pruned if t > (now_s - 86400.0))
-                if in_day + count > int(max_day):
+            crit_win = int(data.get('critical_reserve_per_window') if data.get('critical_reserve_per_window') is not None else self.critical_reserve_per_window)
+            crit_day = int(data.get('critical_reserve_daily') if data.get('critical_reserve_daily') is not None else self.critical_reserve_daily)
+            em_max = int(data.get('emergency_max_per_window') if data.get('emergency_max_per_window') is not None else self.emergency_max_per_window)
+            em_min_gap = float(data.get('emergency_min_interval_s') if data.get('emergency_min_interval_s') is not None else self.emergency_min_interval_s)
+
+            in_win = sum(1 for t in pruned if t > (now_s - win))
+            in_day = sum(1 for t in pruned if t > (now_s - 86400.0))
+
+            if prio == 'normal':
+                if max_win is not None:
+                    norm_win_cap = max(0, int(max_win) - min(crit_win, max(0, int(max_win) - 1))) if int(max_win) > 1 and crit_win > 0 else int(max_win)
+                    if in_win + count > norm_win_cap:
+                        raise core.BudgetExhausted(
+                            f'rolling normal attempt budget exhausted ({in_win}/{norm_win_cap} in {int(win)}s window; critical reserve {crit_win} protected)'
+                        )
+                if max_day is not None:
+                    norm_day_cap = max(0, int(max_day) - min(crit_day, max(0, int(max_day) - 1))) if int(max_day) > 1 and crit_day > 0 else int(max_day)
+                    if in_day + count > norm_day_cap:
+                        raise core.BudgetExhausted(
+                            f'rolling 24h normal attempt budget exhausted ({in_day}/{norm_day_cap}; critical reserve {crit_day} protected)'
+                        )
+                return 'normal'
+
+            # Critical and emergency share the full window+daily pool first (including protected critical reserve).
+            win_exceeded = (max_win is not None and in_win + count > int(max_win))
+            day_exceeded = (max_day is not None and in_day + count > int(max_day))
+            if not win_exceeded and not day_exceeded:
+                return 'critical'
+            if prio == 'critical':
+                if win_exceeded:
                     raise core.BudgetExhausted(
-                        f'rolling 24h attempt budget exhausted ({in_day}/{int(max_day)}; renews automatically)'
+                        f'rolling critical attempt budget exhausted ({in_win}/{int(max_win)} in {int(win)}s window; renews automatically)'
                     )
-            return
+                raise core.BudgetExhausted(
+                    f'rolling 24h critical attempt budget exhausted ({in_day}/{int(max_day)}; renews automatically)'
+                )
+            # prio == 'emergency': bounded emergency protective tier (still subject to exchange rate limits & backoff!)
+            em_ts = data.get('emergency_timestamps') or []
+            if em_max <= 0:
+                raise core.BudgetExhausted('rolling emergency attempt budget disabled (0 cap)')
+            if em_ts and em_min_gap > 0.0 and (now_s - float(em_ts[-1])) < em_min_gap:
+                rem = round(em_min_gap - (now_s - float(em_ts[-1])), 2)
+                raise core.BudgetExhausted(
+                    f'rolling emergency protective acquisition cooling down ({rem}s backoff remaining)'
+                )
+            if len(em_ts) + count > em_max:
+                raise core.BudgetExhausted(
+                    f'rolling emergency attempt budget exhausted ({len(em_ts)}/{em_max} in {int(win)}s window)'
+                )
+            return 'emergency'
         if data.get('max_attempts') is not None and data['total_attempts'] + count > data['max_attempts']:
             raise core.BudgetExhausted('run-level attempt budget exhausted')
+        return 'normal'
 
-    def check_stopped(self):
+    def budget_status(self, now_s=None):
+        """Return non-mutating snapshot of rolling priority budget headroom & degraded status (RC6-V02)."""
+        now_v = float(self.clock()) if now_s is None else float(now_s)
+        with self._thread_lock, _file_lock(self.lock_path):
+            data = self._read_unlocked()
+            is_roll = bool(self.is_rolling_budget or data.get('rolling_attempt_window_s'))
+            win = float(data.get('rolling_attempt_window_s') or self.rolling_attempt_window_s or 0.0)
+            raw_ts = [float(t) for t in (data.get('attempt_timestamps') or ()) if isinstance(t, (int, float))]
+            in_win = sum(1 for t in raw_ts if win > 0 and t > (now_v - win))
+            in_day = sum(1 for t in raw_ts if t > (now_v - 86400.0))
+            max_win = data.get('max_attempts_per_window') if data.get('max_attempts_per_window') is not None else self.max_attempts_per_window
+            max_day = data.get('daily_max_attempts') if data.get('daily_max_attempts') is not None else self.daily_max_attempts
+            crit_win = int(data.get('critical_reserve_per_window') if data.get('critical_reserve_per_window') is not None else self.critical_reserve_per_window)
+            crit_day = int(data.get('critical_reserve_daily') if data.get('critical_reserve_daily') is not None else self.critical_reserve_daily)
+            em_max = int(data.get('emergency_max_per_window') if data.get('emergency_max_per_window') is not None else self.emergency_max_per_window)
+            em_min_gap = float(data.get('emergency_min_interval_s') if data.get('emergency_min_interval_s') is not None else self.emergency_min_interval_s)
+            em_ts = [float(t) for t in (data.get('emergency_timestamps') or ()) if isinstance(t, (int, float)) and t > (now_v - max(win, 60.0))]
+            norm_win_cap = (max(0, int(max_win) - min(crit_win, max(0, int(max_win) - 1))) if (max_win is not None and int(max_win) > 1 and crit_win > 0) else max_win)
+            norm_day_cap = (max(0, int(max_day) - min(crit_day, max(0, int(max_day) - 1))) if (max_day is not None and int(max_day) > 1 and crit_day > 0) else max_day)
+            norm_rem_win = (max(0, int(norm_win_cap) - in_win) if norm_win_cap is not None else None)
+            crit_rem_win = (max(0, int(max_win) - in_win) if max_win is not None else None)
+            norm_rem_day = (max(0, int(norm_day_cap) - in_day) if norm_day_cap is not None else None)
+            crit_rem_day = (max(0, int(max_day) - in_day) if max_day is not None else None)
+            em_rem = max(0, em_max - len(em_ts)) if is_roll else 0
+            em_backoff_rem = max(0.0, round(em_min_gap - (now_v - em_ts[-1]), 3)) if (em_ts and em_min_gap > 0.0) else 0.0
+            normal_exhausted = bool((norm_rem_win is not None and norm_rem_win <= 0) or (norm_rem_day is not None and norm_rem_day <= 0))
+            critical_exhausted = bool((crit_rem_win is not None and crit_rem_win <= 0) or (crit_rem_day is not None and crit_rem_day <= 0))
+            degraded_reason = None
+            if data.get('stopped'):
+                degraded_reason = data.get('stop_reason') or 'provider_denied_stopped'
+            elif critical_exhausted:
+                degraded_reason = 'critical_budget_exhausted_emergency_only' if em_rem > 0 else 'all_attempt_budgets_exhausted'
+            elif normal_exhausted:
+                degraded_reason = 'normal_budget_exhausted_critical_protected'
+            return {
+                'is_rolling': is_roll,
+                'stopped': bool(data.get('stopped')),
+                'stop_reason': data.get('stop_reason'),
+                'window_s': win if is_roll else None,
+                'used_in_window': in_win if is_roll else data.get('total_attempts', 0),
+                'max_attempts_per_window': max_win,
+                'normal_cap_per_window': norm_win_cap,
+                'normal_remaining_in_window': norm_rem_win,
+                'critical_reserve_per_window': crit_win if is_roll else 0,
+                'critical_remaining_in_window': crit_rem_win,
+                'used_24h': in_day if is_roll else data.get('total_attempts', 0),
+                'daily_max_attempts': max_day,
+                'normal_remaining_24h': norm_rem_day,
+                'critical_remaining_24h': crit_rem_day,
+                'emergency_used_in_window': len(em_ts),
+                'emergency_max_per_window': em_max if is_roll else 0,
+                'emergency_remaining_in_window': em_rem,
+                'emergency_backoff_remaining_s': em_backoff_rem,
+                'normal_exhausted': normal_exhausted,
+                'critical_exhausted': critical_exhausted,
+                'degraded': bool(data.get('stopped') or normal_exhausted or critical_exhausted or len(em_ts) > 0),
+                'degraded_reason': degraded_reason,
+            }
+
+    def check_stopped(self, *, priority='normal'):
         now_s = float(self.clock())
         with self._thread_lock, _file_lock(self.lock_path):
             data = self._read_unlocked()
             if data.get('stopped'):
                 raise core.ProviderDenied(data.get('stop_reason') or 'ledger stopped after denial')
-            self._check_attempt_budget_unlocked(data, now_s, count=1)
+            self._check_attempt_budget_unlocked(data, now_s, count=1, priority=priority)
 
-    def reserve_attempt(self):
+    def reserve_attempt(self, *, priority='normal'):
         now_s = float(self.clock())
         with self._thread_lock, _file_lock(self.lock_path):
             data = self._read_unlocked()
             if data.get('stopped'):
                 raise core.ProviderDenied(data.get('stop_reason') or 'ledger stopped after denial')
-            self._check_attempt_budget_unlocked(data, now_s, count=1)
+            tier = self._check_attempt_budget_unlocked(data, now_s, count=1, priority=priority)
             data['total_attempts'] += 1
             if self.is_rolling_budget or data.get('rolling_attempt_window_s'):
-                data.setdefault('attempt_timestamps', []).append(now_s)
+                if tier == 'emergency':
+                    data.setdefault('emergency_timestamps', []).append(now_s)
+                else:
+                    data.setdefault('attempt_timestamps', []).append(now_s)
             self._write_unlocked(data)
+            return tier
 
     def try_reserve_domain(self, domain, weight, path, track_attempt=True):
         now_s = float(self.clock())
@@ -1054,6 +1194,28 @@ class C03BoundedClient(core.BoundedClient):
     def __init__(self, transport, max_attempts=200, retry_backoff_s=0.0, max_used_weight_1m=None, ledger=None):
         super().__init__(transport, max_attempts=max_attempts, retry_backoff_s=retry_backoff_s, max_used_weight_1m=max_used_weight_1m)
         self.ledger = ledger
+        self._req_priority = threading.local()
+
+    def get(self, path, params=None, tag='', *, priority='normal'):
+        prev = getattr(self._req_priority, 'value', 'normal')
+        self._req_priority.value = str(priority or 'normal').lower()
+        try:
+            return super().get(path, params or {}, tag=tag)
+        finally:
+            self._req_priority.value = prev
+
+    def budget_status(self, now_s=None):
+        if self.ledger is not None:
+            return self.ledger.budget_status(now_s=now_s)
+        return {
+            'is_rolling': False,
+            'stopped': bool(self.stopped),
+            'stop_reason': None,
+            'used_in_window': int(self.attempts),
+            'max_attempts_per_window': self.max_attempts,
+            'degraded': bool(self.stopped),
+            'degraded_reason': 'client_stopped' if self.stopped else None,
+        }
 
     def _record_meta(self, rec, meta):
         # P02 shared bandwidth accounting: persist measured native-transfer
@@ -1076,11 +1238,12 @@ class C03BoundedClient(core.BoundedClient):
 
     def _reserve_attempt(self, rec):
         is_rolling = bool(self.ledger is not None and getattr(self.ledger, 'is_rolling_budget', False))
+        prio = getattr(self._req_priority, 'value', 'normal')
         if not super()._reserve_attempt(rec):
             return False
         if self.ledger is not None:
             try:
-                self.ledger.reserve_attempt()
+                self.ledger.reserve_attempt(priority=prio)
             except core.BudgetExhausted:
                 # Local admission was counted but no transport was dispatched.
                 # For renewable rolling budgets, do NOT permanently stop the client!
@@ -1109,6 +1272,10 @@ def public_client(
     rolling_attempt_window_s=None,
     max_attempts_per_window=None,
     daily_max_attempts=None,
+    critical_reserve_per_window=None,
+    critical_reserve_daily=None,
+    emergency_max_per_window=None,
+    emergency_min_interval_s=5.0,
     **kw,
 ):
     is_rolling = bool(rolling_attempt_window_s and (max_attempts_per_window is not None or daily_max_attempts is not None))
@@ -1121,6 +1288,10 @@ def public_client(
             rolling_attempt_window_s=rolling_attempt_window_s,
             max_attempts_per_window=max_attempts_per_window,
             daily_max_attempts=daily_max_attempts,
+            critical_reserve_per_window=critical_reserve_per_window,
+            critical_reserve_daily=critical_reserve_daily,
+            emergency_max_per_window=emergency_max_per_window,
+            emergency_min_interval_s=emergency_min_interval_s,
         )
         if ledger_path
         else None

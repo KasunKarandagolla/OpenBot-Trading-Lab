@@ -296,6 +296,40 @@ def expr_refs(expr):
     if expr is None:return set()
     return ({expr["metric"]} if "metric" in expr else set()) | set().union(*(expr_refs(c) for c in expr.get("children",[]))) | (expr_refs(expr["child"]) if "child" in expr else set())
 
+CONSECUTIVE_BARS_UNSUPPORTED_CAPS = frozenset(("math.oi_change_fraction",))
+
+
+def supports_consecutive_bars(metric):
+    """Return (supported: bool, repair_guidance: str) for `consecutive_bars` temporal AST (RC6-V05)."""
+    cap = str((metric or {}).get("capability") or "")
+    lane = (metric or {}).get("lane")
+    if lane is None:
+        return (
+            False,
+            f"consecutive_bars is structurally unsupported on point-in-time metric '{cap}' (lane is null); "
+            f"use 'cmp'/'between' on '{cap}' or author a closed-lane 'bar.*', closed-bar 'math.*', or windowed 'v4.*' metric.",
+        )
+    if cap in CONSECUTIVE_BARS_UNSUPPORTED_CAPS:
+        return (
+            False,
+            f"consecutive_bars is structurally unsupported on '{cap}'; use 'cmp' with an explicit OI period length/window_ms instead.",
+        )
+    if cap.startswith("bar.") or cap.startswith("math."):
+        if lane not in LANES:
+            return (
+                False,
+                f"consecutive_bars on '{cap}' requires a standard closed bar lane ({sorted(LANES)}), got {lane!r}.",
+            )
+        return (True, "")
+    if cap.startswith("v4."):
+        return (True, "")
+    return (
+        False,
+        f"consecutive_bars is structurally unsupported on '{cap}'; supported families are closed 'bar.*', "
+        f"closed-bar 'math.*' (excluding math.oi_change_fraction), and windowed 'v4.*'. Use 'cmp'/'between' instead.",
+    )
+
+
 def expression(n,metrics,p,count,depth=0,allow_source=False):
     need(type(n) is dict and depth<=8,p,"expression object, max depth 8")
     count[0]+=1;need(count[0]<=128,p,"max 128 expression nodes","unsupported_complexity")
@@ -319,7 +353,8 @@ def expression(n,metrics,p,count,depth=0,allow_source=False):
     elif k=="consecutive_bars":
         obj(n,"kind metric op value count",p)
         need(type(n["metric"]) is str and n["metric"] in metrics,p,"undeclared metric")
-        need(metrics[n["metric"]]["lane"] is not None,p,"consecutive_bars requires a closed bar/bucket lane","unsupported_capability")
+        ok_cb, cb_msg = supports_consecutive_bars(metrics[n["metric"]])
+        need(ok_cb, p, cb_msg, "structurally_unsupported")
         enum(n["op"],OPS,p);decimal(n["value"],p);integer(n["count"],p+".count",2,16)
     elif k=="after":obj(n,"kind at_ms",p);integer(n["at_ms"],p)
     elif k=="source_condition":

@@ -143,6 +143,8 @@ def validate_v2_metric(m: Dict[str, Any], path: str) -> None:
             not_usd = params.get('notional_usd')
             if not_usd is None or isinstance(not_usd, bool) or not isinstance(not_usd, (int, float)) or float(not_usd) <= 0:
                 raise ws1.ContractError(path + '.params.notional_usd', 'invalid', 'l2.rt_slippage_bps requires positive params.notional_usd')
+            if params.get('depth_limit') is not None:
+                ws1.integer(params['depth_limit'], path + '.params.depth_limit', 5, 1000)
         else:
             ws1.need(m['lane'] is None, path + '.lane', f"{spec['kind']} metric lane must be null")
         ws1.integer(m['max_age_ms'], path + '.max_age_ms', 1, 30 * 86400000)
@@ -698,21 +700,21 @@ def validate_plan_v2(
 
 
 def render_capability_reference_card() -> str:
-    """Compact authoritative C05 compiler/runtime capability & translation card (~32 lines, WP4 4.11 / WP6 6.01)."""
+    """Compact authoritative C05 compiler/runtime capability & translation card (WP4 4.11 / WP6 6.01 / RC6-V04/V05)."""
     return (
         "EXECUTABLE CAPABILITY & TRANSLATION REFERENCE (openbot-c05-plan-v2):\n"
         "- Live quotes (`lane: null`): `live.last`, `live.bid`, `live.ask`, `live.mark`, `live.index`, `live.spread_bps`.\n"
-        "- Closed bars (`lane: '1m'|'5m'|'15m'|'30m'|'1h'|'4h'|'1d'`): `bar.open`, `bar.high`, `bar.low`, `bar.close`, `bar.volume`, `bar.quote_volume`.\n"
-        "- Bar math (`lane` required, `params.length`): `math.atr`, `math.vwap` (`anchor`: `'daily_utc'|'weekly_utc'` or `length`), `math.range_atr_ratio`, `math.signed_efficiency`, `math.quote_volume_ratio`, `math.oi_change_fraction`.\n"
+        "- Closed bars (`lane: '1m'|'5m'|'15m'|'1h'|'4h'|'1d'`): `bar.open`, `bar.high`, `bar.low`, `bar.close`, `bar.base_volume`, `bar.quote_volume`, `bar.trade_count`, `bar.taker_buy_share` (`params.basis`), `bar.taker_delta` (`params.basis`).\n"
+        "- Bar math (`lane` required, `params.length`): `math.atr`, `math.vwap` (`anchor`: `'daily_utc'|'weekly_utc'|'rolling'`), `math.range_atr_ratio`, `math.signed_efficiency`, `math.quote_volume_ratio`, `math.bar_vp_poc`, `math.bar_vp_vah`, `math.bar_vp_val`, `math.oi_change_fraction` (`lane >= '5m'`).\n"
         "- Collector V4 local WAL (0 MB network; specify explicit `lane` & `params.window_ms` multiple of lane step):\n"
         "  * Flow (`5m` step, lanes `'5m'|'15m'|'30m'|'1h'|'4h'|'flow'`): `v4.flow_delta_fraction`, `v4.quote_volume`, `v4.delta_displacement`, `v4.flow_breadth`.\n"
-        "  * Profile/Footprint (`15m` step, lanes `'15m'|'30m'|'1h'|'4h'|'profile'`): `v4.profile_poc`, `v4.profile_vah`, `v4.profile_val`, `v4.vwap_price`, `v4.lvn_proximity_bps`, `v4.imbalance_net`, `v4.low_extreme_delta_fraction`, `v4.high_extreme_delta_fraction`.\n"
+        "  * Price-level Profile (`15m` step, lanes `'15m'|'30m'|'1h'|'4h'|'profile'`): `v4.profile_poc`, `v4.profile_vah`, `v4.profile_val`, `v4.vwap_price`, `v4.lvn_proximity_bps`, `v4.imbalance_net`, `v4.low_extreme_delta_fraction`, `v4.high_extreme_delta_fraction`.\n"
         "- Positioning & L2 (acquired selectively ONLY when declared):\n"
         "  * `snapshot.oi_usd` (`lane: null`), `snapshot.oi_quantity` (`lane: null`), `snapshot.oi_change_pct` (`lane: '5m'|'15m'|'1h'`, `params: {window_ms}` or `{length}`).\n"
         "  * `snapshot.funding_rate_bps` (`lane: null`), `snapshot.funding_rate` (`lane: null`), `snapshot.funding_next_ms` (`lane: null`).\n"
-        "  * `l2.rt_slippage_bps` (`lane: null`, `params: {notional_usd}`), `snapshot.depth_impact_bps` (`lane: null`).\n"
+        "  * `l2.rt_slippage_bps` (`lane: null`, `params: {notional_usd}`), `snapshot.depth_impact_bps` (`lane: null`, `params: {side, notional_quote, depth_limit}`).\n"
         "- Plan state (`lane: null`): `plan.remaining_r_ratio`, `plan.distance_to_entry_bps`.\n"
-        "- Expression AST nodes (Kleene 3-valued; canonical decimal strings without trailing `.0`): `all`, `any`, `not`, `cmp` (`gt|gte|lt|lte|eq`), `between`, `cross` (closed lane), `consecutive_bars` (`metric`, `op`, `value`, `count` in 2..16), `after` (`at_ms`).\n"
+        "- Expression AST nodes (Kleene 3-valued; canonical decimal strings without trailing `.0`): `all`, `any`, `not`, `cmp` (`gt|gte|lt|lte|eq`), `between`, `cross` (closed lane), `consecutive_bars` (`metric`, `op`, `value`, `count` in 2..16; supported on closed `bar.*`, closed-bar `math.*`, and windowed `v4.*`; rejected on `live.*`/`snapshot.*`/`l2.*`/`plan.*`/`math.oi_change_fraction`), `after` (`at_ms`).\n"
         "- Semantic Fidelity Rules (no mandatory indicators; preserve professional discretion):\n"
         "  1. Closed-bar discipline: when C04 specifies `observation_type: 'closed_bar'` (e.g. `1h`/`4h`), compile `bar.close` on that lane unless overriding explicitly with `semantic_override_reason`.\n"
         "  2. Separate Entry Band vs Confirmation: `entry_policy.region_low/high` + `limit_price` govern price eligibility; NEVER duplicate `[region_low, region_high]` inside `confirmation_expr`.\n"

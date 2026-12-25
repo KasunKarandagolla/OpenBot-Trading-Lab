@@ -68,9 +68,41 @@ def _load_args(a, p):
     return args
 
 
+def _extract_prior_revisions_strict(reg_obj, source_label):
+    """Strictly extract prior C04 opportunity revisions from intelligence_state.json (RC6-V09).
+
+    Never silently swallows corrupted or malformed prior state: raises ValueError explicitly
+    so both `validate_draft` and `write-bundle` share identical, deterministic revision enforcement.
+    """
+    import c04_state as _c04st
+    if not isinstance(reg_obj, dict):
+        raise ValueError(f'corrupted_prior_state ({source_label}): expected JSON object')
+    c04_sec = reg_obj.get(_c04st.C04_STATE_KEY)
+    if c04_sec is None:
+        return {}
+    if not isinstance(c04_sec, dict):
+        raise ValueError(f'corrupted_prior_state ({source_label}): {_c04st.C04_STATE_KEY} must be JSON object')
+    hist = c04_sec.get('history')
+    if hist is None:
+        return {}
+    if not isinstance(hist, list):
+        raise ValueError(f'corrupted_prior_state ({source_label}): {_c04st.C04_STATE_KEY}.history must be list')
+    try:
+        prior_latest = _c04st.latest_dossiers_by_id(c04_sec)
+    except Exception as exc:
+        raise ValueError(f'corrupted_prior_state ({source_label}): failed reading prior dossiers: {exc}') from exc
+    out = {}
+    for oid, d in prior_latest.items():
+        if not isinstance(d, dict) or type(d.get('revision')) is not int or d['revision'] < 1:
+            raise ValueError(f'corrupted_prior_state ({source_label}): invalid prior dossier revision for {oid!r}')
+        out[str(oid)] = int(d['revision'])
+    return out
+
+
 def _build_workspace(cfg, *, config_path=None):
     decision_ms = int(cfg['decision_ms'])
     reader = None
+    prior_revs = None
     pinned_src = cfg.get('pinned_registry_path')
     req_pin = bool(cfg.get('require_pinned_registry', False))
     if req_pin and (not pinned_src or not cfg.get('pinned_registry_sha256')):
@@ -90,11 +122,27 @@ def _build_workspace(cfg, *, config_path=None):
     if reg_src:
         if not cfg.get('runs_root'):
             raise ValueError('runs_root required with registry_path')
-        reg = read_json(reg_src)
+        reg_p = Path(reg_src)
+        if not reg_p.is_file():
+            raise ValueError(f'unreadable_prior_state: registry_path not found: {reg_src}')
+        try:
+            reg = read_json(reg_src)
+        except Exception as exc:
+            raise ValueError(f'corrupted_or_unreadable_prior_state ({reg_src}): {exc}') from exc
         exp_rev = cfg.get('base_state_revision')
         if exp_rev is not None and isinstance(reg, dict) and 'revision' in reg and reg.get('revision') != exp_rev:
             raise ValueError(f"C04 registry revision drift: expected {exp_rev}, observed {reg.get('revision')}")
+        prior_revs = _extract_prior_revisions_strict(reg, reg_src)
         reader = EvidenceReader(reg.get('evidence_registry', reg), cfg['runs_root'], decision_ms)
+    elif cfg.get('prior_state_path'):
+        ps_path = Path(cfg['prior_state_path'])
+        if not ps_path.is_file():
+            raise ValueError(f'unreadable_prior_state: prior_state_path not found: {ps_path}')
+        try:
+            ps_obj = read_json(ps_path)
+        except Exception as exc:
+            raise ValueError(f'corrupted_or_unreadable_prior_state ({ps_path}): {exc}') from exc
+        prior_revs = _extract_prior_revisions_strict(ps_obj, ps_path)
     snapshot = None
     if cfg.get('snapshot_dir'):
         _out = cfg.get('output_dir')
@@ -142,6 +190,7 @@ def _build_workspace(cfg, *, config_path=None):
         live_output_dir=live_out,
         clock_mode=cfg.get('clock_mode'),
         config_path=config_path or cfg.get('_config_path'),
+        prior_revisions_by_id=prior_revs,
     )
     if type(cfg.get('initial_decision_ms')) is int and cfg['initial_decision_ms'] <= ws.effective_decision_ms:
         ws.initial_decision_ms = cfg['initial_decision_ms']
@@ -507,22 +556,12 @@ def main(argv=None):
                 _read_cache_store(cfg, cache_key, a.tool, out_text)
         else:
             draft = args.get('draft', args)
-            # WP4 4.06: Deterministically reconcile opportunity revisions against prior published
-            # intelligence_state.json before validation & hashing so multi-run auto-publish never stalls on rev 1!
+            # WP4 4.06 + RC6-V09: Deterministically reconcile opportunity revisions against strictly-loaded
+            # prior intelligence_state.json before validation & hashing (never swallows corrupted prior state!).
             auto_bumped = {}
-            reg_src = cfg.get('registry_path') or cfg.get('pinned_registry_path')
-            if reg_src and Path(reg_src).is_file():
-                try:
-                    import c04_state as _c04st
-                    from c04_handover import normalize_prior_revisions
-                    st_obj = read_json(reg_src)
-                    c04_sec = st_obj.get(_c04st.C04_STATE_KEY) if isinstance(st_obj, dict) else None
-                    if isinstance(c04_sec, dict) and c04_sec.get('history'):
-                        prior_latest = _c04st.latest_dossiers_by_id(c04_sec)
-                        prior_revs = {oid: int(d['revision']) for oid, d in prior_latest.items() if isinstance(d, dict) and type(d.get('revision')) is int}
-                        auto_bumped = normalize_prior_revisions(draft, prior_revs)
-                except Exception:
-                    auto_bumped = {}
+            if ws.prior_revisions_by_id:
+                from c04_handover import normalize_prior_revisions
+                auto_bumped = normalize_prior_revisions(draft, ws.prior_revisions_by_id)
             receipt = ws.dispatch('validate_draft', {'draft': draft,'full_receipt':True})
             if auto_bumped:
                 receipt['auto_bumped_revisions'] = auto_bumped

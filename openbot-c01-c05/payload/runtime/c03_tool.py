@@ -6,7 +6,7 @@ import sys
 import time
 
 from c03_evidence import write_json
-from c03_mcp import RETIRED_TOOLS, TOOLS, dispatch, sanitize_error_message
+from c03_mcp import HIDDEN_COMPAT_TOOLS, RETIRED_TOOLS, TOOLS, dispatch, sanitize_error_message
 from c03_research import Research
 
 
@@ -25,7 +25,7 @@ def main():
     if hasattr(sys.stdout,'reconfigure'):sys.stdout.reconfigure(encoding='utf-8')
 
     if a.cmd == 'list-tools':
-        print(json.dumps([{'name': n, 'description': d, 'inputSchema': s, 'input_schema': s} for n, (d, s) in TOOLS.items() if n not in RETIRED_TOOLS], indent=2))
+        print(json.dumps([{'name': n, 'description': d, 'inputSchema': s, 'input_schema': s} for n, (d, s) in TOOLS.items() if n not in RETIRED_TOOLS and n not in HIDDEN_COMPAT_TOOLS], indent=2))
         return
 
     if a.args_stdin:

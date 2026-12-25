@@ -11,13 +11,17 @@ from __future__ import annotations
 
 import copy
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
-RUNTIME_DIR = Path(__file__).resolve().parents[1] / 'runtime'
+PAYLOAD_ROOT = Path(__file__).resolve().parents[1]
+RUNTIME_DIR = PAYLOAD_ROOT / 'runtime'
+RT = RUNTIME_DIR
 if str(RUNTIME_DIR) not in sys.path:
     sys.path.insert(0, str(RUNTIME_DIR))
 
@@ -29,6 +33,7 @@ import c05_compiler as comp
 import c05_decision_evidence as dec_ev
 import c05_engine as eng
 import c05_runtime as rt
+import c05_schema as ws1
 import c05_semantics as sem
 import c05_shadow as sh
 import c05_state_store as st
@@ -465,7 +470,8 @@ class TestWP3CollectorAnalytics(unittest.TestCase):
         ]
         fp = am.v4_footprint_imbalance(levels, imbalance_ratio=3.0)
         self.assertEqual(fp['status'], 'ok')
-        self.assertEqual(fp['epistemic_basis'], 'aggregate_window_footprint_not_tick_sequence')
+        self.assertEqual(fp['epistemic_basis'], 'aggregate_window_price_level_profile_not_tick_footprint')
+        self.assertEqual(fp['comparison_geometry'], 'horizontal_same_price_level')
         self.assertGreaterEqual(fp['buy_imbalance_count'], 2)
         self.assertEqual(len(fp['stacked_buy_clusters']), 1)
 
@@ -835,6 +841,477 @@ class TestWP4AndWP5IntelligenceAndReconciliation(unittest.TestCase):
             finally:
                 w.close()
                 logger.close()
+
+
+class TestRC6PreInstallCorrectivePatch(unittest.TestCase):
+    """Focused regression suite for Gemini RC6 verification findings RC6-V01 through RC6-V10 + Windows task safeguards."""
+
+    def test_v01_transient_caches_excluded_from_release_filter_and_manifests(self):
+        import importlib.util
+        pkg_root = PAYLOAD_ROOT.parent
+        spec = importlib.util.spec_from_file_location('install_release_v01', str(pkg_root / 'install_release.py'))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        self.assertFalse(mod._is_package_release_file(Path('payload/.pytest_cache/README.md')))
+        self.assertFalse(mod._is_package_release_file(Path('payload/.pytest_cache/v/cache/nodeids')))
+        self.assertFalse(mod._is_package_release_file(Path('payload/runtime/__pycache__/c05_runtime.cpython-312.pyc')))
+        self.assertFalse(mod._is_package_release_file(Path('payload/.DS_Store')))
+        self.assertTrue(mod._is_package_release_file(Path('payload/runtime/c05_runtime.py')))
+        self.assertTrue(mod._is_package_release_file(Path('payload/runtime/register_c05_windows_task.ps1')))
+
+    def test_v02_priority_rolling_budget_protects_open_position_and_emergency_tier(self):
+        dec = 1_800_000_000_000
+        with tempfile.TemporaryDirectory() as td:
+            t_clock = [1_000_000.0]
+            lp = Path(td) / 'ledger.json'
+            # Window cap=10, critical_reserve=3 -> normal capped at 7; critical uses up to 10; emergency adds bounded +2 with 5s backoff
+            led = acq.SharedLedger(
+                lp, run_id='v02-test', max_attempts=None,
+                rolling_attempt_window_s=3600.0, max_attempts_per_window=10, daily_max_attempts=50,
+                critical_reserve_per_window=3, critical_reserve_daily=10,
+                emergency_max_per_window=2, emergency_min_interval_s=5.0,
+                clock=lambda: t_clock[0],
+            )
+            for _ in range(7):
+                self.assertEqual(led.reserve_attempt(priority='normal'), 'normal')
+            # 8th normal call MUST fail (critical reserve protected!)
+            with self.assertRaises(core.BudgetExhausted):
+                led.reserve_attempt(priority='normal')
+            st_norm = led.budget_status()
+            self.assertTrue(st_norm['normal_exhausted'])
+            self.assertFalse(st_norm['critical_exhausted'])
+            self.assertTrue(st_norm['degraded'])
+            self.assertEqual(st_norm['critical_remaining_in_window'], 3)
+
+            # Critical calls consume the 3 protected reserve slots cleanly
+            for _ in range(3):
+                self.assertEqual(led.reserve_attempt(priority='critical'), 'critical')
+            with self.assertRaises(core.BudgetExhausted):
+                led.reserve_attempt(priority='critical')
+
+            # Emergency protective tier succeeds once, respects 5s backoff, succeeds second time, then stops at cap=2
+            self.assertEqual(led.reserve_attempt(priority='emergency'), 'emergency')
+            with self.assertRaises(core.BudgetExhausted):
+                led.reserve_attempt(priority='emergency')  # 5s backoff active!
+            t_clock[0] += 5.1
+            self.assertEqual(led.reserve_attempt(priority='emergency'), 'emergency')
+            t_clock[0] += 6.0
+            with self.assertRaises(core.BudgetExhausted):
+                led.reserve_attempt(priority='emergency')  # emergency cap=2 reached!
+
+            # Worker end-to-end pathway: normal pre-entry symbol blocked while open-position symbol still acquires via critical/emergency!
+            t_clock2 = [2_000_000.0]
+            lp2 = Path(td) / 'worker_ledger.json'
+            led2 = acq.SharedLedger(
+                lp2, run_id='v02-w', max_attempts=None,
+                rolling_attempt_window_s=3600.0, max_attempts_per_window=5, daily_max_attempts=50,
+                critical_reserve_per_window=2, critical_reserve_daily=10,
+                emergency_max_per_window=2, emergency_min_interval_s=5.0,
+                clock=lambda: t_clock2[0],
+            )
+            # Exhaust all 3 normal slots up front
+            for _ in range(3):
+                led2.reserve_attempt(priority='normal')
+            fetched = []
+            def _fake_transport(path, params):
+                fetched.append((path, params.get('symbol')))
+                if path == '/fapi/v1/ticker/bookTicker':
+                    return {'symbol': params['symbol'], 'bidPrice': '100.0', 'askPrice': '100.2', 'time': dec + 1000}
+                return {'markPrice': '100.1', 'indexPrice': '100.1', 'lastFundingRate': '0.0001', 'nextFundingTime': dec + 3_600_000, 'time': dec + 1000}
+            cli = acq.C03BoundedClient(_fake_transport, max_attempts=100, ledger=led2)
+            app = rt.C05Runtime(Path(td) / 'c05.sqlite3', native_client=cli)
+            p_open = _make_v2_plan(bundle_id='b-v02', opp_id='o-open', symbol='SOLUSDT', dec_ms=dec, direction='long',
+                                   rlo=100.0, rhi=101.0, limit_price=100.5, stop_level=95.0, invalidation_level=95.0,
+                                   targets=(115.0,), max_chase=104.0, notional=3000.0, risk_usd=250.0)
+            p_pre = _make_v2_plan(bundle_id='b-v02', opp_id='o-pre', symbol='LINKUSDT', dec_ms=dec, direction='long',
+                                  rlo=10.0, rhi=10.2, limit_price=10.1, stop_level=9.5, invalidation_level=9.5,
+                                  targets=(12.0,), max_chase=10.6, notional=3000.0, risk_usd=250.0)
+            res_ho = app.ingest_handover(
+                _handover('b-v02', [
+                    {'opportunity_id': 'o-open', 'symbol': 'SOLUSDT', 'direction': 'long'},
+                    {'opportunity_id': 'o-pre', 'symbol': 'LINKUSDT', 'direction': 'long'},
+                ], dec),
+                compiler_fn=lambda b: [p_open, p_pre], ts_ms=dec,
+            )
+            pid_open = res_ho['plan_ids'][0]
+            app.store.reserve_portfolio_risk(plan_id=pid_open, risk_usd=250.0, max_portfolio_risk_usd=1000.0, ts_ms=dec + 10)
+            app.shadow.open_or_fill_position(plan_id=pid_open, event_id='ev-open-v02', fill_price=100.5, fill_notional_usd=3000.0, target_notional_usd=3000.0, stop_level=95.0, is_maker=True, ts_ms=dec + 20)
+            self.assertEqual(app.store.get_plan(pid_open)['state'], 'SIM_POSITION_OPEN')
+            # Keep BTC/ETH ticks fresh so only SOLUSDT (open) & LINKUSDT (pre-entry) need REST
+            app.hub.ingest_tick('BTCUSDT', last=50000.0, bid=49999.0, ask=50001.0, index=50000.0, ts_ms=dec + 1000)
+            app.hub.ingest_tick('ETHUSDT', last=2500.0, bid=2499.5, ask=2500.5, index=2500.0, ts_ms=dec + 1000)
+            w = wk.C05WorkerLoop(app, enable_public_network=True, enable_ws=False, agent_id='agent-v02')
+            w._last_funding_refresh_ms = dec + 1000  # skip fundingInfo
+            try:
+                out = w.run_once(now_ms=dec + 1000)
+                # Open-position SOLUSDT MUST succeed from critical reserve while normal LINKUSDT is blocked!
+                self.assertIn('SOLUSDT', out['acquisition']['polled_symbols'])
+                self.assertNotIn('LINKUSDT', out['acquisition']['polled_symbols'])
+                self.assertTrue(out['acquisition']['budget_state']['degraded'])
+            finally:
+                w.close()
+
+    def test_v03_acquisition_failure_backoff_across_rest_pathways(self):
+        dec = 1_800_000_000_000
+        with tempfile.TemporaryDirectory() as td:
+            calls = []
+            fail_flag = [True]
+
+            def _mock_get(path, params=None, **kw):
+                calls.append((path, (params or {}).get('symbol')))
+                if fail_flag[0]:
+                    raise OSError('simulated_binance_outage')
+                if path == '/fapi/v1/premiumIndex':
+                    return {'markPrice': '49000.0', 'indexPrice': '49001.0', 'lastFundingRate': '0.0001', 'nextFundingTime': dec + 3_600_000, 'time': dec + 60_000}
+                if path == '/fapi/v1/fundingInfo':
+                    return [{'symbol': 'BTCUSDT', 'fundingIntervalHours': 8}]
+                if path == '/fapi/v1/ticker/bookTicker':
+                    return {'symbol': params['symbol'], 'bidPrice': '49000.0', 'askPrice': '49001.0', 'time': dec + 60_000}
+                return []
+
+            mock_cli = mock.MagicMock()
+            mock_cli.get.side_effect = _mock_get
+            app = rt.C05Runtime(Path(td) / 'c05.sqlite3', native_client=mock_cli)
+            # Keep WS quotes fresh, omit index so premiumIndex & fundingInfo are due!
+            app.hub.ingest_tick('BTCUSDT', last=49000.5, bid=49000.0, ask=49001.0, ts_ms=dec + 1000)
+            app.hub.ingest_tick('ETHUSDT', last=2500.5, bid=2500.0, ask=2501.0, ts_ms=dec + 1000)
+            w = wk.C05WorkerLoop(app, enable_public_network=True, enable_ws=False, agent_id='agent-v03')
+            try:
+                # Tick 1: fails -> records failure + schedules exponential backoff (last_success stays 0, last_attempt updated)
+                w.run_once(now_ms=dec + 1000)
+                first_call_count = len(calls)
+                self.assertGreater(first_call_count, 0)
+                self.assertEqual(w._last_premium_index_ms, 0)
+                self.assertEqual(w._last_premium_index_attempt_ms, dec + 1000)
+                self.assertEqual(w._last_funding_refresh_ms, 0)
+                self.assertEqual(w._last_funding_attempt_ms, dec + 1000)
+
+                # Tick 2 (+2s): MUST skip retries via backoff (ZERO new REST calls!)
+                app.hub.ingest_tick('BTCUSDT', last=49000.5, bid=49000.0, ask=49001.0, ts_ms=dec + 3000)
+                app.hub.ingest_tick('ETHUSDT', last=2500.5, bid=2500.0, ask=2501.0, ts_ms=dec + 3000)
+                r2 = w.run_once(now_ms=dec + 3000)
+                self.assertEqual(len(calls), first_call_count)
+                self.assertIn('funding_refresh', r2['acquisition']['backoff_skipped'])
+
+                # Outage clears & backoff expires (+35s): retries cleanly and updates last_success!
+                fail_flag[0] = False
+                app.hub.ingest_tick('BTCUSDT', last=49000.5, bid=49000.0, ask=49001.0, ts_ms=dec + 36_000)
+                app.hub.ingest_tick('ETHUSDT', last=2500.5, bid=2500.0, ask=2501.0, ts_ms=dec + 36_000)
+                r3 = w.run_once(now_ms=dec + 36_000)
+                self.assertGreater(len(r3['acquisition']['premium_index_polled']), 0)
+                self.assertEqual(w._last_premium_index_ms, dec + 36_000)
+                self.assertEqual(w._last_funding_refresh_ms, dec + 36_000)
+            finally:
+                w.close()
+
+    def test_v04_advertised_capabilities_match_schema_and_runtime_and_no_basis_health(self):
+        import re
+        import c03_mcp as mcp_mod
+        supported = {
+            k for k, v in ws1.CATALOG.items()
+            if v.get('enabled') and v.get('kind') != 'specialist'
+        } | set(comp.V2_EXTRA_CAPABILITIES.keys())
+
+        card = comp.render_capability_reference_card()
+        c05_skill = (PAYLOAD_ROOT / 'skills' / 'openbot-strategy-compilation' / 'SKILL.md').read_text(encoding='utf-8')
+        cap_pat = re.compile(r'`((?:live|bar|math|v4|snapshot|l2|plan)\.[a-z0-9_]+)`')
+
+        for label, text in (('capability_reference_card', card), ('c05_skill', c05_skill)):
+            self.assertNotIn('bar.volume', text, f'Unsupported bar.volume found in {label}')
+            found = set(cap_pat.findall(text))
+            self.assertGreater(len(found), 20)
+            unsupported = sorted(found - supported)
+            self.assertEqual(unsupported, [], f'{label} advertised unsupported capabilities: {unsupported}')
+
+        # Verify c03_tool list-tools hides both RETIRED_TOOLS and HIDDEN_COMPAT_TOOLS (no basis_health exposure!)
+        out_cli = subprocess.run(
+            [sys.executable, str(RT / 'c03_tool.py'), '--config', 'dummy.json', 'list-tools'],
+            capture_output=True, text=True, check=True,
+        )
+        listed_names = {t['name'] for t in json.loads(out_cli.stdout)}
+        self.assertNotIn('basis_health', listed_names)
+        for hidden in mcp_mod.RETIRED_TOOLS | mcp_mod.HIDDEN_COMPAT_TOOLS:
+            self.assertNotIn(hidden, listed_names)
+
+    def test_v05_consecutive_bars_supported_and_unsupported_temporal_consistency(self):
+        dec = 1_800_000_000_000
+        # 1. Structurally unsupported combinations MUST be rejected explicitly with repair guidance!
+        bad_metrics = [
+            {'id': 'm_live', 'capability': 'live.last', 'symbol': 'BTCUSDT', 'lane': None, 'params': {}, 'max_age_ms': 60_000, 'required': True},
+            {'id': 'm_oi', 'capability': 'snapshot.oi_change_pct', 'symbol': 'BTCUSDT', 'lane': '5m', 'params': {'window_ms': 900_000}, 'max_age_ms': 600_000, 'required': True},
+            {'id': 'm_oi_f', 'capability': 'math.oi_change_fraction', 'symbol': 'BTCUSDT', 'lane': '5m', 'params': {'length': 3, 'basis': 'quantity'}, 'max_age_ms': 600_000, 'required': True},
+            {'id': 'm_l2', 'capability': 'l2.rt_slippage_bps', 'symbol': 'BTCUSDT', 'lane': None, 'params': {'notional_usd': 10000}, 'max_age_ms': 60_000, 'required': True},
+        ]
+        for bm in bad_metrics:
+            with self.assertRaises(ws1.ContractError) as ctx:
+                ws1.expression({'kind': 'consecutive_bars', 'metric': bm['id'], 'op': 'gt', 'value': '1', 'count': 2}, {bm['id']: bm}, 'expr', [0])
+            self.assertEqual(ctx.exception.item['code'], 'structurally_unsupported')
+            self.assertIn('consecutive_bars', ctx.exception.item['message'])
+
+        # 2. Supported families (bar.*, bar.taker_buy_share, closed-bar math.atr, windowed v4.*) validate AND evaluate!
+        hub = rt.SharedEvidenceHub()
+        step_1h = 3_600_000
+        for i in range(6):
+            ot = dec - (6 - i) * step_1h
+            ct = ot + step_1h - 1
+            hub.ingest_bar('BTCUSDT', '1h', open_time_ms=ot, close_time_ms=ct,
+                           o=100.0 + i, h=104.0 + i, l=98.0 + i, c=103.0 + i,
+                           v=100.0, qv=10_000.0, tb=70.0, tq=7_000.0, closed=True, available_ms=ct)
+        # Seed 3 contiguous 15m V4 flow snapshots
+        for i in range(3):
+            obs = dec - (3 - i) * 900_000
+            hub.ingest_v4_metrics('BTCUSDT', '15m', {'flow_delta_fraction': 0.20 + i * 0.05}, available_ms=obs, observation_end_ms=obs, window_ms=900_000)
+
+        view = rt.V2MetricView(hub)
+        m_tbs = {'id': 'm_tbs', 'capability': 'bar.taker_buy_share', 'symbol': 'BTCUSDT', 'lane': '1h', 'params': {'basis': 'quote'}, 'max_age_ms': 7_200_000, 'required': True}
+        m_atr = {'id': 'm_atr', 'capability': 'math.atr', 'symbol': 'BTCUSDT', 'lane': '1h', 'params': {'length': 3}, 'max_age_ms': 7_200_000, 'required': True}
+        m_v4 = {'id': 'm_v4', 'capability': 'v4.flow_delta_fraction', 'symbol': 'BTCUSDT', 'lane': '15m', 'params': {'window_ms': 900_000}, 'max_age_ms': 3_600_000, 'required': True}
+        mmap = {m['id']: m for m in (m_tbs, m_atr, m_v4)}
+        for mid, val_s in (('m_tbs', '0.6'), ('m_atr', '1'), ('m_v4', '0.15')):
+            expr = {'kind': 'consecutive_bars', 'metric': mid, 'op': 'gt', 'value': val_s, 'count': 2}
+            ws1.expression(expr, mmap, 'expr', [0])
+            self.assertIs(eng.eval_expr(expr, mmap, view, dec), True, f'Failed consecutive_bars eval for {mid}')
+
+    def test_v06_market_data_source_integrity_mark_index_and_bbo(self):
+        dec = 1_800_000_000_000
+        hub = rt.SharedEvidenceHub()
+        ws = wk.BinanceBookTickerWS(hub, lambda: ['BTCUSDT'], mark_price_symbols_fn=lambda: ['BTCUSDT'])
+        # 1. Only @markPrice@1s arrives -> mark & index set, bbo_genuine=False, bid/ask=None!
+        ws.process_frame(json.dumps({
+            'stream': 'btcusdt@markPrice@1s',
+            'data': {'e': 'markPriceUpdate', 'E': dec, 's': 'BTCUSDT', 'p': '50000.0', 'i': '50002.0', 'r': '0.0001', 'T': dec + 3_600_000},
+        }), avail_ms=dec)
+        tk1 = hub.latest_tick('BTCUSDT')
+        self.assertFalse(tk1['bbo_genuine'])
+        self.assertIsNone(tk1['bid'])
+        self.assertIsNone(tk1['ask'])
+        view = rt.V2MetricView(hub)
+        # Synthetic mark-only tick MUST NOT answer live.bid / live.ask / live.spread_bps!
+        self.assertIsNone(view.metric({'id': 'b', 'capability': 'live.bid', 'symbol': 'BTCUSDT', 'lane': None, 'params': {}, 'max_age_ms': 60_000, 'required': True}, dec + 1000))
+        self.assertIsNone(view.metric({'id': 'sp', 'capability': 'live.spread_bps', 'symbol': 'BTCUSDT', 'lane': None, 'params': {}, 'max_age_ms': 60_000, 'required': True}, dec + 1000))
+        m_res = view.metric({'id': 'mk', 'capability': 'live.mark', 'symbol': 'BTCUSDT', 'lane': None, 'params': {}, 'max_age_ms': 60_000, 'required': True}, dec + 1000)
+        self.assertEqual(m_res['value'], '50000.0')
+        self.assertEqual(m_res['event_ms'], dec)
+
+        # 2. 70s later, @bookTicker arrives with midpoint 51000 -> MUST NOT overwrite mark (50000) or refresh mark_observation_ms!
+        ws.process_frame(json.dumps({
+            'stream': 'btcusdt@bookTicker',
+            'data': {'e': 'bookTicker', 'E': dec + 70_000, 's': 'BTCUSDT', 'b': '50999.0', 'a': '51001.0'},
+        }), avail_ms=dec + 70_000)
+        tk2 = hub.latest_tick('BTCUSDT')
+        self.assertTrue(tk2['bbo_genuine'])
+        self.assertEqual(tk2['mark'], 50000.0)
+        self.assertEqual(tk2['mark_observation_ms'], dec)
+        # Fresh BBO works at dec + 70_000, while stale 70s-old mark (> 60s max_age) returns None!
+        b_res = view.metric({'id': 'b', 'capability': 'live.bid', 'symbol': 'BTCUSDT', 'lane': None, 'params': {}, 'max_age_ms': 60_000, 'required': True}, dec + 70_000)
+        self.assertEqual(b_res['value'], '50999.0')
+        self.assertEqual(b_res['event_ms'], dec + 70_000)
+        self.assertIsNone(view.metric({'id': 'mk', 'capability': 'live.mark', 'symbol': 'BTCUSDT', 'lane': None, 'params': {}, 'max_age_ms': 60_000, 'required': True}, dec + 70_000))
+
+    def test_v07_oi_temporal_window_alignment_and_gap_rejection(self):
+        dec = 1_800_000_000_000
+        hub = rt.SharedEvidenceHub()
+        # Contiguous 5m OI points over 15m (0, +5m, +10m, +15m): 1000 -> 1150 (+15%)
+        for i, q in enumerate((1000.0, 1050.0, 1100.0, 1150.0)):
+            hub.ingest_oi_period('PEPEUSDT', '5m', timestamp_ms=dec - (3 - i) * 300_000, sum_open_interest=q, available_ms=dec)
+        view = rt.V2MetricView(hub)
+        m_oi = {'id': 'oi15', 'capability': 'snapshot.oi_change_pct', 'symbol': 'PEPEUSDT', 'lane': '5m', 'params': {'window_ms': 900_000}, 'max_age_ms': 600_000, 'required': True}
+        r_ok = view.metric(m_oi, dec)
+        self.assertIsNotNone(r_ok)
+        self.assertAlmostEqual(float(r_ok['value']), 15.0, places=4)
+        self.assertEqual(r_ok['window_ms_actual'], 900_000)
+
+        # Gapped series on another symbol (missing the -5m bucket: -20m, -15m, -10m, 0m) -> MUST return None!
+        for ts_off, q in ((-1_200_000, 900.0), (-900_000, 1000.0), (-600_000, 1050.0), (0, 1200.0)):
+            hub.ingest_oi_period('GAPUSDT', '5m', timestamp_ms=dec + ts_off, sum_open_interest=q, available_ms=dec)
+        m_gap = {**m_oi, 'symbol': 'GAPUSDT'}
+        self.assertIsNone(view.metric(m_gap, dec))
+
+    def test_v08_l2_actual_timestamps_and_selective_deeper_acquisition(self):
+        dec = 1_800_000_000_000
+        l2_obs = dec - 4_000
+        l2_avail = dec - 3_500
+        hub = rt.SharedEvidenceHub()
+        hub.ingest_l2_book(
+            'MONUSDT',
+            {'E': l2_obs, 'bids': [['1.000', '100000']], 'asks': [['1.001', '100000']]},
+            observation_ms=l2_obs, available_ms=l2_avail,
+        )
+        view = rt.V2MetricView(hub)
+        m_rt = {'id': 'l2rt', 'capability': 'l2.rt_slippage_bps', 'symbol': 'MONUSDT', 'lane': None, 'params': {'notional_usd': 50000}, 'max_age_ms': 10_000, 'required': True}
+        m_di = {'id': 'l2di', 'capability': 'snapshot.depth_impact_bps', 'symbol': 'MONUSDT', 'lane': None, 'params': {'side': 'buy', 'notional_quote': '50000', 'depth_limit': 50}, 'max_age_ms': 10_000, 'required': True}
+        r_rt = view.metric(m_rt, dec)
+        r_di = view.metric(m_di, dec)
+        # MUST return actual L2 observation_end_ms & available_ms (NEVER decision time dec!)
+        self.assertEqual(r_rt['event_ms'], l2_obs)
+        self.assertEqual(r_rt['available_ms'], l2_avail)
+        self.assertEqual(r_di['event_ms'], l2_obs)
+        self.assertEqual(r_di['available_ms'], l2_avail)
+        # Stale L2 (> 10s old) -> None!
+        self.assertIsNone(view.metric(m_rt, dec + 20_000))
+
+        # Selective deeper depth escalation (50 -> 100) ONLY when declared notional is uncovered at limit=50!
+        with tempfile.TemporaryDirectory() as td:
+            depth_calls = []
+            def _mock_depth(path, params=None, **kw):
+                if path == '/fapi/v1/depth':
+                    lim = int(params['limit'])
+                    depth_calls.append((params['symbol'], lim))
+                    if lim == 50:
+                        # Only $5k depth at limit=50 -> uncovered for $50k notional!
+                        return {'E': dec, 'bids': [['1.000', '5000']], 'asks': [['1.001', '5000']]}
+                    return {'E': dec, 'bids': [['1.000', '80000']], 'asks': [['1.001', '80000']]}
+                return {'markPrice': '1.0', 'indexPrice': '1.0', 'lastFundingRate': '0.0001', 'nextFundingTime': dec + 3_600_000, 'time': dec}
+            mcli = mock.MagicMock()
+            mcli.get.side_effect = _mock_depth
+            app = rt.C05Runtime(Path(td) / 'c05.sqlite3', native_client=mcli)
+            p = _make_v2_plan(
+                bundle_id='b-l2', opp_id='l2-1', symbol='MONUSDT', dec_ms=dec, direction='long',
+                rlo=0.99, rhi=1.01, limit_price=1.00, stop_level=0.985, invalidation_level=0.985,
+                targets=(1.08,), max_chase=1.02, notional=10000.0, risk_usd=250.0,
+                metrics=[m_rt], conf_expr={'kind': 'cmp', 'metric': 'l2rt', 'op': 'lt', 'value': '25'},
+            )
+            app.ingest_handover(_handover('b-l2', [{'opportunity_id': 'l2-1', 'symbol': 'MONUSDT', 'direction': 'long'}], dec),
+                                compiler_fn=lambda b: [p], ts_ms=dec)
+            for s_ok in ('BTCUSDT', 'ETHUSDT', 'MONUSDT'):
+                app.hub.ingest_tick(s_ok, last=1.0, bid=0.999, ask=1.001, index=1.0, ts_ms=dec)
+            w = wk.C05WorkerLoop(app, enable_public_network=True, enable_ws=False, agent_id='agent-v08')
+            w._last_funding_refresh_ms = dec
+            try:
+                w.run_once(now_ms=dec)
+                self.assertEqual(depth_calls, [('MONUSDT', 50), ('MONUSDT', 100)])
+            finally:
+                w.close()
+
+    def test_v09_c04_prior_revision_validation_and_corrupted_state_surfacing(self):
+        import c04_state as c04st
+        import c04_tool as c04t
+        # 1. Strict extractor surfaces corrupted/malformed prior state explicitly (never silently swallows!)
+        with self.assertRaisesRegex(ValueError, 'corrupted_prior_state'):
+            c04t._extract_prior_revisions_strict({c04st.C04_STATE_KEY: 'not_a_dict'}, 'test.json')
+        with self.assertRaisesRegex(ValueError, 'corrupted_prior_state'):
+            c04t._extract_prior_revisions_strict({c04st.C04_STATE_KEY: {'history': 'bad'}}, 'test.json')
+
+        # 2. Corrupted JSON in registry_path raises explicit error in _build_workspace!
+        with tempfile.TemporaryDirectory() as td:
+            bad_reg = Path(td) / 'intelligence_state.json'
+            bad_reg.write_text('{broken json!!!', encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, 'corrupted_or_unreadable_prior_state'):
+                c04t._build_workspace({
+                    'case_root': td, 'run_id': 'r1', 'cutoff_ms': 1000, 'decision_ms': 2000,
+                    'handover_sha256': '0' * 64, 'runs_root': td, 'registry_path': str(bad_reg),
+                })
+
+        # 3. Valid prior state enforces revision monotonicity in validate_draft AND auto-bumps via normalize_prior_revisions!
+        prior_state = {
+            c04st.C04_STATE_KEY: {
+                'history': [
+                    {'opportunity_id': 'opp-aave', 'revision': 2, 'symbol': 'AAVEUSDT'},
+                ]
+            }
+        }
+        revs = c04t._extract_prior_revisions_strict(prior_state, 'valid.json')
+        self.assertEqual(revs, {'opp-aave': 2})
+        draft = {'opportunities': [{'opportunity_id': 'opp-aave', 'revision': 1}]}
+        bumped = c04ho.normalize_prior_revisions(draft, revs)
+        self.assertEqual(bumped, {'opp-aave': {'from': 1, 'to': 3, 'prior_published': 2}})
+        self.assertEqual(draft['opportunities'][0]['revision'], 3)
+
+    def test_v10_full_worker_step_tick_simulated_lifecycle_with_protective_stop(self):
+        """Full end-to-end simulated lifecycle driven strictly through runtime.step_tick() including protective stop exit."""
+        dec = 1_800_000_000_000
+        with tempfile.TemporaryDirectory() as td:
+            app = rt.C05Runtime(Path(td) / 'c05.sqlite3')
+            m_last = {'id': 'px', 'capability': 'live.last', 'symbol': 'SOLUSDT', 'lane': None, 'params': {}, 'max_age_ms': 60_000, 'required': True}
+            plan = _make_v2_plan(
+                bundle_id='b-life-step', opp_id='life-step-1', symbol='SOLUSDT', dec_ms=dec, direction='long',
+                rlo=99.5, rhi=100.5, limit_price=100.0, stop_level=95.0, invalidation_level=95.0,
+                targets=(110.0, 120.0), max_chase=104.0, notional=6000.0, risk_usd=350.0,
+                metrics=[m_last],
+            )
+            plan['management_rules'] = [
+                {
+                    'id': 'tp1_partial', 'action': 'PARTIAL_EXIT', 'fraction': 0.5,
+                    'when': {'kind': 'cmp', 'metric': 'px', 'op': 'gte', 'value': '106'},
+                    'trigger': 'Take 50% partial at 106',
+                },
+                {
+                    'id': 'move_be', 'action': 'MOVE_PROTECTION', 'new_stop_level': 100.5,
+                    'when': {'kind': 'cmp', 'metric': 'px', 'op': 'gte', 'value': '106'},
+                    'trigger': 'Move stop to 100.5 after partial',
+                },
+            ]
+            pid = app.ingest_handover(
+                _handover('b-life-step', [{'opportunity_id': 'life-step-1', 'symbol': 'SOLUSDT', 'direction': 'long'}], dec),
+                compiler_fn=lambda b: [plan], ts_ms=dec,
+            )['plan_ids'][0]
+
+            # Step 1: Enter region -> SIM_ORDER_SUBMITTED with ACTIVE reservation
+            app.hub.ingest_tick('SOLUSDT', last=100.2, bid=100.1, ask=100.3, ts_ms=dec + 5_000)
+            r1 = app.step_tick(now_ms=dec + 5_000, auto_consult_wakes=False)
+            self.assertEqual(app.store.get_plan(pid)['state'], 'SIM_ORDER_SUBMITTED')
+            self.assertEqual(app.portfolio.risk_capacity_summary()['working_order_risk_usd'], 350.0)
+
+            # Step 2: Post-activation 1m bar touches limit exactly (l=100.0, not traded through) -> conservatively stays SIM_ORDER_SUBMITTED
+            app.hub.ingest_bar('SOLUSDT', '1m', open_time_ms=dec + 60_000, close_time_ms=dec + 119_999,
+                               o=100.4, h=100.5, l=100.0, c=100.1, v=50.0, qv=5_000.0, closed=True, available_ms=dec + 120_000)
+            app.hub.ingest_tick('SOLUSDT', last=100.1, bid=100.0, ask=100.2, ts_ms=dec + 120_000)
+            r2 = app.step_tick(now_ms=dec + 120_000, auto_consult_wakes=False)
+            self.assertEqual(app.store.get_plan(pid)['state'], 'SIM_ORDER_SUBMITTED')
+            self.assertIsNone(app.store.get_open_position(pid))
+
+            # Step 3: Next 1m bar trades through limit (l=99.8 < 100.0) -> step_tick fills into SIM_POSITION_OPEN!
+            app.hub.ingest_bar('SOLUSDT', '1m', open_time_ms=dec + 120_000, close_time_ms=dec + 179_999,
+                               o=100.2, h=100.4, l=99.8, c=100.3, v=1000.0, qv=100_000.0, closed=True, available_ms=dec + 180_000)
+            app.hub.ingest_tick('SOLUSDT', last=100.3, bid=100.2, ask=100.4, ts_ms=dec + 180_000)
+            r3 = app.step_tick(now_ms=dec + 180_000, auto_consult_wakes=False)
+            self.assertEqual(app.store.get_plan(pid)['state'], 'SIM_POSITION_OPEN')
+            pos_full = app.store.get_open_position(pid)
+            self.assertAlmostEqual(pos_full['notional_usd'], 6_000.0, places=2)
+
+            # Step 4: Price rallies to 106.5 -> step_tick fires PARTIAL_EXIT (50%) + MOVE_PROTECTION (stop -> 100.5)!
+            app.hub.ingest_tick('SOLUSDT', last=106.5, bid=106.4, ask=106.6, ts_ms=dec + 240_000)
+            r4 = app.step_tick(now_ms=dec + 240_000, auto_consult_wakes=False)
+            pos_mgmt = app.store.get_open_position(pid)
+            self.assertIsNotNone(pos_mgmt)
+            self.assertAlmostEqual(pos_mgmt['qty_remaining'], pos_full['qty_remaining'] * 0.5, places=4)
+            self.assertAlmostEqual(pos_mgmt['stop_level'], 100.5, places=4)
+
+            # Step 5: Price reverses through raised protective stop (100.2 <= 100.5) -> step_tick closes position via stop_exit!
+            app.hub.ingest_tick('SOLUSDT', last=100.2, bid=100.1, ask=100.3, ts_ms=dec + 300_000)
+            r5 = app.step_tick(now_ms=dec + 300_000, auto_consult_wakes=False)
+            self.assertEqual(app.store.get_plan(pid)['state'], 'SIM_CLOSED')
+            self.assertIsNone(app.store.get_open_position(pid))
+            self.assertTrue(any(a.get('action') == 'stop_exit' for a in r5['actions']))
+            self.assertEqual(app.portfolio.risk_capacity_summary()['active_portfolio_risk_usd'], 0.0)
+
+    def test_windows_scheduled_task_quoting_with_spaces_and_isolated_launcher(self):
+        if os.name != 'nt':
+            self.skipTest('Windows-only Scheduled Task quoting verification')
+        ps1 = RT / 'register_c05_windows_task.ps1'
+        self.assertTrue(ps1.is_file())
+        with tempfile.TemporaryDirectory(prefix='rc6 space dir ') as td:
+            spaced_dir = Path(td) / 'folder with spaces'
+            spaced_dir.mkdir(parents=True)
+            dummy_cmd = spaced_dir / 'start worker.cmd'
+            dummy_cmd.write_text('@echo off\r\necho ARG1=%~1\r\necho ARG2=%~2\r\necho ARG3=%~3\r\n', encoding='utf-8')
+            quoted_db = str(spaced_dir / 'my db.sqlite3')
+            extra = f'run --db "{quoted_db}"'
+            # 1. Dry-run register_c05_windows_task.ps1 with spaces in BOTH launcher path AND quoted --db argument
+            r_ps = subprocess.run(
+                ['powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(ps1),
+                 '-LauncherPath', str(dummy_cmd), '-TaskName', 'OpenBot-RC6-QuoteTest', '-ExtraArgs', extra],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertIn('DRY RUN:', r_ps.stdout)
+            self.assertIn('-Hidden', r_ps.stdout)
+            self.assertIn('/d /s /c', r_ps.stdout)
+            # Extract exact cmd.exe argument string printed by the script and EXECUTE it to prove quoting works!
+            cmd_line = next(ln.split('Command: cmd.exe ', 1)[1].strip() for ln in r_ps.stdout.splitlines() if 'Command: cmd.exe ' in ln)
+            r_exec = subprocess.run(f'cmd.exe {cmd_line}', capture_output=True, text=True, check=True)
+            self.assertIn('ARG1=run', r_exec.stdout)
+            self.assertIn('ARG2=--db', r_exec.stdout)
+            self.assertIn(f'ARG3={quoted_db}', r_exec.stdout)
 
 
 if __name__ == '__main__':

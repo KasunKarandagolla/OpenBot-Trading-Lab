@@ -49,15 +49,27 @@ def _render_c05_launcher(python_exe:Path)->bytes:
     ]
     return '\r\n'.join(lines).encode('utf-8')
 
+_TRANSIENT_DIR_PARTS = frozenset(('__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache', '.git'))
+_TRANSIENT_FILE_NAMES = frozenset(('SHA256SUMS.txt', '.DS_Store', 'Thumbs.db'))
+
+
+def _is_package_release_file(rel_path: Path) -> bool:
+    if any(part in _TRANSIENT_DIR_PARTS for part in rel_path.parts):
+        return False
+    if rel_path.suffix == '.pyc' or rel_path.name in _TRANSIENT_FILE_NAMES:
+        return False
+    return True
+
+
 def verify_bundle():
     listed=set()
     for line in (HERE/'SHA256SUMS.txt').read_text(encoding='utf-8').splitlines():
         h,rel=line.split('  ',1);raw=HERE/rel;p=raw.resolve()
         if rel in listed or HERE not in p.parents or raw.is_symlink() or not p.is_file() or sha(p)!=h:raise ValueError('Bundle mismatch: '+rel)
         listed.add(rel)
-    actual={x.relative_to(HERE).as_posix() for x in HERE.rglob('*') if x.is_file() and '__pycache__' not in x.parts and x.suffix!='.pyc' and x.name!='SHA256SUMS.txt'}
+    actual={x.relative_to(HERE).as_posix() for x in HERE.rglob('*') if x.is_file() and _is_package_release_file(x.relative_to(HERE))}
     # Historical checksum files in protected baseline are included in manifest.
-    actual.update(x.relative_to(HERE).as_posix() for x in HERE.rglob('SHA256SUMS.txt') if x!=HERE/'SHA256SUMS.txt')
+    actual.update(x.relative_to(HERE).as_posix() for x in HERE.rglob('SHA256SUMS.txt') if x!=HERE/'SHA256SUMS.txt' and not any(part in _TRANSIENT_DIR_PARTS for part in x.relative_to(HERE).parts))
     if listed!=actual:raise ValueError('Unlisted or missing package files: '+str(sorted(actual^listed)[:10]))
 
 def main():

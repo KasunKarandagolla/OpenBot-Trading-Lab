@@ -366,10 +366,10 @@ class TestWP1RemainingAdjustmentsAndBaseline(unittest.TestCase):
             c04_handover._validate_visual_records([bad_bool], 'EXAMPLEUSDT', {'1' * 32}, [])
 
     def test_14_version_bindings_and_orchestrator_timing_fields(self):
-        self.assertEqual(rs.VERSION, '1.4.0-rc5')
-        self.assertEqual(rs.RELEASE_ID, '1.4.0-rc5')
+        self.assertEqual(rs.VERSION, '1.4.0-rc6')
+        self.assertEqual(rs.RELEASE_ID, '1.4.0-rc6')
         orch_src = (HOST_ORCH_DIR / 'c04_orchestrator.py').read_text(encoding='utf-8')
-        self.assertIn("ORCHESTRATOR_VERSION = '1.4.0-rc5'", orch_src)
+        self.assertIn("ORCHESTRATOR_VERSION = '1.4.0-rc6'", orch_src)
         for field in ('evidence_cutoff_ms', 'c04_session_start_ms', 'draft_completed_ms', 'published_ms', 'operator_delivery_ms'):
             self.assertIn(f"'{field}'", orch_src)
         self.assertIn("publication_receipt.json", orch_src)

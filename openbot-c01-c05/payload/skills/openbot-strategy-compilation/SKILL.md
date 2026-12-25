@@ -22,17 +22,17 @@ Compile authoritative C04 opportunities (delivered via `c05_wp2_handover.json` w
 ## 3. Executable Capability & Parameter Reference (No Mandatory Indicators)
 Use **only** thesis-relevant capabilities from the runtime contract below (never force indicators, universal thresholds, or rigid templates):
 - **Live quotes (`lane: null`):** `live.last`, `live.bid`, `live.ask`, `live.mark`, `live.index`, `live.spread_bps`.
-- **Closed bars (`lane: '1m'|'5m'|'15m'|'30m'|'1h'|'4h'|'1d'`):** `bar.open`, `bar.high`, `bar.low`, `bar.close`, `bar.volume`, `bar.quote_volume`, `bar.taker_buy_share`, `bar.taker_delta`.
-- **Bar math (`lane` required, `params.length`):** `math.atr`, `math.vwap` (`anchor: 'daily_utc'|'weekly_utc'` or `length`), `math.range_atr_ratio`, `math.signed_efficiency`, `math.quote_volume_ratio`, `math.oi_change_fraction`.
+- **Closed bars (`lane: '1m'|'5m'|'15m'|'1h'|'4h'|'1d'`):** `bar.open`, `bar.high`, `bar.low`, `bar.close`, `bar.base_volume`, `bar.quote_volume`, `bar.trade_count`, `bar.taker_buy_share` (`params.basis`), `bar.taker_delta` (`params.basis`).
+- **Bar math (`lane` required, `params.length`):** `math.atr`, `math.vwap` (`anchor: 'daily_utc'|'weekly_utc'|'rolling'`), `math.range_atr_ratio`, `math.signed_efficiency`, `math.quote_volume_ratio`, `math.bar_vp_poc`, `math.bar_vp_vah`, `math.bar_vp_val`, `math.oi_change_fraction` (`lane >= '5m'`).
 - **Collector V4 local WAL (`0 MB` network; specify explicit `lane` and `params.window_ms` multiple of lane step):**
   - *Flow (`5m` step, lanes `'5m'|'15m'|'30m'|'1h'|'4h'|'flow'`):* `v4.flow_delta_fraction`, `v4.quote_volume`, `v4.delta_displacement`, `v4.flow_breadth`.
-  - *Profile & Footprint (`15m` step, lanes `'15m'|'30m'|'1h'|'4h'|'profile'`):* `v4.profile_poc`, `v4.profile_vah`, `v4.profile_val`, `v4.vwap_price`, `v4.lvn_proximity_bps`, `v4.imbalance_net`, `v4.low_extreme_delta_fraction`, `v4.high_extreme_delta_fraction`.
+  - *Price-level Profile (`15m` step, lanes `'15m'|'30m'|'1h'|'4h'|'profile'`):* `v4.profile_poc`, `v4.profile_vah`, `v4.profile_val`, `v4.vwap_price`, `v4.lvn_proximity_bps`, `v4.imbalance_net`, `v4.low_extreme_delta_fraction`, `v4.high_extreme_delta_fraction`.
 - **Positioning & L2 (acquired selectively ONLY when declared):**
   - `snapshot.oi_usd` (`lane: null`), `snapshot.oi_quantity` (`lane: null`), `snapshot.oi_change_pct` (`lane: '5m'|'15m'|'1h'`, `params: {window_ms}` or `{length}`).
   - `snapshot.funding_rate_bps` (`lane: null`), `snapshot.funding_rate` (`lane: null`), `snapshot.funding_next_ms` (`lane: null`).
-  - `l2.rt_slippage_bps` (`lane: null`, `params: {notional_usd}`), `snapshot.depth_impact_bps` (`lane: null`, `params: {side, notional_quote}`).
+  - `l2.rt_slippage_bps` (`lane: null`, `params: {notional_usd}`), `snapshot.depth_impact_bps` (`lane: null`, `params: {side, notional_quote, depth_limit}`).
 - **Plan state (`lane: null`):** `plan.remaining_r_ratio`, `plan.distance_to_entry_bps`.
-- **Kleene 3-valued AST nodes (canonical decimal strings without trailing `.0`; zero arbitrary code):** `all`, `any`, `not`, `cmp` (`gt|gte|lt|lte|eq`), `between`, `cross` (closed lane), `consecutive_bars` (`metric`, `op`, `value`, `count` in `2..16`), `after` (`at_ms`).
+- **Kleene 3-valued AST nodes (canonical decimal strings without trailing `.0`; zero arbitrary code):** `all`, `any`, `not`, `cmp` (`gt|gte|lt|lte|eq`), `between`, `cross` (closed lane), `consecutive_bars` (`metric`, `op`, `value`, `count` in `2..16`; supported on closed `bar.*`, closed-bar `math.*`, and windowed `v4.*`; rejected on `live.*`/`snapshot.*`/`l2.*`/`plan.*`/`math.oi_change_fraction`), `after` (`at_ms`).
 
 ## 4. C04 → C05 Semantic Fidelity & Individualized Plan Contract (`openbot-c05-plan-v2`)
 Every `prepare` plan must preserve C04 thesis semantics cleanly—or document a justified adaptation via explicit `semantic_override_reason` when new evidence warrants departing from C04:
