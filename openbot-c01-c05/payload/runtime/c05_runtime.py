@@ -1935,6 +1935,7 @@ class SharedEvidenceHub:
         decision_ms: Optional[int] = None,
         max_tick_age_ms: Optional[int] = 300_000,
         require_bbo: bool = False,
+        max_bbo_age_ms: Optional[int] = None,
         require_l2: bool = False,
         max_l2_age_ms: int = 30_000,
     ) -> Dict[str, Any]:
@@ -1999,19 +2000,34 @@ class SharedEvidenceHub:
                 })
             if require_bbo:
                 bbo = tk.get('bbo') or {}
-                if not bbo.get('genuine') or bbo.get('eligible_at_decision') is not True or bbo.get('clock_inconsistent'):
+                eff_bbo_max_age = max_bbo_age_ms if max_bbo_age_ms is not None else max_tick_age_ms
+                bbo_age = bbo.get('market_age_ms')
+                bbo_stale = (
+                    eff_bbo_max_age is not None
+                    and bbo_age is not None
+                    and int(bbo_age) > int(eff_bbo_max_age)
+                )
+                if not bbo.get('genuine'):
+                    bbo_fail_reason = 'missing_or_non_genuine'
+                elif bbo.get('clock_inconsistent'):
+                    bbo_fail_reason = 'received_after_decision' if bbo.get('received_after_decision') else 'clock_inconsistent'
+                elif bbo.get('eligible_at_decision') is not True:
+                    bbo_fail_reason = 'received_after_decision' if bbo.get('received_after_decision') else 'ineligible_at_decision'
+                elif bbo_stale or (eff_bbo_max_age is not None and bbo_age is None):
+                    bbo_fail_reason = 'stale_market_age'
+                else:
+                    bbo_fail_reason = None
+                if bbo_fail_reason is not None:
                     failures.append({
                         'component': 'tick.bbo',
-                        'reason': 'missing_or_non_genuine' if not bbo.get('genuine') else (
-                            'clock_inconsistent' if bbo.get('clock_inconsistent') else 'ineligible_at_decision'
-                        ),
+                        'reason': bbo_fail_reason,
                         'source': bbo.get('source'),
                         'observation_end_ms': bbo.get('observation_end_ms'),
                         'available_ms': bbo.get('available_ms'),
                         'decision_ms': fresh.get('decision_ms'),
-                        'market_age_ms': bbo.get('market_age_ms'),
+                        'market_age_ms': bbo_age,
                         'delivery_latency_ms': bbo.get('delivery_latency_ms'),
-                        'required_max_age_ms': max_tick_age_ms,
+                        'required_max_age_ms': eff_bbo_max_age,
                         'recoverable': True,
                     })
         if require_l2:

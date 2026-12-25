@@ -785,6 +785,156 @@ class RC6LiveCorrectivePatchTests(unittest.TestCase):
             stop.set()
             th.join(timeout=2.0)
 
+    # ------------------------------------------------------------------
+    # D1: Preserve worker ownership of consultation deadline expiration,
+    #     protective fallbacks, and episode backoff across poll/claim CLI
+    # ------------------------------------------------------------------
+    def test_d1_poll_and_claim_preserve_worker_expiration_fallback_and_episode_backoff(self):
+        now_live = int(time.time() * 1000)
+        dec = now_live - 600_000  # 10 minutes ago so a 300s consultation deadline is already expired at real wall clock
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / 'c05.sqlite3'
+            app = rt.C05Runtime(db)
+            w = wk.C05WorkerLoop(app, agent_id='agent-rc6-d1')
+            try:
+                p_open = _make_plan(
+                    bundle_id='b-d1', opp_id='wld_d1', symbol='WLDUSDT', dec_ms=dec,
+                    direction='short', order_type='market',
+                    rlo=0.263, rhi=0.265, limit_price=0.264, stop_level=0.269, inv_level=0.269,
+                    target_levels=(0.245,), max_chase=0.258, notional=10_000.0, risk_usd=220.0,
+                )
+                p_term = _make_plan(
+                    bundle_id='b-d1', opp_id='sol_d1', symbol='SOLUSDT', dec_ms=dec,
+                    direction='long', disposition='monitor_only',
+                    rlo=140.0, rhi=142.0, limit_price=141.0, stop_level=135.0, inv_level=135.0,
+                    target_levels=(155.0,), max_chase=148.0, risk_usd=0.0,
+                )
+                pid_open, pid_term = _commit_plans(app, [p_open, p_term], bundle_id='b-d1', ts_ms=dec)['plan_ids']
+                # Open WLDUSDT simulated short at 0.264 (stop=0.269)
+                app.hub.ingest_tick('WLDUSDT', last=0.264, bid=0.2639, ask=0.2641, observation_ms=dec + 1000, available_ms=dec + 1000)
+                w.run_once(now_ms=dec + 1000)
+                self.assertEqual(app.store.get_plan(pid_open)['state'], 'SIM_POSITION_OPEN')
+                self.assertAlmostEqual(app.store.get_open_position(pid_open)['stop_level'], 0.269, places=6)
+
+                # Enqueue open-position request at dec + 2000 (deadline = dec + 302_000 < now_live!)
+                enq_exp = w.enqueue_tier3_for_host(
+                    pid_open, reason='reassessment_deadline_reached', episode_key='d1_exp_ep', now_ms=dec + 2000,
+                )
+                self.assertEqual(enq_exp['status'], 'enqueued')
+                exp_rid = enq_exp['request_id']
+
+                # Also enqueue a non-expired request on SOLUSDT, then cancel SOLUSDT (non-expiration obsolete)
+                app.hub.ingest_tick('SOLUSDT', last=141.0, bid=140.9, ask=141.1, observation_ms=now_live - 1000, available_ms=now_live - 1000)
+                enq_obs = w.enqueue_tier3_for_host(
+                    pid_term, reason='monitor_only_reassessment_due', episode_key='d1_obs_ep', now_ms=now_live - 500,
+                )
+                self.assertEqual(enq_obs['status'], 'enqueued')
+                # Force a stale plan_revision mismatch (without calling transition_plan which auto-cancels)
+                app.store.revise_plan_in_place(
+                    pid_term, expected_revision=1, updates={'hypothesis': 'rev2'}, reason='d1_rev_bump', ts_ms=now_live - 200,
+                )
+
+                # 1. CLI poll-requests must NOT return the expired request AND must NOT mark it terminal 'expired',
+                #    while still cancelling the non-expiration revision-mismatched obsolete row!
+                poll_out = _run_cli(['poll-requests', '--db', str(db), '--status', 'pending'])
+                self.assertEqual(poll_out['count'], 0)
+                self.assertTrue(poll_out['queue_empty'])
+                self.assertEqual(poll_out['action_hint'], 'no_pending_work_exit_immediately')
+                self.assertEqual(poll_out['expired_awaiting_worker_count'], 1)
+                self.assertEqual(poll_out['reconciled_obsolete_count'], 1)
+                self.assertEqual(app.store.get_host_request(enq_obs['request_id'])['status'], 'cancelled_obsolete')
+                # Critical D1 assertion: expired row remains 'pending' for worker ownership!
+                self.assertEqual(app.store.get_host_request(exp_rid)['status'], 'pending')
+
+                # 2. CLI claim-request on the expired row must refuse claim WITHOUT marking it terminal 'expired'!
+                claim_out = _run_cli(['claim-request', '--db', str(db), '--request-id', exp_rid, '--claimant', 'jackal-c05-shared'])
+                self.assertFalse(claim_out['claimed'])
+                self.assertIsNone(claim_out['request'])
+                self.assertEqual(app.store.get_host_request(exp_rid)['status'], 'pending')
+
+                # 3. Running worker owns expiration -> expires request, runs protective fallback, releases unbilled budget, records backoff!
+                app.hub.ingest_tick('WLDUSDT', last=0.258, bid=0.2579, ask=0.2581, observation_ms=now_live + 1000, available_ms=now_live + 1000)
+                r_wk = w.run_once(now_ms=now_live + 1000)
+                self.assertEqual(app.store.get_host_request(exp_rid)['status'], 'expired')
+                self.assertEqual(len(r_wk['expired_fallbacks']), 1)
+                self.assertEqual(r_wk['expired_fallbacks'][0]['request_id'], exp_rid)
+                self.assertEqual(r_wk['expired_fallbacks'][0]['fallback']['action'], 'tighten_to_breakeven')
+                pos_after = app.store.get_open_position(pid_open)
+                self.assertAlmostEqual(pos_after['stop_level'], pos_after['entry_avg_price'], places=6)
+                self.assertLess(pos_after['stop_level'], 0.269)
+                # Episode backoff recorded for the expired episode!
+                thr, why = app.tier3.should_throttle_wake(
+                    app.store.get_plan(pid_open), episode_key='d1_exp_ep', price=0.258,
+                    now_ms=now_live + 5_000, reason='reassessment_deadline_reached',
+                )
+                self.assertTrue(thr)
+                self.assertEqual(why, 'episode_failure_backoff:expired')
+                # Unbilled budget released (0 billed calls)
+                self.assertEqual(app.store.budget_summary_24h(now_ms=now_live + 5_000)['calls_24h'], 0)
+            finally:
+                w.close()
+
+    # ------------------------------------------------------------------
+    # D2: Independent BBO market-age validation when require_bbo=True
+    # ------------------------------------------------------------------
+    def test_d2_require_bbo_enforces_independent_bbo_market_age_validation(self):
+        t0 = 1_800_000_000_000
+        hub = rt.SharedEvidenceHub()
+        # 1. Ingest genuine BBO at t0
+        hub.ingest_tick(
+            'WLDUSDT', last=0.264, bid=0.2639, ask=0.2641,
+            observation_ms=t0, available_ms=t0,
+            source_lineage={'source': 'binance_fapi_rest', 'path': '/fapi/v1/ticker/bookTicker'},
+        )
+        # 2. 10 minutes later (t1 = t0 + 600_000), a fresh @markPrice@1s frame advances top-level tick timestamps
+        #    while preserving bbo_observation_ms = t0 untouched (RC6-V06 + WP5)!
+        t1 = t0 + 600_000
+        hub.ingest_tick(
+            'WLDUSDT', last=0.265, mark=0.265, index=0.2651,
+            observation_ms=t1, available_ms=t1,
+            source_lineage={'source': 'binance_fapi_ws_markPrice'},
+            mark_index_only=True,
+        )
+        # Top-level tick is fresh (require_bbo=False -> ok=True)
+        fe_no_bbo = hub.evaluate_freshness_eligibility(
+            'WLDUSDT', now_ms=t1, decision_ms=t1, max_tick_age_ms=300_000, require_bbo=False,
+        )
+        self.assertTrue(fe_no_bbo['ok'])
+
+        # With require_bbo=True, stale 600s BBO (> 300s max_tick_age_ms) MUST fail with exact tick.bbo provenance!
+        fe_req_bbo = hub.evaluate_freshness_eligibility(
+            'WLDUSDT', now_ms=t1, decision_ms=t1, max_tick_age_ms=300_000, require_bbo=True,
+        )
+        self.assertFalse(fe_req_bbo['ok'])
+        self.assertEqual(len(fe_req_bbo['failure_components']), 1)
+        fc = fe_req_bbo['failure_components'][0]
+        self.assertEqual(fc['component'], 'tick.bbo')
+        self.assertEqual(fc['reason'], 'stale_market_age')
+        self.assertEqual(fc['market_age_ms'], 600_000)
+        self.assertEqual(fc['required_max_age_ms'], 300_000)
+        self.assertEqual(fc['observation_end_ms'], t0)
+
+        # Explicit tighter max_bbo_age_ms=10_000 rejects 20s-old BBO and passes 5s-old BBO
+        hub.ingest_tick(
+            'WLDUSDT', last=0.265, bid=0.2649, ask=0.2651,
+            observation_ms=t1, available_ms=t1,
+            source_lineage={'source': 'binance_fapi_ws', 'stream': 'wldusdt@bookTicker'},
+        )
+        fe_tight_fail = hub.evaluate_freshness_eligibility(
+            'WLDUSDT', now_ms=t1 + 20_000, decision_ms=t1 + 20_000,
+            max_tick_age_ms=300_000, require_bbo=True, max_bbo_age_ms=10_000,
+        )
+        self.assertFalse(fe_tight_fail['ok'])
+        self.assertEqual(fe_tight_fail['failure_components'][0]['component'], 'tick.bbo')
+        self.assertEqual(fe_tight_fail['failure_components'][0]['reason'], 'stale_market_age')
+        self.assertEqual(fe_tight_fail['failure_components'][0]['required_max_age_ms'], 10_000)
+
+        fe_tight_ok = hub.evaluate_freshness_eligibility(
+            'WLDUSDT', now_ms=t1 + 5_000, decision_ms=t1 + 5_000,
+            max_tick_age_ms=300_000, require_bbo=True, max_bbo_age_ms=10_000,
+        )
+        self.assertTrue(fe_tight_ok['ok'])
+
 
 if __name__ == '__main__':
     unittest.main()

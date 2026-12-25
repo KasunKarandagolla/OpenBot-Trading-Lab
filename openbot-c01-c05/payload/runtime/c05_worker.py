@@ -2610,16 +2610,20 @@ class C05WorkerLoop:
             if er['kind'] == 'tier3_consult' and er.get('plan_id'):
                 ep_pkt = er.get('packet') or {}
                 prec = self.runtime.store.get_plan(er['plan_id'])
+                exp_px = (ep_pkt.get('live_tick') or {}).get('last')
                 if prec and prec['state'] not in TERMINAL_STATES:
                     tk = self.runtime.hub.latest_tick(prec['symbol'])
+                    if tk and tk.get('last') is not None:
+                        exp_px = tk['last']
                     fb = self.runtime.tier3._execute_fallback(prec, price=(tk['last'] if tk else None), reason='host_request_expired', now_ms=now)
                     expired_fallbacks.append({'request_id': er['request_id'], 'plan_id': er['plan_id'], 'fallback': fb})
-                # Record expiration outcome AFTER fallback (so tighten_to_breakeven revision bump does not bypass backoff!)
+                # Record expiration outcome AFTER fallback using current price at expiration so unchanged
+                # post-expiration ticks properly respect backoff (while genuine new moves still override).
                 self.runtime.tier3.record_episode_outcome(
                     er['plan_id'],
                     episode_key=str(ep_pkt.get('episode_key') or 'expired_consult'),
                     outcome='expired',
-                    price=(ep_pkt.get('live_tick') or {}).get('last'),
+                    price=exp_px,
                     reason=str(ep_pkt.get('wake_reason') or 'expired'),
                     now_ms=now,
                 )
@@ -3228,9 +3232,21 @@ def main(argv: Optional[List[str]] = None) -> int:
         elif a.cmd == 'poll-requests':
             statuses = [s.strip() for s in a.status.split(',') if s.strip()]
             reconciled_obsolete = []
+            poll_now_ms = store_mod._now_ms()
             if 'pending' in statuses:
-                reconciled_obsolete = worker.runtime.store.reconcile_obsolete_pending_requests()
-            reqs = worker.runtime.store.list_host_requests(statuses=statuses, kind=a.kind)
+                # D1: Reconcile only non-expiration obsolete rows; leave past-deadline rows pending
+                # so the running worker owns expiration, protective fallbacks, and episode backoff.
+                reconciled_obsolete = worker.runtime.store.reconcile_obsolete_pending_requests(
+                    now_ms=poll_now_ms, include_expired=False,
+                )
+            raw_reqs = worker.runtime.store.list_host_requests(statuses=statuses, kind=a.kind)
+            expired_awaiting_worker = 0
+            reqs = []
+            for rq in raw_reqs:
+                if rq.get('status') == 'pending' and rq.get('deadline_ms') is not None and int(rq['deadline_ms']) < poll_now_ms:
+                    expired_awaiting_worker += 1
+                    continue
+                reqs.append(rq)
             out = {
                 'count': len(reqs),
                 'queue_empty': (len(reqs) == 0),
@@ -3240,6 +3256,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     else 'claim_and_process_eligible_requests_in_priority_order'
                 ),
                 'reconciled_obsolete_count': len(reconciled_obsolete),
+                'expired_awaiting_worker_count': expired_awaiting_worker,
                 'requests': reqs,
                 'shared_c05_thread': worker.runtime.store.get_c05_thread_state(),
                 'execution_authorized': False,

@@ -2139,9 +2139,13 @@ class C05StateStore:
         )
 
     def reconcile_obsolete_pending_requests(
-        self, *, now_ms: Optional[int] = None, include_expired: bool = True
+        self, *, now_ms: Optional[int] = None, include_expired: bool = False
     ) -> List[Dict[str, Any]]:
-        """Cancel/expire obsolete pending requests before host processing and release unbilled budget (WP1/WP6)."""
+        """Cancel non-expiration obsolete pending requests before host processing and release unbilled budget (WP1/WP6/D1).
+
+        Defaults to `include_expired=False` so the running C05 worker retains exclusive ownership
+        of deadline expiration, deterministic protective fallback execution, and episode backoff.
+        """
         now = _now_ms() if now_ms is None else int(now_ms)
         finalized: List[Dict[str, Any]] = []
         with self._tx() as conn:
@@ -2161,8 +2165,12 @@ class C05StateStore:
             row = conn.execute("SELECT * FROM host_requests WHERE request_id=? AND status='pending'", (request_id,)).fetchone()
             if row is None:
                 return None
-            # WP1: Pre-claim eligibility gate prevents claiming obsolete, expired, or guaranteed-reject requests.
-            obs = self._check_pending_request_obsolete_unlocked(conn, row, now_ms=now)
+            # D1: Refuse to claim past-deadline requests WITHOUT marking them terminal here;
+            # the running worker owns deadline expiration, protective fallbacks, and episode backoff.
+            if row['deadline_ms'] is not None and int(row['deadline_ms']) < int(now):
+                return None
+            # WP1: Pre-claim eligibility gate cancels non-expiration obsolete/guaranteed-reject requests.
+            obs = self._check_pending_request_obsolete_unlocked(conn, row, now_ms=now, include_expired=False)
             if obs is not None:
                 new_st, why = obs
                 self._finalize_obsolete_request_unlocked(conn, row, new_status=new_st, reason=why, now_ms=now)
