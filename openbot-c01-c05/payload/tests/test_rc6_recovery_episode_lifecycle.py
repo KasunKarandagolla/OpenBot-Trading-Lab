@@ -352,6 +352,220 @@ class RecoveryEpisodeLifecycleTests(unittest.TestCase):
             finally:
                 w.close()
 
+    def test_compound_failure_exhausted_budget_llm_unavailable_t3_valid_shock_and_closure(self):
+        """Compound failure: normal=0 & critical=0, LLM unavailable (expired coverage request),
+        concurrent legitimate Tier 3 consultation surviving validate_6_fields, repeated WS reconnects,
+        worker restart, partial recovery, genuine market shock during unresolved gap, bucket dedup,
+        eventual closure without re-fetching verified symbols, and uninterrupted Tier 1 stop exit.
+        """
+        t0 = (1_800_000_000_000 // 60_000) * 60_000
+        t_mid = t0 + 5 * 60_000
+        t_end = t0 + 10 * 60_000
+        stage = {'n': 1}
+
+        def _bar_fn(sym, s_ms, e_ms):
+            if stage['n'] == 1:
+                # Partial recovery: BTC/ETH/HYPE complete, WLD returns first half only
+                if sym == 'BTCUSDT':
+                    return _raw_kline_rows(t0, 10, o=50000.0, c=50020.0)
+                if sym == 'ETHUSDT':
+                    return _raw_kline_rows(t0, 10, o=1600.0, c=1601.0)
+                if sym == 'HYPEUSDT':
+                    return _raw_kline_rows(t0, 10, o=20.5, c=20.55)
+                if sym == 'WLDUSDT':
+                    return _raw_kline_rows(t0, 5, o=0.26, c=0.261)
+            else:
+                # Final closure: remaining WLD second half
+                if sym == 'WLDUSDT':
+                    return _raw_kline_rows(t_mid, 5, o=0.261, c=0.262)
+            return []
+
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / 'c05.sqlite3'
+            cli = _BudgetStubClient(normal_rem=0, critical_rem=0, bar_fn=_bar_fn)
+            app = rt.C05Runtime(db, native_client=cli)
+            w = wk.C05WorkerLoop(app, agent_id='agent-rec-compound')
+            try:
+                p_pre = _make_plan(
+                    bundle_id='b-c1', opp_id='wld_c', symbol='WLDUSDT', dec_ms=t0 - 60_000,
+                    rlo=0.25, rhi=0.27, limit_price=0.26, stop_level=0.28, inv_level=0.28,
+                    target_levels=(0.22,), max_chase=0.23, risk_usd=200.0,
+                )
+                p_open = _make_plan(
+                    bundle_id='b-c1', opp_id='hype_c', symbol='HYPEUSDT', dec_ms=t0 - 60_000,
+                    direction='short', rlo=20.0, rhi=21.0, limit_price=20.5, stop_level=22.0, inv_level=22.0,
+                    target_levels=(17.0,), max_chase=18.0, risk_usd=200.0,
+                )
+                pids = _commit_plans(app, [p_pre, p_open], bundle_id='b-c1', ts_ms=t0 - 60_000)['plan_ids']
+                wld_pid, hype_pid = pids[0], pids[1]
+                app.shadow.open_or_fill_position(
+                    plan_id=hype_pid, event_id='fill-hype-c', fill_price=20.5, fill_notional_usd=2000.0,
+                    target_notional_usd=2000.0, stop_level=22.0, is_maker=True, ts_ms=t0 - 30_000,
+                )
+                # Seed genuine prior regime bulletin rev 1
+                gen_rev = app.store.register_market_shock('Genuine prior BTC -240 bps shock', detected_ms=t0 - 120_000)
+                app.store.publish_market_bulletin(
+                    gen_rev, {'regime_revision': gen_rev, 'what_changed': 'genuine_prior_shock'}, published_ms=t0 - 119_000,
+                )
+
+                # Seed live fresh ticks & enqueue a legitimate in-flight Tier 3 consultation at rev 1
+                # WLD short waits for [0.25, 0.27] (limit 0.26): 0.248 keeps it ARMED without auto-filling.
+                app.hub.ingest_tick('WLDUSDT', last=0.248, bid=0.2478, ask=0.2482, observation_ms=t_end - 1_000, available_ms=t_end - 1_000)
+                app.hub.ingest_tick('HYPEUSDT', last=20.5, bid=20.48, ask=20.52, observation_ms=t_end - 1_000, available_ms=t_end - 1_000)
+                t3_enq = w.enqueue_tier3_for_host(
+                    wld_pid, reason='manual_review', episode_key='legit-t3-rev1', now_ms=t_end - 1_000,
+                )
+                self.assertEqual(t3_enq['status'], 'enqueued')
+                t3_rid = t3_enq['request_id']
+                t3_claim = app.store.claim_host_request(t3_rid, claimant='jackal', ts_ms=t_end - 500)
+                self.assertIsNotNone(t3_claim)
+                app.store.set_meta('last_seen_ms', t0, ts_ms=t0)
+
+                # 1. Exhausted REST budget (normal=0, critical=0): 0 REST kline calls, backoff >= 120s,
+                #    1 coverage_uncertainty P1 enqueued, regime_revision UNCHANGED at gen_rev (1).
+                r1 = w.recover_if_gap(now_ms=t_end)
+                self.assertTrue(r1['budget_deferred'])
+                self.assertEqual(r1['episode']['status'], 'open')
+                self.assertEqual([c for c in cli.calls if c['path'] == '/fapi/v1/klines'], [])
+                self.assertGreaterEqual(r1['episode']['next_retry_ms'] - t_end, 120_000)
+                self.assertIsNotNone(r1['tier2_action'])
+                self.assertEqual(r1['tier2_action']['event_kind'], 'coverage_uncertainty')
+                cov_rid = r1['tier2_action']['request_id']
+                cov_bundle = r1['tier2_action']['bundle_id']
+                self.assertEqual(app.store.current_regime_revision(), gen_rev)
+                ep_id = r1['episode']['episode_id']
+
+                # 2. LLM unavailability: coverage_uncertainty request expires unanswered (status='expired')
+                # Keep legitimate T3 request unexpired (e.g. a later-deadline consultation) before expiring cov_rid
+                with app.store._tx() as conn:
+                    conn.execute(
+                        "UPDATE host_requests SET deadline_ms=? WHERE request_id=?",
+                        (t_end + 600_000, t3_rid),
+                    )
+                    conn.execute(
+                        "UPDATE host_requests SET staleness_snapshot_json=json_set(staleness_snapshot_json, '$.deadline_ms', ?) WHERE request_id=?",
+                        (t_end + 600_000, t3_rid),
+                    )
+                expired = app.store.expire_stale_host_requests(now_ms=t_end + 301_000)
+                self.assertEqual([e['request_id'] for e in expired if e['request_id'] == cov_rid], [cov_rid])
+                self.assertEqual(app.store.get_host_request(cov_rid)['status'], 'expired')
+                self.assertEqual(app.store.get_host_request(t3_rid)['status'], 'claimed')
+
+                # 3. Repeated WS reconnects inside backoff window trigger 0 recovery calls & 0 REST calls
+                w._ws_client = SimpleNamespace(
+                    reconnect_count=10,
+                    stop=lambda: None,
+                    ws_health=lambda **kw: {
+                        'healthy': True, 'public_connected': True, 'market_connected': True,
+                        'silent_streams': [], 'book_ticker_frames_received': 10,
+                        'mark_price_frames_received': 10, 'kline_frames_received': 5,
+                    },
+                )
+                w._last_ws_reconnect_seen = 0
+                w._startup_recovery_checked = True
+                cli.calls.clear()
+                for off in (10_000, 30_000, 60_000):
+                    w._ws_client.reconnect_count += 1
+                    st_ws = w.run_once(now_ms=t_end + off)
+                    self.assertIsNone(st_ws['offline_recovery'])
+                self.assertEqual([c for c in cli.calls if c['path'] == '/fapi/v1/klines'], [])
+
+                # 4. Concurrent legitimate Tier 3 consultation MUST still apply (NOT invalidated by
+                #    artificial regime_revision bumps, since coverage_uncertainty never bumped rev!)
+                app.hub.ingest_tick('WLDUSDT', last=0.248, bid=0.2478, ask=0.2482, observation_ms=t_end + 65_000, available_ms=t_end + 65_000)
+                t3_out = w.submit_host_response(
+                    t3_rid,
+                    {'action': 'continue', 'reason': 'Thesis intact while waiting for gap bars', 'next_reassessment_in_ms': 900_000},
+                    expected_claim_epoch=t3_claim['claim_epoch'], now_ms=t_end + 65_000,
+                )
+                self.assertTrue(t3_out['applied'], t3_out)
+                self.assertEqual(app.store.current_regime_revision(), gen_rev)
+            finally:
+                w.close()
+
+            # 5. Restart worker on same DB with REST still exhausted -> honors persisted backoff,
+            #    and after backoff expires, expired coverage_uncertainty is NOT re-enqueued!
+            cli2 = _BudgetStubClient(normal_rem=0, critical_rem=0, bar_fn=_bar_fn)
+            app2 = rt.C05Runtime(db, native_client=cli2)
+            w2 = wk.C05WorkerLoop(app2, agent_id='agent-rec-compound')
+            try:
+                st_r = w2.run_once(now_ms=t_end + 70_000)
+                self.assertIsNone(st_r['offline_recovery'])
+                # Direct re-check after backoff expires (still normal=0, critical=0)
+                r2 = w2.recover_if_gap(now_ms=t_end + 125_000)
+                self.assertTrue(r2['budget_deferred'])
+                self.assertIsNone(r2['tier2_action'])
+                self.assertEqual(r2['episode']['episode_id'], ep_id)
+                # Explicit origin-dedup verification against the expired coverage_uncertainty bundle
+                dup_chk = w2.enqueue_tier2_for_host(
+                    shock_summary='retry after expiry', btc_move_bps=None, eth_move_bps=None,
+                    now_ms=t_end + 125_000, event_kind='coverage_uncertainty',
+                    dedup_bundle_id=cov_bundle, bump_regime_revision=False,
+                )
+                self.assertEqual(dup_chk['status'], 'duplicate_episode_suppressed')
+                self.assertEqual(app2.store.current_regime_revision(), gen_rev)
+
+                # 6. Partial recovery when REST budget partially returns
+                cli2.normal_rem = 10
+                cli2.critical_rem = 5
+                cli2.calls.clear()
+                r_part = w2.recover_if_gap(now_ms=t_end)
+                self.assertTrue(r_part['made_progress'])
+                self.assertEqual(r_part['episode']['episode_id'], ep_id)
+                self.assertEqual(r_part['episode']['consecutive_no_progress'], 0)
+                self.assertEqual(r_part['recovery_watermark_ms'], t_mid)
+                self.assertEqual(set(r_part['unresolved_intervals'].keys()), {'WLDUSDT'})
+                self.assertEqual(app2.store.current_regime_revision(), gen_rev)
+
+                # 7. Genuine material market shock (-260 bps) during unresolved WLDUSDT gap ->
+                #    bumps rev 1 -> 2 and enqueues market_shock once; repeat in same bucket dedups!
+                r_sh1 = w2.recover_if_gap(
+                    now_ms=t_end + 120_000,
+                    bars_by_symbol={
+                        'BTCUSDT': _bars(t0, 2, o=50000.0, c=48700.0),  # -260 bps (down:2)
+                        'ETHUSDT': [], 'HYPEUSDT': [], 'WLDUSDT': [],
+                    },
+                )
+                self.assertTrue(r_sh1['material_market_shock'])
+                self.assertEqual(r_sh1['tier2_action']['event_kind'], 'market_shock')
+                self.assertTrue(r_sh1['tier2_action']['regime_revision_bumped'])
+                self.assertEqual(app2.store.current_regime_revision(), gen_rev + 1)
+
+                r_sh2 = w2.recover_if_gap(
+                    now_ms=t_end + 180_000,
+                    bars_by_symbol={
+                        'BTCUSDT': _bars(t0, 2, o=50000.0, c=48650.0),  # -270 bps (same down:2 bucket)
+                        'ETHUSDT': [], 'HYPEUSDT': [], 'WLDUSDT': [],
+                    },
+                )
+                self.assertIsNone(r_sh2['tier2_action'])
+                self.assertEqual(app2.store.current_regime_revision(), gen_rev + 1)
+
+                # 8. Eventual closure: fetches ONLY remaining WLDUSDT span [t_mid, t_end], never
+                #    re-fetches BTCUSDT/ETHUSDT/HYPEUSDT, closes episode cleanly, and preserves Tier 1 stop!
+                cli2.calls.clear()
+                stage['n'] = 2
+                r_close = w2.recover_if_gap(now_ms=t_end)
+                kline_syms = {c['params']['symbol'] for c in cli2.calls if c['path'] == '/fapi/v1/klines'}
+                self.assertEqual(kline_syms, {'WLDUSDT'})
+                wld_starts = [int(c['params']['startTime']) for c in cli2.calls if c['path'] == '/fapi/v1/klines']
+                self.assertTrue(all(s >= t_mid for s in wld_starts))
+                self.assertEqual(r_close['coverage_completeness'], 'complete')
+                self.assertEqual(r_close['unresolved_intervals'], {})
+                self.assertEqual(r_close['recovery_watermark_ms'], t_end)
+                self.assertEqual(r_close['episode']['status'], 'closed')
+                self.assertEqual(app2.store.get_meta('last_seen_ms'), t_end)
+                self.assertEqual(app2.store.get_meta('unresolved_recovery_intervals'), {})
+                self.assertEqual(app2.store.latest_bulletin()['regime_revision'], gen_rev + 1)
+
+                # Tier 1 stop protection remains uninterrupted after closure
+                app2.hub.ingest_tick('HYPEUSDT', last=22.1, bid=22.05, ask=22.15, observation_ms=t_end + 1_000, available_ms=t_end + 1_000)
+                t1 = app2.step_tick(now_ms=t_end + 1_000, auto_consult_wakes=False)
+                self.assertTrue(any(a.get('action') == 'stop_exit' for a in t1['actions']))
+                self.assertEqual(app2.store.get_plan(hype_pid)['state'], 'SIM_CLOSED')
+            finally:
+                w2.close()
+
 
 if __name__ == '__main__':
     unittest.main()

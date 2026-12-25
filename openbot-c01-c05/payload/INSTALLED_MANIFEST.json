@@ -554,8 +554,8 @@
       "bytes": 43752
     },
     "tests/test_rc6_recovery_episode_lifecycle.py": {
-      "sha256": "d31e865f74e994d74e99b27db8066a5e627da70fda70c1613541ef888dbf81c9",
-      "bytes": 20015
+      "sha256": "c5393d480f2f20e7905cda0e8956b234d81a439ed2639473ebfd627eef3d277e",
+      "bytes": 33387
     },
     "tests/test_v11.py": {
       "sha256": "2524d72722a9717866bcd888f24719cb3e1bf0d7974a2976561aeb7bc6f48b96",
