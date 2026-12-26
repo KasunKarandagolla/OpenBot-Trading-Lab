@@ -28,6 +28,7 @@ import c05_logging as log_mod
 import c05_state_store as store_mod
 import diagnostic_spans as spans_mod
 import shared_evidence as se
+from sqlite_readonly import read_only, stable_snapshot
 
 EXPORT_SCHEMA = 'openbot-diagnostic-export-v1'
 DEFAULT_MAX_BYTES = 50_000_000  # 50 MB hard cap
@@ -48,8 +49,18 @@ def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _redact_json_bytes(obj: Any, literals: Sequence[str], *, indent: Optional[int] = None) -> bytes:
+def _redact_json_bytes(obj: Any, literals: Sequence[str], *, indent: Optional[int] = None,
+                       include_measured_token_counts: bool = False) -> bytes:
     cleaned = log_mod.redact_value(obj, _literals=literals)
+    if include_measured_token_counts:
+        # Only the exporter-built accounting summary can restore these
+        # numeric counters. Host packets and arbitrary token fields stay redacted.
+        usage = obj.get('unified_resource_summary', obj).get('llm_telemetry', {})
+        safe_usage = cleaned.get('unified_resource_summary', cleaned).get('llm_telemetry', {})
+        for name in ('prompt_tokens_total', 'cached_tokens_total', 'completion_tokens_total', 'reasoning_tokens_total'):
+            value = usage.get(name)
+            if type(value) is int and value >= 0:
+                safe_usage[name] = value
     if indent is not None:
         text = json.dumps(cleaned, indent=indent, ensure_ascii=False, sort_keys=True) + '\n'
     else:
@@ -277,9 +288,7 @@ def export_diagnostic_bundle(
         db_p = Path(c05_db).resolve()
         db_parent = db_p.parent
         summary['inputs_present']['c05_db'] = True
-        conn = sqlite3.connect(f'file:{db_p.as_posix()}?mode=ro', uri=True, timeout=5.0)
-        conn.row_factory = sqlite3.Row
-        try:
+        with stable_snapshot(db_p) as snapshot, read_only(snapshot) as conn:
             tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
             plans = [dict(r) for r in conn.execute('SELECT * FROM plans ORDER BY created_ms ASC').fetchall()] if 'plans' in tables else []
             positions = [dict(r) for r in conn.execute('SELECT * FROM positions ORDER BY opened_ms ASC').fetchall()] if 'positions' in tables else []
@@ -289,8 +298,6 @@ def export_diagnostic_bundle(
             dec_ev = [dict(r) for r in conn.execute('SELECT * FROM decision_evidence ORDER BY ts_ms ASC, rowid ASC').fetchall()] if 'decision_evidence' in tables else []
             c_diags = [dict(r) for r in conn.execute('SELECT * FROM consultation_diagnostics ORDER BY ts_ms ASC, rowid ASC').fetchall()] if 'consultation_diagnostics' in tables else []
             hreqs_raw = [dict(r) for r in conn.execute('SELECT * FROM host_requests ORDER BY created_ms ASC').fetchall()] if 'host_requests' in tables else []
-        finally:
-            conn.close()
 
         # CAS-deduplicate large packet/response payloads while keeping all metadata & failure diagnostics inline!
         hreqs_compact: List[Dict[str, Any]] = []
@@ -372,9 +379,11 @@ def export_diagnostic_bundle(
     if collector_v4_path is not None and Path(collector_v4_path).exists():
         try:
             from collector_v4 import CollectorV4Reader
-            v4_sum = CollectorV4Reader(collector_v4_path).bandwidth_summary(window_ms=se.DAY_MS, now_ms=now_ms)
+            with stable_snapshot(collector_v4_path) as snapshot:
+                v4_sum = CollectorV4Reader(snapshot).bandwidth_summary(window_ms=se.DAY_MS, now_ms=now_ms)
             summary['inputs_present']['collector_v4'] = True
-        except Exception:
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            omissions.append({'input': 'collector_v4', 'reason': f'snapshot_unavailable:{type(exc).__name__}'})
             v4_sum = None
 
     if uniq_bw or native_json_sum is not None or v4_sum is not None:
@@ -384,9 +393,12 @@ def export_diagnostic_bundle(
             v4_summary=v4_sum,
             window_ms=se.DAY_MS,
             now_ms=now_ms,
+            snapshot_sources=True,
         )
         summary['unified_resource_summary'] = unified
-        _stage('resources/unified_bandwidth.json', _redact_json_bytes(unified, literals, indent=2), priority=1)
+        _stage('resources/unified_bandwidth.json', _redact_json_bytes(
+            unified, literals, indent=2, include_measured_token_counts=True,
+        ), priority=1)
 
     # --- 3. Research (C01-C03) & C04 Diagnostic Summaries + Spans ---
     if runs_dir is not None and Path(runs_dir).is_dir():
@@ -450,7 +462,9 @@ def export_diagnostic_bundle(
                 redacted_b = _redact_text_bytes(raw_b.decode('utf-8', errors='replace'), literals)
             _stage(f'logs/{lf.name}', redacted_b, priority=3)
 
-    _stage('summary.json', _redact_json_bytes(summary, literals, indent=2), priority=1)
+    _stage('summary.json', _redact_json_bytes(
+        summary, literals, indent=2, include_measured_token_counts=True,
+    ), priority=1)
 
     # --- 5. Enforce Hard Size Budget (<= max_bytes) preserving ALL Priority 1 failure/diagnostic items ---
     def _total_staged_bytes() -> int:

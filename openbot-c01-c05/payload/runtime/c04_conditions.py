@@ -5,6 +5,7 @@ import operator
 OPS = {'gt':operator.gt,'gte':operator.ge,'lt':operator.lt,'lte':operator.le,'eq':operator.eq}
 LANES = {'15m','1h','4h','1d'}
 LANE_STEP_MS = {'15m': 900_000, '1h': 3_600_000, '4h': 14_400_000, '1d': 86_400_000}
+MAX_ENTRY_SEQUENCE_MS = 4 * LANE_STEP_MS['1d']
 
 
 def ms(v, name):
@@ -104,6 +105,61 @@ def _collect_price_nodes(node):
         for c in node.get('conditions',[]): out.extend(_collect_price_nodes(c))
         return out
     return []
+
+
+def sequence_stage_lane(node):
+    """Return the single validated closed lane of a stage's predicates."""
+    while node['kind'] in ('all', 'any'):
+        node = node['conditions'][0]
+    return node['lane']
+
+
+def entry_sequence_lookback(sequence):
+    """Only the path from the first witnessed stage through completion can matter now."""
+    return sum(stage['max_wait_ms'] for stage in sequence['stages'][1:]) + sequence['completion_ttl_ms']
+
+
+def validate_entry_sequence(sequence, symbol):
+    """Validate the ordered, same-instrument entry gate inherited by C05."""
+    if not isinstance(sequence, dict) or set(sequence) != {'stages', 'completion_ttl_ms'}:
+        raise ValueError('entry_sequence requires stages and completion_ttl_ms')
+    stages = sequence['stages']
+    if not isinstance(stages, list) or not 2 <= len(stages) <= 8:
+        raise ValueError('entry_sequence requires 2–8 ordered stages')
+    if not 1 <= ms(sequence['completion_ttl_ms'], 'completion_ttl_ms') <= MAX_ENTRY_SEQUENCE_MS:
+        raise ValueError('entry_sequence completion TTL is out of bounds')
+
+    def price_terms(node):
+        if node['kind'] == 'price':
+            yield node
+        elif node['kind'] in ('all', 'any'):
+            for child in node['conditions']:
+                yield from price_terms(child)
+        else:
+            raise ValueError('entry_sequence supports closed price conditions only')
+
+    stage_ids = set()
+    for stage in stages:
+        if not isinstance(stage, dict) or set(stage) != {'id', 'when', 'max_wait_ms'}:
+            raise ValueError('entry_sequence stage requires id, when and max_wait_ms')
+        stage_id = text(stage['id'], 'entry_sequence stage id')
+        if len(stage_id) > 120 or stage_id in stage_ids:
+            raise ValueError('entry_sequence stage ids must be unique and at most 120 characters')
+        stage_ids.add(stage_id)
+        if not 1 <= ms(stage['max_wait_ms'], 'max_wait_ms') <= MAX_ENTRY_SEQUENCE_MS:
+            raise ValueError('entry_sequence stage wait is out of bounds')
+        condition = stage['when']
+        validate_condition(condition, allow_clock=False)
+        terms = list(price_terms(condition))
+        lane = terms[0]['lane']
+        if len(terms) > 16 or any(
+            term['symbol'] != symbol or term['lane'] != lane or term['observation_type'] != 'closed_bar'
+            or term['max_age_ms'] <= 0 or term.get('binding') is None
+            for term in terms
+        ):
+            raise ValueError('entry_sequence stage requires 1–16 fresh, evidence-bound predicates on its own symbol and one closed lane')
+    if entry_sequence_lookback(sequence) > MAX_ENTRY_SEQUENCE_MS:
+        raise ValueError('entry_sequence replay horizon exceeds four days of retained closed bars')
 
 
 def _closed_bar_coverage_ok(node, observations, since_ms, now_ms):

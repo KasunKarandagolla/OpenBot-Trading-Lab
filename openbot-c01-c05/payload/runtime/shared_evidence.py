@@ -28,10 +28,11 @@ import sqlite3
 import threading
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 import comp01_core as core
+from sqlite_readonly import read_only, stable_snapshot
 
 # Original mobile-data requirement is decimal 150 MB/day (150,000,000 B = 143.05 MiB/day),
 # matching Collector V4's runbook (`<= 150 MB OS-measured`, `120 MB` soft / `135 MB` hard app).
@@ -907,6 +908,7 @@ def unified_resource_summary(
     window_ms=DAY_MS,
     now_ms=None,
     daily_target_bytes=DEFAULT_DAILY_TARGET_BYTES,
+    snapshot_sources=False,
 ):
     """Deduplicated unified bandwidth & LLM telemetry summary across SQLite ledgers (WP4.3/WP5.2).
 
@@ -966,10 +968,9 @@ def unified_resource_summary(
         if not p.is_file():
             continue
         ledgers_read.append(str(p))
-        conn = sqlite3.connect(str(p), timeout=5.0)
-        conn.row_factory = sqlite3.Row
-        try:
-            conn.execute('PRAGMA busy_timeout=5000;')
+        with ExitStack() as stack:
+            read_path = stack.enter_context(stable_snapshot(p)) if snapshot_sources else p
+            conn = stack.enter_context(read_only(read_path))
             cols = {r[1] for r in conn.execute('PRAGMA table_info(bandwidth_events)').fetchall()}
             sel_cols = ['ts_ms', 'source', 'run_id', 'dedup_key', 'bytes_rx', 'bytes_tx', 'bytes_basis', 'transport', 'note']
             for opt in ('component', 'symbol', 'endpoint', 'attempts', 'responses'):
@@ -1095,8 +1096,6 @@ def unified_resource_summary(
                     llm_output_bytes += int(d['output_bytes'])
                 usrc = str(d.get('usage_source') or ('measured_host' if d.get('prompt_tokens') is not None else 'unavailable_from_openbot_host'))
                 llm_usage_sources[usrc] = llm_usage_sources.get(usrc, 0) + 1
-        finally:
-            conn.close()
 
     total_native_rx = native_rest_rx + native_ws_rx + native_unknown_rx
     total_native_tx = (

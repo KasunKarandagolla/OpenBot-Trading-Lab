@@ -221,7 +221,7 @@ def compute_market_fill_price(
             if filled_notional > 0 and vwap is not None and mid > 0:
                 fill_px = float(vwap)
                 part_bps = ((fill_px - mid) / mid * 10_000.0) if is_buy else ((mid - fill_px) / mid * 10_000.0)
-                filled_frac = round(min(1.0, float(side.get('coverageRatio') or (filled_notional / notional_usd))), 6)
+                filled_frac = min(math.nextafter(1.0, 0.0), filled_notional / notional_usd)
                 return {
                     'fill_price': round(fill_px, 8),
                     'slippage_bps': round(max(0.0, part_bps), 4),
@@ -543,6 +543,7 @@ class ShadowExecutionEngine:
         liquidity_measured: Optional[bool] = None,
         fully_covered: Optional[bool] = None,
         filled_fraction: Optional[float] = None,
+        requested_fraction: Optional[float] = None,
         residual_unfilled_notional_usd: Optional[float] = None,
         reference_price_basis: Optional[str] = None,
         ohlc_inferred_only: bool = False,
@@ -574,7 +575,12 @@ class ShadowExecutionEngine:
             if pos is None:
                 raise C05StateError(f'open position not found: {position_id}')
             q_rem_before = float(pos['qty_remaining'])
-            if fraction >= 0.999999:
+            if eff_liq_measured and fully_covered is False:
+                # Retain all unfilled quantity when observed depth is partial,
+                # including residuals smaller than the normal close tolerance.
+                exit_qty = min(q_rem_before * fraction, math.nextafter(q_rem_before, 0.0))
+                rem_qty = q_rem_before - exit_qty
+            elif fraction >= 0.999999:
                 exit_qty = q_rem_before
                 rem_qty = 0.0
             else:
@@ -594,7 +600,7 @@ class ShadowExecutionEngine:
             # Check involuntary risk breach WITHOUT clipping!
             net_realized_outflow = new_realized_loss + new_fees + max(0.0, pos['incurred_funding_usd'])
             breached = 1 if (pos['involuntary_risk_breach'] or net_realized_outflow > pos['owner_authorized_risk_usd'] + 1e-6) else 0
-            fully_closed = rem_qty <= 1e-9
+            fully_closed = rem_qty == 0.0
             new_pos_status = 'CLOSED' if fully_closed else 'OPEN'
             new_plan_state = 'SIM_CLOSED' if fully_closed else 'SIM_PARTIAL_EXIT'
             conn.execute(
@@ -624,6 +630,8 @@ class ShadowExecutionEngine:
                      'liquidity_measured': eff_liq_measured,
                      'fully_covered': fully_covered,
                      'filled_fraction': filled_fraction,
+                     'requested_exit_fraction_of_position': requested_fraction,
+                     'executed_exit_fraction_of_position': exit_qty / q_rem_before,
                      'residual_unfilled_notional_usd': residual_unfilled_notional_usd,
                      'reference_price_basis': reference_price_basis,
                      'ohlc_inferred_only': bool(ohlc_inferred_only),
@@ -644,6 +652,11 @@ class ShadowExecutionEngine:
                 'sequencing_status': sequencing_status,
                 'dual_bounds': dual_bounds,
                 'liquidity_measured': eff_liq_measured,
+                'filled_fraction': filled_fraction,
+                'fully_covered': fully_covered,
+                'requested_exit_fraction_of_position': requested_fraction,
+                'executed_exit_fraction_of_position': exit_qty / q_rem_before,
+                'residual_unfilled_notional_usd': residual_unfilled_notional_usd,
                 'position': pos_out,
                 'execution_authorized': False,
             }
@@ -1074,6 +1087,51 @@ def _adverse_offline_exit_price(direction: str, ref_price: float, slippage_bps: 
     return round(px, 8)
 
 
+def _funding_boundaries(schedule, start_ms, end_ms):
+    """Report announced or projected settlements while the gap position could be open."""
+    if not schedule or end_ms <= start_ms:
+        return [], None, 0
+    anchor = schedule.get('next_funding_time_ms')
+    observed = schedule.get('observation_end_ms')
+    available = schedule.get('available_ms')
+    if not all(type(v) is int for v in (anchor, observed, available)):
+        return [], None, 0
+    if not 0 < observed <= available <= start_ms or anchor <= observed:
+        return [], None, 0
+    cadence = sem._num(schedule.get('cadence_hours'))
+    basis = schedule.get('cadence_source')
+    step = round(cadence * 3_600_000) if cadence is not None and 0 < cadence <= 24 else 0
+    if step <= 0 or anchor - observed > step or basis not in ('verified_from_fundingInfo', 'inferred_from_fundingRate_history'):
+        if start_ms < anchor <= end_ms:
+            return [anchor], 'announced_boundary_only', 1
+        return [], ('announced_next_after_gap' if anchor > end_ms else None), 0
+    first = anchor if anchor > start_ms else anchor + (1 + (start_ms - anchor) // step) * step
+    count = max(0, 1 + (end_ms - first) // step)
+    # Retain a bounded diagnostic list while reporting the full denominator.
+    return [first + i * step for i in range(min(count, 512))], basis, count
+
+
+def _qualified_funding_events(rows, start_ms, end_ms):
+    """Reduce caller-qualified settlements, excluding future, incomplete and conflicting rows."""
+    events = {}
+    conflicted = set()
+    for row in rows or ():
+        if not isinstance(row, dict):
+            continue
+        ts = row.get('settlement_ts_ms')
+        available = row.get('available_ms', ts)
+        rate = sem._num(row.get('rate_pct'))
+        mark = sem._num(row.get('mark_price'))
+        if not (type(ts) is int and type(available) is int and start_ms < ts <= available <= end_ms):
+            continue
+        if rate is None or mark is None or mark <= 0.0:
+            continue
+        if ts in events and (events[ts]['rate_pct'], events[ts]['mark_price']) != (rate, mark):
+            conflicted.add(ts)
+        events[ts] = {**row, 'rate_pct': rate, 'mark_price': mark}
+    return {ts: row for ts, row in events.items() if ts not in conflicted}
+
+
 def recover_offline_gap(
     store: C05StateStore,
     *,
@@ -1088,6 +1146,7 @@ def recover_offline_gap(
     prior_verified_intervals: Optional[Dict[str, List[List[int]]]] = None,
     bars_by_symbol_lane: Optional[Dict[Tuple[str, str], List[Dict[str, Any]]]] = None,
     funding_events_by_symbol: Optional[Dict[str, List[Dict[str, Any]]]] = None,
+    funding_schedule_by_symbol: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Laptop shutdown & disconnect recovery with strategy-faithful replay & watermark integrity.
 
@@ -1110,6 +1169,7 @@ def recover_offline_gap(
     coverage_by_symbol: Dict[str, Dict[str, Any]] = {}
     unresolved_by_symbol: Dict[str, List[List[int]]] = {}
     evidence_uncertainty: List[str] = []
+    funding_coverage: Dict[str, Dict[str, Any]] = {}
     if not v4_integrity_ok:
         evidence_uncertainty.append('collector_v4_integrity_failed_v4_bars_excluded')
 
@@ -1196,13 +1256,14 @@ def recover_offline_gap(
         targets = [float(t) for t in (sat.get('target_levels') or ()) if sem._num(t) is not None]
         final_tgt_lv = targets[-1] if targets else None
 
-        # Accrue explicit historical funding events if supplied; else disclose unverified funding if gap >= 8h
-        fund_events = sorted(
-            (funding_events_by_symbol or {}).get(sym) or (),
-            key=lambda x: int(x.get('settlement_ts_ms', 0)),
+        funding_start = max(last_seen_ms, int(pos['opened_ms']))
+        funding_seen = max(funding_start, int(pos.get('last_funding_ms') or 0))
+        funding_covered_until = funding_start
+        funding_end = now_ms
+        fund_events = _qualified_funding_events(
+            (funding_events_by_symbol or {}).get(sym), funding_seen, now_ms,
         )
-        if not fund_events and (now_ms - max(last_seen_ms, int(pos.get('last_funding_ms') or pos['opened_ms']))) >= 8 * 3_600_000:
-            evidence_uncertainty.append(f'funding_settlement_unverified_offline:{sym}')
+        accrued_funding = set()
 
         bars = valid_bars_by_symbol.get(sym) or []
         closed_in_gap = False
@@ -1219,20 +1280,9 @@ def recover_offline_gap(
                 evidence_uncertainty.append(f'bar_straddles_position_open:{sym}:{bs}')
                 continue
             last_bar_close = float(bar.get('c', bar.get('o', pos['entry_avg_price'])))
-            # Accrue any funding settlements falling inside (last_funding_ms, be]
-            for fe in fund_events:
-                sts = int(fe.get('settlement_ts_ms', 0))
-                if sts <= be and sts > int(pos.get('last_funding_ms') or pos['opened_ms']):
-                    shadow.accrue_funding(
-                        position_id=pos['position_id'],
-                        settlement_ts_ms=sts,
-                        rate_pct=float(fe['rate_pct']),
-                        mark_price=float(fe.get('mark_price', last_bar_close)),
-                        cadence_hours=fe.get('cadence_hours'),
-                        cadence_source=fe.get('cadence_source'),
-                        epistemic_class=epistemic,
-                    )
-                    pos = store.get_open_position(pid) or pos
+            funding_end = min(be, now_ms)
+            if be <= now_ms and bs <= funding_covered_until:
+                funding_covered_until = max(funding_covered_until, be)
 
             prec = store.get_plan(pid) or prec
             plan = prec['plan']
@@ -1523,7 +1573,22 @@ def recover_offline_gap(
                             tier3_wake_plan_ids.append(pid)
                             missed_discretionary.append({'plan_id': pid, 'reason': 'open_position_invalidation_expr_triggered_offline'})
 
+            # Book only at a known boundary after processing the preceding
+            # half-open bar. We cannot infer quantity between OHLC observations.
+            event = fund_events.get(be)
+            if event is not None and be <= funding_covered_until and pos is not None:
+                result = shadow.accrue_funding(
+                    position_id=pos_init['position_id'], settlement_ts_ms=be,
+                    rate_pct=event['rate_pct'], mark_price=event['mark_price'],
+                    cadence_hours=event.get('cadence_hours'), cadence_source=event.get('cadence_source'),
+                    epistemic_class=epistemic,
+                )
+                if result['status'] in ('accrued', 'duplicate_ignored'):
+                    accrued_funding.add(be)
+                    pos = store.get_open_position(pid) or pos
+
         if not closed_in_gap and pos is not None:
+            funding_end = now_ms
             prec_cur = store.get_plan(pid) or prec
             eff_sched = sem.evaluate_effective_reassessment_schedule(
                 store, prec_cur, now_ms=now_ms, current_price=last_bar_close,
@@ -1544,6 +1609,23 @@ def recover_offline_gap(
             if sym in unresolved_by_symbol:
                 tier3_wake_plan_ids.append(pid)
                 missed_discretionary.append({'plan_id': pid, 'reason': 'incomplete_offline_history_reassess_open_position'})
+
+        schedule = (funding_schedule_by_symbol or {}).get(sym)
+        boundaries, funding_basis, boundary_count = _funding_boundaries(schedule, funding_seen, funding_end)
+        observed_boundaries = {ts for ts in fund_events if ts <= funding_end}
+        missing_funding = sorted((set(boundaries) | observed_boundaries) - accrued_funding)
+        if missing_funding or boundary_count > len(boundaries):
+            evidence_uncertainty.append(f'funding_settlement_unverified_offline:{sym}')
+        if funding_basis in (None, 'announced_boundary_only') and funding_end > funding_seen:
+            evidence_uncertainty.append(f'funding_cadence_or_anchor_unavailable_offline:{sym}')
+        funding_coverage[pos_init['position_id']] = {
+            'symbol': sym,
+            'basis': funding_basis,
+            'expected_boundary_count': boundary_count,
+            'unverified_boundaries_ms': missing_funding,
+            'accrued_settlements_ms': sorted(accrued_funding),
+            'boundary_list_truncated': boundary_count > len(boundaries),
+        }
 
     # 2. Replay surviving pre-entry armed plans (closed-bar faithful invalidations & passed entry_expiry_ts)
     for prec in pre_entry_plans:
@@ -1717,6 +1799,7 @@ def recover_offline_gap(
         'coverage_by_symbol': coverage_by_symbol,
         'benchmark_coverage': benchmark_coverage or {},
         'evidence_uncertainty': evidence_uncertainty,
+        'funding_coverage': funding_coverage,
         'outcome': recovery_outcome,
         'reason': recovery_reason,
         'v4_integrity_ok': bool(v4_integrity_ok),

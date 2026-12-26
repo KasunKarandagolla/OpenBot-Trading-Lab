@@ -300,13 +300,15 @@ def validate_c02_anticipation(payload,*,source_run_id=None,cutoff_ms=None,contex
         if prior is not None and l.get('lifecycle_disposition') in ('retained','revised') and l.get('predecessor_id',lid) not in prior_ids:errors.append(f'lens {i}: unknown predecessor')
         for f in ('thesis','target_behavior','closest_look_alike','falsifier'):
             if not _text(l.get(f)):errors.append(f'lens {i}: invalid {f}')
+        for field in ('discovery_method','contradictory_evidence','uncertainty'):
+            if field in l and not _text(l[field]):errors.append(f'lens {i}: invalid {field}')
         refs=l.get('c01_evidence_refs')
         if not isinstance(refs,list) or not refs or not all(_text(r) for r in refs):errors.append(f'lens {i}: evidence references required')
         elif context is not None:
             for r in refs:
                 # JSON pointer within the exact owner-bound C01 context, not arbitrary path.
                 try:
-                    if not r.startswith(('/benchmark_auction/','/benchmark_regimes/','/population_shape/','/full_crypto_breadth/')):raise ValueError()
+                    if not r.startswith(('/benchmark_auction/','/benchmark_regimes/','/population_shape/','/full_crypto_breadth/','/benchmark_collector/')):raise ValueError()
                     value=context
                     for k in r[1:].split('/'):
                         k=k.replace('~1','/').replace('~0','~')
@@ -333,7 +335,7 @@ def render_c02_output_md(payload):
     if payload.get('status_rationale'):lines.append('- Rationale: '+payload['status_rationale'])
     for l in payload['lenses']:
         lines.extend(['',f"## {l['structural_horizon']} | {l['book_alignment']} | {l['directional_scope']} | {l['lens_id']} ({l['lifecycle_disposition']})"]+
-                     [f"- {k}: {l[k]}" for k in ('thesis','target_behavior','closest_look_alike','falsifier')]+['- C01: '+', '.join(l['c01_evidence_refs'])])
+                     [f"- {k}: {l[k]}" for k in ('thesis','target_behavior','closest_look_alike','falsifier','discovery_method','contradictory_evidence','uncertainty') if k in l]+['- C01: '+', '.join(l['c01_evidence_refs'])])
     if payload.get('carryover_revalidations'):
         lines.extend(['','## Carryover revalidations']+[f"- {i['lens_id']}: {i['disposition']} — {i['reason']}" for i in payload['carryover_revalidations']])
     return '\n'.join(lines)+'\n'
@@ -344,7 +346,7 @@ def discovery_scope(evidence):
             and evidence.metadata.get(s,{}).get('underlyingType') != 'INDEX'] or list(evidence.symbols)
 
 def validate_c03_independent_discovery(record, *, evidence=None, store=None):
-    errors=[]; checked={}
+    errors=[]; checked={}; comparative=None
     if not isinstance(record,dict):return {'valid':False,'errors':['independent discovery record required']}
     st=record.get('status')
     if st=='exception':
@@ -361,20 +363,26 @@ def validate_c03_independent_discovery(record, *, evidence=None, store=None):
         for h in handles:
             try:
                 ob=store.load(h); pv=ob['provenance']
-                if pv.get('tool')!='batch_measure' or pv.get('market')!='futures' or pv.get('run_id')!=evidence.run_id or pv.get('cutoff_ms')!=evidence.cutoff or pv.get('manifest_sha256')!=evidence.manifest_sha:raise ValueError('not a current native futures batch_measure')
-                rows=ob['rows']; lane=rows[0]['lane']
-                if lane not in LANES or any(r.get('lane')!=lane or r.get('market')!='futures' for r in rows):raise ValueError('invalid lane/market')
-                syms=[r['symbol'] for r in rows]
-                if len(set(syms))!=len(syms) or not expected<=set(syms) or not set(syms)<=set(evidence.symbols):raise ValueError('incomplete authorized population')
-                outcomes={r['symbol']:r.get('status') for r in rows if r['symbol'] in expected}
-                evaluated={s for s,x in outcomes.items() if x=='evaluated'}
-                if lane not in checked:checked[lane]={'requested':len(expected),'evaluated_symbols':set(),'handles':[]}
-                checked[lane]['evaluated_symbols'].update(evaluated);checked[lane]['handles'].append(h)
+                if pv.get('tool') not in ('batch_measure','opportunity_discovery') or pv.get('market')!='futures' or pv.get('run_id')!=evidence.run_id or pv.get('cutoff_ms')!=evidence.cutoff or pv.get('manifest_sha256')!=evidence.manifest_sha:raise ValueError('not a current native futures discovery result')
+                rows=ob['rows']
+                if not rows or any(r.get('lane') not in LANES or r.get('market')!='futures' for r in rows):raise ValueError('invalid lane/market')
+                lanes = LANES if pv['tool']=='opportunity_discovery' else (rows[0]['lane'],)
+                if any(r['lane'] not in lanes for r in rows):raise ValueError('invalid lane/market')
+                for lane in lanes:
+                    lane_rows=[r for r in rows if r['lane']==lane]
+                    syms=[r['symbol'] for r in lane_rows]
+                    if len(set(syms))!=len(syms) or not expected<=set(syms) or not set(syms)<=set(evidence.symbols):raise ValueError('incomplete authorized population')
+                    evaluated={r['symbol'] for r in lane_rows if r['symbol'] in expected and r['status']=='evaluated'}
+                    if lane not in checked:checked[lane]={'requested':len(expected),'evaluated_symbols':set(),'handles':[]}
+                    checked[lane]['evaluated_symbols'].update(evaluated);checked[lane]['handles'].append(h)
+                if pv['tool']=='opportunity_discovery':
+                    if comparative is not None:raise ValueError('only one comparative population result is allowed')
+                    comparative={'handle':h, **pv['discovery']}
             except (OSError,ValueError,KeyError,IndexError,TypeError) as exc:errors.append(f'{h}: {exc}')
         for lane in LANES:
             if lane not in checked or not checked[lane]['evaluated_symbols']:errors.append(f'{lane}: no verified native full-scope result with evaluated rows')
     coverage={l:{'requested':v['requested'],'evaluated':len(v['evaluated_symbols']),'unevaluable':v['requested']-len(v['evaluated_symbols']),'handles':v['handles']} for l,v in checked.items()}
-    return {'valid':not errors,'errors':errors,'status':st,'coverage_verified':evidence is not None and store is not None and not errors,'coverage':coverage,'scope_note':'Authorized futures scope only; INDEX-only scope, if present, is not crypto breadth.','findings_count':len(record.get('material_findings') or [])}
+    return {'valid':not errors,'errors':errors,'status':st,'coverage_verified':evidence is not None and store is not None and not errors,'coverage':coverage,'scope_note':'Authorized futures scope only; INDEX-only scope, if present, is not crypto breadth.','findings_count':len(record.get('material_findings') or []),'comparative_population':comparative}
 
 def build_c01_v131_context_bundle(evidence_dir,manifest,*,cutoff_ms,receipt=None,expected_run_id=None,prior_cohort_symbols=None,min_turnover_usdt=20_000_000.0,benchmarks=BENCHMARKS,sync_scope=None):
     # Manifest must be the real receipt-bound path; use Evidence's canonical root, hashes, timestamp and scope checks.
@@ -407,8 +415,17 @@ def build_c01_v131_context_bundle(evidence_dir,manifest,*,cutoff_ms,receipt=None
                 cutoff_ms=cutoff_ms,lane=l,min_turnover_usdt=min_turnover_usdt,prior_cohort_symbols=prior_cohort_symbols,eligible_symbols=pure) for l in LANES}
     broad={}
     for l in LANES:
-        rows=[rs for s,rs in all_bars[l].items() if s in pure and len(rs)>=9]
-        broad[l]={'requested':len(pure),'evaluated':len(rows),'advancing':sum(r[-1]['c']>r[-9]['c'] for r in rows),'intervals':8}
+        returns={s:100*(rs[-1]['c']/rs[-9]['c']-1) for s,rs in all_bars[l].items() if s in pure and len(rs)>=9}
+        leaders=set(sorted(turnover,key=lambda s:(-turnover[s],s))[:50])
+        high_turnover=[v for s,v in returns.items() if s in leaders]
+        other=[v for s,v in returns.items() if s in turnover and s not in leaders]
+        eight_bar_qv={s:sum(r['qv'] for r in rs[-8:]) for s,rs in all_bars[l].items() if s in returns}
+        total=sum(eight_bar_qv.values())
+        broad[l]={'requested':len(pure),'evaluated':len(returns),'advancing':sum(v>0 for v in returns.values()),
+                  'declining':sum(v<0 for v in returns.values()),'flat':sum(v==0 for v in returns.values()),'intervals':8,
+                  'return_distribution_pct':_dist(list(returns.values())),
+                  'turnover_leaders_return_pct':_dist(high_turnover),'other_known_turnover_return_pct':_dist(other),
+                  'top_ten_observed_quote_volume_share':sum(sorted(eight_bar_qv.values(), reverse=True)[:10])/total if total>0 else None}
     raw,st,_=retained.read_entry(ev.obj.get('document_entries',{}).get('analysis/c01_digest.json'),cutoff_ms,ev.mode)
     san=sanitize_digest_for_c02(raw) if st=='evaluated' and isinstance(raw,dict) else None
     scope_breakdown=dict(coin_pure=len(pure),coin_rwa=0,index=0,other=0)
@@ -663,17 +680,27 @@ def render_c01_inline_brief(bundle, *, full_json_ref=None, soft_target_bytes=307
             adv_n = br.get('advancing')
             if isinstance(ev_n, int) and ev_n > 0 and isinstance(adv_n, int):
                 bits.append(f"advancing={adv_n}/{ev_n} ({round(100.0*adv_n/ev_n,1)}%)")
-            ref_grp = (ps.get('groups') or {}).get('reference') if isinstance(ps.get('groups'), dict) else None
+            ref_grp = (ps.get('groups') or {}).get('reference') if isinstance(ps.get('groups'), dict) else ps
             if isinstance(ref_grp, dict):
-                ret_m = (ref_grp.get('return_pct') or {}).get('median')
-                n_ref = ref_grp.get('count')
+                ret_m = ((ref_grp.get('return_pct') or {}) if 'return_pct' in ref_grp else
+                         (ref_grp.get('dependency_summary') or {}).get('return_dispersion_pct', {})).get('median')
+                n_ref = ref_grp.get('count', ref_grp.get('evaluated_count'))
                 if _finite(ret_m):
                     bits.append(f"ref_n={n_ref} med_ret={ret_m:+.2f}%")
-                cts = ref_grp.get('counts') or {}
+                cts = ref_grp.get('counts') or ref_grp.get('non_exclusive_observations') or {}
                 if cts:
                     bits.append(f"held_hi={cts.get('held_break_hi',0)} held_lo={cts.get('held_break_lo',0)} fail_hi={cts.get('failed_or_reversing_hi',0)} fail_lo={cts.get('failed_or_reversing_lo',0)}")
             if bits:
+                concentration = br.get('top_ten_observed_quote_volume_share')
+                if _finite(concentration):
+                    bits.append(f"top 10 quote share={concentration:.0%}")
                 lines.append(f"- **{ln}**: " + ' | '.join(bits))
+
+    for symbol, facts in sorted((b.get('benchmark_collector') or {}).items()):
+        flow, profile = facts.get('flow') or {}, facts.get('profile') or {}
+        delta, value = flow.get('delta_fraction'), profile.get('value') or {}
+        if _finite(delta) or value:
+            lines.append(f"- {symbol} V4: delta fraction={delta if _finite(delta) else 'unknown'}, POC={value.get('poc')}, VAL={value.get('val')}, VAH={value.get('vah')}")
 
     # Session / Weekend Contextual Baseline if attached
     sess = b.get('session_baseline')

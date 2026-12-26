@@ -9,7 +9,7 @@ import math
 import re
 from c04_context import HANDLE, permitted_evidence_scope
 from c04_scenario_state import contract_blockers, leaves
-from c04_conditions import validate_condition, ms, text, LANES
+from c04_conditions import validate_condition, validate_entry_sequence, ms, text, LANES
 from c04_economics import geometry, number, reference_friction, carry_sensitivity, settlements_for_horizon, adjusted_geometry, slippage_only_adjusted_geometry
 import intelligence_state as ist
 
@@ -368,6 +368,12 @@ def _scenario(s, o, hs, reader, blockers):
     origin=entry.get('origin_handles')
     if not _handle_list(origin,'entry origin handles')<=hs:raise ValueError('entry origin handles outside supporting evidence')
     out={'scenario_id':s['scenario_id'],'geometry':g,'friction':None,'net_sensitivity':None}
+    if s.get('entry_sequence') is not None:
+        sequence = s['entry_sequence']
+        validate_entry_sequence(sequence, o['symbol'])
+        for stage in sequence['stages']:
+            _condition_refs(stage['when'], hs, reader, blockers)
+        out['entry_sequence_stage_ids'] = [stage['id'] for stage in sequence['stages']]
     fr=s.get('friction')
     if fr is not None:
         if not isinstance(fr,dict):raise ValueError('friction object required')

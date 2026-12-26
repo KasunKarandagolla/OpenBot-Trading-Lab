@@ -666,6 +666,10 @@ class C05StateStore:
         """
         now = _now_ms() if ts_ms is None else int(ts_ms)
         with self._tx() as conn:
+            if rotate_reason is not None and conn.execute(
+                "SELECT 1 FROM host_requests WHERE status='response_queued' LIMIT 1"
+            ).fetchone():
+                raise C05StateError('cannot rotate shared C05 thread while durable responses await application')
             if rotate_reason is not None and not allow_with_claimed:
                 claimed_cnt = int(conn.execute("SELECT COUNT(*) FROM host_requests WHERE status='claimed'").fetchone()[0])
                 if claimed_cnt > 0:
@@ -727,9 +731,10 @@ class C05StateStore:
                 "FROM host_requests WHERE status='claimed' ORDER BY priority ASC, created_ms ASC"
             ).fetchall()
             pending = conn.execute(
-                "SELECT request_id, kind, plan_id, priority, created_ms, deadline_ms "
+                "SELECT request_id, kind, plan_id, priority, created_ms, deadline_ms, status "
                 "FROM host_requests WHERE status IN ('pending','response_queued') ORDER BY priority ASC, created_ms ASC"
             ).fetchall()
+            queued = [r['request_id'] for r in pending if r['status'] == 'response_queued']
             open_pos = conn.execute(
                 "SELECT position_id, plan_id, symbol, direction, entry_avg_price, qty_remaining, stop_level "
                 "FROM positions WHERE status='OPEN' ORDER BY opened_ms ASC"
@@ -776,7 +781,8 @@ class C05StateStore:
                 'active_claimed_count': len(claimed),
                 'claimed_request_ids': [r['request_id'] for r in claimed],
                 'pending_request_count': len(pending),
-                'can_complete_immediately': len(claimed) == 0,
+                'queued_response_ids': queued,
+                'can_complete_immediately': not claimed and not queued,
                 'auto_rotation_supported': False,
                 'shared_c05_thread': cur,
                 'execution_authorized': False,
@@ -794,6 +800,17 @@ class C05StateStore:
         """Atomically complete a fenced thread rotation while preserving pending P0/P1/P2 requests (WP3.4)."""
         now = _now_ms() if ts_ms is None else int(ts_ms)
         with self._tx() as conn:
+            queued = conn.execute(
+                "SELECT request_id FROM host_requests WHERE status='response_queued' ORDER BY created_ms ASC"
+            ).fetchall()
+            if queued:
+                return {
+                    'rotated': False,
+                    'reason': 'durable_queued_responses_present',
+                    'queued_response_ids': [r['request_id'] for r in queued],
+                    'shared_c05_thread': self.get_c05_thread_state(),
+                    'execution_authorized': False,
+                }
             claimed = conn.execute(
                 "SELECT request_id FROM host_requests WHERE status='claimed' ORDER BY priority ASC, created_ms ASC"
             ).fetchall()
@@ -1665,6 +1682,8 @@ class C05StateStore:
         ):
             raise RiskInvariantError(f'invalid protective stop_level: {new_stop_level!r}')
         stop_f = round(float(new_stop_level), 8)
+        if stop_f <= 0.0:
+            raise RiskInvariantError('protective stop_level is below supported price precision')
         check_ids = [str(event_id)] + [str(eid) for eid in (legacy_event_ids or ()) if eid]
         with self._tx() as conn:
             for cid in check_ids:
@@ -1692,6 +1711,8 @@ class C05StateStore:
             ).fetchone()
             if open_pos is None:
                 raise C05StateError(f'open position not found for MOVE_PROTECTION: {position_id} ({plan_id})')
+            if open_pos['direction'] != row['direction']:
+                raise RiskInvariantError('open position direction disagrees with its protective plan')
             plan_obj = json.loads(row['plan_json'])
             if plan_obj.get('execution_authorized') is not False:
                 raise C05StateError('execution_authorized must remain false')

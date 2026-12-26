@@ -39,6 +39,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
+from c04_conditions import LANE_STEP_MS, entry_sequence_lookback, sequence_stage_lane
 import c05_compiler as compiler
 import c05_engine as engine
 import c05_schema as ws1
@@ -310,6 +311,13 @@ class SharedEvidenceHub:
             order_type = str(sz.get('order_type') or 'limit').lower()
             cb_counts = self._collect_consecutive_bars_counts(plan)
             tk_cur = self.latest_tick(psym)
+
+            sequence = (plan.get('strategy_source') or {}).get('entry_sequence')
+            if sequence is not None and pstate not in OPEN_POSITION_STATES:
+                lookback = entry_sequence_lookback(sequence)
+                for stage in sequence['stages']:
+                    lane = sequence_stage_lane(stage['when'])
+                    _bump_bar(psym, lane, math.ceil(lookback / LANE_STEP_MS[lane]) + 2)
 
             if pstate in OPEN_POSITION_STATES:
                 mark_price_1s_syms.add(psym)
@@ -602,6 +610,24 @@ class SharedEvidenceHub:
         if closed_only:
             rows = [r for r in rows if r.get('closed') is True]
         return copy.deepcopy(rows)
+
+    def entry_sequence_status(self, plan: Dict[str, Any], now_ms: int) -> Optional[Dict[str, Any]]:
+        source = plan.get('strategy_source') or {}
+        sequence = source.get('entry_sequence')
+        if sequence is None:
+            return None
+        symbol = plan['symbol']
+        start = source['sequence_start_ms']
+        lower = max(start, now_ms - entry_sequence_lookback(sequence))
+        lanes = {sequence_stage_lane(stage['when']) for stage in sequence['stages']}
+        with self._lock:
+            # Stored bar records are replaced, not mutated. Snapshot only the
+            # relevant closed history without copying large evidence payloads.
+            rows = {
+                lane: [bar for bar in self._executed_bars.get((symbol, lane), ()) if bar['closed'] and bar['ct'] >= lower]
+                for lane in lanes
+            }
+        return sem.evaluate_entry_sequence(sequence, rows, start_ms=start, now_ms=now_ms)
 
     def latest_bar(self, symbol: str, lane: str = '1m', *, closed_only: bool = False) -> Optional[Dict[str, Any]]:
         rows = self.bar_history(symbol, lane, closed_only=closed_only)
@@ -3305,6 +3331,7 @@ class Tier3ConsultationManager:
             'position_management_horizon_reached',
             'offline_gap_deadline_or_uncertainty',
             'monitor_only_promotion_review',
+            'monitor_only_entry_sequence_completed',
         )
 
     def _has_material_change(
@@ -3532,6 +3559,12 @@ class Tier3ConsultationManager:
         if ep_rec is not None:
             next_elig = int(ep_rec.get('next_eligible_ms') or 0)
             last_out = str(ep_rec.get('last_outcome') or '')
+            if reason == 'monitor_only_entry_sequence_completed' and last_out in ('completed_continue', 'completed_action'):
+                if not self._has_material_change(
+                    prec, prev_price=ep_rec.get('last_price'), prev_regime_rev=ep_rec.get('regime_rev_seen'),
+                    prev_plan_rev=ep_rec.get('plan_rev_seen'), price=price,
+                ):
+                    return True, 'entry_sequence_episode_already_reviewed'
             if now_ms < next_elig:
                 # Allow material new evidence to override routine/completed/rejected cooldowns
                 # (for deferred_evidence, let backoff hold unless a genuinely different urgent episode arrives)
@@ -3642,6 +3675,10 @@ class Tier3ConsultationManager:
                 and compiler._expr_uses_capability_prefix(inv_expr, metrics_map, ('bar.', 'math.', 'v4.'))
                 and not compiler._expr_uses_capability_prefix(inv_expr, metrics_map, ('live.',))
             )
+            if (plan_obj.get('strategy_source') or {}).get('closed_invalidation'):
+                inv_uses_closed_only = True
+                if inv_expr is not None and engine.eval_expr(inv_expr, metrics_map, V2MetricView(self.hub), now_ms) is True:
+                    hard_reasons.append('closed_bar_invalidation_confirmed_during_latency')
             eff_inv_lv = sat.get('hard_wick_invalidation_level') if inv_uses_closed_only else sat.get('invalidation_level')
             if current_price is not None and eff_inv_lv is not None:
                 crossed = (current_price <= float(eff_inv_lv)) if prec['direction'] == 'long' else (current_price >= float(eff_inv_lv))
@@ -3725,6 +3762,8 @@ class Tier3ConsultationManager:
             return {'applied': True, 'action': 'confirm_qualitative', 'verdict': response.get('verdict'), 'execution_authorized': False}
         if action == 'revise_plan':
             updates = response.get('updates') or {}
+            if isinstance(updates, dict) and 'strategy_source' in updates and updates['strategy_source'] != prec['plan'].get('strategy_source'):
+                return {'applied': False, 'validation': {'status': 'immutable_strategy_source'}, 'execution_authorized': False}
             # WP1 1.01/1.02: Use the EXACT same schema-aware deep-merge helper for validation
             # and persistence so the validated strategy is guaranteed identical to what is saved.
             merged_plan = store_mod.merge_plan_updates(
@@ -3803,6 +3842,8 @@ class Tier3ConsultationManager:
                 }
             # WP1 1.01/1.02: Reuse shared schema-aware merge helper across all mutation paths.
             updates = response.get('updates') or response.get('plan') or {}
+            if isinstance(updates, dict) and 'strategy_source' in updates and updates['strategy_source'] != prec['plan'].get('strategy_source'):
+                return {'applied': False, 'validation': {'status': 'immutable_strategy_source'}, 'execution_authorized': False}
             merged_plan = store_mod.merge_plan_updates(prec['plan'], updates, drop_none_keys=True)
             merged_plan['disposition'] = 'prepare'
             merged_plan['execution_authorized'] = False
@@ -3815,6 +3856,13 @@ class Tier3ConsultationManager:
                 return {
                     'applied': False,
                     'validation': {'status': 'invalid_promotion_contract', 'errors': val_res['errors']},
+                    'execution_authorized': False,
+                }
+            sequence_status = self.hub.entry_sequence_status(merged_plan, now)
+            if sequence_status is not None and not sequence_status['satisfied']:
+                return {
+                    'applied': False,
+                    'validation': {'status': 'entry_sequence_unconfirmed', 'entry_sequence_status': sequence_status},
                     'execution_authorized': False,
                 }
             if current_price is not None:
@@ -3946,34 +3994,33 @@ class Tier3ConsultationManager:
             sub = response.get('manage_action')
             if sub in ('reduce', 'exit'):
                 req_frac = 1.0 if sub == 'exit' else float(response.get('fraction', 0.5))
-                ref_px = float(response.get('exit_price') or current_price or pos['entry_avg_price'])
+                # A response price is a reference for simulation. Qualified L2
+                # supplies its own execution price and never receives synthetic slippage.
+                explicit_reference = response.get('exit_price')
+                if explicit_reference is not None:
+                    ref_px = sem._num(explicit_reference)
+                    if ref_px is None or ref_px <= 0:
+                        raise C05StateError('exit_price must be a finite positive reference')
+                else:
+                    ref_px = float(current_price or pos['entry_avg_price'])
                 fees = sem.resolve_plan_fee_and_slippage(prec['plan'])
                 tk_m = self.hub.latest_tick(prec['symbol']) or {}
                 bbo_ok = bool(tk_m.get('bbo_genuine')) and tk_m.get('bid') is not None and tk_m.get('ask') is not None
                 l2_m = self.hub.latest_l2(prec['symbol'], now_ms=now, max_age_ms=15_000)
-                if response.get('exit_price') is not None and l2_m is None:
-                    fill = {
-                        'fill_price': ref_px,
-                        'slippage_bps': fees['synthetic_slippage_bps'],
-                        'slippage_model': 'synthetic_fallback',
-                        'fully_covered': False,
-                        'filled_fraction': 1.0,
-                        'liquidity_measured': False,
-                        'residual_notional_usd': 0.0,
-                        'reference_price_basis': 'explicit_response_price',
-                    }
-                else:
-                    fill = shadow_mod.compute_market_fill_price(
-                        direction=pos['direction'], is_entry=False, reference_price=ref_px,
-                        notional_usd=pos['qty_remaining'] * req_frac * ref_px,
-                        l2_book=l2_m, symbol=prec['symbol'],
-                        synthetic_slippage_bps=fees['synthetic_slippage_bps'],
-                        best_bid=(float(tk_m['bid']) if bbo_ok else None),
-                        best_ask=(float(tk_m['ask']) if bbo_ok else None),
-                        plan_assumed_slippage_bps=fees['assumed_slippage_bps'],
-                    )
+                use_bbo = bbo_ok and explicit_reference is None
+                fill = shadow_mod.compute_market_fill_price(
+                    direction=pos['direction'], is_entry=False, reference_price=ref_px,
+                    notional_usd=pos['qty_remaining'] * req_frac * ref_px,
+                    l2_book=l2_m, symbol=prec['symbol'],
+                    synthetic_slippage_bps=fees['synthetic_slippage_bps'],
+                    best_bid=(float(tk_m['bid']) if use_bbo else None),
+                    best_ask=(float(tk_m['ask']) if use_bbo else None),
+                    plan_assumed_slippage_bps=fees['assumed_slippage_bps'],
+                )
+                if explicit_reference is not None and fill['slippage_model'] == 'synthetic_fallback':
+                    fill['reference_price_basis'] = 'explicit_response_price'
                 eff_frac = (
-                    max(1e-9, min(1.0, req_frac * float(fill.get('filled_fraction', 1.0))))
+                    req_frac * fill['filled_fraction']
                     if fill.get('slippage_model') == 'l2_depth_partial'
                     else req_frac
                 )
@@ -3985,6 +4032,7 @@ class Tier3ConsultationManager:
                     liquidity_measured=fill.get('liquidity_measured'),
                     fully_covered=fill.get('fully_covered'),
                     filled_fraction=fill.get('filled_fraction'),
+                    requested_fraction=req_frac,
                     residual_unfilled_notional_usd=fill.get('residual_notional_usd'),
                     reference_price_basis=fill.get('reference_price_basis'),
                     ts_ms=now,
@@ -4006,6 +4054,11 @@ class Tier3ConsultationManager:
             if raw_child.get('symbol') != prec['symbol']:
                 return {'applied': False, 'validation': {'status': 'invalid_fork_contract', 'errors': [{'path': 'symbol', 'message': f"fork symbol must match parent {prec['symbol']!r}"}]}, 'execution_authorized': False}
             has_open = self.store.get_open_position(plan_id) is not None
+            source = prec['plan'].get('strategy_source')
+            if 'strategy_source' in raw_child and raw_child['strategy_source'] != source:
+                return {'applied': False, 'validation': {'status': 'immutable_strategy_source'}, 'execution_authorized': False}
+            if source is not None:
+                raw_child = {**raw_child, 'strategy_source': source}
             val_fork = compiler.validate_plan_v2(
                 raw_child, bundle_id=child_bundle, decision_ms=now, now_ms=now, has_open_position=has_open,
             )
@@ -4057,6 +4110,13 @@ class Tier3ConsultationManager:
         clocks = (prec.get('plan') or {}).get('clocks') or {}
         if prec['state'] in ACTIVE_PRE_ENTRY_STATES and clocks.get('entry_expiry_ts') and now >= int(clocks['entry_expiry_ts']):
             return {'ready': False, 'status': 'obsolete_entry_expired', 'stage': 'preparation', 'execution_authorized': False}
+        if reason == 'monitor_only_entry_sequence_completed':
+            seq_status = self.hub.entry_sequence_status(prec['plan'], now)
+            if (
+                prec['state'] != 'MONITOR_ONLY' or not seq_status or not seq_status['satisfied']
+                or episode_key != f"monitor_sequence:{seq_status['witnesses'][0]['close_ms']}"
+            ):
+                return {'ready': False, 'status': 'obsolete_entry_sequence', 'stage': 'preparation', 'execution_authorized': False}
         # Existing equivalent in-flight request check BEFORE budget reservation
         if check_host_queue:
             existing_hreq = self.store.get_active_host_request('tier3_consult', plan_id=plan_id)
@@ -4169,7 +4229,7 @@ class Tier3ConsultationManager:
                 }
         packet = {
             'plan_id': plan_id, 'plan_revision': prec['plan_revision'], 'state': prec['state'],
-            'original_thesis': plan_obj.get('hypothesis') or plan_obj.get('thesis'),
+            'original_thesis': (plan_obj.get('strategy_source') or {}).get('thesis') or plan_obj.get('hypothesis') or plan_obj.get('thesis'),
             'plan': plan_obj, 'position': self.store.get_open_position(plan_id),
             'exposure_lineage_risk': self.store.get_lineage_risk_summary(prec['exposure_lineage_id']),
             'portfolio_risk_capacity': self.portfolio.risk_capacity_summary() if self.portfolio is not None else None,
@@ -4188,6 +4248,10 @@ class Tier3ConsultationManager:
             'staleness_snapshot': snap, 'priority': prio,
             'execution_authorized': False,
         }
+        if prec['state'] in ACTIVE_PRE_ENTRY_STATES:
+            entry_sequence = self.hub.entry_sequence_status(plan_obj, now)
+            if entry_sequence is not None:
+                packet['entry_sequence_status'] = entry_sequence
         return {
             'ready': True, 'plan_id': plan_id, 'priority': prio, 'budget_id': resv['budget_id'],
             'snapshot': snap, 'packet': packet, 'price_at_dispatch': price, 'dispatched_ms': now,
@@ -4382,7 +4446,7 @@ class Tier3ConsultationManager:
                     plan_assumed_slippage_bps=fees['assumed_slippage_bps'],
                 )
                 eff_frac = (
-                    max(1e-9, min(1.0, req_frac * float(fill.get('filled_fraction', 1.0))))
+                    req_frac * fill['filled_fraction']
                     if fill.get('slippage_model') == 'l2_depth_partial'
                     else req_frac
                 )
@@ -4395,6 +4459,7 @@ class Tier3ConsultationManager:
                     liquidity_measured=fill.get('liquidity_measured'),
                     fully_covered=fill.get('fully_covered'),
                     filled_fraction=fill.get('filled_fraction'),
+                    requested_fraction=req_frac,
                     residual_unfilled_notional_usd=fill.get('residual_notional_usd'),
                     reference_price_basis=fill.get('reference_price_basis'),
                     ts_ms=now_ms,
@@ -4429,6 +4494,7 @@ class Tier1Worker:
         # Track active MONITOR_ONLY trigger_expr & deadline episodes so unchanged ticks do not spam MONITOR_ONLY_WAKE
         self._monitor_trigger_active: Dict[str, bool] = {}
         self._monitor_deadline_active: Dict[str, str] = {}
+        self._funding_schedule_keys: Dict[str, Tuple[Any, Any, Any]] = {}
 
     def _get_exit_l2(self, symbol: str, now_ms: int, *, notional_usd: Optional[float] = None) -> Optional[Dict[str, Any]]:
         """Return fresh L2 (<= 15s) for an actual exit, with bounded depth escalation on partial coverage (WP1.3/WP5)."""
@@ -4486,18 +4552,7 @@ class Tier1Worker:
         )
         # Honor partial L2 coverage honestly: NEVER silently turn partial L2 into a 100% fill!
         if fill.get('slippage_model') == 'l2_depth_partial':
-            l2_frac = float(fill.get('filled_fraction') or 0.0)
-            if l2_frac <= 1e-6:
-                fill = shadow_mod.compute_market_fill_price(
-                    direction=pos['direction'], is_entry=False, reference_price=float(price),
-                    notional_usd=target_notional, l2_book=None, symbol=prec['symbol'],
-                    synthetic_slippage_bps=fees['synthetic_slippage_bps'],
-                    best_bid=best_bid, best_ask=best_ask,
-                    plan_assumed_slippage_bps=fees['assumed_slippage_bps'],
-                )
-                eff_frac = float(requested_fraction)
-            else:
-                eff_frac = max(1e-9, min(1.0, float(requested_fraction) * l2_frac))
+            eff_frac = float(requested_fraction) * fill['filled_fraction']
         else:
             eff_frac = float(requested_fraction)
 
@@ -4515,6 +4570,7 @@ class Tier1Worker:
             liquidity_measured=fill.get('liquidity_measured'),
             fully_covered=fill.get('fully_covered'),
             filled_fraction=fill.get('filled_fraction'),
+            requested_fraction=requested_fraction,
             residual_unfilled_notional_usd=fill.get('residual_notional_usd'),
             reference_price_basis=reference_price_basis_override or fill.get('reference_price_basis'),
             ts_ms=now_ms,
@@ -4761,6 +4817,17 @@ class Tier1Worker:
                     pass
             # Cadence-matched funding settlement accrual while position is OPEN
             fund = self.hub.latest_funding(prec['symbol'])
+            if fund is not None and 0 < fund['observation_end_ms'] <= fund['available_ms'] <= now < fund['next_funding_time_ms']:
+                funding_key = (fund['next_funding_time_ms'], fund.get('cadence_hours'), fund.get('cadence_source'))
+                if self._funding_schedule_keys.get(prec['symbol']) != funding_key:
+                    # Keep the observed schedule for restart recovery. An indicated
+                    # funding rate is never persisted as a historical settlement.
+                    schedule = {name: fund.get(name) for name in (
+                        'next_funding_time_ms', 'cadence_hours', 'cadence_source',
+                        'observation_end_ms', 'available_ms',
+                    )}
+                    self.store.set_meta(f"funding_schedule:{prec['symbol']}", schedule, ts_ms=now)
+                    self._funding_schedule_keys[prec['symbol']] = funding_key
             if fund is not None and fund.get('next_funding_time_ms') and now >= int(fund['next_funding_time_ms']):
                 if pos.get('last_funding_ms') is None or int(fund['next_funding_time_ms']) > int(pos['last_funding_ms']):
                     fres = self.shadow.accrue_funding(
@@ -5137,6 +5204,7 @@ class Tier1Worker:
                 and compiler._expr_uses_capability_prefix(minv_expr, mmetrics, ('bar.', 'math.', 'v4.'))
                 and not compiler._expr_uses_capability_prefix(minv_expr, mmetrics, ('live.',))
             )
+            minv_uses_closed_only |= bool((mplan.get('strategy_source') or {}).get('closed_invalidation'))
             minv_lv = (mplan.get('stops_and_targets') or {}).get('invalidation_level')
             minv_hard_wick = (mplan.get('stops_and_targets') or {}).get('hard_wick_invalidation_level')
             eff_minv_px_lv = minv_hard_wick if minv_uses_closed_only else minv_lv
@@ -5154,16 +5222,29 @@ class Tier1Worker:
             mconf_expr = mplan.get('confirmation_expr')
             mconf_val = engine.eval_expr(mconf_expr, mmetrics, mview, now) if mconf_expr else True
             mconf_gate_ok = (mconf_val is True) if mwakes.get('require_confirmation_true') else (mconf_val is not False)
-            trig_fired = bool(mwakes.get('trigger_expr') is not None and engine.eval_expr(mwakes['trigger_expr'], mmetrics, mview, now) is True and mconf_gate_ok)
+            mconf_mode = str((mplan.get('entry_policy') or {}).get('confirmation_mode') or 'mandatory').lower()
+            if mconf_mode == 'advisory' and not mwakes.get('require_confirmation_true'):
+                mconf_gate_ok = True
+            if mwakes.get('trigger_expr') is not None:
+                trig_fired = engine.eval_expr(mwakes['trigger_expr'], mmetrics, mview, now) is True and mconf_gate_ok
+                trigger_reason = 'trigger_expr_true'
+                wake_reason = 'monitor_only_promotion_review'
+                wake_episode = 'monitor_only_trigger'
+            else:
+                sequence_status = self.hub.entry_sequence_status(mplan, now)
+                trig_fired = bool(sequence_status and sequence_status['satisfied'] and mconf_gate_ok)
+                trigger_reason = 'entry_sequence_completed'
+                wake_reason = 'monitor_only_entry_sequence_completed'
+                wake_episode = f"monitor_sequence:{sequence_status['witnesses'][0]['close_ms']}" if trig_fired else None
             was_trig_active = bool(self._monitor_trigger_active.get(mpid))
             self._monitor_trigger_active[mpid] = trig_fired
             if trig_fired:
                 wake_candidates.append({
-                    'plan_id': mpid, 'reason': 'monitor_only_promotion_review',
-                    'episode_key': 'monitor_only_trigger', 'from_state': 'MONITOR_ONLY',
+                    'plan_id': mpid, 'reason': wake_reason,
+                    'episode_key': wake_episode, 'from_state': 'MONITOR_ONLY',
                 })
                 actions.append({
-                    'plan_id': mpid, 'action': 'MONITOR_ONLY_WAKE', 'reason': 'trigger_expr_true',
+                    'plan_id': mpid, 'action': 'MONITOR_ONLY_WAKE', 'reason': trigger_reason,
                     'episode_duplicate': was_trig_active,
                 })
             else:
@@ -5223,6 +5304,8 @@ class Tier1Worker:
                 and compiler._expr_uses_capability_prefix(inv_expr, metrics_map, ('bar.', 'math.', 'v4.'))
                 and not compiler._expr_uses_capability_prefix(inv_expr, metrics_map, ('live.',))
             )
+            source_closed_invalidation = bool((plan.get('strategy_source') or {}).get('closed_invalidation'))
+            inv_uses_closed_only |= source_closed_invalidation
             eff_inv_px_lv = sat.get('hard_wick_invalidation_level') if inv_uses_closed_only else inv_lv
             inv_px = (eff_inv_px_lv is not None and ((price <= float(eff_inv_px_lv)) if prec['direction'] == 'long' else (price >= float(eff_inv_px_lv))))
             if inv_ast is True or inv_px:
@@ -5255,8 +5338,14 @@ class Tier1Worker:
                 prec['profile_tier'] = new_tier
             in_region = (rlo <= price <= rhi)
             conf_val = engine.eval_expr(plan.get('confirmation_expr'), metrics_map, view, now) if plan.get('confirmation_expr') else True
+            conf_mode = str(ep.get('confirmation_mode') or 'mandatory').lower()
+            sequence_status = self.hub.entry_sequence_status(plan, now)
+            sequence_ok = sequence_status is None or sequence_status['satisfied']
+            invalidation_available = not source_closed_invalidation or inv_ast is False
+            confirmation_ok = conf_val is True or conf_mode == 'advisory'
+            entry_gates_ok = sequence_ok and invalidation_available and confirmation_ok
             # Emit authored wake immediately only when the plan is NOT undergoing its initial activation transition.
-            will_activate = (prec['state'] in ('ARMED', 'CONDITION_SATISFIED') and in_region and conf_val is True)
+            will_activate = (prec['state'] in ('ARMED', 'CONDITION_SATISFIED') and in_region and entry_gates_ok)
             if pending_authored_wake:
                 if will_activate and not bool(wakes.get('wake_on_activation', False)):
                     actions.append({'plan_id': pid, 'action': 'WAKE_SUPPRESSED_ON_ACTIVATION', 'episode_duplicate': True})
@@ -5264,12 +5353,18 @@ class Tier1Worker:
                     wake_candidates.append({'plan_id': pid, 'reason': 'authored_wake_expr', 'episode_key': 'wake_expr'})
             # RC5-F02: Material contradictory confirmation on a resting order blocks unauthorized
             # new fills on the SAME tick AND subsequent ticks until validly reassessed or recovered!
-            conf_mode = str(ep.get('confirmation_mode') or 'mandatory').lower()
             allow_conf_recovery = bool(ep.get('allow_confirmation_recovery', True))
             wo_flag_key = f'working_order:{pid}'
             wo_flag = self.store.get_meta(wo_flag_key) or {} if prec['state'] == 'SIM_ORDER_SUBMITTED' else {}
             if prec['state'] == 'SIM_ORDER_SUBMITTED':
-                if conf_val is False:
+                # Pause once on a mandatory gate loss. On recovery, ignore
+                # bars printed during the paused interval, including across restart.
+                guarded_plan = sequence_status is not None or source_closed_invalidation
+                gate_was_blocked = bool(wo_flag.get('strategy_gate_blocked'))
+                if guarded_plan and not entry_gates_ok and not gate_was_blocked:
+                    wo_flag['strategy_gate_blocked'] = True
+                    self.store.set_meta(wo_flag_key, wo_flag, ts_ms=now)
+                if conf_val is False and conf_mode != 'advisory':
                     is_new_contradiction = not bool(wo_flag.get('confirmation_contradicted'))
                     if is_new_contradiction:
                         wo_flag['confirmation_contradicted'] = True
@@ -5339,10 +5434,28 @@ class Tier1Worker:
                         'episode_duplicate': True,
                     })
                     continue
-            # Already-submitted working passive order stays eligible for bar fill evaluation
-            if prec['state'] == 'SIM_ORDER_SUBMITTED' or (in_region and conf_val is True):
+                if guarded_plan and not entry_gates_ok:
+                    continue
+                if guarded_plan and gate_was_blocked:
+                    wo_flag['strategy_gate_blocked'] = False
+                    wo_flag['strategy_gate_resumed_ms'] = now
+                    self.store.set_meta(wo_flag_key, wo_flag, ts_ms=now)
+            # Legacy working orders may fill on qualified bar evidence after the
+            # activation quote ages out. Authored strategy guards remain live.
+            if prec['state'] == 'SIM_ORDER_SUBMITTED' or (entry_gates_ok and in_region):
                 if prec['state'] == 'ARMED':
-                    prec = self.store.transition_plan(pid, 'CONDITION_SATISFIED', expected_revision=prec['plan_revision'], reason='region_and_confirmation_met', profile_tier=new_tier, ts_ms=now)
+                    evidence = None
+                    if sequence_status:
+                        witnesses = sequence_status['witnesses']
+                        evidence = {
+                            'metrics': {'entry_sequence_satisfied': True},
+                            'source_refs': witnesses,
+                            'evidence_timestamps': {
+                                'observation_end_ms': witnesses[-1]['close_ms'],
+                                'available_ms': max(item['available_ms'] for item in witnesses),
+                            },
+                        }
+                    prec = self.store.transition_plan(pid, 'CONDITION_SATISFIED', expected_revision=prec['plan_revision'], reason='region_and_confirmation_met', profile_tier=new_tier, evidence=evidence, ts_ms=now)
                 if prec['state'] == 'CONDITION_SATISFIED':
                     prec = self.store.transition_plan(pid, 'ENTRY_ELIGIBLE', expected_revision=prec['plan_revision'], reason='entry_eligible', profile_tier='decision_critical', ts_ms=now)
                 entry_eligible_batch.append((prec, price, tk.get('bar')))
@@ -5537,7 +5650,8 @@ class Tier1Worker:
                             cand_bars = [tick_bar]
 
                         # F-01: Stop-limit trigger semantics — must trigger stop_trigger_price BEFORE limit fill!
-                        effective_activation_ms = int(wo['activated_ms'])
+                        eligibility_floor = int(wo.get('strategy_gate_resumed_ms') or wo['activated_ms'])
+                        effective_activation_ms = max(int(wo['activated_ms']), eligibility_floor)
                         if order_type == 'stop_limit':
                             trig_px = wo.get('stop_trigger_price')
                             if wo.get('stop_triggered_ms') is None:
@@ -5560,7 +5674,7 @@ class Tier1Worker:
                                 wo['stop_triggered_ms'] = now
                                 self.store.set_meta(wo_key, wo, ts_ms=now)
                                 actions.append({'plan_id': prec['plan_id'], 'action': 'stop_limit_triggered', 'stop_trigger_price': trig_px, 'triggered_ms': now})
-                            effective_activation_ms = int(wo['stop_triggered_ms'])
+                            effective_activation_ms = max(int(wo['stop_triggered_ms']), eligibility_floor)
 
                         if not cand_bars:
                             # WP1 1.04: Keep portfolio_reservations ACTIVE while waiting for bar evidence!
@@ -5779,16 +5893,30 @@ class C05Runtime:
                              v4_integrity_ok: bool = True, btc_eth_move_bps: Optional[float] = None,
                              has_1m_disambiguation: Optional[bool] = None,
                              benchmark_coverage: Optional[Dict[str, Dict[str, Any]]] = None,
-                             prior_verified_intervals: Optional[Dict[str, List[List[int]]]] = None) -> Dict[str, Any]:
+                             prior_verified_intervals: Optional[Dict[str, List[List[int]]]] = None,
+                             funding_events_by_symbol: Optional[Dict[str, List[Dict[str, Any]]]] = None) -> Dict[str, Any]:
         last_seen = self.store.get_meta('last_seen_ms', now_ms)
         rec_wm = self.store.get_meta('recovery_watermark_ms')
         eff_start = min(int(last_seen), int(rec_wm)) if rec_wm is not None else int(last_seen)
+        funding_schedules = {}
+        for symbol in {p['symbol'] for p in self.store.list_positions(status='OPEN')}:
+            retained = self.store.get_meta(f'funding_schedule:{symbol}')
+            current = self.hub.latest_funding(symbol)
+            eligible_schedules = [
+                evidence for evidence in (retained, current)
+                if isinstance(evidence, dict) and type(evidence.get('available_ms')) is int
+                and evidence['available_ms'] <= eff_start
+            ]
+            if eligible_schedules:
+                funding_schedules[symbol] = max(eligible_schedules, key=lambda evidence: evidence['available_ms'])
         return shadow_mod.recover_offline_gap(
             self.store, last_seen_ms=eff_start, now_ms=now_ms,
             bars_by_symbol=bars_by_symbol, v4_integrity_ok=v4_integrity_ok,
             btc_eth_move_bps=btc_eth_move_bps, has_1m_disambiguation=has_1m_disambiguation,
             benchmark_coverage=benchmark_coverage,
             prior_verified_intervals=prior_verified_intervals,
+            funding_events_by_symbol=funding_events_by_symbol,
+            funding_schedule_by_symbol=funding_schedules,
         )
 
     def status(self) -> Dict[str, Any]:

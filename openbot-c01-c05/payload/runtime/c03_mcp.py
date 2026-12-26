@@ -61,6 +61,7 @@ TOOL_EXAMPLES={
 def schema(required,properties):return {'type':'object','properties':properties,'required':required,'additionalProperties':False}
 
 TOOLS={
+'opportunity_discovery':('Compare all eligible futures by independent closed-evidence families. Retained rows are readable via inspect_result_table. Optional profile_handle qualifies a frozen value comparison for the covered symbols. Verify liquidity and alternatives before promotion.',schema([],{'preview_per_group':I,'profile_handle':S})),
 'capabilities':('Actual operation signatures, units and enabled capabilities.',schema([],{})),
 'context':('Compact operator-staged C01/C02 identity and evidence coverage. Read full narrative with context_text pages, or include_text=true if transport supports it.',schema([],{'include_text':B})),
 'context_text':('Read staged market_context, c02_output, c02_anticipation, c01_v131_context, c02_digest_sanitized or c01_catalyst_freshness narrative in newline-normalized character pages (raw hash preserved). Follow next_offset; read once and reuse.',schema(['name'],{'name':S,'offset':I,'limit':I})),
@@ -228,7 +229,7 @@ def dispatch(research,msg,*,from_cli=False):
     method=msg.get('method');params=msg.get('params') or {}
     if method=='initialize':
         requested=params.get('protocolVersion');version=requested if requested in ('2024-11-05','2025-03-26','2025-06-18') else '2025-03-26'
-        return {'protocolVersion':version,'capabilities':{'tools':{}},'serverInfo':{'name':'openbot-c03','version':'1.4.0-rc7-dev1'}}
+        return {'protocolVersion':version,'capabilities':{'tools':{}},'serverInfo':{'name':'openbot-c03','version':'1.4.0-rc7-dev2'}}
     if method=='ping':return {}
     if method=='tools/list':return {'tools':[{'name':n,'description':d,'inputSchema':s,'input_schema':s} for n,(d,s) in TOOLS.items() if n not in RETIRED_TOOLS and n not in HIDDEN_COMPAT_TOOLS]}
     if method=='tools/call':

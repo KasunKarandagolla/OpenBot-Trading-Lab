@@ -416,6 +416,17 @@ class RC6LiveCorrectivePatchTests(unittest.TestCase):
         received = []
         mode = {'status': 202}
 
+        def wait_for_webhook_idle(worker):
+            # Receiving HTTP and recording its durable outcome are separate
+            # asynchronous events. Wait until both have completed.
+            deadline = time.monotonic() + 5.0
+            while True:
+                with worker._webhook_lock:
+                    if not worker._inflight_webhooks:
+                        return
+                self.assertLess(time.monotonic(), deadline, 'webhook worker did not complete')
+                time.sleep(0.01)
+
         class HookHandler(BaseHTTPRequestHandler):
             def do_POST(self):
                 raw = self.rfile.read(int(self.headers.get('Content-Length', '0')))
@@ -466,7 +477,7 @@ class RC6LiveCorrectivePatchTests(unittest.TestCase):
 
                     # Single tick generates 6 eligible requests -> MUST fire EXACTLY ONE coalesced webhook POST!
                     r_burst = w.run_once(now_ms=t_burst)
-                    time.sleep(0.35)
+                    wait_for_webhook_idle(w)
                     pend6 = app.store.list_host_requests(statuses=('pending',))
                     self.assertEqual(len(pend6), 6)
                     self.assertEqual(len(received), 1)
@@ -531,7 +542,7 @@ class RC6LiveCorrectivePatchTests(unittest.TestCase):
                         cl_old = app.store.claim_host_request(rq_old['request_id'], claimant='jackal-c05-shared', ts_ms=t_act + 100)
                         if cl_old:
                             w.submit_host_response(rq_old['request_id'], {'action': 'continue', 'reason': 'clear', 'next_reassessment_in_ms': 3_600_000}, expected_claim_epoch=cl_old['claim_epoch'], now_ms=t_act + 200)
-                    time.sleep(0.2)
+                    wait_for_webhook_idle(w)
                     wh_base = len(received)
 
                     # Enqueue a P2 request (fresh plan), claim it (Thread 3 actively processing!)
@@ -542,19 +553,19 @@ class RC6LiveCorrectivePatchTests(unittest.TestCase):
                     app.hub.ingest_tick('SUIUSDT', last=2.05, bid=2.049, ask=2.051, observation_ms=t_act + 1000, available_ms=t_act + 1000)
                     e_p2_a = w.enqueue_tier3_for_host(pid_p2a, reason='authored_wake_expr', episode_key='act_p2_a', now_ms=t_act + 1000)
                     self.assertEqual(e_p2_a['status'], 'enqueued')
-                    time.sleep(0.25)
+                    wait_for_webhook_idle(w)
                     wh_after_p2a = len(received)
                     self.assertEqual(wh_after_p2a, wh_base + 1)
                     cl_p2a = app.store.claim_host_request(e_p2_a['request_id'], claimant='jackal-c05-shared', ts_ms=t_act + 1200)
                     # Another P2 arrives while P2 is claimed -> COALESCED (no redundant webhook!)
                     e_p2_b = w.enqueue_tier3_for_host(pid_p2b, reason='authored_wake_expr', episode_key='act_p2_b', now_ms=t_act + 1500)
                     self.assertEqual(e_p2_b['status'], 'enqueued')
-                    time.sleep(0.25)
+                    wait_for_webhook_idle(w)
                     self.assertEqual(len(received), wh_after_p2a)
                     # Now a P0 open-position urgent wake arrives while P2 is claimed -> P0 ESCALATES IMMEDIATELY!
                     e_p0 = w.enqueue_tier3_for_host(pid_open, reason='authored_wake_expr', episode_key='urgent_p0', now_ms=t_act + 2000)
                     self.assertEqual(e_p0['status'], 'enqueued')
-                    time.sleep(0.25)
+                    wait_for_webhook_idle(w)
                     self.assertEqual(len(received), wh_after_p2a + 1)
                     self.assertEqual(received[-1]['data']['priority'], 'P0')
 
@@ -564,7 +575,7 @@ class RC6LiveCorrectivePatchTests(unittest.TestCase):
                     w.submit_host_response(e_p0['request_id'], {'action': 'continue', 'reason': 'ok'}, expected_claim_epoch=cl_p0['claim_epoch'], now_ms=t_act + 3200)
                     wh_before_boundary = len(received)
                     rec_b = w.reconcile_webhook_notifications(now_ms=t_act + 3500)
-                    time.sleep(0.25)
+                    wait_for_webhook_idle(w)
                     self.assertTrue(rec_b['dispatched'])
                     self.assertTrue(rec_b['boundary_recovery'])
                     self.assertEqual(len(received), wh_before_boundary + 1)
@@ -577,7 +588,7 @@ class RC6LiveCorrectivePatchTests(unittest.TestCase):
                     mode['status'] = 503
                     app.hub.ingest_tick('WLDUSDT', last=0.264, bid=0.2639, ask=0.2641, observation_ms=t_fail, available_ms=t_fail)
                     e_503 = w.enqueue_tier3_for_host(pid_open, reason='authored_wake_expr', episode_key='fail_503_ep', now_ms=t_fail)
-                    time.sleep(0.25)
+                    wait_for_webhook_idle(w)
                     nst_503 = app.store.get_webhook_notification_state()
                     self.assertEqual(nst_503['consecutive_failures'], 1)
                     self.assertEqual(nst_503['last_http_status'], 503)
@@ -586,7 +597,7 @@ class RC6LiveCorrectivePatchTests(unittest.TestCase):
                     # Host returns 401 -> slower 60s auth backoff
                     mode['status'] = 401
                     w.reconcile_webhook_notifications(now_ms=t_fail + 20_000)
-                    time.sleep(0.25)
+                    wait_for_webhook_idle(w)
                     nst_401 = app.store.get_webhook_notification_state()
                     self.assertEqual(nst_401['last_http_status'], 401)
                     self.assertGreaterEqual(nst_401['next_retry_ms'], t_fail + 20_000 + 60_000)
@@ -598,7 +609,7 @@ class RC6LiveCorrectivePatchTests(unittest.TestCase):
                     w2 = wk.C05WorkerLoop(app2, webhook_url=url, webhook_secret='sec-rc6', agent_id='agent-jackal')
                     try:
                         rec_r = w2.reconcile_webhook_notifications(now_ms=nst_401['next_retry_ms'] + 1000)
-                        time.sleep(0.25)
+                        wait_for_webhook_idle(w2)
                         self.assertTrue(rec_r['dispatched'])
                         self.assertEqual(len(received), wh_before_restart + 1)
                         self.assertEqual(app2.store.get_webhook_notification_state()['consecutive_failures'], 0)

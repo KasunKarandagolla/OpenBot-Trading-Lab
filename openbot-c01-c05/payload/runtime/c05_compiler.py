@@ -22,9 +22,10 @@ import copy
 import hashlib
 import json
 import re
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
+from c04_conditions import validate_entry_sequence
 import c05_schema as ws1
 import c05_semantics as sem
 
@@ -316,7 +317,9 @@ def plan_compilation_batches(
                     'source_run_id': handover.get('source_run_id'),
                     'c04_run_id': handover.get('c04_run_id'),
                     'state_revision': handover.get('state_revision'),
+                    'source_cutoff_ms': handover.get('source_cutoff_ms'),
                     'decision_ms': handover.get('decision_ms'),
+                    'c04_published_ms': handover.get('published_ms'),
                     'live_output_dir': handover.get('live_output_dir'),
                     'live_handles': list(handover.get('live_handles') or ()),
                     'regime_context': copy.deepcopy(shared_regime_context or {}),
@@ -383,6 +386,8 @@ def validate_plan_v2(
     for forbidden_k in ('code', 'python_code', 'eval', 'exec', 'script', 'shell_cmd', 'sql'):
         if forbidden_k in plan:
             err(forbidden_k, 'arbitrary executable code is prohibited in V1/P04 plans')
+    if 'entry_sequence' in plan or 'sequence' in plan:
+        err('entry_sequence', 'ordered V2 confirmation must be inherited from the selected C04 scenario')
 
     # Non-prepare dispositions (monitor_only / suspend / reject) need rationale, not forced trade fields.
     if disp in ('suspend', 'reject'):
@@ -474,6 +479,33 @@ def validate_plan_v2(
                 ws1.expression(expr, metrics_map, expr_field, count)
             except ws1.ContractError as exc:
                 err(exc.item['path'], exc.item['message'])
+    source = plan.get('strategy_source')
+    if source is not None:
+        if not isinstance(source, dict) or source.get('schema') != 'openbot-c05-strategy-source-v1':
+            err('strategy_source', 'invalid inherited strategy source')
+        else:
+            if disp == 'prepare' and source.get('requires_scenario_selection'):
+                err('scenario_id', 'multi-scenario watch needs a new compilation with an explicit source scenario')
+            if plan.get('symbol') != source.get('symbol'):
+                err('symbol', 'cannot substitute a different C04 source instrument')
+            if disp == 'prepare' and source.get('direction') in ('long', 'short') and plan.get('direction') != source['direction']:
+                err('direction', 'preserve the direction of the selected C04 source scenario')
+            if source.get('scenario_id') is not None and plan.get('scenario_id') not in (None, source['scenario_id']):
+                err('scenario_id', 'cannot substitute a different C04 source scenario')
+            if source.get('entry_sequence') is not None:
+                cutoff = source.get('source_cutoff_ms')
+                start = source.get('sequence_start_ms')
+                if type(cutoff) is not int or type(start) is not int or not 0 <= cutoff <= start <= decision_ms:
+                    err('strategy_source', 'entry sequence requires an authoritative cutoff and publication clock no later than compilation')
+                try:
+                    validate_entry_sequence(source['entry_sequence'], sym)
+                except ValueError as exc:
+                    err('strategy_source.entry_sequence', str(exc))
+            closed = source.get('closed_invalidation')
+            if closed is not None and (not isinstance(closed, dict) or set(closed) != {'symbol', 'lane', 'level', 'direction'}):
+                err('strategy_source.closed_invalidation', 'invalid inherited closed-bar boundary')
+            else:
+                errors.extend(_closed_invalidation_errors(plan, metrics_map, closed))
     if isinstance(wakes, dict) and wakes.get('trigger_expr') is not None:
         try:
             ws1.expression(wakes['trigger_expr'], metrics_map, 'wake_triggers.trigger_expr', count)
@@ -506,6 +538,10 @@ def validate_plan_v2(
     else:
         if ep.get('style') not in ENTRY_STYLES:
             err('entry_policy.style', f'must be one of {sorted(ENTRY_STYLES)}')
+        if ep.get('confirmation_mode') not in (None, 'mandatory', 'advisory'):
+            err('entry_policy.confirmation_mode', 'expected mandatory or advisory')
+        if 'sequence' in ep or 'entry_sequence' in ep:
+            err('entry_policy.entry_sequence', 'ordered V2 confirmation must be inherited from the selected C04 scenario')
         try:
             rlo = _finite_pos(ep.get('region_low'), 'entry_policy.region_low')
             rhi = _finite_pos(ep.get('region_high'), 'entry_policy.region_high')
@@ -716,12 +752,13 @@ def render_capability_reference_card() -> str:
         "- Plan state (`lane: null`): `plan.remaining_r_ratio`, `plan.distance_to_entry_bps`.\n"
         "- Expression AST nodes (Kleene 3-valued; canonical decimal strings without trailing `.0`): `all`, `any`, `not`, `cmp` (`gt|gte|lt|lte|eq`), `between`, `cross` (closed lane), `consecutive_bars` (`metric`, `op`, `value`, `count` in 2..16; supported on closed `bar.*`, closed-bar `math.*`, and windowed `v4.*`; rejected on `live.*`/`snapshot.*`/`l2.*`/`plan.*`/`math.oi_change_fraction`), `after` (`at_ms`).\n"
         "- Semantic Fidelity Rules (no mandatory indicators; preserve professional discretion):\n"
-        "  1. Closed-bar discipline: when C04 specifies `observation_type: 'closed_bar'` (e.g. `1h`/`4h`), compile `bar.close` on that lane unless overriding explicitly with `semantic_override_reason`.\n"
+        "  1. Closed-bar discipline: when C04 specifies `observation_type: 'closed_bar'`, every invalidation path must preserve the exact instrument, timeframe and level using `bar.close`. Any catastrophic wick guard is a separate protective field.\n"
         "  2. Separate Entry Band vs Confirmation: `entry_policy.region_low/high` + `limit_price` govern price eligibility; NEVER duplicate `[region_low, region_high]` inside `confirmation_expr`.\n"
         "  3. Explicit windows & requirement: thesis-defining `v4.*`/`snapshot.*`/`l2.*` gates should specify `params.window_ms` and `required: true` (or declare `confirmation_mode: 'advisory'`).\n"
         "  4. Elastic repricing economics: enable `allow_elastic_repricing: true` only if repricing within `elastic_tolerance` remains above `min_remaining_r_ratio`.\n"
         "  5. Individualized clocks & priority: tailor `entry_expiry_ts`, `reassessment_deadline_ts`, and `position_management_horizon_ts` per thesis; assign distinct integer `priority_rank` (1 = highest) to competing `prepare` plans.\n"
-        "  6. Adaptive authority: author `worker_autonomy` (`contradiction_reassess_ms`, `wake_on_reprice_defer: false`) and `fallback_behavior` cleanly."
+        "  6. Adaptive authority: author `worker_autonomy` (`contradiction_reassess_ms`, `wake_on_reprice_defer: false`) and `fallback_behavior` cleanly.\n"
+        "  7. Select the exact C04 `scenario_id` for a multi-scenario prepare. The host preserves its `entry_sequence` in `strategy_source`; neither copy it into simultaneous predicates nor echo or edit `strategy_source`."
     )
 
 
@@ -749,6 +786,95 @@ def _expr_uses_capability_prefix(expr: Any, metrics_map: Dict[str, Dict[str, Any
         if isinstance(m, dict) and str(m.get('capability') or '').startswith(prefixes):
             return True
     return False
+
+
+def _selected_scenario(plan, opportunity):
+    scenarios = opportunity.get('scenarios') or []
+    sid = plan.get('scenario_id')
+    if sid is not None:
+        return next((item for item in scenarios if isinstance(item, dict) and item.get('scenario_id') == sid), None)
+    return scenarios[0] if len(scenarios) == 1 and isinstance(scenarios[0], dict) else None
+
+
+def _source_invalidation(opportunity, scenario):
+    source = (scenario or {}).get('invalidation') or {}
+    if source.get('observation_type') != 'closed_bar':
+        return None
+    return {
+        'symbol': opportunity.get('symbol'), 'lane': source.get('lane'), 'level': source.get('level'),
+        'direction': (scenario or {}).get('direction') or opportunity.get('direction'),
+    }
+
+
+def _closed_invalidation_errors(plan, metrics, source):
+    if not source:
+        return []
+    expression = plan.get('invalidation_expr')
+    if expression is None and plan.get('disposition') != 'prepare':
+        return []
+
+    def every_true_path_uses_bound_close(node):
+        if not isinstance(node, dict):
+            return False
+        kind = node.get('kind')
+        if kind in ('all', 'any'):
+            children = node.get('children') or ()
+            checks = (every_true_path_uses_bound_close(child) for child in children)
+            return bool(children) and (any(checks) if kind == 'all' else all(checks))
+        metric = metrics.get(node.get('metric'), {}) if isinstance(node.get('metric'), str) else {}
+        if (
+            kind not in ('cmp', 'consecutive_bars') or metric.get('capability') != 'bar.close'
+            or metric.get('symbol') != source['symbol'] or metric.get('lane') != source['lane']
+            or metric.get('required') is not True
+        ):
+            return False
+        if source.get('direction') == 'long' and node.get('op') not in ('lt', 'lte'):
+            return False
+        if source.get('direction') == 'short' and node.get('op') not in ('gt', 'gte'):
+            return False
+        if source.get('level') is None:
+            return True
+        try:
+            return Decimal(str(node.get('value'))) == Decimal(str(source['level']))
+        except (InvalidOperation, ValueError):
+            return False
+
+    # An ordinary live predicate would also reinstate Tier 1's numeric wick
+    # fallback. Keep the distinct optional hard_wick_invalidation_level instead.
+    if not _expr_uses_capability_prefix(expression, metrics, ('live.',)) and every_true_path_uses_bound_close(expression):
+        return []
+    return [{
+        'path': 'invalidation_expr',
+        'message': '[closed_bar_degraded_to_live_tick] preserve the required C04 bar.close predicate '
+                   f"on {source['symbol']} {source['lane']} at {source['level']} in every invalidation path",
+    }]
+
+
+def _inherit_strategy_source(proposal, opportunity, context):
+    if not isinstance(proposal, dict):
+        return proposal
+    proposal.pop('strategy_source', None)
+    if opportunity is None or proposal.get('disposition') in ('reject', 'suspend'):
+        return proposal
+    scenario = _selected_scenario(proposal, opportunity)
+    thesis = opportunity.get('thesis')
+    if scenario or thesis or opportunity.get('scenarios'):
+        authored_ms = context.get('decision_ms')
+        published_ms = context.get('c04_published_ms')
+        start_ms = max(authored_ms, published_ms) if type(authored_ms) is int and type(published_ms) is int else authored_ms
+        proposal['strategy_source'] = {
+            'schema': 'openbot-c05-strategy-source-v1',
+            'symbol': opportunity.get('symbol'),
+            'direction': (scenario or {}).get('direction') or opportunity.get('direction'),
+            'source_cutoff_ms': context.get('source_cutoff_ms'),
+            'sequence_start_ms': start_ms,
+            'scenario_id': (scenario or {}).get('scenario_id'),
+            'requires_scenario_selection': scenario is None and bool(opportunity.get('scenarios')),
+            'thesis': thesis[:600] if isinstance(thesis, str) else None,
+            'closed_invalidation': _source_invalidation(opportunity, scenario),
+            'entry_sequence': copy.deepcopy((scenario or {}).get('entry_sequence')),
+        }
+    return proposal
 
 
 def _expr_duplicates_entry_band(expr: Any, metrics_map: Dict[str, Dict[str, Any]], rlo: float, rhi: float) -> bool:
@@ -800,8 +926,8 @@ def check_c04_semantic_fidelity(
 ) -> Dict[str, List[Dict[str, str]]]:
     """Verify semantic fidelity between C04 opportunity intelligence and compiled C05 plan (WP4 4.10-4.19).
 
-    Allows professionally justified overrides via explicit `semantic_override_reason` /
-    `invalidation_override_reason` without forcing rigid templates.
+    Exact C04 closed invalidation remains a hard invariant. Diagnosed entry-band
+    conflation may still be explained through the existing semantic override.
     """
     errors: List[Dict[str, str]] = []
     warnings: List[Dict[str, str]] = []
@@ -812,26 +938,9 @@ def check_c04_semantic_fidelity(
     ep = plan.get('entry_policy') if isinstance(plan.get('entry_policy'), dict) else {}
     override_reason = str(plan.get('semantic_override_reason') or plan.get('invalidation_override_reason') or '').strip()
 
-    # 1. Closed-bar invalidation fidelity (4.12): catch LINKUSDT-style closed_bar -> live.last collapse
-    if isinstance(opportunity, dict) and plan.get('invalidation_expr') is not None:
-        sid = plan.get('scenario_id')
-        sc_list = opportunity.get('scenarios') or []
-        sc = next((s for s in sc_list if isinstance(s, dict) and s.get('scenario_id') == sid), None) if sid else (sc_list[0] if len(sc_list) == 1 and isinstance(sc_list[0], dict) else None)
-        inv_c04 = (sc.get('invalidation') if isinstance(sc, dict) else None) or {}
-        if isinstance(inv_c04, dict) and inv_c04.get('observation_type') == 'closed_bar':
-            c04_lane = inv_c04.get('lane') or '1h'
-            inv_expr = plan.get('invalidation_expr')
-            uses_live = _expr_uses_capability_prefix(inv_expr, metrics_map, ('live.',))
-            uses_closed = _expr_uses_capability_prefix(inv_expr, metrics_map, ('bar.', 'math.', 'v4.'))
-            if uses_live and not uses_closed and not override_reason:
-                errors.append({
-                    'path': 'invalidation_expr',
-                    'message': (
-                        f"[closed_bar_degraded_to_live_tick] C04 invalidation specifies observation_type='closed_bar' (lane={c04_lane!r}), "
-                        "but invalidation_expr uses only live.* ticks without bar.* closed-bar checks -> "
-                        f"compile bar.close on lane {c04_lane!r} (or supply explicit `semantic_override_reason` if overriding on new evidence)"
-                    ),
-                })
+    if isinstance(opportunity, dict) and 'strategy_source' not in plan:
+        source = _source_invalidation(opportunity, _selected_scenario(plan, opportunity))
+        errors.extend(_closed_invalidation_errors(plan, metrics_map, source))
 
     # 2. Entry band conflated inside confirmation_expr (4.15): prevents WLDUSDT 139x false confirmation_contradicted blocks
     if plan.get('disposition') == 'prepare' and plan.get('confirmation_expr') is not None:
@@ -888,10 +997,14 @@ def _binding_errors(prop: Dict[str, Any], opp_by_id: Dict[str, Dict[str, Any]], 
         matched_sc = next((s for s in scenarios if isinstance(s, dict) and s.get('scenario_id') == sid), None)
         if matched_sc is None:
             errs.append({'path': 'scenario_id', 'message': f'scenario_id {sid!r} not found under opportunity {oid!r}'})
+    elif len(scenarios) == 1 and isinstance(scenarios[0], dict):
+        matched_sc = scenarios[0]
     expected_dir = (matched_sc or {}).get('direction') or opp.get('direction')
     prop_dir = prop.get('direction')
     if prop_dir is not None and expected_dir in ('long', 'short') and prop_dir != expected_dir:
         errs.append({'path': 'direction', 'message': f'direction {prop_dir!r} contradicts authoritative {expected_dir!r}'})
+    if prop.get('disposition') == 'prepare' and opp.get('market_readiness') in ('invalidated', 'expired'):
+        errs.append({'path': 'disposition', 'message': 'invalidated or expired C04 thesis cannot prepare'})
     if eligible_handles is not None:
         for h in prop.get('live_evidence_handles') or ():
             if h not in eligible_handles:
@@ -957,6 +1070,7 @@ def compile_batch(
     for prop in proposals:
         cur = copy.deepcopy(prop)
         opp_match = opp_by_id.get(cur.get('opportunity_id')) if isinstance(cur, dict) else None
+        cur = _inherit_strategy_source(cur, opp_match, batch['shared_context'])
         res = validate_plan_v2(cur, bundle_id=bundle_id, decision_ms=decision_ms, config=cfg, direction=_expected_dir(cur))
         b_errs = _binding_errors(cur, opp_by_id, elig_set)
         fid = check_c04_semantic_fidelity(cur, opp_match)
@@ -966,6 +1080,7 @@ def compile_batch(
             attempt += 1
             cur = copy.deepcopy(repair_fn(cur, all_errs, copy.deepcopy(batch)))
             opp_match = opp_by_id.get(cur.get('opportunity_id')) if isinstance(cur, dict) else None
+            cur = _inherit_strategy_source(cur, opp_match, batch['shared_context'])
             res = validate_plan_v2(cur, bundle_id=bundle_id, decision_ms=decision_ms, config=cfg, direction=_expected_dir(cur))
             b_errs = _binding_errors(cur, opp_by_id, elig_set)
             fid = check_c04_semantic_fidelity(cur, opp_match)

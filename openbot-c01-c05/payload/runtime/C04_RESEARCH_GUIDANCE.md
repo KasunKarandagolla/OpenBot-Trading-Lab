@@ -31,6 +31,8 @@ Select a defensible prospective participation region with a clear reason and con
 
 Align **prose disposition with structured preparation status**: `watch_only` / reserve / conditional ideas must never be described or silently promoted as identical executable trade plans.
 
+Use a scenario's `entry_sequence` when order matters, with evidence-bound levels, exact closed lanes and a decision horizon for each stage. Develop a separate alternative only if structure, costs or the entry pathway genuinely differ. Keep qualitative evidence and contextual assumptions explicit, and retain a watch when an essential confirmation cannot be captured faithfully.
+
 Investigate adaptively: start from populated `candidate_dossiers` packets in `c04_handoff.json` and drill into raw artifacts only for anomalies. Escalate to direct vision (`frozen_chart`, `frozen_microstructure`) or justified live post-cutoff checks when marginal decision value justifies cost, and stop when marginal value is small relative to opportunity decay. Reconcile material visual observations numerically (`exact_checks`). Full-period specialist POC/VA requires `complete_reconciled`; `near_reconciled`, partial, timed-out, and discrepant remain distinct diagnostic states.
 
 ## Two-Book Structure, Temporal Wakes & Continuity

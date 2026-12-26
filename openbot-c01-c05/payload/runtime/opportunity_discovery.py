@@ -1,0 +1,263 @@
+"""Point-in-time features and independent, non-executable discovery ranks."""
+from collections import Counter
+from math import isfinite
+from statistics import median
+
+from c03_math import frozen_range_chronology, wilder_atr, window
+from comp01_core import IV_MS, vwap
+
+
+LANES = ("15m", "1h", "4h")
+SCHEMA = "openbot-opportunity-discovery-v1"
+FAMILY_INPUTS = {
+    "breakout_acceptance": ("price", "reference_high", "reference_low", "atr", "closes_above", "closes_below"),
+    "trend_continuation": ("return_pct", "efficiency"),
+    "compression_release": ("range_ratio", "prior_range_ratio", "return_pct", "volume_ratio"),
+    "failed_breakout": ("failed_high", "failed_low", "price", "atr", "reference_high", "reference_low"),
+    "vwap_reclaim": ("price", "previous_price", "frozen_vwap", "return_pct"),
+    "relative_strength": ("relative_pct", "return_pct"),
+    "flow_price_divergence": ("flow_delta_fraction", "flow_return_pct"),
+    "value_interaction": ("price", "profile_vah", "profile_val", "previous_price"),
+    "positioning_change": ("oi_change_pct", "return_pct"),
+}
+
+
+def number(value):
+    return type(value) in (int, float) and isfinite(value)
+
+
+def ratio(a, b):
+    return a / b if number(a) and number(b) and b > 0 else None
+
+
+def measure_lane(bars, *, lane, cutoff_ms):
+    """Use a 24-bar frozen reference and an 8-bar observation."""
+    step = IV_MS[lane]
+    seg, failure = window(bars, cutoff_ms, need=32)
+    if failure:
+        return {"status": failure["status"], "reason": failure.get("reason", "insufficient closed history")}
+    end = seg[-1]["ct"]
+    if end != ((cutoff_ms + 1) // step) * step - 1:
+        return {"status": "insufficient", "reason": "stale closed bar", "last_close_ms": end}
+    if any(row["ct"] != row["t"] + step - 1 or row["t"] % step for row in seg[-32:]):
+        return {"status": "invalid", "reason": "misaligned closed bars", "last_close_ms": end}
+    obs, ref = seg[-8:], seg[-32:-8]
+    chron = frozen_range_chronology(seg, cutoff_ms=cutoff_ms)
+    price, high, low = obs[-1]["c"], chron["ref_high"], chron["ref_low"]
+
+    def price_range(rows):
+        return max(r["h"] for r in rows) / min(r["l"] for r in rows) - 1
+
+    ranges = [price_range(ref[i:i + 8]) for i in (0, 8, 16)]
+    features = {
+        "price": price, "previous_price": obs[-2]["c"],
+        "return_pct": chron["obs_ret_pct"], "efficiency": chron["signed_efficiency"],
+        "atr": wilder_atr(seg, cutoff_ms=cutoff_ms).get("atr"),
+        "volume_ratio": ratio(sum(r["qv"] for r in obs), sum(r["qv"] for r in ref[-8:])),
+        "range_ratio": ratio(price_range(obs), median(ranges)),
+        "prior_range_ratio": ratio(ranges[-1], median(ranges[:2])),
+        "reference_high": high, "reference_low": low, "reference_close_ms": ref[-1]["ct"],
+        "closes_above": next((i for i, r in enumerate(reversed(obs)) if r["c"] <= high), len(obs)),
+        "closes_below": next((i for i, r in enumerate(reversed(obs)) if r["c"] >= low), len(obs)),
+        "failed_high": int(low < price < high and any(r["h"] > high for r in obs[:-1])),
+        "failed_low": int(low < price < high and any(r["l"] < low for r in obs[:-1])),
+    }
+    if all(number(r.get("v")) for r in ref):
+        features["frozen_vwap"] = vwap(ref, method="quote_base").get("vwap")
+    return {"status": "evaluated", "last_close_ms": end, "features": features}
+
+
+def aligned_relative_return(features, benchmark, *, close_ms, benchmark_close_ms):
+    a, b = features.get("return_pct"), benchmark.get("return_pct")
+    if close_ms == benchmark_close_ms and number(a) and number(b):
+        return a - b
+    return None
+
+
+def _nomination(family, f):
+    """Each family has its own witness, direction and rank."""
+    if family == "breakout_acceptance":
+        if f["closes_above"] >= 2 and f["price"] > f["reference_high"]:
+            displacement = ratio(f["price"] - f["reference_high"], f["atr"])
+            return f["closes_above"] + min(displacement or 0, 2) / 4, "long", "consecutive closes above frozen resistance"
+        if f["closes_below"] >= 2 and f["price"] < f["reference_low"]:
+            displacement = ratio(f["reference_low"] - f["price"], f["atr"])
+            return f["closes_below"] + min(displacement or 0, 2) / 4, "short", "consecutive closes below frozen support"
+        if f["atr"] > 0 and f["reference_low"] < f["price"] < f["reference_high"]:
+            up = (f["reference_high"] - f["price"]) / f["atr"]
+            down = (f["price"] - f["reference_low"]) / f["atr"]
+            if up < down and up <= 0.5:
+                return 1 - up, "long", "near frozen resistance, acceptance unconfirmed"
+            if down < up and down <= 0.5:
+                return 1 - down, "short", "near frozen support, acceptance unconfirmed"
+    if family == "trend_continuation":
+        efficiency = f["efficiency"]
+        if abs(efficiency) >= 0.55 and efficiency * f["return_pct"] > 0:
+            return abs(efficiency), "long" if efficiency > 0 else "short", "directional close path"
+    if family == "compression_release":
+        if f["prior_range_ratio"] <= 0.75 and f["range_ratio"] >= 1.25 and f["volume_ratio"] >= 1 and f["return_pct"]:
+            return f["range_ratio"], "long" if f["return_pct"] > 0 else "short", "range and volume expanded after a quiet reference window"
+    if family == "failed_breakout" and f["failed_high"] != f["failed_low"]:
+        distance = (f["reference_high"] - f["price"]) if f["failed_high"] else (f["price"] - f["reference_low"])
+        strength = ratio(distance, f["atr"])
+        if strength is not None and strength > 0:
+            return strength, "short" if f["failed_high"] else "long", "prior breach followed by a close inside frozen range"
+    if family == "vwap_reclaim" and f["frozen_vwap"] > 0:
+        if f["previous_price"] < f["frozen_vwap"] <= f["price"] and f["return_pct"] > 0:
+            return f["price"] / f["frozen_vwap"] - 1, "long", "closed reclaim of frozen quote/base VWAP"
+        if f["previous_price"] > f["frozen_vwap"] >= f["price"] and f["return_pct"] < 0:
+            return 1 - f["price"] / f["frozen_vwap"], "short", "closed loss of frozen quote/base VWAP"
+    if family == "relative_strength":
+        relative = f["relative_pct"]
+        if abs(relative) >= 0.25 and relative * f["return_pct"] > 0:
+            return abs(relative), "long" if relative > 0 else "short", "absolute and benchmark-relative returns agree"
+    if family == "flow_price_divergence":
+        delta = f["flow_delta_fraction"]
+        if abs(delta) >= 0.15 and delta * f["flow_return_pct"] < 0:
+            return abs(delta), "undetermined", "executed aggression and displacement disagree"
+    if family == "value_interaction" and 0 < f["profile_val"] < f["profile_vah"]:
+        if f["previous_price"] <= f["profile_vah"] < f["price"]:
+            return f["price"] / f["profile_vah"] - 1, "long", "close crossed above frozen value"
+        if f["previous_price"] >= f["profile_val"] > f["price"] > 0:
+            return f["profile_val"] / f["price"] - 1, "short", "close crossed below frozen value"
+    if family == "positioning_change" and f["return_pct"] and abs(f["oi_change_pct"]) >= 1:
+        return abs(f["oi_change_pct"]), "undetermined", "open interest changed alongside price"
+    return None
+
+
+def rank_population(rows, *, eligible_symbols, lanes, cutoff_ms):
+    """Preserve full denominators, rank within each family/lane/direction."""
+    symbols = sorted(set(eligible_symbols))
+    lanes = tuple(dict.fromkeys(lanes))
+    expected = {(s, lane) for s in symbols for lane in lanes}
+    by_key = {}
+    for row in rows:
+        key = (row["symbol"], row["lane"])
+        if key not in expected or key in by_key:
+            raise ValueError("population rows must have unique in-scope symbol/lane pairs")
+        by_key[key] = row
+    out, matches = [], {}
+    coverage = {lane: Counter() for lane in lanes}
+    families = {lane: {f: Counter(eligible=0, nominated=0, unavailable=0) for f in FAMILY_INPUTS} for lane in lanes}
+    for s, lane in sorted(expected):
+        row = dict(by_key.get((s, lane), {"symbol": s, "lane": lane, "status": "unavailable", "reason": "missing lane"}))
+        end = ((cutoff_ms + 1) // IV_MS[lane]) * IV_MS[lane] - 1
+        if row["status"] == "evaluated" and row.get("last_close_ms") != end:
+            row.update(status="insufficient", reason="stale, forming or unmatched close")
+            row.pop("features", None)
+        coverage[lane][row["status"]] += 1
+        features = row.get("features", {}) if row["status"] == "evaluated" else {}
+        nominations = {}
+        for family, fields in FAMILY_INPUTS.items():
+            counts = families[lane][family]
+            if not all(number(features.get(field)) for field in fields):
+                counts["unavailable"] += 1
+                continue
+            counts["eligible"] += 1
+            finding = _nomination(family, features)
+            if finding is not None:
+                strength, direction, reason = finding
+                item = {"strength": strength, "direction": direction, "reason": reason}
+                nominations[family] = item
+                matches.setdefault((lane, family, direction), []).append((s, item))
+                counts["nominated"] += 1
+        row["nominations"] = nominations
+        row["investigation_status"] = ("defer_price_evidence" if row["status"] != "evaluated" else
+                                       "compare_and_check_liquidity" if nominations else "no_family_match")
+        out.append(row)
+    for peers in matches.values():
+        peers.sort(key=lambda pair: (-pair[1]["strength"], pair[0]))
+        previous, rank = None, 0
+        for position, (_, item) in enumerate(peers, 1):
+            if item["strength"] != previous:
+                previous, rank = item["strength"], position
+            item["rank"] = rank
+    return {
+        "schema": SCHEMA, "cutoff_ms": cutoff_ms, "eligible_symbols": len(symbols),
+        "processed_symbols": len({r["symbol"] for r in out if r["status"] == "evaluated"}),
+        "lane_coverage": {lane: {"requested": len(symbols), **counts} for lane, counts in coverage.items()},
+        "family_coverage": {lane: {f: dict(c) for f, c in counters.items()} for lane, counters in families.items()},
+        "rows": out,
+    }
+
+
+def investigation_preview(population, limit=3):
+    groups = {}
+    for row in population["rows"]:
+        for family, nomination in row["nominations"].items():
+            key = (row["lane"], family, nomination["direction"])
+            groups.setdefault(key, []).append({"symbol": row["symbol"], **nomination})
+    return [
+        {"lane": lane, "family": family, "direction": direction,
+         "leaders": sorted(items, key=lambda item: (item["rank"], item["symbol"]))[:limit],
+         "omitted": max(0, len(items) - limit)}
+        for (lane, family, direction), items in sorted(groups.items())
+    ]
+
+
+def collector_window_facts(card):
+    """Compact view of a qualified V4 aggregate and its exact proof reference."""
+    timing = {key: card.get(key) for key in (
+        "start_ms", "end_ms", "availability_ms", "retrieved_after_cutoff",
+        "observed_minutes", "expected_minutes", "proof_sha256", "quality",
+    )}
+    if (card.get("status") != "evaluated" or
+            card.get("source_class") != "collector_v4_binance_usdm_aggtrade" or
+            card.get("availability_known") is not True or type(card.get("availability_ms")) is not int or
+            not card.get("proof_sha256") or card.get("observed_minutes") != card.get("expected_minutes") or
+            card.get("partial_reasons") or card.get("cross_boot_overlap") or card.get("gaps_in_window")):
+        return {"status": "unavailable", **timing, "reason": card.get("reason") or "window is incomplete or unqualified"}
+    delta = card.get("delta_fraction")
+    first, last = card.get("first_open_display"), card.get("last_close_display")
+    displacement = ratio(last, first)
+    return {
+        "status": "evaluated", **timing,
+        "delta_fraction": ratio(*delta) if isinstance(delta, (list, tuple)) and len(delta) == 2 else None,
+        "return_pct": 100 * (displacement - 1) if displacement is not None else None,
+        "executed_vwap_price": card.get("vwap_price_display"),
+        "value": card.get("profile_prices_display"),
+        "footprint": card.get("footprint_imbalance_summary"),
+        "extreme_aggression": card.get("extreme_aggression_summary"),
+        "interpretation_limit": "Observed aggregate flow. Level summaries carry no trade ordering, hidden-liquidity or execution inference.",
+    }
+
+
+def validate_comparison(decisions, *, symbols, load, run_id, cutoff_ms, manifest_sha256):
+    """Validate submitted comparison citations without attributing model comprehension."""
+    if not isinstance(decisions, list) or len(decisions) > 48:
+        raise ValueError("comparative_decisions must contain up to 48 dispositions")
+    seen, checked, by_handle = set(), [], {}
+    for decision in decisions:
+        if not isinstance(decision, dict):
+            raise ValueError("comparison disposition must be an object")
+        symbol, disposition = decision.get("symbol"), decision.get("disposition")
+        if not isinstance(symbol, str) or symbol not in symbols or symbol in seen:
+            raise ValueError("comparison requires unique eligible symbols")
+        if disposition not in ("develop", "monitor", "reserve", "reject", "defer"):
+            raise ValueError("invalid comparison disposition")
+        reason, rival = decision.get("reason"), decision.get("alternative")
+        if not all(isinstance(text, str) and text.strip() and len(text) <= 600 for text in (reason, rival)):
+            raise ValueError("comparison requires a bounded reason and alternative")
+        handles = decision.get("evidence_handles")
+        if not isinstance(handles, list) or not 1 <= len(handles) <= 8:
+            raise ValueError("comparison requires 1 to 8 decision evidence handles")
+        covers_symbol = False
+        for handle in handles:
+            if not isinstance(handle, str):
+                raise ValueError("decision evidence handle must be text")
+            if handle not in by_handle:
+                artifact = load(handle)
+                provenance = artifact["provenance"]
+                if (provenance.get("run_id"), provenance.get("cutoff_ms"), provenance.get("manifest_sha256")) != (
+                    run_id, cutoff_ms, manifest_sha256,
+                ):
+                    raise ValueError("comparison evidence does not match run and cutoff")
+                by_handle[handle] = {r.get("symbol") for r in artifact["rows"] if isinstance(r, dict)}
+            covers_symbol |= symbol in by_handle[handle]
+        if not covers_symbol:
+            raise ValueError("comparison evidence must include the named symbol")
+        seen.add(symbol)
+        checked.append({"symbol": symbol, "disposition": disposition, "reason": reason, "alternative": rival,
+                        "evidence_handles": list(dict.fromkeys(handles)),
+                        "attribution": "cited by decision author; material influence not independently observed"})
+    return checked

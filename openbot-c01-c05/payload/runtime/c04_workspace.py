@@ -673,6 +673,15 @@ class C04Workspace:
             if op=='flow_breadth':
                 if not h:raise ValueError('flow_breadth requires handle_id')
                 return _lineage_finish(am.v4_flow_breadth(_load(h).get('rows') or [],cohorts=a.get('cohorts')))
+            if op=='window_facts':
+                if not h or not sym:raise ValueError('window_facts requires handle_id and symbol')
+                from opportunity_discovery import collector_window_facts
+                cards=[r for r in (_load(h).get('rows') or []) if r.get('symbol')==sym]
+                if len(cards)!=1:raise ValueError('window_facts requires one matching Collector V4 card')
+                facts=collector_window_facts(cards[0])
+                if facts['status']=='evaluated':
+                    facts['status']='ok'
+                return _lineage_finish(facts)
             if op=='delta_displacement':
                 if not h or a.get('first_open') is None or a.get('last_close') is None:raise ValueError('delta_displacement requires handle_id, first_open, last_close')
                 rows=_load(h).get('rows') or []

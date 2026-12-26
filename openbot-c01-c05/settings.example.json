@@ -6,6 +6,7 @@
   "use_market_cache_v2": true,
   "collector_enabled": true,
   "collector_v4_path": null,
+  "comparative_discovery_required": true,
   "c05_shadow_enabled": true,
   "c05_live_enabled": true,
   "execution_authorized": false,

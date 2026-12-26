@@ -26,12 +26,12 @@ import intelligence_state as ist
 import market_cache as mc
 from active_research_lock import acquire_lease, verify_lease, renew_lease, release_lease, inspect_lease
 
-VERSION='1.4.0-rc7-dev1'  # Runtime version
-RELEASE_ID='1.4.0-rc7-dev1'  # Upgraded C01-C05 Architecture D release identity
+VERSION='1.4.0-rc7-dev2'  # Runtime version
+RELEASE_ID='1.4.0-rc7-dev2'  # Upgraded C01-C05 Architecture D release identity
 _ROOT_DIR=Path(__file__).resolve().parents[1]
 # Immutable install nests runtime under <root>/releases/<version>; legacy layouts differ.
 _SETTINGS_ROOT=_ROOT_DIR.parent.parent if _ROOT_DIR.parent.name=='releases' else _ROOT_DIR
-DEFAULT_SETTINGS=_SETTINGS_ROOT/'settings.1.4.0-rc7-dev1.json'
+DEFAULT_SETTINGS=_SETTINGS_ROOT/'settings.1.4.0-rc7-dev2.json'
 RUN_RE=re.compile(r'^research-[0-9]{8}T[0-9]{6}Z-[a-f0-9]{8}$')
 
 def now_ms():return int(time.time()*1000)
@@ -148,9 +148,12 @@ def _state_dir(s):
         return p.resolve()
     return (Path(s['runs_dir']).resolve().parent/'state')
 
-def start(s,authorized=False,*,scope=None,target_symbols=None,request_text='Perform fresh market research.',lock_mode=None,controlling_pid=None,owner_override=False,override_reason=None,min_fencing_generation=None):
+def start(s,authorized=False,*,scope=None,target_symbols=None,request_text='Perform fresh market research.',lock_mode=None,controlling_pid=None,owner_override=False,override_reason=None,min_fencing_generation=None,dynamic_candidate_id=None):
     if not authorized or not s['public_network_authorized']:raise PermissionError('owner public read-only authorization required')
     eff_lock_mode=lock_mode or s.get('research_lock_mode','production')
+    if dynamic_candidate_id is not None:
+        if not _use_v2_cache(s) or eff_lock_mode!='production' or owner_override or scope not in (None,'targeted') or target_symbols:
+            raise ValueError('dynamic focus requires the normal fenced cache path and supplies its own target')
     st_lock_dir=_state_dir(s)
     run_id='research-'+datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')+'-'+uuid.uuid4().hex[:8]
     lease=acquire_lease(
@@ -165,8 +168,15 @@ def start(s,authorized=False,*,scope=None,target_symbols=None,request_text='Perf
         override_reason=override_reason,
         min_fencing_generation=min_fencing_generation,
     )
+    candidate=None
     try:
-        res=_start_locked(s,run_id=run_id,scope=scope,target_symbols=target_symbols,request_text=request_text,lease=lease)
+        if dynamic_candidate_id is not None:
+            from dynamic_discovery import claim
+            if lease is None:raise ValueError('dynamic focus requires an active research lease')
+            candidate=claim(st_lock_dir,dynamic_candidate_id,run_id=run_id,now_ms=now_ms())
+            scope,target_symbols='targeted',[candidate['symbol']]
+        focus = {'dynamic_candidate':candidate} if candidate is not None else {}
+        res=_start_locked(s,run_id=run_id,scope=scope,target_symbols=target_symbols,request_text=request_text,lease=lease,**focus)
         if lease is not None:
             renew_lease(st_lock_dir,lease_token=lease['lease_token'],fencing_generation=lease['fencing_generation'],run_id=run_id,phase='c01_ready')
             res['lease_token']=lease['lease_token']
@@ -175,6 +185,8 @@ def start(s,authorized=False,*,scope=None,target_symbols=None,request_text='Perf
     except BaseException:
         if lease is not None:
             release_lease(st_lock_dir,lease_token=lease['lease_token'],fencing_generation=lease['fencing_generation'],run_id=run_id,reason='start_failed')
+        if candidate is not None:
+            _resolve_dynamic_candidate(s,{'dynamic_candidate':candidate,'run_id':run_id},'pending_investigation')
         raise
 
 
@@ -215,7 +227,7 @@ def prior_reference_membership(s,*,before_cutoff_ms):
     return max(candidates,key=lambda x:x[:2])[2] if candidates else None
 
 
-def _start_locked(s,*,run_id,scope=None,target_symbols=None,request_text='Perform fresh market research.',lease=None):
+def _start_locked(s,*,run_id,scope=None,target_symbols=None,request_text='Perform fresh market research.',lease=None,dynamic_candidate=None):
     worker=qualified_worker(s)
     root=Path(s['runs_dir']).resolve();root.mkdir(parents=True,exist_ok=True)
     prior=prior_run(s)
@@ -223,6 +235,8 @@ def _start_locked(s,*,run_id,scope=None,target_symbols=None,request_text='Perfor
     use_v2=_use_v2_cache(s)
     prior_state_rev=0
     update(run,schema='openbot-research-run-v2' if use_v2 else 'openbot-research-run-v1',release=RELEASE_ID,runtime_version=VERSION,run_id=run_id,status='acquiring',started_ms=now_ms(),prior=prior,requested_scope=scope,target_symbols=target_symbols,lease_token=(lease or {}).get('lease_token'),fencing_generation=(lease or {}).get('fencing_generation'))
+    if dynamic_candidate is not None:
+        update(run,dynamic_candidate=dynamic_candidate)
     try:
         caps={}  # Authenticated Basis uses its own persistent daily ledger, not native run limits.
         extra_cfg={}
@@ -285,24 +299,6 @@ def _start_locked(s,*,run_id,scope=None,target_symbols=None,request_text='Perfor
             validate_report_files(ev.resolve(),rep)
             man=owner/'manifest.json';receipt=owner/'acquisition_receipt.json'
             prepare_c01_live(ev,man,'universe',run_id,ev/'acquisition_report.json',receipt,forbidden_parents=(research,))
-        # Explicit owner activation preserves legacy replay without making the new contract model-optional.
-        enabled=s.get('c01_c02_v131_enabled',False)
-        c01_v131_path=None;c02_digest_sanitized_path=None;prior_c02=None
-        if enabled:
-            from c01_c02_context import build_c01_v131_context_bundle
-            prior_c02=prior_c02_carryover(s,before_cutoff_ms=rep['cutoff_ms'])
-            # Canonical Evidence rejects incorrect receipts, stale bars and digest mismatches.
-            # Data insufficiency is returned as coverage/status, never swallowed as success.
-            old_cohort=prior_reference_membership(s,before_cutoff_ms=rep['cutoff_ms'])
-            v131=build_c01_v131_context_bundle(ev,man,cutoff_ms=rep['cutoff_ms'],receipt=receipt,
-                expected_run_id=run_id,prior_cohort_symbols=old_cohort,min_turnover_usdt=s.get('c01_reference_turnover_usdt',20_000_000),sync_scope=rep.get('sync_scope') or scope or 'legacy_acquisition')
-            c01_v131_path=owner/'c01_v131_context.json';write_json(c01_v131_path,v131['context_bundle'])
-            membership=owner/'c01_reference_membership.json';write_json(membership,{'source_run_id':run_id,'cutoff_ms':rep['cutoff_ms'],'symbols':v131['reference_cohort_symbols']})
-            extra_cfg.update(c01_c02_v131_enabled=True,c01_v131_context=str(c01_v131_path),c01_v131_context_sha256=digest(c01_v131_path),c01_v131_context_available_ms=now_ms(),
-                             c01_reference_membership=str(membership),c01_reference_membership_sha256=digest(membership),prior_c02_carryover=prior_c02,sync_scope=rep.get('sync_scope') or scope or 'legacy_acquisition')
-            if v131['sanitized_digest'] is not None:
-                c02_digest_sanitized_path=owner/'c02_digest_sanitized.json';write_json(c02_digest_sanitized_path,v131['sanitized_digest'])
-                extra_cfg.update(c02_digest_sanitized=str(c02_digest_sanitized_path),c02_digest_sanitized_sha256=digest(c02_digest_sanitized_path),c02_digest_sanitized_available_ms=now_ms())
         if s.get('collector_enabled') is True:
             from collector_evidence import bind,cache_path
             if s.get('collector_v4_path'):
@@ -318,8 +314,39 @@ def _start_locked(s,*,run_id,scope=None,target_symbols=None,request_text='Perfor
                 collector_cache_path=str(cp),
                 collector_binding=binding,
             )
+        # Explicit owner activation preserves legacy replay without making the new contract model-optional.
+        enabled=s.get('c01_c02_v131_enabled',False)
+        c01_v131_path=None;c02_digest_sanitized_path=None;prior_c02=None
+        if enabled:
+            from c01_c02_context import build_c01_v131_context_bundle
+            prior_c02=prior_c02_carryover(s,before_cutoff_ms=rep['cutoff_ms'])
+            # Canonical Evidence rejects incorrect receipts, stale bars and digest mismatches.
+            # Data insufficiency is returned as coverage/status, never swallowed as success.
+            old_cohort=prior_reference_membership(s,before_cutoff_ms=rep['cutoff_ms'])
+            v131=build_c01_v131_context_bundle(ev,man,cutoff_ms=rep['cutoff_ms'],receipt=receipt,
+                expected_run_id=run_id,prior_cohort_symbols=old_cohort,min_turnover_usdt=s.get('c01_reference_turnover_usdt',20_000_000),sync_scope=rep.get('sync_scope') or scope or 'legacy_acquisition')
+            if extra_cfg.get('collector_v4_path'):
+                from collector_evidence import query as query_collector
+                from opportunity_discovery import collector_window_facts
+                cutoff = rep['cutoff_ms']
+                end = ((cutoff + 1) // (15 * 60_000)) * (15 * 60_000)
+                qualified = {symbol: {} for symbol in ('BTCUSDT','ETHUSDT')}
+                if end >= 3_600_000:
+                    for lane in ('flow','profile'):
+                        for card in query_collector(str(cp), binding, list(qualified), lane, end - 3_600_000, end, cutoff):
+                            qualified[card['symbol']][lane] = collector_window_facts(card)
+                v131['context_bundle']['benchmark_collector'] = qualified
+            c01_v131_path=owner/'c01_v131_context.json';write_json(c01_v131_path,v131['context_bundle'])
+            membership=owner/'c01_reference_membership.json';write_json(membership,{'source_run_id':run_id,'cutoff_ms':rep['cutoff_ms'],'symbols':v131['reference_cohort_symbols']})
+            extra_cfg.update(c01_c02_v131_enabled=True,c01_v131_context=str(c01_v131_path),c01_v131_context_sha256=digest(c01_v131_path),c01_v131_context_available_ms=now_ms(),
+                             c01_reference_membership=str(membership),c01_reference_membership_sha256=digest(membership),prior_c02_carryover=prior_c02,sync_scope=rep.get('sync_scope') or scope or 'legacy_acquisition')
+            if v131['sanitized_digest'] is not None:
+                c02_digest_sanitized_path=owner/'c02_digest_sanitized.json';write_json(c02_digest_sanitized_path,v131['sanitized_digest'])
+                extra_cfg.update(c02_digest_sanitized=str(c02_digest_sanitized_path),c02_digest_sanitized_sha256=digest(c02_digest_sanitized_path),c02_digest_sanitized_available_ms=now_ms())
         # Basis is permanently retired from active runtime dependencies regardless of legacy settings.
-        cfg=dict(run_id=run_id,manifest=str(man),acquisition_receipt=str(receipt),output_dir=str(out),intellectual_arm='enhanced',native_enabled=True,native_max_attempts=s['run_max_attempts'],native_weight_cap=s['weight_cap'],native_workers=s['workers'],acquisition_ledger=str(ledger),run_max_attempts=s['run_max_attempts'],domain_caps=caps,basis_enabled=False,basis_retired=True,basis_qualified_tools=[],basis_policy=None,basis_private_root=str(s.get('basis_private_root') or root.parent/'basis_private'),**extra_cfg,**worker)
+        cfg=dict(run_id=run_id,manifest=str(man),acquisition_receipt=str(receipt),output_dir=str(out),intellectual_arm='enhanced',native_enabled=True,native_max_attempts=s['run_max_attempts'],native_weight_cap=s['weight_cap'],native_workers=s['workers'],acquisition_ledger=str(ledger),run_max_attempts=s['run_max_attempts'],domain_caps=caps,basis_enabled=False,basis_retired=True,basis_qualified_tools=[],basis_policy=None,basis_private_root=str(s.get('basis_private_root') or root.parent/'basis_private'),comparative_discovery_required=s.get('comparative_discovery_required',False),**extra_cfg,**worker)
+        if dynamic_candidate is not None:
+            cfg['dynamic_candidate']=dynamic_candidate
         write_json(config_path(run,'c01'),cfg)
         r=Research(cfg)
         try:header=r.evidence_summary()
@@ -363,9 +390,14 @@ def attach(s,run_id):
                     if digest(prior_p)!=prior_info['c02_anticipation_sha256']:raise ValueError('prior C02 changed')
                     prior_payload=read(prior_p)
                 kwargs=dict(source_run_id=run_id,cutoff_ms=st['cutoff_ms'],context_sha256=cfg['c01_v131_context_sha256'],context=ctx,prior=prior_payload)
-            c02_val=validate_c02_anticipation(c02_payload,**kwargs)
-            if not c02_val['valid']:raise ValueError('Invalid C02_ANTICIPATION.json: '+'; '.join(c02_val['errors']))
-            c02_text=render_c02_output_md(c02_payload)
+            from diagnostic_spans import SpanRecorder
+            with SpanRecorder(owner/'research_task_spans.jsonl',run_id=run_id,component='C02').span(
+                'seal_anticipation',stage='c02_artifact_validation',
+                meta={'host_model_time':'unattributed','scope':'local_validation_and_rendering'},
+            ):
+                c02_val=validate_c02_anticipation(c02_payload,**kwargs)
+                if not c02_val['valid']:raise ValueError('Invalid C02_ANTICIPATION.json: '+'; '.join(c02_val['errors']))
+                c02_text=render_c02_output_md(c02_payload)
             if enabled:
                 narrative=re.sub(r'<!-- c01-v131-context:start -->.*?<!-- c01-v131-context:end -->','',narrative,flags=re.S)
                 narrative=narrative.rstrip()+'\n\n'+render_c01_context_md(ctx)
@@ -615,6 +647,8 @@ def _emit_research_diagnostics(run, run_id, st, out, prov, acq_rep, handover_pat
                 'handover_priority_count': len(ho_priority),
                 'handover_reserve_count': len(ho_reserve),
                 'handover_total_count': len(ho_priority) + len(ho_reserve),
+                'comparison': ((prov or {}).get('independent_discovery') or {}).get('audit', {}).get('comparative_population'),
+                'comparison_decisions_count': len(((prov or {}).get('independent_discovery') or {}).get('audit', {}).get('comparative_decisions') or []),
             },
             'handle_utilization': {
                 'handles_created_count': len(all_result_handles),
@@ -714,6 +748,18 @@ def finish(s,run_id,partial=False,degraded=False,*,release_lease_on_finish=None,
                 expected_eligible_coin=acq_rep.get('eligible_coin_count'),
                 known_symbols=known_syms,
             )
+            audit=((prov.get('independent_discovery') or {}).get('audit') or {})
+            compared={item['symbol']:item['disposition'] for item in audit.get('comparative_decisions') or ()}
+            if compared:
+                transfer_policy={'priority':{'develop'},'reserve':{'reserve','monitor','develop'}}
+                transfers={}
+                for tier, acceptable in transfer_policy.items():
+                    names={item['symbol'] for item in ho_obj.get(tier) or ()}
+                    contradicted={symbol for symbol in names & compared.keys() if compared[symbol] not in acceptable}
+                    if contradicted:
+                        raise ValueError(f"comparison conflicts with {tier} handover for {', '.join(sorted(contradicted))}")
+                    transfers[tier]={'compared':len(names & compared.keys()),'comparison_unreported':len(names - compared.keys())}
+                handover_info={**handover_info,'comparison_transfer':transfers}
             # v1.3: evidence-qualified dossier transfer gate (declared dossiers only).
             if any(isinstance(it,dict) and it.get('dossier_handles') is not None for tier in ('priority','reserve') for it in (ho_obj.get(tier) or ())):
                 from c03_dossier import qualify_candidate_dossiers
@@ -912,6 +958,18 @@ def finish(s,run_id,partial=False,degraded=False,*,release_lease_on_finish=None,
         except Exception:
             pass
         st=update(run,status=status,finished_ms=fin_ms,report_sha256=digest(report),report_evidence_sha256=digest(out/'report_evidence.json'),report=str(report),observations=observations,handover=handover_info,run_manifest='run_manifest.json' if (snapshot_manifest or (run/'run_manifest.json').is_file()) else None,intelligence_state=state_pub_info,limitations_note='Publication integrity only; prose accuracy, capability scope and market relevance require evaluation.')
+        if st.get('dynamic_candidate'):
+            symbol=st['dynamic_candidate']['symbol']
+            priority=read(handover_path).get('priority',[]) if handover_info else []
+            decision='monitor_only'
+            if not (partial or degraded):
+                if any(item['symbol']==symbol for item in priority):
+                    decision='promoted'
+                elif audit.get('comparative_decisions') and any(
+                    item['symbol']==symbol and item['disposition']=='reject' for item in audit['comparative_decisions']
+                ):
+                    decision='rejected'
+            st=update(run,dynamic_queue_result=_resolve_dynamic_candidate(s,st,decision))
         rdiag_p=_emit_research_diagnostics(run,run_id,st,out,prov,acq_rep,handover_path,all_result_handles,fin_ms)
         if rdiag_p is not None:
             st=update(run,research_diagnostics_path=rdiag_p)
@@ -934,6 +992,15 @@ def finish(s,run_id,partial=False,degraded=False,*,release_lease_on_finish=None,
                 renew_lease(_state_dir(s),lease_token=st['lease_token'],fencing_generation=st.get('fencing_generation'),run_id=run_id,phase='c03_published_c04_pending')
         return st
 
+def _resolve_dynamic_candidate(s,state,status):
+    from dynamic_discovery import complete
+    try:
+        applied=complete(_state_dir(s),state['dynamic_candidate']['id'],run_id=state['run_id'],status=status,now_ms=now_ms())
+    except (OSError,ValueError):
+        return {'status':'queue_update_failed','publication_status_unchanged':True}
+    return {'status':status if applied else 'claim_obsolete'}
+
+
 def abort_run(s,run_id,*,reason='interrupted_by_owner',owner_override=False):
     """Safely terminate an interrupted research session and release its global lease."""
     run=run_dir(s,run_id);owner=run/'owner'
@@ -941,6 +1008,8 @@ def abort_run(s,run_id,*,reason='interrupted_by_owner',owner_override=False):
         st=read(state_path(run))
         rel=release_lease(_state_dir(s),lease_token=st.get('lease_token'),fencing_generation=st.get('fencing_generation'),run_id=run_id,reason=reason,owner_override=owner_override)
         st=update(run,status='aborted',aborted_ms=now_ms(),abort_reason=reason,lease_release=rel)
+        if st.get('dynamic_candidate'):
+            st=update(run,dynamic_queue_result=_resolve_dynamic_candidate(s,st,'pending_investigation'))
         return st
 
 def main():
@@ -948,12 +1017,14 @@ def main():
     b=sub.add_parser('start');b.add_argument('--authorize-public-network',action='store_true',required=True)
     b.add_argument('--scope',choices=('complete','partial','targeted'))
     b.add_argument('--symbols',nargs='+')
+    b.add_argument('--dynamic-candidate',help='Claim one local discovery candidate through normal research fencing and authorization')
     b.add_argument('--request-text',default='Perform fresh market research.')
     b.add_argument('--controlling-pid',type=int)
     b.add_argument('--owner-override',action='store_true')
     b.add_argument('--override-reason')
     b.add_argument('--min-fencing-generation',type=int)
     sub.add_parser('lease-status')
+    sub.add_parser('dynamic-status',help='Read the bounded local opportunity queue')
     ab=sub.add_parser('abort');ab.add_argument('--run-id',required=True);ab.add_argument('--reason',default='aborted_owner');ab.add_argument('--owner-override',action='store_true')
     for name in ('attach','finish','status','revalidate','observe-published'):
         sp=sub.add_parser(name);sp.add_argument('--run-id',required=True)
@@ -965,8 +1036,12 @@ def main():
         if name in ('revalidate','observe-published'):
             sp.add_argument('--symbols',nargs='+',required=True);sp.add_argument('--lanes',nargs='+',choices=LANES);sp.add_argument('--depth',type=int);sp.add_argument('--authorize-public-network',action='store_true',required=True)
     a=p.parse_args();s=settings(a.settings)
-    if a.cmd=='start':out=start(s,a.authorize_public_network,scope=a.scope,target_symbols=a.symbols,request_text=a.request_text,controlling_pid=a.controlling_pid,owner_override=a.owner_override,override_reason=a.override_reason,min_fencing_generation=a.min_fencing_generation)
+    if a.cmd=='start':out=start(s,a.authorize_public_network,scope=a.scope,target_symbols=a.symbols,request_text=a.request_text,controlling_pid=a.controlling_pid,owner_override=a.owner_override,override_reason=a.override_reason,min_fencing_generation=a.min_fencing_generation,dynamic_candidate_id=a.dynamic_candidate)
     elif a.cmd=='lease-status':out=inspect_lease(_state_dir(s))
+    elif a.cmd=='dynamic-status':
+        from dynamic_discovery import read_queue
+        queue=read_queue(_state_dir(s))
+        out={'latest_scan':queue.get('last_scan'),'candidates':[c for c in queue['candidates'].values() if c['expires_ms']>now_ms()],'execution_authorized':False}
     elif a.cmd=='abort':out=abort_run(s,a.run_id,reason=a.reason,owner_override=a.owner_override)
     elif a.cmd=='attach':out=attach(s,a.run_id)
     elif a.cmd=='finish':

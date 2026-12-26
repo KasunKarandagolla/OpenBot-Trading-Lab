@@ -38,7 +38,10 @@ Rules
 from __future__ import annotations
 
 import math
+from bisect import bisect_left
 from typing import Any, Dict, List, Optional, Tuple
+
+from c04_conditions import LANE_STEP_MS, OPS, entry_sequence_lookback, sequence_stage_lane
 
 EPS = 1e-9
 DEFAULT_MAKER_BPS = 2.0
@@ -54,6 +57,79 @@ def _num(x: Any) -> Optional[float]:
     except (TypeError, ValueError):
         return None
     return v if math.isfinite(v) else None
+
+
+def evaluate_entry_sequence(sequence, bars_by_lane, *, start_ms, now_ms):
+    """Find a causal sequence of distinct qualified exchange closes known by now.
+
+    Every stage evaluates one bar. Later arrivals can supply missing history at
+    this decision, but cannot activate a plan in the past. An earlier path that
+    timed out cannot hide a later valid path. Missing evidence never passes.
+    """
+    def stage_matches(node, price, age_ms):
+        kind = node['kind']
+        if kind == 'all':
+            return all(stage_matches(child, price, age_ms) for child in node['conditions'])
+        if kind == 'any':
+            return any(stage_matches(child, price, age_ms) for child in node['conditions'])
+        return age_ms <= node['max_age_ms'] and OPS[node['op']](price, node['level'])
+
+    lower = max(start_ms, now_ms - entry_sequence_lookback(sequence))
+    eligible_rows = {}
+    for lane, bars in bars_by_lane.items():
+        step = LANE_STEP_MS[lane]
+        rows = {}
+        conflicting = set()
+        for bar in bars:
+            close = bar.get('ct')
+            available = bar.get('available_ms')
+            price = _num(bar.get('c'))
+            if (
+                bar.get('closed') is not True or bar.get('clock_inconsistent')
+                or bar.get('quality') in ('partial', 'missing', 'unknown', 'stale', 'evicted', 'unavailable', 'synthetic')
+                or type(close) is not int or type(available) is not int
+                or type(bar.get('t')) is not int or bar['t'] % step or close != bar['t'] + step - 1
+                or bar.get('observation_end_ms') != close or not lower <= close <= available <= now_ms or close <= start_ms
+                or price is None or price <= 0
+            ):
+                continue
+            if close in rows and rows[close][0] != price:
+                conflicting.add(close)
+            elif close not in rows or available < rows[close][1]:
+                rows[close] = (price, available)
+        eligible_rows[lane] = [(close, *rows[close]) for close in sorted(rows.keys() - conflicting)]
+
+    paths = {}
+    stages = sequence['stages']
+    for index, stage in enumerate(stages):
+        lane = sequence_stage_lane(stage['when'])
+        previous = sorted(paths)
+        matches = {}
+        final = index == len(stages) - 1
+        for close, price, available in eligible_rows.get(lane, ()):
+            # Past events remain historical witnesses. The final event must
+            # additionally still be valid now for the decision it authorizes.
+            age = now_ms - close if final else 0
+            if not stage_matches(stage['when'], price, age):
+                continue
+            if final and now_ms - close > sequence['completion_ttl_ms']:
+                continue
+            if index == 0:
+                if close - start_ms > stage['max_wait_ms']:
+                    continue
+                prefix = ()
+            else:
+                predecessor = bisect_left(previous, close) - 1
+                if predecessor < 0 or close - previous[predecessor] > stage['max_wait_ms']:
+                    continue
+                prefix = paths[previous[predecessor]]
+            matches[close] = (*prefix, {
+                'stage_id': stage['id'], 'lane': lane, 'close_ms': close, 'available_ms': available,
+            })
+        if not matches:
+            return {'satisfied': False, 'awaiting_stage': stage['id']}
+        paths = matches
+    return {'satisfied': True, 'witnesses': list(paths[max(paths)])}
 
 
 def normalize_direction(direction: Optional[str]) -> str:

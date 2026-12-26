@@ -16,7 +16,7 @@ from c03_sandbox import IsolatedRunner
 import c03_retained as retained
 import collector_evidence as collector
 
-VERSION='1.4.0-rc7-dev1'
+VERSION='1.4.0-rc7-dev2'
 OPERATIONS={n:getattr(core,n) for n in ('returns_at','efficiency_at','block_table','episode_metrics','range_at','rolling_range_percentile','atr_pct','vwap','vol_split')}
 OPERATIONS.update({n:getattr(cm,n) for n in ('wilder_atr','signed_efficiency','strict_swings_causal','frozen_range_chronology','lag_trained_residual_split','reference_distance')})
 OPERATIONS.update(range_at=cm.range_with_time,episode_metrics=cm.episode_with_time,pearson_corr_beta=cm.pearson_aligned,anchored_vwap=cm.anchored_vwap)
@@ -498,6 +498,8 @@ class Research:
     def context(self,include_text=False):
         """Operator sets actual dynamic inputs, no model-provided filesystem paths."""
         out={'cutoff_ms':self.cutoff,'mode':self.evidence.mode,'intellectual_arm':self.arm,'evidence_summary':self.evidence_summary(),'inputs':{}}
+        if self.config.get('dynamic_candidate'):
+            out['discovery_origin']=self.config['dynamic_candidate']
         if self._context_inputs is None:
             records={}
             for key in ('market_context','c02_output','c02_anticipation','c01_v131_context','c02_digest_sanitized','c01_catalyst_freshness'):
@@ -523,6 +525,118 @@ class Research:
         if rec['status']!='provided':return rec.copy()
         text=rec['text'];end=min(len(text),offset+limit)
         return dict(name=name,sha256=rec['sha256'],offset=offset,next_offset=end if end<len(text) else None,total_chars=len(text),text=text[offset:end])
+    def opportunity_discovery(self, preview_per_group=2, profile_handle=None):
+        """Compare the full eligible population before targeted investigation."""
+        from c01_c02_context import discovery_scope
+        from opportunity_discovery import (
+            LANES as discovery_lanes, aligned_relative_return, collector_window_facts,
+            investigation_preview, measure_lane, rank_population,
+        )
+
+        if type(preview_per_group) is not int or not 0 <= preview_per_group <= 5:
+            raise ValueError("preview_per_group must be between 0 and 5")
+        symbols = discovery_scope(self.evidence)
+        cache = getattr(self, "_opportunity_scan", None)
+        if cache is None:
+            rows = []
+            end = ((self.cutoff + 1) // core.IV_MS["15m"]) * core.IV_MS["15m"]
+            flow_by_symbol, handles = {}, []
+            if self.collector_db and symbols and end >= core.IV_MS["15m"]:
+                flow = self.collector_market(end - core.IV_MS["15m"], end, symbols)
+                handles.append(flow["handle"])
+                flow_by_symbol = {r["symbol"]: collector_window_facts(r) for r in self.store.load(flow["handle"])["rows"]}
+            for lane in discovery_lanes:
+                benchmark = {}
+                if "BTCUSDT" in self.evidence.symbols:
+                    source = self.get("BTCUSDT", lane)
+                    if source["status"] == "evaluated":
+                        benchmark = measure_lane(source["rows"], lane=lane, cutoff_ms=self.cutoff)
+                for symbol in symbols:
+                    record = self.get(symbol, lane)
+                    row = {name: record.get(name) for name in ("status", "reason", "last_close_ms", "available_ms")}
+                    row.update(symbol=symbol, lane=lane, market="futures", evidence_sha256=record.get("sha256"))
+                    if record["status"] == "evaluated":
+                        measured = benchmark if symbol == "BTCUSDT" else measure_lane(record["rows"], lane=lane, cutoff_ms=self.cutoff)
+                        row.update(measured)
+                    if row["status"] == "evaluated":
+                        row["features"] = dict(row["features"])
+                        row["features"]["relative_pct"] = aligned_relative_return(
+                            row["features"], benchmark.get("features", {}), close_ms=row["last_close_ms"],
+                            benchmark_close_ms=benchmark.get("last_close_ms"),
+                        )
+                        if (symbol,'oi',lane) in self.position_entries:
+                            position = self.position_record(symbol,'oi',lane,limit=9,fetch=False)
+                            step = core.IV_MS[lane]
+                            end_stamp = row['last_close_ms'] + 1
+                            if (position['status']=='evaluated' and
+                                    position['last_observation_ms'] in (end_stamp-1,end_stamp)):
+                                changes = core.oi_changes(position['rows'],{'eight_intervals':8},expected_interval_ms=step)
+                                quantity = (changes.get('changes') or {}).get('eight_intervals',{})
+                                if quantity.get('cadence_matches_expected') is True:
+                                    row['features']['oi_change_pct'] = quantity.get('quantity_pct')
+                                    row['positioning_evidence'] = {key:position.get(key) for key in (
+                                        'sha256','first_observation_ms','last_observation_ms','available_ms','after_anchor',
+                                    )}
+                    if lane == "15m" and symbol in flow_by_symbol:
+                        flow_facts = flow_by_symbol[symbol]
+                        row["flow_evidence"] = flow_facts
+                        if row["status"] == "evaluated" and flow_facts["status"] == "evaluated":
+                            row["features"].update(
+                                flow_delta_fraction=flow_facts.get("delta_fraction"),
+                                flow_return_pct=flow_facts.get("return_pct"),
+                            )
+                    rows.append(row)
+            population = rank_population(rows, eligible_symbols=symbols, lanes=discovery_lanes, cutoff_ms=self.cutoff)
+            trace = {key: value for key, value in population.items() if key != "rows"}
+            trace["excluded_symbols"] = sorted(set(self.evidence.symbols) - set(symbols))
+            trace["retained_price_entries"] = sum(
+                (symbol,lane) in self.evidence.entries or (symbol,lane) in self.overlay
+                for symbol in symbols for lane in discovery_lanes
+            )
+            trace["qualified_price_rows"] = sum(r["status"]=="evaluated" for r in population["rows"])
+            trace["liquidity_status"] = "unverified: request targeted displayed depth and economics before promotion"
+            trace["model_evidence_status"] = "family preview delivered through this tool; model inspection and influence are not observed"
+            obj = self.store.put(population["rows"], self.provenance(
+                "opportunity_discovery", market="futures", handles=handles, discovery=trace,
+            ))
+            cache = (obj["handle"], trace, population)
+            self._opportunity_scan = cache
+        handle, trace, population = cache
+        if profile_handle is not None:
+            artifact = self.store.load(profile_handle)
+            provenance = artifact['provenance']
+            if (provenance.get('tool') != 'collector_cards' or
+                    provenance.get('arguments',{}).get('lane') != 'profile' or
+                    provenance.get('run_id') != self.run_id or provenance.get('cutoff_ms') != self.cutoff or
+                    provenance.get('manifest_sha256') != self.evidence.manifest_sha):
+                raise ValueError("profile_handle must bind current-run Collector V4 profile cards")
+            cached_profile = getattr(self,'_opportunity_profile_scan',None)
+            if cached_profile is not None and cached_profile[0] == profile_handle:
+                _, handle, trace, population = cached_profile
+            else:
+                from opportunity_discovery import number
+                profiles = {card['symbol']:collector_window_facts(card) for card in artifact['rows']}
+                enriched = []
+                for base in population['rows']:
+                    facts = profiles.get(base['symbol'],{})
+                    value = facts.get('value') or {}
+                    row = dict(base)
+                    end = facts.get('end_ms')
+                    if (row['status']=='evaluated' and facts.get('status')=='evaluated' and
+                            type(end) is int and
+                            row['last_close_ms']-86_400_000 <= end <= row['last_close_ms']+1-core.IV_MS[row['lane']] and
+                            all(number(value.get(key)) for key in ('vah','val'))):
+                        row['features']=dict(row['features'],profile_vah=value['vah'],profile_val=value['val'])
+                        row['profile_evidence']={key:facts.get(key) for key in ('start_ms','end_ms','availability_ms','proof_sha256')}
+                    enriched.append(row)
+                population=rank_population(enriched,eligible_symbols=symbols,lanes=discovery_lanes,cutoff_ms=self.cutoff)
+                trace=dict(trace,lane_coverage=population['lane_coverage'],family_coverage=population['family_coverage'])
+                handle=self.store.put(population['rows'],self.provenance(
+                    'opportunity_discovery',market='futures',handles=[handle,profile_handle],discovery=trace,
+                ))['handle']
+                self._opportunity_profile_scan=(profile_handle,handle,trace,population)
+        return {"handle": handle, **trace, "family_preview": investigation_preview(population, preview_per_group)}
+
     def batch_measure(self,lane,measurements,symbols=None,market='futures'):
         if lane not in LANES or market not in ('futures','spot') or not isinstance(measurements,list) or not measurements:raise ValueError('lane and measurements required')
         aliases=set();plans=[]
@@ -1905,12 +2019,29 @@ class Research:
         if self.config.get('c01_c02_v131_enabled') is True and not self.config.get('c02_anticipation'):
             raise ValueError('seal C01/C02 via attach before rendering C03')
         if independent_discovery is not None or self.config.get('c01_c02_v131_enabled') is True:
-            from c01_c02_context import validate_c03_independent_discovery
+            from c01_c02_context import discovery_scope, validate_c03_independent_discovery
             audit=validate_c03_independent_discovery(independent_discovery,evidence=self.evidence,store=self.store)
             if not audit['valid']:raise ValueError('independent discovery: '+'; '.join(audit['errors']))
+            if self.config.get('comparative_discovery_required') is True and audit['status']=='completed' and audit['comparative_population'] is None:
+                raise ValueError('completed discovery requires the current opportunity_discovery handle')
+            decisions=independent_discovery.get('comparative_decisions')
+            if decisions is not None or audit.get('comparative_population') is not None:
+                from opportunity_discovery import validate_comparison
+                checked=validate_comparison(
+                    decisions,symbols=set(discovery_scope(self.evidence)),load=self.store.load,
+                    run_id=self.run_id,cutoff_ms=self.cutoff,manifest_sha256=self.evidence.manifest_sha,
+                )
+                if not checked and not str(independent_discovery.get('no_investigation_reason') or '').strip():
+                    raise ValueError('empty comparison requires no_investigation_reason')
+                audit['comparative_decisions']=checked
+                evidence_handles=list(dict.fromkeys((evidence_handles or [])+[h for item in checked for h in item['evidence_handles']]))
             discovery_receipt={'record':independent_discovery,'audit':audit}
             evidence_handles=list(dict.fromkeys((evidence_handles or [])+(independent_discovery.get('evidence_handles') or [])))
-            markdown+='\n\n### Native independent discovery accountability\n'+json.dumps(audit,ensure_ascii=False,allow_nan=False)
+            footer={k:v for k,v in audit.items() if k!='comparative_decisions'}
+            if 'comparative_decisions' in audit:
+                from collections import Counter
+                footer['comparison_outcomes']=dict(Counter(d['disposition'] for d in audit['comparative_decisions']))
+            markdown+='\n\n### Native independent discovery accountability\n'+json.dumps(footer,ensure_ascii=False,allow_nan=False)
         refs=[]
         for key,spec in (tables or {}).items():
             if not re.fullmatch('[A-Za-z0-9_-]{1,64}',key):raise ValueError('invalid table key')

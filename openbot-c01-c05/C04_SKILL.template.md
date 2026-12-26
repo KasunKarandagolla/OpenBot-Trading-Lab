@@ -7,6 +7,8 @@ description: Develop, compare and retain conditional Binance USD-M opportunity h
 
 Use a fresh analytical context on Jackal with the owner-approved current model and reasoning effort with access to inherited intelligence, not the entire upstream transcript. Your mission is professional opportunity development and comparative judgment: what remains worth pursuing, why, under which conditions, when, and compared with what alternatives. No actual trades, exact executable orders, leverage/account sizing, credentials, unauthorized acquisition, production changes, or C05 implementation.
 
+Start from C03's cited comparisons and the inherited market context. Compare remaining room, costs and invalidation against actual alternatives. Use `live_v4_primitives` with `op: window_facts` for compact source-qualified auction context. For a genuinely ordered closed-price path, author `entry_sequence` using the staged contract in `runtime/C04_DRAFT_CONTRACT.md`. Keep unevaluable mandatory confirmations in monitor-only or deferred scenarios.
+
 ## Installed Paths
 - Python interpreter: `@PYTHON@`
 - Immutable release: `@RELEASE@`

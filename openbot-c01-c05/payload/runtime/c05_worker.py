@@ -28,6 +28,7 @@ from __future__ import annotations
 import argparse
 from collections import deque
 import concurrent.futures
+from contextlib import ExitStack, contextmanager
 import copy
 from datetime import datetime, timezone
 import hashlib
@@ -37,6 +38,7 @@ import os
 from pathlib import Path
 import signal
 import socket
+import sqlite3
 import sys
 import threading
 import time
@@ -51,7 +53,9 @@ import c05_decision_evidence as dec_ev_mod
 import c05_logging as log_mod
 import c05_runtime as rt_mod
 import c05_state_store as store_mod
+import diagnostic_spans as spans_mod
 import shared_evidence as se
+from sqlite_readonly import stable_snapshot
 from c05_state_store import (
     ACTIVE_PRE_ENTRY_STATES,
     C05StateError,
@@ -1229,6 +1233,7 @@ class C05WorkerLoop:
         health_log_interval_s: float = 60.0,
         watch_parent_pid: Optional[int] = None,
         stop_signal_path: Optional[Any] = None,
+        task_spans_path: Optional[Any] = None,
     ):
         self.runtime = runtime
         self.c05_inbox_dir = Path(c05_inbox_dir).resolve() if c05_inbox_dir else None
@@ -1289,6 +1294,11 @@ class C05WorkerLoop:
         self._inflight_webhooks: set = set()
         self._stop_event = threading.Event()
         self._ws_client: Optional[BinanceBookTickerWS] = None
+        self._discovery_pool = None
+        self._discovery_future = None
+        self._discovery_state_dir = None
+        self._discovery_last_ms = None
+        self._discovery_summary = None
 
         self.logger: Optional[log_mod.C05Logger] = logger
         self._owns_logger: bool = False
@@ -1306,6 +1316,9 @@ class C05WorkerLoop:
         self._last_health_log_ms: int = 0
         self._last_logged_tier: Optional[str] = None
         self._recent_tick_stats: deque = deque(maxlen=64)
+        self._task_spans_path = Path(task_spans_path) if task_spans_path else None
+        self._task_spans_lock = threading.Lock()
+        self._next_cycle_span_mono = 0.0
 
         self._last_v4_refresh_ms: int = 0
         self._last_l2_refresh_ms: Dict[str, int] = {}
@@ -1349,6 +1362,8 @@ class C05WorkerLoop:
 
     def close(self) -> None:
         self._stop_event.set()
+        if self._discovery_pool is not None:
+            self._discovery_pool.shutdown(wait=True, cancel_futures=True)
         if self._ws_client is not None:
             self._ws_client.stop()
         self._executor.shutdown(wait=True, cancel_futures=False)
@@ -1357,6 +1372,33 @@ class C05WorkerLoop:
             self.logger.flush()
             if self._owns_logger:
                 self.logger.close()
+
+    def enable_local_discovery(self, state_dir: Any) -> None:
+        """Qualification setting: use the same state directory as fenced research."""
+        target = Path(state_dir).expanduser()
+        if self.runtime.hub.collector_v4_path is None or not target.is_absolute() or not target.is_dir():
+            raise ValueError("dynamic discovery requires Collector V4 and the absolute existing research state directory")
+        self._discovery_state_dir = target.resolve()
+        self._discovery_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix='c05-discovery')
+
+    def _schedule_local_discovery(self, now_ms: int) -> Optional[Dict[str, Any]]:
+        if self._discovery_pool is None:
+            return None
+        if self._discovery_future is not None:
+            if not self._discovery_future.done():
+                return self._discovery_summary
+            try:
+                self._discovery_summary = self._discovery_future.result()
+            except Exception as exc:
+                self._discovery_summary = {'status': 'unavailable', 'error_type': type(exc).__name__}
+            self._discovery_future = None
+        from dynamic_discovery import MIN_SCAN_MS, poll
+        if self._discovery_last_ms is None or now_ms - self._discovery_last_ms >= MIN_SCAN_MS:
+            from collector_v4 import CollectorV4Reader
+            self._discovery_last_ms = now_ms
+            reader = CollectorV4Reader(self.runtime.hub.collector_v4_path)
+            self._discovery_future = self._discovery_pool.submit(poll, self._discovery_state_dir, reader, now_ms=now_ms)
+        return self._discovery_summary
 
     def current_monitoring_tier(self) -> str:
         """Compute highest active monitoring tier across open positions and armed plans."""
@@ -1370,6 +1412,32 @@ class C05WorkerLoop:
 
     def current_tick_interval_s(self) -> float:
         return float(self.tier_intervals_s.get(self.current_monitoring_tier(), 15.0))
+
+    @contextmanager
+    def _task_span(self, phase, *, stage, request_id=None, sampled=True):
+        if self._task_spans_path is None or not sampled:
+            yield {}
+            return
+        started_ms = store_mod._now_ms()
+        started = time.monotonic()
+        details = {}
+        error = None
+        try:
+            yield details
+        except BaseException as exc:
+            error = type(exc).__name__
+            raise
+        finally:
+            # A short-lived recorder retains no in-memory history. Serialize
+            # worker and transport appends within this process.
+            elapsed_ms = (time.monotonic() - started) * 1000
+            ended_ms = store_mod._now_ms()
+            with self._task_spans_lock:
+                spans_mod.SpanRecorder(self._task_spans_path, component='C05').record(
+                    phase, stage=stage, request_id=request_id,
+                    started_ms=started_ms, ended_ms=ended_ms, elapsed_ms=elapsed_ms,
+                    outcome='error' if error else 'ok', error=error, meta=(details or None),
+                )
 
     def _notify_webhook(
         self,
@@ -1468,10 +1536,13 @@ class C05WorkerLoop:
 
         def _send():
             try:
-                if pending_requests is not None:
-                    res = self._notify_webhook(req, pending_requests=all_reqs)
-                else:
-                    res = self._notify_webhook(req)
+                with self._task_span('webhook_transport', stage='host_transport', request_id=rid) as span:
+                    if pending_requests is not None:
+                        res = self._notify_webhook(req, pending_requests=all_reqs)
+                    else:
+                        res = self._notify_webhook(req)
+                    if isinstance(res, dict):
+                        span['delivered'] = bool(res.get('delivered'))
                 eff_ts = store_mod._now_ms() if now_ms is None else int(now_ms)
                 if isinstance(res, dict):
                     ok = bool(res.get('delivered'))
@@ -1890,6 +1961,8 @@ class C05WorkerLoop:
         row when an active (`pending`, `claimed`, `response_queued`) Tier 3 request
         already exists for `plan_id`.
         """
+        span_start_ms = store_mod._now_ms() if self._task_spans_path is not None else None
+        span_start_mono = time.monotonic() if span_start_ms is not None else None
         self._lifecycle_counters['wakes_detected'] += 1
         with self.runtime.store.atomic():
             active_req = self.runtime.store.get_active_host_request('tier3_consult', plan_id=plan_id)
@@ -1979,6 +2052,14 @@ class C05WorkerLoop:
                 ),
                 ts_ms=prep['dispatched_ms'],
             )
+        if span_start_ms is not None:
+            elapsed_ms = (time.monotonic() - span_start_mono) * 1000
+            with self._task_spans_lock:
+                spans_mod.SpanRecorder(self._task_spans_path, component='C05').record(
+                    'consultation_prepare_and_enqueue', stage='worker_request',
+                    started_ms=span_start_ms, ended_ms=store_mod._now_ms(), elapsed_ms=elapsed_ms,
+                    plan_id=plan_id, request_id=enq['request']['request_id'],
+                )
         self._lifecycle_counters['consults_enqueued'] += 1
         if self.logger is not None:
             self.logger.info(
@@ -2659,15 +2740,18 @@ class C05WorkerLoop:
                         self.runtime.hub.poll_native_ticks(stale_syms, include_funding=False, now_ms=eval_arg)
                     if live_clock:
                         eff_now = store_mod._now_ms()
-                sub = self.submit_host_response(
-                    rid,
-                    req.get('response') or {},
-                    usage=req.get('usage'),
-                    host_meta=req.get('host_meta'),
-                    expected_claim_epoch=req['claim_epoch'],
-                    expected_claimant=req.get('claimant'),
-                    now_ms=(None if live_clock else eff_now),
-                )
+                with self._task_span('consultation_apply', stage='worker_response', request_id=rid) as span:
+                    sub = self.submit_host_response(
+                        rid,
+                        req.get('response') or {},
+                        usage=req.get('usage'),
+                        host_meta=req.get('host_meta'),
+                        expected_claim_epoch=req['claim_epoch'],
+                        expected_claimant=req.get('claimant'),
+                        now_ms=(None if live_clock else eff_now),
+                    )
+                    span['kind'] = kind
+                    span['application_outcome'] = sub.get('application_outcome') or sub.get('status')
                 outcomes.append({
                     'request_id': rid, 'kind': kind,
                     'outcome': sub.get('application_outcome') or sub.get('status'),
@@ -2972,15 +3056,17 @@ class C05WorkerLoop:
             bench_moves[bsym] = mv_found
         numeric_moves = [abs(v) for v in bench_moves.values() if v is not None]
         max_bench_bps = max(numeric_moves) if numeric_moves else None
-        rec = self.runtime.recover_from_offline(
-            now_ms=bar_end_ms,
-            bars_by_symbol=gap_bars,
-            v4_integrity_ok=v4_ok,
-            btc_eth_move_bps=max_bench_bps,
-            has_1m_disambiguation=None,
-            benchmark_coverage=bench_coverage,
-            prior_verified_intervals=(prior_verified or None),
-        )
+        with self._task_span('offline_replay', stage='worker_recovery') as span:
+            rec = self.runtime.recover_from_offline(
+                now_ms=bar_end_ms,
+                bars_by_symbol=gap_bars,
+                v4_integrity_ok=v4_ok,
+                btc_eth_move_bps=max_bench_bps,
+                has_1m_disambiguation=None,
+                benchmark_coverage=bench_coverage,
+                prior_verified_intervals=(prior_verified or None),
+            )
+            span['recovery_outcome'] = rec.get('outcome')
         merged_verified: Dict[str, List[List[int]]] = {
             s: list(ivs) for s, ivs in (rec.get('verified_intervals') or {}).items() if ivs
         }
@@ -3123,6 +3209,7 @@ class C05WorkerLoop:
                         'recovery_episode_id': episode_id,
                         'benchmark_coverage': bench_coverage,
                         'evidence_uncertainty': rec.get('evidence_uncertainty'),
+                        'funding_coverage': rec.get('funding_coverage'),
                     },
                 )
                 ep_state['last_shock_ms'] = enq_now
@@ -3157,6 +3244,7 @@ class C05WorkerLoop:
                         'recovery_episode_id': episode_id,
                         'benchmark_coverage': bench_coverage,
                         'evidence_uncertainty': rec.get('evidence_uncertainty'),
+                        'funding_coverage': rec.get('funding_coverage'),
                     },
                 )
                 ep_state['uncertainty_escalated'] = True
@@ -3328,11 +3416,16 @@ class C05WorkerLoop:
         """Execute one complete non-blocking operational cycle with fresh evaluation timestamps (RC5 D-11/§37)."""
         fixed_now = int(now_ms) if now_ms is not None else None
         now_start = store_mod._now_ms() if fixed_now is None else fixed_now
-        now = now_start
         prev_batch_flag = self._in_tick_batch
         self._in_tick_batch = True
         try:
-            return self._run_once_body(fixed_now=fixed_now, now_start=now_start)
+            sample_cycle = self._task_spans_path is not None and time.monotonic() >= self._next_cycle_span_mono
+            if sample_cycle:
+                self._next_cycle_span_mono = time.monotonic() + self.health_log_interval_s
+            with self._task_span('worker_cycle_sample', stage='worker_tick', sampled=sample_cycle) as span:
+                result = self._run_once_body(fixed_now=fixed_now, now_start=now_start)
+                span['sample_interval_s'] = self.health_log_interval_s
+                return result
         finally:
             self._in_tick_batch = prev_batch_flag
 
@@ -3894,6 +3987,9 @@ class C05WorkerLoop:
         # 8. WP3: Reconcile durable coalesced webhook notifications ONCE for the entire tick burst!
         webhook_reconcile = self.reconcile_webhook_notifications(now_ms=now_post)
         retried_webhooks = list(webhook_reconcile.get('request_ids') or ()) if webhook_reconcile.get('dispatched') else []
+        # Run after Tier 1 on an isolated local-only executor. It cannot consume
+        # protective worker slots or reserve REST/consultation budget.
+        discovery = self._schedule_local_discovery(now_post)
 
         self.ticks_executed += 1
         cur_tier = self.current_monitoring_tier()
@@ -3975,6 +4071,7 @@ class C05WorkerLoop:
             'obsolete_pending': [r['request_id'] for r in obsolete_pending],
             'retried_webhooks': retried_webhooks,
             'webhook_reconcile': webhook_reconcile,
+            'dynamic_discovery': discovery,
             'expired_fallbacks': expired_fallbacks,
             'submitted_responses': submitted_outcomes,
             'pending_bg_keys': self.pending_bg_keys(),
@@ -4338,10 +4435,118 @@ def _build_worker_from_args(args: argparse.Namespace) -> C05WorkerLoop:
         allow_degraded_no_webhook=bool(getattr(args, 'allow_degraded_no_webhook', False)),
         agent_id=getattr(args, 'agent_id', None),
         logger=logger,
+        task_spans_path=(db_parent / 'c05_task_spans.jsonl' if getattr(args, 'cmd', None) == 'run' else None),
     )
     if logger is not None:
         worker._owns_logger = True
+    if getattr(args, 'dynamic_discovery_state_dir', None):
+        worker.enable_local_discovery(args.dynamic_discovery_state_dir)
     return worker
+
+
+
+def _read_worker_status(args: argparse.Namespace) -> Dict[str, Any]:
+    """Inspect a WAL-aware staged copy without starting or writing to the source worker."""
+    from diagnostic_export import _native_ledger_read_only
+
+    source_db = Path(args.db).resolve()
+    db_parent = source_db.parent
+    resource_snapshot_errors = {}
+    with ExitStack() as stack:
+        state_snapshot = stack.enter_context(stable_snapshot(source_db))
+
+        def resource_snapshot(path):
+            if path is None or not Path(path).is_file():
+                return None
+            try:
+                return stack.enter_context(stable_snapshot(path))
+            except (OSError, sqlite3.Error) as exc:
+                resource_snapshot_errors[str(path)] = type(exc).__name__
+                return None
+
+        primary_ledger = Path(args.bandwidth_ledger).resolve() if args.bandwidth_ledger else db_parent / 'bandwidth_ledger.sqlite3'
+        ledger_paths = dict.fromkeys((
+            primary_ledger, db_parent / 'bandwidth_ledger.sqlite3',
+            db_parent.parent / 'state' / 'bandwidth_ledger.sqlite3',
+        ))
+        staged_ledgers = {original: resource_snapshot(original) for original in ledger_paths}
+        v4_snapshot = resource_snapshot(args.collector_v4)
+        worker = C05WorkerLoop(rt_mod.C05Runtime(
+            state_snapshot, collector_v4_path=v4_snapshot, bandwidth_ledger_path=staged_ledgers[primary_ledger],
+        ))
+        stack.callback(worker.close)
+        native_ledger_p = source_db.parent / 'c05_native_ledger.json'
+        native_budget_info: Dict[str, Any] = {
+            'accounting_available': False,
+            'accounting_status': 'unavailable_no_native_ledger',
+        }
+        if native_ledger_p.is_file():
+            try:
+                raw_nl = json.loads(native_ledger_p.read_text(encoding='utf-8-sig'))
+                if isinstance(raw_nl, dict) and raw_nl.get('schema') == 'c03-acquisition-ledger-v1':
+                    now_s = time.time()
+                    win_s = float(raw_nl.get('rolling_attempt_window_s') or 3600.0)
+                    raw_ts = [float(t) for t in (raw_nl.get('attempt_timestamps') or ()) if isinstance(t, (int, float))]
+                    em_ts = [float(t) for t in (raw_nl.get('emergency_timestamps') or ()) if isinstance(t, (int, float)) and t > (now_s - max(win_s, 60.0))]
+                    in_win = sum(1 for t in raw_ts if t > (now_s - win_s))
+                    in_day = sum(1 for t in raw_ts if t > (now_s - 86400.0))
+                    by_path: Dict[str, Any] = {}
+                    for dname, dobj in (raw_nl.get('domains') or {}).items():
+                        if isinstance(dobj, dict) and isinstance(dobj.get('by_path'), dict):
+                            by_path[dname] = dobj['by_path']
+                    native_budget_info = {
+                        'accounting_available': True,
+                        'accounting_status': 'measured_native_ledger',
+                        'ledger_path': str(native_ledger_p),
+                        'window_s': win_s,
+                        'used_in_window': in_win,
+                        'max_attempts_per_window': raw_nl.get('max_attempts_per_window'),
+                        'used_24h': in_day,
+                        'daily_max_attempts': raw_nl.get('daily_max_attempts'),
+                        'emergency_used_in_window': len(em_ts),
+                        'stopped': bool(raw_nl.get('stopped')),
+                        'stop_reason': raw_nl.get('stop_reason'),
+                        'by_path': by_path,
+                    }
+            except Exception as exc:
+                native_budget_info = {
+                    'accounting_available': False,
+                    'accounting_status': f'unreadable_native_ledger:{type(exc).__name__}',
+                }
+
+        v4_sum = None
+        if v4_snapshot is not None:
+            from collector_v4 import CollectorV4Reader, CollectorV4Error
+            try:
+                v4_sum = CollectorV4Reader(v4_snapshot).bandwidth_summary(window_ms=se.DAY_MS)
+            except (CollectorV4Error, sqlite3.Error) as exc:
+                resource_snapshot_errors[str(args.collector_v4)] = type(exc).__name__
+        native_json_sum, _ = _native_ledger_read_only(native_ledger_p)
+        ledger_by_stage = {str(stage): str(original) for original, stage in staged_ledgers.items() if stage is not None}
+        unified_bw = None
+        if ledger_by_stage or v4_sum is not None or native_json_sum is not None:
+            unified_bw = se.unified_resource_summary(
+                ledger_paths=ledger_by_stage, native_json_summary=native_json_sum, v4_summary=v4_sum,
+            )
+            unified_bw['ledgers_read'] = [ledger_by_stage[p] for p in unified_bw['ledgers_read']]
+        bandwidth = worker.runtime.hub.shared_bandwidth_summary()
+        if bandwidth.get('ledger_path'):
+            bandwidth['ledger_path'] = str(primary_ledger)
+        out = {
+            'runtime': worker.runtime.status(),
+            'monitoring_tier': worker.current_monitoring_tier(),
+            'budget_24h': worker.runtime.store.budget_summary_24h(),
+            'bandwidth_24h': bandwidth,
+            'resource_snapshot_errors': resource_snapshot_errors,
+            'unified_resource_summary': unified_bw,
+            'native_rest_budget': native_budget_info,
+            'webhook_notification_state': worker.runtime.store.get_webhook_notification_state(),
+            'worker_lifecycle_heartbeat': worker.runtime.store.get_meta('worker_lifecycle_heartbeat'),
+            'pending_host_requests': worker.runtime.store.list_host_requests(statuses=('pending', 'claimed', 'response_queued')),
+            'queued_response_count': len(worker.runtime.store.list_queued_responses()),
+            'execution_authorized': False,
+        }
+        return out
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -4351,6 +4556,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     sp_run = sub.add_parser('run', help='Run continuous C05 worker loop')
     sp_run.add_argument('--db', required=True)
     sp_run.add_argument('--collector-v4')
+    sp_run.add_argument('--dynamic-discovery-state-dir', help='Enable bounded local discovery using the existing fenced research state directory')
     sp_run.add_argument('--bandwidth-ledger')
     sp_run.add_argument('--market-cache', help='Optional read-only market_cache_v2.sqlite path for historical bar warmup')
     sp_run.add_argument('--funding-info-cache', help='Optional funding_info_cache.json path (defaults to <db_dir>/funding_info_cache.json)')
@@ -4527,6 +4733,16 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(json.dumps(out, indent=2, ensure_ascii=False))
         return 0 if stopped else 1
 
+    if a.cmd == 'status':
+        try:
+            out = _read_worker_status(a)
+        except (OSError, sqlite3.Error) as exc:
+            out = {'status': 'snapshot_unavailable', 'reason': type(exc).__name__, 'execution_authorized': False}
+            print(json.dumps(out, indent=2, ensure_ascii=False))
+            return 1
+        print(json.dumps(out, indent=2, ensure_ascii=False))
+        return 0
+
     worker = _build_worker_from_args(a)
     try:
         if a.cmd == 'run':
@@ -4553,90 +4769,6 @@ def main(argv: Optional[List[str]] = None) -> int:
                 out = worker.run_continuous(max_ticks=a.max_ticks, duration_s=a.duration_s)
             finally:
                 lock.release()
-        elif a.cmd == 'status':
-            native_ledger_p = Path(a.db).resolve().parent / 'c05_native_ledger.json'
-            native_budget_info: Dict[str, Any] = {
-                'accounting_available': False,
-                'accounting_status': 'unavailable_no_native_ledger',
-            }
-            if native_ledger_p.is_file():
-                try:
-                    raw_nl = json.loads(native_ledger_p.read_text(encoding='utf-8-sig'))
-                    if isinstance(raw_nl, dict) and raw_nl.get('schema') == 'c03-acquisition-ledger-v1':
-                        now_s = time.time()
-                        win_s = float(raw_nl.get('rolling_attempt_window_s') or 3600.0)
-                        raw_ts = [float(t) for t in (raw_nl.get('attempt_timestamps') or ()) if isinstance(t, (int, float))]
-                        em_ts = [float(t) for t in (raw_nl.get('emergency_timestamps') or ()) if isinstance(t, (int, float)) and t > (now_s - max(win_s, 60.0))]
-                        in_win = sum(1 for t in raw_ts if t > (now_s - win_s))
-                        in_day = sum(1 for t in raw_ts if t > (now_s - 86400.0))
-                        by_path: Dict[str, Any] = {}
-                        for dname, dobj in (raw_nl.get('domains') or {}).items():
-                            if isinstance(dobj, dict) and isinstance(dobj.get('by_path'), dict):
-                                by_path[dname] = dobj['by_path']
-                        native_budget_info = {
-                            'accounting_available': True,
-                            'accounting_status': 'measured_native_ledger',
-                            'ledger_path': str(native_ledger_p),
-                            'window_s': win_s,
-                            'used_in_window': in_win,
-                            'max_attempts_per_window': raw_nl.get('max_attempts_per_window'),
-                            'used_24h': in_day,
-                            'daily_max_attempts': raw_nl.get('daily_max_attempts'),
-                            'emergency_used_in_window': len(em_ts),
-                            'stopped': bool(raw_nl.get('stopped')),
-                            'stop_reason': raw_nl.get('stop_reason'),
-                            'by_path': by_path,
-                        }
-                except Exception as exc:
-                    native_budget_info = {
-                        'accounting_available': False,
-                        'accounting_status': f'unreadable_native_ledger:{type(exc).__name__}',
-                    }
-            db_parent_st = Path(a.db).resolve().parent
-            cand_ledgers = [
-                p for p in (
-                    worker.runtime.hub.bandwidth_ledger_path,
-                    db_parent_st / 'bandwidth_ledger.sqlite3',
-                    db_parent_st.parent / 'state' / 'bandwidth_ledger.sqlite3',
-                )
-                if p is not None and Path(p).is_file()
-            ]
-            # Preserve unique ordered ledger paths
-            uniq_ledgers = list(dict.fromkeys(str(Path(p).resolve()) for p in cand_ledgers))
-            v4_sum_st = None
-            if worker.runtime.hub.collector_v4_path is not None:
-                try:
-                    from collector_v4 import CollectorV4Reader
-                    v4_sum_st = CollectorV4Reader(worker.runtime.hub.collector_v4_path).bandwidth_summary(window_ms=se.DAY_MS)
-                except Exception:
-                    v4_sum_st = None
-            native_json_sum = None
-            if native_ledger_p.is_file():
-                try:
-                    native_json_sum = acq.SharedLedger(native_ledger_p).summary()
-                except Exception:
-                    native_json_sum = None
-            unified_bw = (
-                se.unified_resource_summary(
-                    ledger_paths=uniq_ledgers,
-                    native_json_summary=native_json_sum,
-                    v4_summary=v4_sum_st,
-                )
-                if uniq_ledgers or v4_sum_st is not None else None
-            )
-            out = {
-                'runtime': worker.runtime.status(),
-                'monitoring_tier': worker.current_monitoring_tier(),
-                'budget_24h': worker.runtime.store.budget_summary_24h(),
-                'bandwidth_24h': worker.runtime.hub.shared_bandwidth_summary(),
-                'unified_resource_summary': unified_bw,
-                'native_rest_budget': native_budget_info,
-                'webhook_notification_state': worker.runtime.store.get_webhook_notification_state(),
-                'worker_lifecycle_heartbeat': worker.runtime.store.get_meta('worker_lifecycle_heartbeat'),
-                'pending_host_requests': worker.runtime.store.list_host_requests(statuses=('pending', 'claimed', 'response_queued')),
-                'queued_response_count': len(worker.runtime.store.list_queued_responses()),
-                'execution_authorized': False,
-            }
         elif a.cmd == 'enqueue-handover':
             out = worker.enqueue_handover_for_host(a.handover)
         elif a.cmd == 'poll-requests':

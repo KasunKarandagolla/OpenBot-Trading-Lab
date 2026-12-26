@@ -155,6 +155,7 @@ _C03_STAGE_BY_TOOL = {
     'context_text': 'evidence_retrieval',
     'batch_measure': 'local_compute',
     'batch_measure_multi_lane': 'local_compute',
+    'opportunity_discovery': 'local_compute',
     'population': 'local_compute',
     'join_results': 'local_compute',
     'cross_lane_distance': 'local_compute',
