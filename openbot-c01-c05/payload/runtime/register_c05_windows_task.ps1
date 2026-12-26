@@ -130,7 +130,7 @@ if ($DirectPython) {
     if ($trimmedExtra.Length -gt 0) {
         $innerCmd = "`"$resolvedLauncher`" $trimmedExtra"
     }
-    $cmdArgs = "/d /s /c `"set C05_SUPERVISED_BY_TASK=1 && $innerCmd`""
+    $cmdArgs = "/d /s /c `"set `"C05_SUPERVISED_BY_TASK=1`" && $innerCmd`""
     $action = New-ScheduledTaskAction -Execute "cmd.exe" -Argument $cmdArgs -WorkingDirectory $workDir
     $displayCmd = "cmd.exe $cmdArgs"
 }

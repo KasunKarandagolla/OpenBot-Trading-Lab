@@ -73,6 +73,15 @@ class WorkerAlreadyRunningError(C05StateError):
         self.owner = owner or {}
 
 
+def _supervised_by_task_env() -> bool:
+    """True when launched under the Windows Scheduled Task supervisor.
+
+    RC7-S1-001: the legacy unquoted `set VAR=1 &&` launcher embedded a
+    trailing space (`'1 '`), so normalize defensively before comparing.
+    """
+    return str(os.environ.get('C05_SUPERVISED_BY_TASK') or '').strip() == '1'
+
+
 def _get_process_create_time(pid: int) -> Optional[float]:
     """Best-effort OS process start time (Unix seconds) to detect PID reuse safely."""
     if not isinstance(pid, int) or pid <= 0:
@@ -4535,7 +4544,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 }, indent=2, ensure_ascii=False))
                 return EXIT_DUPLICATE_WORKER
             worker.stop_signal_path = WorkerInstanceLock.stop_signal_path_for(lock_path)
-            if getattr(a, 'watch_parent_pid', False) or os.environ.get('C05_SUPERVISED_BY_TASK') == '1':
+            if getattr(a, 'watch_parent_pid', False) or _supervised_by_task_env():
                 ppid = os.getppid()
                 if ppid and ppid > 1:
                     worker.watch_parent_pid = ppid

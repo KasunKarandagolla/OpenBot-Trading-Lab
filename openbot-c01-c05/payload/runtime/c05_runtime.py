@@ -4850,7 +4850,11 @@ class Tier1Worker:
                 if mr.get('action') == 'REASSESS' and ev_res is False:
                     lkey = f'{pid}:mgmt:{mr.get("id") or ""}'
                     if lkey in latches_all and latches_all[lkey].get('active'):
-                        latches_all[lkey] = {'active': False, 'reset_ms': now}
+                        # RC7-S1-002: preserve the activation generation across
+                        # reset so the next genuine edge gets a fresh episode.
+                        _prev_gen = latches_all[lkey].get('edge_gen')
+                        _gen = int(_prev_gen) if type(_prev_gen) is int and _prev_gen >= 1 else 1
+                        latches_all[lkey] = {'active': False, 'reset_ms': now, 'edge_gen': _gen}
                         latches_dirty = True
             triggered_mgmt = [mr for mr, ev_res in mgmt_evals if ev_res is True]
             if triggered_mgmt:
@@ -4942,10 +4946,29 @@ class Tier1Worker:
                             # material price/regime/plan move, or urgent protective stop proximity (<=35 bps).
                             lkey = f'{pid}:mgmt:{rid}'
                             lrec = dict(latches_all.get(lkey) or {})
+                            # RC7-S1-002: durable monotonically increasing episode
+                            # generation, incremented ONLY on a genuine
+                            # inactive->active activation edge (persisted in the
+                            # latch record, so it survives worker restarts).
+                            # Unknown (None) evidence never reaches this branch
+                            # and never resets the latch. Legacy records without
+                            # edge_gen normalize to generation 1.
+                            _was_active = bool(lrec.get('active'))
+                            _gen_raw = lrec.get('edge_gen')
+                            edge_gen = int(_gen_raw) if type(_gen_raw) is int and _gen_raw >= 1 else 0
+                            if not _was_active:
+                                if edge_gen < 1 and lrec.get('reset_ms') is not None:
+                                    edge_gen = 1
+                                edge_gen += 1
+                                lrec['edge_gen'] = edge_gen
+                            elif edge_gen < 1:
+                                edge_gen = 1
+                                lrec['edge_gen'] = 1
+                                latches_dirty = True
                             ack_ms = lrec.get('acknowledged_at_ms')
                             emit_wake = True
                             eff_reason = f'mgmt_reassess:{rid}'
-                            eff_ep = f'mgmt:{rid}'
+                            eff_ep = f'mgmt:{rid}:g{edge_gen}'
                             if lrec.get('active') and ack_ms is not None:
                                 emit_wake = False
                                 cur_reg = self.store.current_regime_revision()
@@ -4967,17 +4990,17 @@ class Tier1Worker:
                                 if urgent_stop:
                                     emit_wake = True
                                     eff_reason = f'mgmt_reassess:{rid}:urgent_stop_proximity'
-                                    eff_ep = f'mgmt:{rid}:stop_prox:{now // 60_000}'
+                                    eff_ep = f'mgmt:{rid}:g{edge_gen}:stop_prox:{now // 60_000}'
                                     lrec['urgent_stop_prox_fired'] = True
                                     latches_dirty = True
                                 elif sched_due:
                                     emit_wake = True
-                                    eff_ep = f'mgmt:{rid}:sched:{int(lrec["next_reassess_ts"])}'
+                                    eff_ep = f'mgmt:{rid}:g{edge_gen}:sched:{int(lrec["next_reassess_ts"])}'
                                     lrec['acknowledged_at_ms'] = None
                                     latches_dirty = True
                                 elif mat_changed:
                                     emit_wake = True
-                                    eff_ep = f'mgmt:{rid}:mat:{now // 60_000}'
+                                    eff_ep = f'mgmt:{rid}:g{edge_gen}:mat:{now // 60_000}'
                                     lrec['acknowledged_at_ms'] = None
                                     latches_dirty = True
                             if not lrec.get('active'):
