@@ -7,6 +7,7 @@ import json
 import math
 import re
 import sys
+import time
 from pathlib import Path
 from c03_research import Research
 
@@ -185,32 +186,83 @@ def validate_args(spec,args,tool_name=None):
 RECOVERABLE_EXC=(ValueError,RuntimeError,KeyError,LookupError,OSError,TimeoutError)
 
 
-def dispatch(research,msg):
+def _mirror_mcp_trace_and_span(research, name, args, *, started_ms, elapsed_ms, is_err, err_cat, err_msg, output_bytes):
+    """Best-effort mirror of MCP tool calls into c03_tool_trace.jsonl & c03_task_spans.jsonl (WP5.1/WP5.4)."""
+    out_dir = getattr(research, 'out', None)
+    if out_dir is None and isinstance(getattr(research, 'cfg', None), dict) and research.cfg.get('output_dir'):
+        out_dir = Path(research.cfg['output_dir'])
+    if out_dir is None:
+        return
+    try:
+        out_p = Path(out_dir).resolve()
+        out_p.mkdir(parents=True, exist_ok=True)
+        ended_ms = int(time.time() * 1000)
+        import c03_tool as _c3t
+        import diagnostic_spans as _ds
+        stage = _c3t.classify_c03_stage(name)
+        trace_path = out_p / 'c03_tool_trace.jsonl'
+        with trace_path.open('a', encoding='utf-8', newline='\n') as tf:
+            tf.write(json.dumps({
+                'ts_ms': ended_ms,
+                'tool': name,
+                'stage': stage,
+                'via': 'mcp',
+                'args': args,
+                'is_error': bool(is_err),
+                'error_category': err_cat,
+                'error_msg': err_msg,
+                'elapsed_ms': round(float(elapsed_ms), 2),
+                'output_bytes': int(output_bytes),
+                'cache_hit': False,
+                'is_duplicate_query': False,
+            }, ensure_ascii=False) + '\n')
+        _ds.SpanRecorder(out_p / 'c03_task_spans.jsonl', run_id=getattr(research, 'run_id', None), component='c03_mcp').record(
+            name, started_ms=started_ms, ended_ms=ended_ms, elapsed_ms=elapsed_ms, stage=stage,
+            outcome=('error' if is_err else 'ok'), error=err_msg, meta={'via': 'mcp', 'output_bytes': int(output_bytes)},
+        )
+    except Exception:
+        pass
+
+
+def dispatch(research,msg,*,from_cli=False):
     method=msg.get('method');params=msg.get('params') or {}
     if method=='initialize':
         requested=params.get('protocolVersion');version=requested if requested in ('2024-11-05','2025-03-26','2025-06-18') else '2025-03-26'
-        return {'protocolVersion':version,'capabilities':{'tools':{}},'serverInfo':{'name':'openbot-c03','version':'1.4.0-rc6'}}
+        return {'protocolVersion':version,'capabilities':{'tools':{}},'serverInfo':{'name':'openbot-c03','version':'1.4.0-rc7-dev1'}}
     if method=='ping':return {}
     if method=='tools/list':return {'tools':[{'name':n,'description':d,'inputSchema':s,'input_schema':s} for n,(d,s) in TOOLS.items() if n not in RETIRED_TOOLS and n not in HIDDEN_COMPAT_TOOLS]}
     if method=='tools/call':
         name=params.get('name');args=params.get('arguments',{})
         if name in RETIRED_TOOLS:return {'isError':True,'errorCategory':'validation','content':[{'type':'text','text':f'tool retired: {name} (Basis is permanently excluded from active dependencies)'}]}
         if name not in TOOLS:return {'isError':True,'errorCategory':'validation','content':[{'type':'text','text':'unknown tool'}]}
+        t_start_ms = int(time.time() * 1000)
+        t0 = time.monotonic()
         try:
             args=coerce_args(name,args)
             validate_args(TOOLS[name][1],args,tool_name=name)
         except ValidationError as exc:
-            return {'isError':True,'errorCategory':'validation','content':[{'type':'text','text':sanitize_error_message(f'ValidationError: {exc}',max_len=1000)}]}
+            err_txt = sanitize_error_message(f'ValidationError: {exc}',max_len=1000)
+            if not from_cli:
+                _mirror_mcp_trace_and_span(research, name, args if isinstance(args, dict) else {}, started_ms=t_start_ms, elapsed_ms=(time.monotonic()-t0)*1000.0, is_err=True, err_cat='validation', err_msg=err_txt[:200], output_bytes=len(err_txt.encode('utf-8')))
+            return {'isError':True,'errorCategory':'validation','content':[{'type':'text','text':err_txt}]}
         try:
             research.refresh_overlay()
             result=getattr(research,name)(**args)
             text=json.dumps(result,ensure_ascii=False,allow_nan=False,separators=(',',':'))
             if len(text.encode())>2*1024*1024:raise ValueError('response too large; use narrower scope or paginated result inspection')
+            if not from_cli:
+                _mirror_mcp_trace_and_span(research, name, args, started_ms=t_start_ms, elapsed_ms=(time.monotonic()-t0)*1000.0, is_err=False, err_cat=None, err_msg=None, output_bytes=len(text.encode('utf-8')))
             return {'content':[{'type':'text','text':text}]}
         except RECOVERABLE_EXC as exc:
-            return {'isError':True,'errorCategory':'recoverable_tool_error','content':[{'type':'text','text':sanitize_error_message(f'{type(exc).__name__}: {exc}',max_len=1000)}]}
+            err_txt = sanitize_error_message(f'{type(exc).__name__}: {exc}',max_len=1000)
+            if not from_cli:
+                _mirror_mcp_trace_and_span(research, name, args, started_ms=t_start_ms, elapsed_ms=(time.monotonic()-t0)*1000.0, is_err=True, err_cat='recoverable_tool_error', err_msg=err_txt[:200], output_bytes=len(err_txt.encode('utf-8')))
+            return {'isError':True,'errorCategory':'recoverable_tool_error','content':[{'type':'text','text':err_txt}]}
         except Exception as exc:
-            return {'isError':True,'errorCategory':'uncaught_runtime_failure','content':[{'type':'text','text':sanitize_error_message(f'{type(exc).__name__}: {exc}',max_len=1000)}]}
+            err_txt = sanitize_error_message(f'{type(exc).__name__}: {exc}',max_len=1000)
+            if not from_cli:
+                _mirror_mcp_trace_and_span(research, name, args, started_ms=t_start_ms, elapsed_ms=(time.monotonic()-t0)*1000.0, is_err=True, err_cat='uncaught_runtime_failure', err_msg=err_txt[:200], output_bytes=len(err_txt.encode('utf-8')))
+            return {'isError':True,'errorCategory':'uncaught_runtime_failure','content':[{'type':'text','text':err_txt}]}
     raise ValueError('method not supported')
 
 

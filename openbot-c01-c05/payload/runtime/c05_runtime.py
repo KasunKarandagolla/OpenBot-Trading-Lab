@@ -103,6 +103,7 @@ class SharedEvidenceHub:
         self._funding_info_last_attempt_ms: Optional[int] = None
         self._funding_info_fail_count: int = 0
         self._funding_info_next_retry_ms: int = 0
+        self._funding_info_seq: int = 0
         self._oi_snapshots: Dict[str, Dict[str, Any]] = {}
         self._oi_periods: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
         self._bar_max_len: int = 512
@@ -110,20 +111,82 @@ class SharedEvidenceHub:
         self._v4_outage: bool = False
         self._last_native_bytes_recorded: int = 0
         self._ws_bytes_total: int = 0
+        self._open_pos_bt_active: set = set()
+        self._per_transfer_hook_attached: bool = False
+        self._hook_bytes_total: int = 0
+        self._last_hook_bytes_reported: int = 0
+        self._transfer_ctx = threading.local()
+        self._attach_native_transfer_hook()
         self._load_funding_info_cache()
+
+    def _attach_native_transfer_hook(self) -> None:
+        """Bind per-transfer exact SQLite accounting on C03BoundedClient (WP4.3)."""
+        cli = self.native_client
+        if cli is None or self._bw_ledger is None or not hasattr(cli, 'on_transfer_recorded'):
+            return
+        prev_cb = getattr(cli, 'on_transfer_recorded', None)
+
+        def _on_transfer(info: Dict[str, Any]) -> None:
+            if callable(prev_cb):
+                try:
+                    prev_cb(info)
+                except Exception:
+                    pass
+            try:
+                rx_b = info.get('bytes_rx')
+                tx_b = info.get('bytes_tx')
+                if rx_b is None and tx_b is None:
+                    return
+                tid = str(info.get('transfer_id') or uuid.uuid4().hex)
+                path = info.get('path')
+                sym = info.get('symbol')
+                status = info.get('status')
+                ctx_ts = getattr(self._transfer_ctx, 'ts_ms', None)
+                self._bw_ledger.record_bytes(
+                    'native',
+                    rx_b,
+                    bytes_tx=tx_b,
+                    run_id=self.run_id,
+                    ts_ms=ctx_ts,
+                    bytes_basis='measured',
+                    transport='rest',
+                    dedup_key=f'native_tx:{tid}',
+                    note=f'c05_rest:{path or "unknown"}',
+                    component='c05_rest',
+                    symbol=sym,
+                    endpoint=path,
+                    attempts=1,
+                    responses=(1 if status is not None else 0),
+                )
+                with self._lock:
+                    self._hook_bytes_total += int(rx_b or 0)
+            except Exception:
+                pass
+
+        try:
+            cli.on_transfer_recorded = _on_transfer
+            self._per_transfer_hook_attached = True
+        except Exception:
+            self._per_transfer_hook_attached = False
 
     @property
     def bandwidth_ledger(self) -> Optional[se.DailyBandwidthLedger]:
         return self._bw_ledger
 
-    def _native_get(self, path: str, params: Optional[Dict[str, Any]] = None, *, tag: str = '', priority: str = 'normal') -> Any:
+    def _native_get(self, path: str, params: Optional[Dict[str, Any]] = None, *, tag: str = '', priority: str = 'normal', ts_ms: Optional[int] = None) -> Any:
         """Invoke native_client.get forwarding priority when supported (RC6-V02), compatible with legacy/mock clients."""
         if self.native_client is None:
             raise RuntimeError('native_client_not_configured')
+        prev_ts = getattr(self._transfer_ctx, 'ts_ms', None)
+        if ts_ms is not None:
+            self._transfer_ctx.ts_ms = int(ts_ms)
         try:
-            return self.native_client.get(path, params or {}, tag=tag, priority=priority)
-        except TypeError:
-            return self.native_client.get(path, params or {}, tag=tag)
+            try:
+                return self.native_client.get(path, params or {}, tag=tag, priority=priority)
+            except TypeError:
+                return self.native_client.get(path, params or {}, tag=tag)
+        finally:
+            self._transfer_ctx.ts_ms = prev_ts
 
     def native_budget_status(self) -> Optional[Dict[str, Any]]:
         if self.native_client is None:
@@ -188,12 +251,21 @@ class SharedEvidenceHub:
                 _walk(mr.get('when'))
         return counts
 
-    def discover_strategy_dependencies(self, store: C05StateStore) -> Dict[str, Any]:
-        """Discover exact symbol, timeframe, warmup, OI, mark/index, L2, and V4 requirements from active plans."""
+    def discover_strategy_dependencies(self, store: C05StateStore, *, now_ms: Optional[int] = None) -> Dict[str, Any]:
+        """Discover exact symbol, timeframe, warmup, OI, mark/index, L2, and V4 requirements from active plans (WP4.1).
+
+        Excludes `SUSPENDED` and expired pre-entry plans; applies proximity-gated `@bookTicker`
+        hysteresis (`<= 75 bps` enter / `> 100 bps` exit) for open positions (using `@markPrice@1s` +
+        `@miniTicker` in mid-range) and 3s `@markPrice` for `MONITOR_ONLY` / far `ARMED` / passive benchmarks.
+        """
+        eff_now = int(now_ms) if now_ms is not None else None
         with self._lock:
             all_syms = {'BTCUSDT', 'ETHUSDT'} | set(self._extra_symbols)
         passive_1m: set = set()
         book_ticker_syms: set = set()
+        mark_price_1s_syms: set = set()
+        mark_price_3s_syms: set = set()
+        mini_ticker_syms: set = set()
         bar_reqs: Dict[Tuple[str, str], int] = {}
         oi_snap_syms: set = set()
         oi_period_reqs: Dict[Tuple[str, str], int] = {}
@@ -210,37 +282,89 @@ class SharedEvidenceHub:
             k = (str(sym), str(lane))
             bar_reqs[k] = min(500, max(bar_reqs.get(k, 0), int(need)))
 
-        open_pos_syms = {p['symbol'] for p in store.list_positions(status='OPEN')}
-        book_ticker_syms.update(open_pos_syms)
+        open_positions = store.list_positions(status='OPEN')
+        open_pos_by_plan = {p['plan_id']: p for p in open_positions}
+        open_pos_syms = {p['symbol'] for p in open_positions}
         l2_marketable_syms.update(open_pos_syms)
+        # Clean hysteresis set for symbols that no longer have an open position
+        with self._lock:
+            self._open_pos_bt_active &= open_pos_syms
 
-        for p in store.list_plans(states=ACTIVE_PRE_ENTRY_STATES | OPEN_POSITION_STATES):
+        # Exclude SUSPENDED and terminal plans completely (WP4.1: eliminates ~12.1 MB/hr waste!)
+        active_states = (ACTIVE_PRE_ENTRY_STATES - {'SUSPENDED'}) | OPEN_POSITION_STATES
+        for p in store.list_plans(states=active_states):
             psym = p['symbol']
             pstate = p['state']
             ptier = str(p.get('profile_tier') or 'sentinel')
+            plan = p.get('plan') or {}
+            clocks = plan.get('clocks') or {}
+            # Skip already-expired pre-entry plans when an authoritative evaluation clock `now_ms` is supplied
+            if eff_now is not None and pstate not in OPEN_POSITION_STATES and clocks.get('entry_expiry_ts') is not None and eff_now >= int(clocks['entry_expiry_ts']):
+                continue
             is_mon = (pstate == 'MONITOR_ONLY')
             if is_mon:
                 monitor_only_syms.add(psym)
             all_syms.add(psym)
-            plan = p.get('plan') or {}
             sz = plan.get('sizing_and_costs') or {}
+            ep = plan.get('entry_policy') or {}
             order_type = str(sz.get('order_type') or 'limit').lower()
             cb_counts = self._collect_consecutive_bars_counts(plan)
-            # WP2 2.06/2.12: Maturity-tiered streaming — @bookTicker ONLY when in active execution / trigger proximity
-            # or open position; far-from-entry / MONITOR_ONLY plans use lightweight @markPrice@1s!
-            if (
-                pstate in OPEN_POSITION_STATES
-                or pstate in ('CONDITION_SATISFIED', 'ENTRY_ELIGIBLE', 'SIM_ORDER_SUBMITTED')
-                or (pstate == 'ARMED' and ptier in ('active', 'decision_critical'))
-            ):
+            tk_cur = self.latest_tick(psym)
+
+            if pstate in OPEN_POSITION_STATES:
+                mark_price_1s_syms.add(psym)
+                pos = open_pos_by_plan.get(p['plan_id'])
+                sat = plan.get('stops_and_targets') or {}
+                levels = []
+                if pos and pos.get('stop_level') is not None:
+                    levels.append(float(pos['stop_level']))
+                elif sat.get('stop_level') is not None:
+                    levels.append(float(sat['stop_level']))
+                for tl in (sat.get('target_levels') or ()):
+                    try:
+                        levels.append(float(tl))
+                    except (TypeError, ValueError):
+                        pass
+                px_cur = float(tk_cur['last']) if (tk_cur and tk_cur.get('last')) else None
+                if px_cur is None or not levels:
+                    # Cold start (no tick yet): keep @bookTicker briefly so initial executable BBO arrives
+                    book_ticker_syms.add(psym)
+                else:
+                    min_dist_bps = min(
+                        (abs(px_cur - lv) / lv * 10_000.0 for lv in levels if lv > 0),
+                        default=9999.0,
+                    )
+                    with self._lock:
+                        was_bt = psym in self._open_pos_bt_active
+                        if min_dist_bps <= 75.0:
+                            self._open_pos_bt_active.add(psym)
+                            use_bt = True
+                        elif min_dist_bps > 100.0:
+                            self._open_pos_bt_active.discard(psym)
+                            use_bt = False
+                        else:
+                            use_bt = was_bt
+                    if use_bt:
+                        book_ticker_syms.add(psym)
+                    else:
+                        mini_ticker_syms.add(psym)
+            elif pstate in ('CONDITION_SATISFIED', 'ENTRY_ELIGIBLE', 'SIM_ORDER_SUBMITTED') or (pstate == 'ARMED' and ptier in ('active', 'decision_critical')):
                 book_ticker_syms.add(psym)
+            elif is_mon or pstate == 'ARMED':
+                mark_price_3s_syms.add(psym)
+
             # WP2 2.04: Demand-driven L2 — only open positions, explicit L2 metrics, or marketable active orders
             if (not is_mon) and pstate in ACTIVE_PRE_ENTRY_STATES and ptier in ('active', 'decision_critical') and order_type not in ('limit', 'stop_limit'):
                 l2_marketable_syms.add(psym)
-            # WP2 2.02: Subscribe @kline_1m for ALL ARMED/ENTRY_ELIGIBLE/SIM_ORDER_SUBMITTED passive limits!
-            if (not is_mon) and pstate in ACTIVE_PRE_ENTRY_STATES and order_type in ('limit', 'stop_limit'):
+            # WP4.1: @kline_1m for active/working passive limits (and cold-start ARMED limits with no tick yet;
+            # never distant sentinel ARMED limits with known far price, never MONITOR_ONLY, never SUSPENDED!)
+            if (not is_mon) and pstate in ('CONDITION_SATISFIED', 'ENTRY_ELIGIBLE', 'SIM_ORDER_SUBMITTED') and order_type in ('limit', 'stop_limit'):
                 passive_1m.add(psym)
                 _bump_bar(psym, '1m', 3)
+            elif pstate == 'ARMED' and order_type in ('limit', 'stop_limit') and (ptier in ('active', 'decision_critical') or tk_cur is None):
+                passive_1m.add(psym)
+                _bump_bar(psym, '1m', 3)
+
             for m in plan.get('metrics') or ():
                 if not isinstance(m, dict):
                     continue
@@ -250,6 +374,8 @@ class SharedEvidenceHub:
                 params = m.get('params') or {}
                 cb_extra = max(0, int(cb_counts.get(str(m.get('id') or ''), 0)) - 1)
                 all_syms.add(msym)
+                if pstate in OPEN_POSITION_STATES and msym in ('BTCUSDT', 'ETHUSDT') and cap.startswith('live.'):
+                    mark_price_1s_syms.add(msym)
                 if cap in ('live.bid', 'live.ask', 'live.spread_bps'):
                     if not is_mon:
                         book_ticker_syms.add(msym)
@@ -297,12 +423,22 @@ class SharedEvidenceHub:
                     norm_lane, win_ms = self.resolve_v4_lane_and_window(lane, capability=cap, params=params)
                     v4_reqs.setdefault(msym, set()).add(norm_lane)
                     v4_win_reqs.setdefault(msym, set()).add((norm_lane, win_ms))
-        mark_price_ws_syms = sorted(all_syms - book_ticker_syms)
+
+        # Any remaining non-bookTicker, non-1s symbols (e.g. passive BTCUSDT/ETHUSDT benchmarks) use lightweight 3s @markPrice
+        mark_price_3s_syms |= (all_syms - book_ticker_syms - mark_price_1s_syms)
+        mark_price_3s_syms -= mark_price_1s_syms
+        mark_price_3s_syms -= book_ticker_syms
+        mini_ticker_syms -= book_ticker_syms
+        # Legacy combined mark_price_symbols preserves compatibility for callers without mark_price_3s_symbols_fn
+        mark_price_ws_syms = sorted((all_syms - book_ticker_syms) | mark_price_1s_syms)
         return {
             'all_symbols': sorted(all_syms),
             'monitor_only_symbols': sorted(monitor_only_syms),
             'book_ticker_symbols': sorted(book_ticker_syms),
             'mark_price_symbols': mark_price_ws_syms,
+            'mark_price_1s_symbols': sorted(mark_price_1s_syms),
+            'mark_price_3s_symbols': sorted(mark_price_3s_syms),
+            'mini_ticker_symbols': sorted(mini_ticker_syms),
             'passive_bar_symbols': sorted(passive_1m),
             'bar_requirements': bar_reqs,
             'oi_snapshot_symbols': sorted(oi_snap_syms),
@@ -320,12 +456,24 @@ class SharedEvidenceHub:
         return self.discover_strategy_dependencies(store)['all_symbols']
 
     def book_ticker_symbols(self, store: C05StateStore) -> List[str]:
-        """High-frequency `@bookTicker` subset: active/near-entry plans and open positions only."""
+        """High-frequency `@bookTicker` subset: active/near-entry plans and danger-zone open positions only."""
         return self.discover_strategy_dependencies(store)['book_ticker_symbols']
 
     def mark_price_symbols(self, store: C05StateStore) -> List[str]:
-        """Lightweight `@markPrice@1s` subset: MONITOR_ONLY, far-from-entry plans, and passive benchmarks."""
+        """Combined mark-price subset for backward-compatible WS callers."""
         return self.discover_strategy_dependencies(store)['mark_price_symbols']
+
+    def mark_price_1s_symbols(self, store: C05StateStore) -> List[str]:
+        """1-second `@markPrice@1s` subset: open positions & active benchmarks."""
+        return self.discover_strategy_dependencies(store)['mark_price_1s_symbols']
+
+    def mark_price_3s_symbols(self, store: C05StateStore) -> List[str]:
+        """3-second `@markPrice` subset: MONITOR_ONLY, far ARMED, and passive benchmarks."""
+        return self.discover_strategy_dependencies(store)['mark_price_3s_symbols']
+
+    def mini_ticker_symbols(self, store: C05StateStore) -> List[str]:
+        """1-second `@miniTicker` real executed-last subset for mid-range open positions."""
+        return self.discover_strategy_dependencies(store)['mini_ticker_symbols']
 
     def passive_bar_symbols(self, store: C05StateStore) -> List[str]:
         """Targeted subset of symbols actually requiring live 1m executed-bar evidence."""
@@ -791,12 +939,18 @@ class SharedEvidenceHub:
                     if (not existing.get('bbo_genuine')) or (avail - int(existing.get('bbo_available_ms') or existing.get('available_ms') or 0)) > 5_000:
                         existing['last'] = float(mark if mark is not None else last)
                         existing['last_source'] = src_name
+                        existing['last_price_basis'] = 'mark_reference'
+                        existing['bbo_stale_overridden'] = bool(existing.get('bbo_genuine'))
                     return copy.deepcopy(existing)
                 # First tick for symbol is mark/index-only: explicitly bbo_genuine=False, bid/ask=None!
                 rec_m = {
                     'symbol': symbol,
                     'last': float(mark if mark is not None else last),
                     'last_source': src_name,
+                    'last_price_basis': 'mark_reference',
+                    'last_observation_ms': None,
+                    'last_available_ms': None,
+                    'bbo_stale_overridden': False,
                     'bid': None,
                     'ask': None,
                     'bbo_genuine': False,
@@ -881,10 +1035,16 @@ class SharedEvidenceHub:
                 eff_idx_avail = None
                 eff_idx_src = None
 
+            src_low = src_name.lower()
+            last_basis = 'bbo_mid' if has_bbo else ('mini_ticker_last' if 'miniticker' in src_low else 'explicit_last')
             rec = {
                 'symbol': symbol,
                 'last': float(last),
                 'last_source': src_name,
+                'last_price_basis': last_basis,
+                'last_observation_ms': obs,
+                'last_available_ms': avail,
+                'bbo_stale_overridden': False,
                 'bid': eff_bid,
                 'ask': eff_ask,
                 'bbo_genuine': eff_bbo_gen,
@@ -1159,16 +1319,18 @@ class SharedEvidenceHub:
                 return False
             self._funding_info_last_attempt_ms = now
         try:
-            raw = self._native_get('/fapi/v1/fundingInfo', {}, tag='c05_funding_info', priority=priority)
+            raw = self._native_get('/fapi/v1/fundingInfo', {}, tag='c05_funding_info', priority=priority, ts_ms=now)
             if isinstance(raw, list):
                 self.ingest_funding_info(raw, fetched_ms=now)
                 with self._lock:
                     self._funding_info_fail_count = 0
                     self._funding_info_next_retry_ms = 0
+                    self._funding_info_seq += 1
+                    fi_seq = self._funding_info_seq
                 self._save_funding_info_cache(ttl_s=max(1, int(max_age_ms // 1000)))
                 self._sync_native_bandwidth(
                     ts_ms=now, note='c05_funding_info', transport='rest',
-                    dedup_key=f'funding_info:{now}:{uuid.uuid4().hex[:12]}',
+                    dedup_key=f'funding_info:{now}:{fi_seq}',
                 )
                 return True
         except Exception:
@@ -1643,7 +1805,16 @@ class SharedEvidenceHub:
         self, *, ts_ms: Optional[int] = None, note: str = 'c05_native_poll',
         dedup_key: Optional[str] = None, transport: str = 'rest',
     ) -> int:
-        """Record incremental measured bytes from native_client into DailyBandwidthLedger."""
+        """Record incremental measured bytes from native_client into DailyBandwidthLedger.
+
+        When per-transfer hook accounting is attached on C03BoundedClient, each transfer
+        is already recorded accurately at completion (eliminating delta misattribution).
+        """
+        if self._per_transfer_hook_attached:
+            with self._lock:
+                delta_h = self._hook_bytes_total - self._last_hook_bytes_reported
+                self._last_hook_bytes_reported = self._hook_bytes_total
+                return max(0, delta_h)
         if self.native_client is None or self._bw_ledger is None:
             return 0
         try:
@@ -1658,7 +1829,7 @@ class SharedEvidenceHub:
             try:
                 self._bw_ledger.record_bytes(
                     'native', delta, ts_ms=ts_ms, bytes_basis='measured', note=note,
-                    run_id=self.run_id, dedup_key=eff_key, transport=transport,
+                    run_id=self.run_id, dedup_key=eff_key, transport=transport, component='c05_rest',
                 )
             except TypeError:
                 self._bw_ledger.record_bytes('native', delta, ts_ms=ts_ms, bytes_basis='measured', note=note)
@@ -1666,15 +1837,31 @@ class SharedEvidenceHub:
         except Exception:
             return 0
 
-    def record_ws_bytes(self, byte_count: int, *, ts_ms: Optional[int] = None, note: str = 'c05_ws_payload') -> None:
-        """Accumulate WebSocket UTF-8 payload bytes in memory with non-blocking background flushes."""
-        if type(byte_count) is not int or byte_count <= 0:
+    def record_ws_bytes(
+        self,
+        byte_count: int = 0,
+        *,
+        bytes_tx: Optional[int] = None,
+        ts_ms: Optional[int] = None,
+        note: str = 'c05_ws_payload',
+        symbol: Optional[str] = None,
+        stream_kind: Optional[str] = None,
+    ) -> None:
+        """Accumulate WebSocket UTF-8 RX & control TX payload bytes with non-blocking background flushes (WP4.3)."""
+        rx_val = int(byte_count) if (type(byte_count) is int and byte_count > 0) else None
+        tx_val = int(bytes_tx) if (type(bytes_tx) is int and bytes_tx > 0) else None
+        if rx_val is None and tx_val is None:
             return
         with self._lock:
-            self._ws_bytes_total += byte_count
+            if rx_val is not None:
+                self._ws_bytes_total += rx_val
         if self._bw_ledger is not None:
             try:
-                self._bw_ledger.record_bytes_buffered('native', byte_count, ts_ms=ts_ms, bytes_basis='measured', note=note, non_blocking=True)
+                self._bw_ledger.record_bytes_buffered(
+                    'native', rx_val, bytes_tx=tx_val, ts_ms=ts_ms, bytes_basis='measured',
+                    transport='ws', note=note, component='c05_ws', symbol=symbol, endpoint=stream_kind,
+                    non_blocking=True,
+                )
             except Exception:
                 pass
 
@@ -1706,7 +1893,7 @@ class SharedEvidenceHub:
             self.refresh_funding_info(now_ms=now_ms, priority=priority)
         for sym in syms:
             try:
-                raw = self._native_get('/fapi/v1/ticker/bookTicker', {'symbol': sym}, tag=f'c05_bt_{sym}', priority=priority)
+                raw = self._native_get('/fapi/v1/ticker/bookTicker', {'symbol': sym}, tag=f'c05_bt_{sym}', priority=priority, ts_ms=now_ms)
                 avail = store_mod._now_ms() if now_ms is None else int(now_ms)
                 bid = float(raw['bidPrice'])
                 ask = float(raw['askPrice'])
@@ -1716,7 +1903,7 @@ class SharedEvidenceHub:
                 idx_px = None
                 if include_funding or sym in mi_set:
                     try:
-                        pm = self._native_get('/fapi/v1/premiumIndex', {'symbol': sym}, tag=f'c05_pm_{sym}', priority=priority)
+                        pm = self._native_get('/fapi/v1/premiumIndex', {'symbol': sym}, tag=f'c05_pm_{sym}', priority=priority, ts_ms=now_ms)
                         mark = float(pm.get('markPrice', mid))
                         if pm.get('indexPrice') is not None:
                             idx_px = float(pm['indexPrice'])
@@ -1911,20 +2098,17 @@ class SharedEvidenceHub:
         out['ledger_path'] = None
         return out
 
-    def evidence_freshness(self, symbol: str, *, now_ms: Optional[int] = None, decision_ms: Optional[int] = None) -> Dict[str, Any]:
-        """Full temporal provenance & eligibility snapshot for a symbol across tick, L2, and V4 lanes.
-
-        When `now_ms is None` (live mode), samples the local wall clock INSIDE `self._lock`
-        immediately after snapshotting hub state so concurrent WebSocket frame ingestion
-        cannot race ahead of `now` and spuriously flag `received_after_decision`.
-        """
-        with self._lock:
-            tk = copy.deepcopy(self._live_ticks.get(symbol))
-            l2 = copy.deepcopy(self._l2_books.get(symbol))
-            v4_flow = copy.deepcopy(self._v4_metrics.get((symbol, 'flow')))
-            v4_prof = copy.deepcopy(self._v4_metrics.get((symbol, 'profile')))
-            now = store_mod._now_ms() if now_ms is None else int(now_ms)
-        dec = now if decision_ms is None else int(decision_ms)
+    def _build_evidence_freshness_from_snap(
+        self,
+        symbol: str,
+        *,
+        tk: Optional[Dict[str, Any]],
+        l2: Optional[Dict[str, Any]],
+        v4_flow: Optional[Dict[str, Any]],
+        v4_prof: Optional[Dict[str, Any]],
+        now: int,
+        dec: int,
+    ) -> Dict[str, Any]:
         out: Dict[str, Any] = {'symbol': symbol, 'now_ms': now, 'decision_ms': dec}
         if tk:
             t_bbo = (
@@ -1980,20 +2164,35 @@ class SharedEvidenceHub:
                 out[lname] = None
         return out
 
-    def evaluate_freshness_eligibility(
+    def evidence_freshness(self, symbol: str, *, now_ms: Optional[int] = None, decision_ms: Optional[int] = None) -> Dict[str, Any]:
+        """Full temporal provenance & eligibility snapshot for a symbol across tick, L2, and V4 lanes.
+
+        When `now_ms is None` (live mode), samples the local wall clock INSIDE `self._lock`
+        immediately after snapshotting hub state so concurrent WebSocket frame ingestion
+        cannot race ahead of `now` and spuriously flag `received_after_decision`.
+        """
+        with self._lock:
+            tk = copy.deepcopy(self._live_ticks.get(symbol))
+            l2 = copy.deepcopy(self._l2_books.get(symbol))
+            v4_flow = copy.deepcopy(self._v4_metrics.get((symbol, 'flow')))
+            v4_prof = copy.deepcopy(self._v4_metrics.get((symbol, 'profile')))
+            now = store_mod._now_ms() if now_ms is None else int(now_ms)
+        dec = now if decision_ms is None else int(decision_ms)
+        return self._build_evidence_freshness_from_snap(
+            symbol, tk=tk, l2=l2, v4_flow=v4_flow, v4_prof=v4_prof, now=now, dec=dec,
+        )
+
+    def _evaluate_freshness_dict(
         self,
         symbol: str,
+        fresh: Dict[str, Any],
         *,
-        now_ms: Optional[int] = None,
-        decision_ms: Optional[int] = None,
         max_tick_age_ms: Optional[int] = 300_000,
         require_bbo: bool = False,
         max_bbo_age_ms: Optional[int] = None,
         require_l2: bool = False,
         max_l2_age_ms: int = 30_000,
     ) -> Dict[str, Any]:
-        """Evaluate freshness eligibility with exact per-component provenance diagnostics (WP1/WP6)."""
-        fresh = self.evidence_freshness(symbol, now_ms=now_ms, decision_ms=decision_ms)
         failures: List[Dict[str, Any]] = []
         tk = fresh.get('tick')
         if tk is None:
@@ -2005,6 +2204,7 @@ class SharedEvidenceHub:
                 'available_ms': None,
                 'decision_ms': fresh.get('decision_ms'),
                 'market_age_ms': None,
+                'receipt_age_ms': None,
                 'delivery_latency_ms': None,
                 'required_max_age_ms': max_tick_age_ms,
                 'recoverable': True,
@@ -2021,6 +2221,7 @@ class SharedEvidenceHub:
                     'available_ms': tk.get('available_ms'),
                     'decision_ms': tk.get('decision_ms'),
                     'market_age_ms': tk.get('market_age_ms'),
+                    'receipt_age_ms': tk.get('receipt_age_ms'),
                     'delivery_latency_ms': tk.get('delivery_latency_ms'),
                     'required_max_age_ms': max_tick_age_ms,
                     'recoverable': True,
@@ -2034,6 +2235,7 @@ class SharedEvidenceHub:
                     'available_ms': tk.get('available_ms'),
                     'decision_ms': tk.get('decision_ms'),
                     'market_age_ms': tk.get('market_age_ms'),
+                    'receipt_age_ms': tk.get('receipt_age_ms'),
                     'delivery_latency_ms': tk.get('delivery_latency_ms'),
                     'required_max_age_ms': max_tick_age_ms,
                     'recoverable': True,
@@ -2047,6 +2249,7 @@ class SharedEvidenceHub:
                     'available_ms': tk.get('available_ms'),
                     'decision_ms': tk.get('decision_ms'),
                     'market_age_ms': tk.get('market_age_ms'),
+                    'receipt_age_ms': tk.get('receipt_age_ms'),
                     'delivery_latency_ms': tk.get('delivery_latency_ms'),
                     'required_max_age_ms': max_tick_age_ms,
                     'recoverable': True,
@@ -2079,6 +2282,7 @@ class SharedEvidenceHub:
                         'available_ms': bbo.get('available_ms'),
                         'decision_ms': fresh.get('decision_ms'),
                         'market_age_ms': bbo_age,
+                        'receipt_age_ms': bbo.get('receipt_age_ms'),
                         'delivery_latency_ms': bbo.get('delivery_latency_ms'),
                         'required_max_age_ms': eff_bbo_max_age,
                         'recoverable': True,
@@ -2095,6 +2299,7 @@ class SharedEvidenceHub:
                     'available_ms': None,
                     'decision_ms': fresh.get('decision_ms'),
                     'market_age_ms': None,
+                    'receipt_age_ms': None,
                     'delivery_latency_ms': None,
                     'required_max_age_ms': max_l2_age_ms,
                     'recoverable': True,
@@ -2110,6 +2315,7 @@ class SharedEvidenceHub:
                     'available_ms': l2.get('available_ms'),
                     'decision_ms': l2.get('decision_ms'),
                     'market_age_ms': l2.get('market_age_ms'),
+                    'receipt_age_ms': l2.get('receipt_age_ms'),
                     'delivery_latency_ms': l2.get('delivery_latency_ms'),
                     'required_max_age_ms': max_l2_age_ms,
                     'recoverable': True,
@@ -2126,10 +2332,71 @@ class SharedEvidenceHub:
             'decision_ms': fresh.get('decision_ms'),
             'required_max_age_ms': max_tick_age_ms,
             'failure_components': failures,
+            'failures': failures,
             'summary': summary or 'ok',
             'recoverable': all(f.get('recoverable', True) for f in failures) if failures else True,
             'freshness': fresh,
         }
+
+    def snapshot_tick_and_freshness(
+        self,
+        symbol: str,
+        *,
+        now_ms: Optional[int] = None,
+        decision_ms: Optional[int] = None,
+        max_tick_age_ms: Optional[int] = 300_000,
+        require_bbo: bool = False,
+        max_bbo_age_ms: Optional[int] = None,
+        require_l2: bool = False,
+        max_l2_age_ms: int = 30_000,
+    ) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
+        """Atomically snapshot live tick + L2/V4 + wall clock inside ONE hub lock (WP3.2).
+
+        Prevents the concurrent WS-tick clock-race where a fresh frame ingested between
+        `now = _now_ms()` and freshness evaluation makes `available_ms > decision_ms`.
+        """
+        with self._lock:
+            tk = copy.deepcopy(self._live_ticks.get(symbol))
+            l2 = copy.deepcopy(self._l2_books.get(symbol))
+            v4_flow = copy.deepcopy(self._v4_metrics.get((symbol, 'flow')))
+            v4_prof = copy.deepcopy(self._v4_metrics.get((symbol, 'profile')))
+            now = store_mod._now_ms() if now_ms is None else int(now_ms)
+        dec = now if decision_ms is None else int(decision_ms)
+        fresh = self._build_evidence_freshness_from_snap(
+            symbol, tk=tk, l2=l2, v4_flow=v4_flow, v4_prof=v4_prof, now=now, dec=dec,
+        )
+        ev = self._evaluate_freshness_dict(
+            symbol, fresh,
+            max_tick_age_ms=max_tick_age_ms,
+            require_bbo=require_bbo,
+            max_bbo_age_ms=max_bbo_age_ms,
+            require_l2=require_l2,
+            max_l2_age_ms=max_l2_age_ms,
+        )
+        return tk, ev
+
+    def evaluate_freshness_eligibility(
+        self,
+        symbol: str,
+        *,
+        now_ms: Optional[int] = None,
+        decision_ms: Optional[int] = None,
+        max_tick_age_ms: Optional[int] = 300_000,
+        require_bbo: bool = False,
+        max_bbo_age_ms: Optional[int] = None,
+        require_l2: bool = False,
+        max_l2_age_ms: int = 30_000,
+    ) -> Dict[str, Any]:
+        """Evaluate freshness eligibility with exact per-component provenance diagnostics (WP1/WP6)."""
+        fresh = self.evidence_freshness(symbol, now_ms=now_ms, decision_ms=decision_ms)
+        return self._evaluate_freshness_dict(
+            symbol, fresh,
+            max_tick_age_ms=max_tick_age_ms,
+            require_bbo=require_bbo,
+            max_bbo_age_ms=max_bbo_age_ms,
+            require_l2=require_l2,
+            max_l2_age_ms=max_l2_age_ms,
+        )
 
     def latest_tick(self, symbol: str) -> Optional[Dict[str, Any]]:
         with self._lock:
@@ -2699,7 +2966,12 @@ class V2MetricView:
             if len(hist) < 2:
                 return None
             prev_r, cur_r = hist[-2], hist[-1]
-            if (t - int(cur_r['observation_end_ms'])) > max_age or int(prev_r['observation_end_ms']) >= int(cur_r['observation_end_ms']):
+            step = int(ws1.LANES.get(lane, 60_000))
+            if (
+                (t - int(cur_r['observation_end_ms'])) > max_age
+                or int(prev_r['observation_end_ms']) >= int(cur_r['observation_end_ms'])
+                or (int(cur_r['t']) - int(prev_r['t'])) != step
+            ):
                 return None
             if bk and prev_r.get(bk) is not None and cur_r.get(bk) is not None:
                 a, b = Decimal(str(prev_r[bk])), Decimal(str(cur_r[bk]))
@@ -2737,12 +3009,13 @@ class V2MetricView:
             return (a <= x < b) if direction == 'above' else (a >= x > b)
         if cap.startswith('math.'):
             lane = m.get('lane') or '1m'
+            step = int(ws1.LANES.get(lane, 60_000))
             params = m.get('params') or {}
             hist = [
                 b for b in self.hub.bar_history(sym, lane, closed_only=True)
                 if not b.get('clock_inconsistent') and int(b['available_ms']) <= t and int(b['observation_end_ms']) <= t
             ]
-            if len(hist) < 2 or (t - int(hist[-1]['observation_end_ms'])) > max_age:
+            if len(hist) < 2 or (t - int(hist[-1]['observation_end_ms'])) > max_age or (int(hist[-1]['t']) - int(hist[-2]['t'])) != step:
                 return None
             va = self._eval_math_on_bars(cap, params, hist[:-1])
             vb = self._eval_math_on_bars(cap, params, hist)
@@ -3199,6 +3472,26 @@ class Tier3ConsultationManager:
             'regime_rev_at_ack': self.store.current_regime_revision(),
         }
         self.store.set_reassessment_schedule(pid, sched, ts_ms=now_ms)
+        # WP3.1: Acknowledge any active persistent management/wake expression latches for this plan
+        # so unchanged persistent REASSESS expressions stop looping until reset, scheduled time, or material change!
+        latches = dict(self.store.get_meta('tier3_rule_latches') or {})
+        latch_prefix = f'{pid}:'
+        changed = False
+        cur_reg = self.store.current_regime_revision()
+        for lkey, lval in list(latches.items()):
+            if lkey.startswith(latch_prefix) and isinstance(lval, dict) and lval.get('active'):
+                nl = dict(lval)
+                nl['acknowledged_at_ms'] = now_ms
+                nl['ack_price'] = float(current_price) if current_price is not None else nl.get('ack_price')
+                nl['ack_regime_rev'] = cur_reg
+                nl['ack_plan_rev'] = int(prec['plan_revision'])
+                nl['next_reassess_ts'] = next_ts
+                nl['material_change_only'] = mat_only
+                nl['urgent_stop_prox_fired'] = False
+                latches[lkey] = nl
+                changed = True
+        if changed:
+            self.store.set_meta('tier3_rule_latches', latches, ts_ms=now_ms)
         return sched
 
     def _priority_for(self, prec: Dict[str, Any], reason: str) -> str:
@@ -3333,11 +3626,27 @@ class Tier3ConsultationManager:
             hard_reasons.append('data_freshness_failed')
         if now_ms > int(snap['deadline_ms']):
             hard_reasons.append('deadline_expired')
-        inv_lv = (prec['plan'].get('stops_and_targets') or {}).get('invalidation_level')
-        if current_price is not None and inv_lv is not None:
-            crossed = (current_price <= float(inv_lv)) if prec['direction'] == 'long' else (current_price >= float(inv_lv))
-            if crossed:
-                hard_reasons.append('invalidation_crossed_during_latency')
+        # WP1.5: Separate pre-entry thesis invalidation from open-position stop protection & closed-bar semantics!
+        # - For OPEN positions: protective `stop_level` governs deterministic exit (if breached, Tier 1 closes to
+        #   SIM_CLOSED -> terminal_state rejects). An intrabar dip past `invalidation_level` while still above
+        #   `stop_level` MUST NOT block protective/management Tier 3 responses!
+        # - For pre-entry plans with closed-bar-only `invalidation_expr`: only `hard_wick_invalidation_level`
+        #   applies intrabar; do not falsely reject on a transient spot wick!
+        plan_obj = prec.get('plan') or {}
+        sat = plan_obj.get('stops_and_targets') or {}
+        if prec['state'] not in OPEN_POSITION_STATES:
+            inv_expr = plan_obj.get('invalidation_expr')
+            metrics_map = {m['id']: m for m in (plan_obj.get('metrics') or ()) if isinstance(m, dict) and 'id' in m}
+            inv_uses_closed_only = bool(
+                inv_expr is not None
+                and compiler._expr_uses_capability_prefix(inv_expr, metrics_map, ('bar.', 'math.', 'v4.'))
+                and not compiler._expr_uses_capability_prefix(inv_expr, metrics_map, ('live.',))
+            )
+            eff_inv_lv = sat.get('hard_wick_invalidation_level') if inv_uses_closed_only else sat.get('invalidation_level')
+            if current_price is not None and eff_inv_lv is not None:
+                crossed = (current_price <= float(eff_inv_lv)) if prec['direction'] == 'long' else (current_price >= float(eff_inv_lv))
+                if crossed:
+                    hard_reasons.append('invalidation_crossed_during_latency')
         if hard_reasons:
             return {'status': 'hard_incompatible', 'hard_reasons': hard_reasons, 'relevance_reasons': rel_reasons}
 
@@ -3565,6 +3874,13 @@ class Tier3ConsultationManager:
                     "UPDATE plans SET state='SUPERSEDED', plan_revision=plan_revision+1, updated_ms=?, thesis_change_reason=? WHERE plan_id=?",
                     (now, reason, plan_id),
                 )
+                self.store._cancel_obsolete_host_requests_unlocked(
+                    conn,
+                    plan_id,
+                    reason=f'plan_promoted:{new_pid}',
+                    now_ms=now,
+                    exclude_request_id=request_id,
+                )
                 lineage_id = cur_row['exposure_lineage_id'] or plan_id
                 conn.execute(
                     """
@@ -3629,11 +3945,48 @@ class Tier3ConsultationManager:
                 return {'applied': False, 'reason': 'no_open_position', 'execution_authorized': False}
             sub = response.get('manage_action')
             if sub in ('reduce', 'exit'):
-                frac = 1.0 if sub == 'exit' else float(response.get('fraction', 0.5))
-                px = float(response.get('exit_price') or current_price or pos['entry_avg_price'])
+                req_frac = 1.0 if sub == 'exit' else float(response.get('fraction', 0.5))
+                ref_px = float(response.get('exit_price') or current_price or pos['entry_avg_price'])
+                fees = sem.resolve_plan_fee_and_slippage(prec['plan'])
+                tk_m = self.hub.latest_tick(prec['symbol']) or {}
+                bbo_ok = bool(tk_m.get('bbo_genuine')) and tk_m.get('bid') is not None and tk_m.get('ask') is not None
+                l2_m = self.hub.latest_l2(prec['symbol'], now_ms=now, max_age_ms=15_000)
+                if response.get('exit_price') is not None and l2_m is None:
+                    fill = {
+                        'fill_price': ref_px,
+                        'slippage_bps': fees['synthetic_slippage_bps'],
+                        'slippage_model': 'synthetic_fallback',
+                        'fully_covered': False,
+                        'filled_fraction': 1.0,
+                        'liquidity_measured': False,
+                        'residual_notional_usd': 0.0,
+                        'reference_price_basis': 'explicit_response_price',
+                    }
+                else:
+                    fill = shadow_mod.compute_market_fill_price(
+                        direction=pos['direction'], is_entry=False, reference_price=ref_px,
+                        notional_usd=pos['qty_remaining'] * req_frac * ref_px,
+                        l2_book=l2_m, symbol=prec['symbol'],
+                        synthetic_slippage_bps=fees['synthetic_slippage_bps'],
+                        best_bid=(float(tk_m['bid']) if bbo_ok else None),
+                        best_ask=(float(tk_m['ask']) if bbo_ok else None),
+                        plan_assumed_slippage_bps=fees['assumed_slippage_bps'],
+                    )
+                eff_frac = (
+                    max(1e-9, min(1.0, req_frac * float(fill.get('filled_fraction', 1.0))))
+                    if fill.get('slippage_model') == 'l2_depth_partial'
+                    else req_frac
+                )
                 ex = self.shadow.exit_position(
                     position_id=pos['position_id'], event_id=f't3exit:{pos["position_id"]}:{now}',
-                    exit_price=px, fraction=frac, reason=response.get('reason') or f'tier3_{sub}',
+                    exit_price=fill['fill_price'], fraction=eff_frac, reason=response.get('reason') or f'tier3_{sub}',
+                    maker_bps=fees['maker_bps'], taker_bps=fees['taker_bps'],
+                    slippage_model=fill['slippage_model'], slippage_bps=fill['slippage_bps'],
+                    liquidity_measured=fill.get('liquidity_measured'),
+                    fully_covered=fill.get('fully_covered'),
+                    filled_fraction=fill.get('filled_fraction'),
+                    residual_unfilled_notional_usd=fill.get('residual_notional_usd'),
+                    reference_price_basis=fill.get('reference_price_basis'),
                     ts_ms=now,
                 )
                 return {'applied': True, 'action': 'shadow_manage_action', 'result': ex, 'execution_authorized': False}
@@ -3668,6 +4021,7 @@ class Tier3ConsultationManager:
                 thesis_change_reason=response.get('thesis_change_reason') or 'tier3_thesis_fork',
                 open_position_action=response.get('open_position_action', 'transfer'),
                 max_cluster_risk_usd=(self.portfolio.max_cluster_risk_usd if self.portfolio is not None else None),
+                exclude_request_id=request_id,
                 ts_ms=now,
             )
             return {'applied': True, 'action': 'fork_new_plan', 'fork': forked, 'execution_authorized': False}
@@ -3857,6 +4211,7 @@ class Tier3ConsultationManager:
         model: Optional[str] = None,
         now_ms: Optional[int] = None,
         request_id: Optional[str] = None,
+        defer_telemetry: bool = False,
     ) -> Dict[str, Any]:
         """Reconcile budget honestly, log LLM telemetry, validate 6-field staleness, and commit response."""
         live_clock = (now_ms is None)
@@ -3867,20 +4222,35 @@ class Tier3ConsultationManager:
         # Honest usage accounting: keep None when host does not expose provider token/USD billing!
         act_tok = response.get('actual_tokens') if isinstance(response, dict) else None
         act_usd = response.get('actual_usd') if isinstance(response, dict) else None
-        prompt_tok = response.get('prompt_tokens') if isinstance(response, dict) else None
-        comp_tok = response.get('completion_tokens') if isinstance(response, dict) else None
-        usage_basis = 'measured_host' if (act_tok is not None or act_usd is not None) else 'estimated_unmeasured_host'
+        prompt_tok = (
+            response.get('prompt_tokens') if isinstance(response, dict) and response.get('prompt_tokens') is not None
+            else (response.get('input_tokens') if isinstance(response, dict) else None)
+        )
+        comp_tok = (
+            response.get('completion_tokens') if isinstance(response, dict) and response.get('completion_tokens') is not None
+            else (response.get('output_tokens') if isinstance(response, dict) else None)
+        )
+        usage_basis = 'measured_host' if (act_tok is not None or act_usd is not None or prompt_tok is not None or comp_tok is not None) else 'estimated_unmeasured_host'
         if budget_id:
             self.store.reconcile_consultation_budget(
                 budget_id, actual_tokens=act_tok, actual_usd=act_usd, billed=True, usage_basis=usage_basis,
             )
-        if self.hub.bandwidth_ledger is not None:
+        # WP3.2: Atomic tick + freshness + live-clock snapshot inside ONE hub lock!
+        tk_after, fresh_eval = self.hub.snapshot_tick_and_freshness(
+            prec['symbol'], now_ms=(None if live_clock else now), decision_ms=(None if live_clock else now),
+        )
+        if live_clock and fresh_eval.get('decision_ms') is not None:
+            now = int(fresh_eval['decision_ms'])
+        if not defer_telemetry and self.hub.bandwidth_ledger is not None:
             try:
                 out_b = len(json.dumps(response, ensure_ascii=False).encode('utf-8')) if isinstance(response, dict) else None
                 self.hub.bandwidth_ledger.record_llm_call(
                     'c05_tier3', reason, model=(model or (response.get('model') if isinstance(response, dict) else None)),
                     prompt_tokens=prompt_tok, completion_tokens=comp_tok,
-                    latency_ms=latency_ms, estimated_usd=act_usd, run_id=plan_id, output_bytes=out_b, ts_ms=now,
+                    latency_ms=latency_ms, estimated_usd=act_usd, run_id=plan_id, output_bytes=out_b,
+                    request_id=request_id, episode_key=episode_key, usage_basis=usage_basis,
+                    dedup_key=(f'llm:{request_id}:{plan_id}' if request_id else None),
+                    ts_ms=now,
                 )
             except Exception:
                 pass
@@ -3893,15 +4263,11 @@ class Tier3ConsultationManager:
             )
         except Exception:
             pass
-        tk_after = self.hub.latest_tick(prec['symbol'])
         px_after = tk_after['last'] if tk_after else price_at_dispatch
-        fresh_eval = self.hub.evaluate_freshness_eligibility(
-            prec['symbol'], now_ms=(None if live_clock else now), decision_ms=(None if live_clock else now),
-        )
-        if live_clock and fresh_eval.get('decision_ms') is not None:
-            now = int(fresh_eval['decision_ms'])
         tk_ok = bool(fresh_eval['ok'])
-        now_after = int(response.get('responded_ms', now)) if isinstance(response, dict) else now
+        # WP3.2: Never let a caller-supplied responded_ms move evaluation backwards before authoritative apply time `now`.
+        raw_resp_ms = response.get('responded_ms') if isinstance(response, dict) else None
+        now_after = max(now, int(raw_resp_ms)) if (isinstance(raw_resp_ms, (int, float)) and not isinstance(raw_resp_ms, bool)) else now
         applied = self.apply_response(
             plan_id, snapshot=snapshot, response=response, current_price=px_after, data_freshness_ok=tk_ok, now_ms=now_after,
             request_id=request_id,
@@ -4000,18 +4366,50 @@ class Tier3ConsultationManager:
         pos = self.store.get_open_position(prec['plan_id'])
         if pos is not None:
             act = fb.get('open_position_protective_action', 'hold_protective_stop')
-            if act == 'exit_position' and price is not None:
-                return self.shadow.exit_position(position_id=pos['position_id'], event_id=f'fbexit:{pos["position_id"]}:{now_ms}', exit_price=price, fraction=1.0, reason=f'fallback:{reason}', ts_ms=now_ms)
-            if act == 'reduce_position' and price is not None:
-                frac = float(fb.get('reduce_fraction', 0.5))
-                return self.shadow.exit_position(position_id=pos['position_id'], event_id=f'fbred:{pos["position_id"]}:{now_ms}', exit_price=price, fraction=frac, reason=f'fallback:{reason}', ts_ms=now_ms)
-            if act == 'tighten_to_breakeven':
-                self.store.revise_plan_in_place(
-                    prec['plan_id'], expected_revision=prec['plan_revision'],
-                    updates={'stops_and_targets': {**(prec['plan'].get('stops_and_targets') or {}), 'stop_level': pos['entry_avg_price']}},
-                    reason=f'fallback_be:{reason}', is_protective=True, ts_ms=now_ms,
+            if act in ('exit_position', 'reduce_position') and price is not None:
+                req_frac = 1.0 if act == 'exit_position' else float(fb.get('reduce_fraction', 0.5))
+                fees = sem.resolve_plan_fee_and_slippage(prec['plan'])
+                tk_fb = self.hub.latest_tick(prec['symbol']) or {}
+                bbo_ok = bool(tk_fb.get('bbo_genuine')) and tk_fb.get('bid') is not None and tk_fb.get('ask') is not None
+                fill = shadow_mod.compute_market_fill_price(
+                    direction=pos['direction'], is_entry=False, reference_price=float(price),
+                    notional_usd=pos['qty_remaining'] * req_frac * float(price),
+                    l2_book=self.hub.latest_l2(prec['symbol'], now_ms=now_ms, max_age_ms=15_000),
+                    symbol=prec['symbol'],
+                    synthetic_slippage_bps=fees['synthetic_slippage_bps'],
+                    best_bid=(float(tk_fb['bid']) if bbo_ok else None),
+                    best_ask=(float(tk_fb['ask']) if bbo_ok else None),
+                    plan_assumed_slippage_bps=fees['assumed_slippage_bps'],
                 )
-                return {'action': 'tighten_to_breakeven', 'new_stop': pos['entry_avg_price']}
+                eff_frac = (
+                    max(1e-9, min(1.0, req_frac * float(fill.get('filled_fraction', 1.0))))
+                    if fill.get('slippage_model') == 'l2_depth_partial'
+                    else req_frac
+                )
+                ev_prefix = 'fbexit' if act == 'exit_position' else 'fbred'
+                return self.shadow.exit_position(
+                    position_id=pos['position_id'], event_id=f'{ev_prefix}:{pos["position_id"]}:{now_ms}',
+                    exit_price=fill['fill_price'], fraction=eff_frac, reason=f'fallback:{reason}',
+                    maker_bps=fees['maker_bps'], taker_bps=fees['taker_bps'],
+                    slippage_model=fill['slippage_model'], slippage_bps=fill['slippage_bps'],
+                    liquidity_measured=fill.get('liquidity_measured'),
+                    fully_covered=fill.get('fully_covered'),
+                    filled_fraction=fill.get('filled_fraction'),
+                    residual_unfilled_notional_usd=fill.get('residual_notional_usd'),
+                    reference_price_basis=fill.get('reference_price_basis'),
+                    ts_ms=now_ms,
+                )
+            if act == 'tighten_to_breakeven':
+                mres = self.store.apply_move_protection_atomic(
+                    prec['plan_id'],
+                    position_id=pos['position_id'],
+                    event_id=f'fbbe:{pos["position_id"]}:{now_ms}',
+                    new_stop_level=float(pos['entry_avg_price']),
+                    reason=f'fallback_be:{reason}',
+                    expected_revision=prec['plan_revision'],
+                    ts_ms=now_ms,
+                )
+                return {'action': 'tighten_to_breakeven', 'new_stop': pos['entry_avg_price'], 'result': mres}
             return {'action': 'hold_protective_stop', 'stop_level': pos.get('stop_level')}
         pre_act = fb.get('pre_entry_action', 'hold_tier1_only')
         if pre_act == 'cancel_pre_entry':
@@ -4032,13 +4430,249 @@ class Tier1Worker:
         self._monitor_trigger_active: Dict[str, bool] = {}
         self._monitor_deadline_active: Dict[str, str] = {}
 
-    def _get_exit_l2(self, symbol: str, now_ms: int) -> Optional[Dict[str, Any]]:
-        """Return fresh L2 (<= 15s) for an actual exit, fetching once on demand at critical priority if absent (WP5)."""
+    def _get_exit_l2(self, symbol: str, now_ms: int, *, notional_usd: Optional[float] = None) -> Optional[Dict[str, Any]]:
+        """Return fresh L2 (<= 15s) for an actual exit, with bounded depth escalation on partial coverage (WP1.3/WP5)."""
         book = self.hub.latest_l2(symbol, now_ms=now_ms, max_age_ms=15_000)
         if book is None and self.hub.native_client is not None:
             self.hub.fetch_native_l2(symbol, limit=50, now_ms=now_ms, priority='critical')
             book = self.hub.latest_l2(symbol, now_ms=now_ms, max_age_ms=15_000)
-        return book
+        if isinstance(book, dict) and notional_usd is not None and notional_usd > 0 and self.hub.native_client is not None:
+            bids_n = len(book.get('bids') or ())
+            asks_n = len(book.get('asks') or ())
+            if max(bids_n, asks_n) <= 50 and (bids_n > 0 or asks_n > 0):
+                import c04_economics as _econ
+                sl = _econ.compute_native_l2_slippage(book, symbol, notionals_usd=(notional_usd,), operating_size_usd=notional_usd)
+                tiers = sl.get('tiers') or ()
+                if tiers and (not tiers[0]['buy'].get('fullyCoveredByObservedDepth') or not tiers[0]['sell'].get('fullyCoveredByObservedDepth')):
+                    self.hub.fetch_native_l2(symbol, limit=100, now_ms=now_ms, priority='critical')
+                    book = self.hub.latest_l2(symbol, now_ms=now_ms, max_age_ms=15_000) or book
+        return book if isinstance(book, dict) else None
+
+    def _execute_market_exit_with_liquidity(
+        self,
+        *,
+        prec: Dict[str, Any],
+        pos: Dict[str, Any],
+        tk: Optional[Dict[str, Any]],
+        price: float,
+        requested_fraction: float,
+        event_id: str,
+        reason: str,
+        now_ms: int,
+        legacy_event_ids: Iterable[str] = (),
+        rule_id: Optional[str] = None,
+        reference_price_basis_override: Optional[str] = None,
+        force_synthetic: bool = False,
+    ) -> Dict[str, Any]:
+        """Execute a market/stop/management exit respecting actual L2 filled_fraction & residual qty (WP1.3)."""
+        plan = prec['plan']
+        fees = sem.resolve_plan_fee_and_slippage(plan)
+        bbo_ok = (not force_synthetic) and bool(tk and tk.get('bbo_genuine') and tk.get('bid') is not None and tk.get('ask') is not None)
+        best_bid = float(tk['bid']) if bbo_ok else None
+        best_ask = float(tk['ask']) if bbo_ok else None
+        target_notional = float(pos['qty_remaining']) * float(requested_fraction) * float(price)
+        l2_book = None if force_synthetic else self._get_exit_l2(prec['symbol'], now_ms, notional_usd=target_notional)
+        fill = shadow_mod.compute_market_fill_price(
+            direction=pos['direction'],
+            is_entry=False,
+            reference_price=float(price),
+            notional_usd=target_notional,
+            l2_book=l2_book,
+            symbol=prec['symbol'],
+            synthetic_slippage_bps=fees['synthetic_slippage_bps'],
+            best_bid=best_bid,
+            best_ask=best_ask,
+            plan_assumed_slippage_bps=fees['assumed_slippage_bps'],
+        )
+        # Honor partial L2 coverage honestly: NEVER silently turn partial L2 into a 100% fill!
+        if fill.get('slippage_model') == 'l2_depth_partial':
+            l2_frac = float(fill.get('filled_fraction') or 0.0)
+            if l2_frac <= 1e-6:
+                fill = shadow_mod.compute_market_fill_price(
+                    direction=pos['direction'], is_entry=False, reference_price=float(price),
+                    notional_usd=target_notional, l2_book=None, symbol=prec['symbol'],
+                    synthetic_slippage_bps=fees['synthetic_slippage_bps'],
+                    best_bid=best_bid, best_ask=best_ask,
+                    plan_assumed_slippage_bps=fees['assumed_slippage_bps'],
+                )
+                eff_frac = float(requested_fraction)
+            else:
+                eff_frac = max(1e-9, min(1.0, float(requested_fraction) * l2_frac))
+        else:
+            eff_frac = float(requested_fraction)
+
+        res = self.shadow.exit_position(
+            position_id=pos['position_id'],
+            event_id=event_id,
+            legacy_event_ids=legacy_event_ids,
+            exit_price=fill['fill_price'],
+            fraction=eff_frac,
+            reason=reason,
+            maker_bps=fees['maker_bps'],
+            taker_bps=fees['taker_bps'],
+            slippage_model=fill['slippage_model'],
+            slippage_bps=fill['slippage_bps'],
+            liquidity_measured=fill.get('liquidity_measured'),
+            fully_covered=fill.get('fully_covered'),
+            filled_fraction=fill.get('filled_fraction'),
+            residual_unfilled_notional_usd=fill.get('residual_notional_usd'),
+            reference_price_basis=reference_price_basis_override or fill.get('reference_price_basis'),
+            ts_ms=now_ms,
+        )
+        return {'fill': fill, 'result': res, 'effective_fraction': eff_frac}
+
+    def evaluate_position_protection_health(
+        self,
+        pos: Dict[str, Any],
+        prec: Dict[str, Any],
+        *,
+        now_ms: int,
+        max_bbo_age_ms: int = 15_000,
+        max_mark_age_ms: int = 15_000,
+        max_last_age_ms: int = 15_000,
+    ) -> Dict[str, Any]:
+        """Classify active position protection evidence honestly into healthy | degraded | unobservable (WP2.4).
+
+        Strictly separates reference prices (`mark`) from executable BBO (`bid`/`ask`),
+        never manufactures BBO quotes, and never treats stale cached ticks as current.
+        """
+        sym = prec['symbol']
+        tk = self.hub.latest_tick(sym)
+        if tk is None:
+            return {
+                'position_id': pos['position_id'],
+                'plan_id': prec['plan_id'],
+                'symbol': sym,
+                'status': 'unobservable',
+                'bbo_ok': False,
+                'mark_ok': False,
+                'last_ok': False,
+                'bbo_age_ms': None,
+                'mark_age_ms': None,
+                'last_age_ms': None,
+                'trigger_price': None,
+                'stop_trigger_basis': None,
+                'reference_price_basis_override': None,
+                'execution_uncertainty': True,
+                'reason': 'no_market_tick_available',
+                'checked_ms': now_ms,
+            }
+        # 1. Genuine executable BBO freshness
+        bbo_ok = False
+        bbo_age = None
+        if tk.get('bbo_genuine') and tk.get('bid') is not None and tk.get('ask') is not None:
+            b_obs = tk.get('bbo_observation_ms')
+            b_av = tk.get('bbo_available_ms')
+            if b_obs is not None and b_av is not None:
+                bt = se.timing(int(b_obs), int(b_av), decision_ms=now_ms, now_ms=now_ms)
+                bbo_age = bt.get('market_age_ms')
+                if bt.get('eligible_at_decision') is True and not bt.get('clock_inconsistent') and bbo_age is not None and 0 <= int(bbo_age) <= int(max_bbo_age_ms):
+                    bbo_ok = True
+        # 2. Genuine mark reference freshness
+        mark_ok = False
+        mark_age = None
+        if tk.get('mark_genuine') and tk.get('mark') is not None:
+            m_obs = tk.get('mark_observation_ms')
+            m_av = tk.get('mark_available_ms')
+            if m_obs is not None and m_av is not None:
+                mt = se.timing(int(m_obs), int(m_av), decision_ms=now_ms, now_ms=now_ms)
+                mark_age = mt.get('market_age_ms')
+                if mt.get('eligible_at_decision') is True and not mt.get('clock_inconsistent') and mark_age is not None and 0 <= int(mark_age) <= int(max_mark_age_ms):
+                    mark_ok = True
+        # 3. Genuine non-mark executed last (e.g. @miniTicker 1s trade last or explicit tick)
+        last_ok = False
+        last_age = None
+        if tk.get('last_price_basis') in ('mini_ticker_last', 'explicit_last') and tk.get('last') is not None:
+            l_obs = tk.get('last_observation_ms') if tk.get('last_observation_ms') is not None else tk.get('observation_end_ms')
+            l_av = tk.get('last_available_ms') if tk.get('last_available_ms') is not None else tk.get('available_ms')
+            if l_obs is not None and l_av is not None:
+                lt = se.timing(int(l_obs), int(l_av), decision_ms=now_ms, now_ms=now_ms)
+                last_age = lt.get('market_age_ms')
+                if lt.get('eligible_at_decision') is True and not lt.get('clock_inconsistent') and last_age is not None and 0 <= int(last_age) <= int(max_last_age_ms):
+                    last_ok = True
+
+        direction = pos['direction']
+        if bbo_ok:
+            exec_px = float(tk['bid']) if direction == 'long' else float(tk['ask'])
+            return {
+                'position_id': pos['position_id'],
+                'plan_id': prec['plan_id'],
+                'symbol': sym,
+                'status': 'healthy',
+                'bbo_ok': True,
+                'mark_ok': mark_ok,
+                'last_ok': last_ok,
+                'bbo_age_ms': bbo_age,
+                'mark_age_ms': mark_age,
+                'last_age_ms': last_age,
+                'trigger_price': exec_px,
+                'mid_price': float(tk['last']),
+                'stop_trigger_basis': 'bbo_executable_side',
+                'reference_price_basis_override': None,
+                'execution_uncertainty': False,
+                'mark_stale': not mark_ok,
+                'reason': 'fresh_executable_bbo',
+                'checked_ms': now_ms,
+            }
+        if last_ok:
+            return {
+                'position_id': pos['position_id'],
+                'plan_id': prec['plan_id'],
+                'symbol': sym,
+                'status': 'degraded',
+                'bbo_ok': False,
+                'mark_ok': mark_ok,
+                'last_ok': True,
+                'bbo_age_ms': bbo_age,
+                'mark_age_ms': mark_age,
+                'last_age_ms': last_age,
+                'trigger_price': float(tk['last']),
+                'mid_price': float(tk['last']),
+                'stop_trigger_basis': 'executed_last_no_bbo',
+                'reference_price_basis_override': None,
+                'execution_uncertainty': True,
+                'reason': 'bbo_absent_or_stale_using_fresh_executed_last',
+                'checked_ms': now_ms,
+            }
+        if mark_ok:
+            return {
+                'position_id': pos['position_id'],
+                'plan_id': prec['plan_id'],
+                'symbol': sym,
+                'status': 'degraded',
+                'bbo_ok': False,
+                'mark_ok': True,
+                'last_ok': False,
+                'bbo_age_ms': bbo_age,
+                'mark_age_ms': mark_age,
+                'last_age_ms': last_age,
+                'trigger_price': float(tk['mark']),
+                'mid_price': float(tk['mark']),
+                'stop_trigger_basis': 'mark_degraded_fallback',
+                'reference_price_basis_override': 'mark_degraded_fallback',
+                'execution_uncertainty': True,
+                'reason': 'bbo_absent_or_stale_using_fresh_mark_fallback',
+                'checked_ms': now_ms,
+            }
+        return {
+            'position_id': pos['position_id'],
+            'plan_id': prec['plan_id'],
+            'symbol': sym,
+            'status': 'unobservable',
+            'bbo_ok': False,
+            'mark_ok': False,
+            'last_ok': False,
+            'bbo_age_ms': bbo_age,
+            'mark_age_ms': mark_age,
+            'last_age_ms': last_age,
+            'trigger_price': None,
+            'mid_price': None,
+            'stop_trigger_basis': None,
+            'reference_price_basis_override': None,
+            'execution_uncertainty': True,
+            'reason': 'all_price_sources_stale_or_ineligible',
+            'checked_ms': now_ms,
+        }
 
     def _is_reassessment_due(
         self,
@@ -4047,35 +4681,13 @@ class Tier1Worker:
         clocks: Dict[str, Any],
         now_ms: int,
         price: Optional[float],
+        include_horizon: bool = False,
     ) -> Tuple[bool, Optional[str]]:
-        """Check whether a plan's reassessment deadline is genuinely due (honoring WP4 continue schedules)."""
-        dl = clocks.get('reassessment_deadline_ts')
-        if not dl or now_ms < int(dl):
-            return False, None
-        pid = prec['plan_id']
-        sched = self.store.get_reassessment_schedule(pid)
-        if not sched or sched.get('acknowledged_deadline_ts') != dl:
-            return True, f'reassess_deadline:{int(dl)}'
-        # Check whether material new evidence overrides the acknowledged continue schedule
-        dep = prec.get('dependency') or {}
-        is_idio = (dep.get('btc_sensitivity') == 'low_idiosyncratic' and dep.get('eth_sensitivity') == 'low_idiosyncratic')
-        cur_reg = self.store.current_regime_revision()
-        if sched.get('regime_rev_at_ack') is not None and cur_reg != int(sched['regime_rev_at_ack']) and not is_idio:
-            return True, f'reassess_material_regime:{cur_reg}'
-        wakes = (prec.get('plan') or {}).get('wake_triggers') or {}
-        min_move_bps = float(wakes.get('material_change_bps') or (50.0 if prec['state'] in OPEN_POSITION_STATES else 75.0))
-        px_ack = sched.get('price_at_ack')
-        if min_move_bps > 0 and px_ack and price and float(px_ack) > 0:
-            move_bps = abs(price - float(px_ack)) / float(px_ack) * 10_000.0
-            if move_bps >= min_move_bps:
-                return True, f'reassess_material_move:{int(sched.get("acknowledged_at_ms") or dl)}'
-        if sched.get('material_change_only'):
-            return False, None
-        next_ts = sched.get('next_reassessment_ts')
-        if next_ts is not None and now_ms < int(next_ts):
-            return False, None
-        eff_key_ts = int(next_ts) if next_ts is not None else int(dl)
-        return True, f'reassess_deadline:{eff_key_ts}'
+        """Check whether a plan's reassessment deadline is genuinely due (canonical WP2.2 evaluator)."""
+        eff = sem.evaluate_effective_reassessment_schedule(
+            self.store, prec, now_ms=now_ms, current_price=price, include_horizon=include_horizon,
+        )
+        return bool(eff['due']), eff.get('episode_key')
 
     def step(self, *, now_ms: Optional[int] = None) -> Dict[str, Any]:
         """Process one deterministic tick across all active plans & open positions."""
@@ -4085,19 +4697,68 @@ class Tier1Worker:
         entry_eligible_batch: List[Tuple[Dict[str, Any], float, Optional[Dict[str, Any]]]] = []
 
         # 1. Process OPEN positions first (decision-critical safety priority!)
+        prot_health_map = dict(self.store.get_meta('position_protection_health') or {})
+        prot_health_dirty = False
         for prec in self.store.list_plans(states=OPEN_POSITION_STATES):
             pid = prec['plan_id']
             pos = self.store.get_open_position(pid)
             if pos is None:
                 continue
-            tk = self.hub.latest_tick(prec['symbol'])
-            if tk is None:
-                continue
-            price = tk['last']
             plan = prec['plan']
             clocks = plan.get('clocks') or {}
             sat = plan.get('stops_and_targets') or {}
             stop_lv = pos.get('stop_level') or sat.get('stop_level') or sat.get('invalidation_level')
+            # WP2.4: Explicit position-level protection health (healthy | degraded | unobservable)
+            ep_p = plan.get('entry_policy') or {}
+            max_bbo_ms = int(ep_p.get('max_bbo_age_ms') or 15_000)
+            phealth = self.evaluate_position_protection_health(
+                pos, prec, now_ms=now, max_bbo_age_ms=max_bbo_ms, max_mark_age_ms=max_bbo_ms, max_last_age_ms=max_bbo_ms,
+            )
+            prev_ph = prot_health_map.get(pos['position_id']) if isinstance(prot_health_map.get(pos['position_id']), dict) else None
+            prev_st = (prev_ph or {}).get('status')
+            cur_st = phealth['status']
+            unobs_since = (prev_ph or {}).get('unobservable_since_ms')
+            unobs_cum = int((prev_ph or {}).get('unobservable_duration_ms') or 0)
+            prev_chk = (prev_ph or {}).get('checked_ms')
+            if cur_st == 'unobservable':
+                if unobs_since is None:
+                    unobs_since = now
+                if prev_st == 'unobservable' and prev_chk is not None and now > int(prev_chk):
+                    unobs_cum += (now - int(prev_chk))
+            else:
+                if prev_st == 'unobservable' and prev_chk is not None and now > int(prev_chk):
+                    unobs_cum += (now - int(prev_chk))
+                unobs_since = None
+            phealth['unobservable_since_ms'] = unobs_since
+            phealth['unobservable_duration_ms'] = unobs_cum
+            phealth['since_ms'] = int((prev_ph or {}).get('since_ms') or now) if prev_st == cur_st else now
+            prot_health_map[pos['position_id']] = phealth
+            prot_health_dirty = True
+            if prev_st != cur_st and (cur_st != 'healthy' or prev_st is not None):
+                ev_kind = (
+                    'protection_recovered' if cur_st == 'healthy'
+                    else ('protection_degraded' if cur_st == 'degraded' else 'protection_unobservable')
+                )
+                act_name = (
+                    'PROTECTION_RECOVERED' if cur_st == 'healthy'
+                    else ('PROTECTION_DEGRADED' if cur_st == 'degraded' else 'PROTECTION_UNOBSERVABLE')
+                )
+                actions.append({'plan_id': pid, 'position_id': pos['position_id'], 'action': act_name, 'protection_health': phealth})
+                try:
+                    import c05_decision_evidence as _de
+                    self.store.record_decision_evidence(
+                        _de.build_decision_evidence(
+                            ev_kind, plan_id=pid, symbol=prec['symbol'], plan_revision=prec['plan_revision'],
+                            state_from=prec['state'], state_to=prec['state'],
+                            reason=str(phealth.get('reason') or cur_st),
+                            price=phealth.get('trigger_price'), evaluation_ms=now, transition_ms=now,
+                            metrics={'bbo_age_ms': phealth.get('bbo_age_ms'), 'mark_age_ms': phealth.get('mark_age_ms'), 'unobservable_duration_ms': unobs_cum},
+                        ),
+                        evidence_id=f'ev:prot:{pos["position_id"]}:{cur_st}:{now}',
+                        ts_ms=now,
+                    )
+                except Exception:
+                    pass
             # Cadence-matched funding settlement accrual while position is OPEN
             fund = self.hub.latest_funding(prec['symbol'])
             if fund is not None and fund.get('next_funding_time_ms') and now >= int(fund['next_funding_time_ms']):
@@ -4112,24 +4773,65 @@ class Tier1Worker:
                     )
                     if fres.get('status') == 'accrued':
                         actions.append({'plan_id': pid, 'action': 'funding_accrued', 'result': fres})
-            # Deterministic protective stop check (uses fresh L2 <= 15s else explicit synthetic_fallback)
+
+            # When unobservable: NEVER execute stop/target on stale cache; STILL check TIME_STOP & management horizon!
+            if cur_st == 'unobservable':
+                metrics_unobs = {m['id']: m for m in (plan.get('metrics') or ()) if isinstance(m, dict) and 'id' in m}
+                view_unobs = V2MetricView(self.hub)
+                for mr in (plan.get('management_rules') or ()):
+                    if isinstance(mr, dict) and mr.get('action') == 'TIME_STOP' and mr.get('when') is not None:
+                        if engine.eval_expr(mr['when'], metrics_unobs, view_unobs, now) is True:
+                            actions.append({
+                                'plan_id': pid,
+                                'position_id': pos['position_id'],
+                                'action': 'TIME_STOP_DEFERRED_UNOBSERVABLE',
+                                'rule_id': mr.get('id'),
+                                'reason': phealth.get('reason'),
+                                'unobservable_duration_ms': unobs_cum,
+                            })
+                            wake_candidates.append({
+                                'plan_id': pid,
+                                'reason': 'time_stop_deferred_unobservable',
+                                'episode_key': f'unobs_timestop:{pos["position_id"]}',
+                            })
+                eff_unobs = sem.evaluate_effective_reassessment_schedule(
+                    self.store, prec, now_ms=now, current_price=None, include_horizon=True, open_position=pos,
+                )
+                if eff_unobs['due'] and eff_unobs.get('episode_key'):
+                    wake_candidates.append({
+                        'plan_id': pid,
+                        'reason': eff_unobs['reason'] or 'reassessment_deadline_reached',
+                        'episode_key': eff_unobs['episode_key'],
+                    })
+                continue
+
+            tk = self.hub.latest_tick(prec['symbol'])
+            price = float(phealth['trigger_price'])
+            is_mark_degraded = (phealth.get('stop_trigger_basis') == 'mark_degraded_fallback')
+            # Deterministic protective stop check (respects partial L2 filled_fraction & degraded mark-only fallback!)
             if stop_lv is not None:
                 hit_stop = (price <= float(stop_lv)) if pos['direction'] == 'long' else (price >= float(stop_lv))
                 if hit_stop:
-                    fill = shadow_mod.compute_market_fill_price(
-                        direction=pos['direction'], is_entry=False, reference_price=price,
-                        notional_usd=pos['qty_remaining'] * price,
-                        l2_book=self._get_exit_l2(prec['symbol'], now),
-                        symbol=prec['symbol'],
+                    ex_out = self._execute_market_exit_with_liquidity(
+                        prec=prec, pos=pos, tk=tk, price=price,
+                        requested_fraction=1.0,
+                        event_id=f't1stop:{pos["position_id"]}:{now}',
+                        reason='tier1_protective_stop_mark_degraded' if is_mark_degraded else 'tier1_protective_stop',
+                        now_ms=now,
+                        reference_price_basis_override=phealth.get('reference_price_basis_override'),
+                        force_synthetic=is_mark_degraded,
                     )
-                    res = self.shadow.exit_position(
-                        position_id=pos['position_id'], event_id=f't1stop:{pos["position_id"]}:{now}',
-                        exit_price=fill['fill_price'], fraction=1.0, reason='tier1_protective_stop',
-                        slippage_model=fill['slippage_model'], slippage_bps=fill['slippage_bps'], ts_ms=now,
-                    )
-                    actions.append({'plan_id': pid, 'action': 'stop_exit', 'result': res})
+                    res = ex_out['result']
+                    actions.append({
+                        'plan_id': pid, 'action': 'stop_exit', 'result': res,
+                        'protection_health': cur_st,
+                        'execution_uncertainty': bool(phealth.get('execution_uncertainty')),
+                        'partial_liquidity': not ex_out['fill'].get('fully_covered', True),
+                    })
                     continue
             # Executable management rules (Kleene 3-valued AST `when` expressions!)
+            # Wrap triggered management rule actions inside one atomic SQLite transaction so
+            # compound PARTIAL_EXIT + MOVE_PROTECTION commits or rolls back atomically (WP1.4).
             metrics_map = {m['id']: m for m in (plan.get('metrics') or ()) if isinstance(m, dict) and 'id' in m}
             ep_open = plan.get('entry_policy') or {}
             sz_open = plan.get('sizing_and_costs') or {}
@@ -4139,77 +4841,222 @@ class Tier1Worker:
             rem_r_open = ro_open.get('r')
             dist_bps_open = distance_to_entry_bps(plan, price)
             view = V2MetricView(self.hub, plan_metrics={'remaining_r_ratio': rem_r_open, 'distance_to_entry_bps': dist_bps_open})
-            for mr in plan.get('management_rules') or ():
-                if mr.get('when') is None:
-                    continue
-                if engine.eval_expr(mr['when'], metrics_map, view, now) is True:
-                    act = mr['action']
-                    if act in ('PARTIAL_EXIT', 'REDUCE', 'EXIT', 'TIME_STOP'):
-                        frac = 1.0 if act in ('EXIT', 'TIME_STOP') else float(mr.get('fraction', 0.5))
-                        fill = shadow_mod.compute_market_fill_price(
-                            direction=pos['direction'], is_entry=False, reference_price=price,
-                            notional_usd=pos['qty_remaining'] * frac * price,
-                            l2_book=self._get_exit_l2(prec['symbol'], now),
-                            symbol=prec['symbol'],
-                        )
-                        res = self.shadow.exit_position(
-                            position_id=pos['position_id'], event_id=f't1mgmt:{pos["position_id"]}:{mr["id"]}',
-                            exit_price=fill['fill_price'], fraction=frac, reason=f'mgmt:{mr["id"]}',
-                            slippage_model=fill['slippage_model'], slippage_bps=fill['slippage_bps'], ts_ms=now,
-                        )
-                        actions.append({'plan_id': pid, 'action': act, 'rule_id': mr['id'], 'result': res})
-                        if res['status'] == 'closed':
-                            pos = None
+            mgmt_rules_all = [mr for mr in (plan.get('management_rules') or ()) if isinstance(mr, dict) and mr.get('when') is not None]
+            mgmt_evals = [(mr, engine.eval_expr(mr['when'], metrics_map, view, now)) for mr in mgmt_rules_all]
+            # WP3.1: Clear persistent REASSESS latches whenever their expression resets to False
+            latches_all = dict(self.store.get_meta('tier3_rule_latches') or {})
+            latches_dirty = False
+            for mr, ev_res in mgmt_evals:
+                if mr.get('action') == 'REASSESS' and ev_res is False:
+                    lkey = f'{pid}:mgmt:{mr.get("id") or ""}'
+                    if lkey in latches_all and latches_all[lkey].get('active'):
+                        latches_all[lkey] = {'active': False, 'reset_ms': now}
+                        latches_dirty = True
+            triggered_mgmt = [mr for mr, ev_res in mgmt_evals if ev_res is True]
+            if triggered_mgmt:
+                with self.store.atomic():
+                    rule_prog_all = dict(self.store.get_meta('mgmt_rule_exit_progress') or {})
+                    rule_prog_dirty = False
+                    for mr in triggered_mgmt:
+                        if pos is None:
                             break
-                        prec = self.store.get_plan(pid) or prec
-                        pos = self.store.get_open_position(pid) or pos
-                    elif act == 'MOVE_PROTECTION':
-                        target_stop = mr.get('new_stop_level')
-                        sp = mr.get('stop_policy')
-                        if target_stop is None and sp is None and isinstance(mr.get('target'), str) and mr['target'] in compiler.STOP_POLICY_MODES:
-                            sp = {'mode': mr['target'], 'offset_bps': float(mr.get('offset_bps') or 0.0)}
-                        if target_stop is None and isinstance(sp, dict):
-                            mode = sp.get('mode')
-                            off_bps = float(sp.get('offset_bps') or 0.0)
-                            if mode == 'breakeven':
-                                base_px = float(pos['entry_avg_price'])
-                            elif mode == 'breakeven_plus_fees':
-                                # P3: Use actual entry fee basis (maker for passive_limit, taker for market/stop) + taker exit fee!
-                                try:
-                                    pos_assump = json.loads(pos.get('assumptions_json') or '{}')
-                                except Exception:
-                                    pos_assump = {}
-                                entry_fee_bps = (
-                                    float(pos_assump['applied_fee_bps'])
-                                    if pos_assump.get('applied_fee_bps') is not None
-                                    else (
-                                        float(sz_open.get('assumed_maker_bps', 2.0))
-                                        if pos_assump.get('slippage_model') == 'passive_limit'
-                                        else float(sz_open.get('assumed_taker_bps', 5.0))
-                                    )
-                                )
-                                exit_fee_bps = float(sz_open.get('assumed_taker_bps', 5.0))
-                                fee_pad_bps = entry_fee_bps + exit_fee_bps + off_bps
-                                base_px = float(pos['entry_avg_price']) * (1.0 + fee_pad_bps / 10_000.0 if pos['direction'] == 'long' else 1.0 - fee_pad_bps / 10_000.0)
-                                off_bps = 0.0
-                            elif mode == 'entry_mid':
-                                base_px = (float(ep_open.get('region_low', pos['entry_avg_price'])) + float(ep_open.get('region_high', pos['entry_avg_price']))) / 2.0
+                        act = mr['action']
+                        rid = str(mr.get('id') or '')
+                        if act in ('PARTIAL_EXIT', 'REDUCE', 'EXIT', 'TIME_STOP'):
+                            prog_key = f'{pos["position_id"]}:{rid}'
+                            prog = dict(rule_prog_all.get(prog_key) or {})
+                            if prog.get('completed'):
+                                continue
+                            if act in ('EXIT', 'TIME_STOP'):
+                                req_frac = 1.0
+                                ev_id = f'mgmt_exit:{pos["position_id"]}:{rid}' if int(prog.get('slices') or 0) == 0 else f'mgmt_exit:{pos["position_id"]}:{rid}:s{int(prog.get("slices") or 0)}:{now}'
                             else:
-                                base_px = None
-                            if base_px is not None:
-                                target_stop = round(base_px * (1.0 + off_bps / 10_000.0 if pos['direction'] == 'long' else 1.0 - off_bps / 10_000.0), 8)
-                        if target_stop is not None:
-                            ev_key = f't1move:{pos["position_id"]}:{mr["id"]}'
-                            if self.store.record_event_idempotent(ev_key, 'MOVE_PROTECTION', plan_id=pid, position_id=pos['position_id'], payload={'new_stop': float(target_stop)}, ts_ms=now):
-                                prec = self.store.revise_plan_in_place(
-                                    pid, expected_revision=prec['plan_revision'],
-                                    updates={'stops_and_targets': {**sat, 'stop_level': float(target_stop)}},
-                                    reason=f'mgmt:{mr["id"]}', is_protective=True, ts_ms=now,
+                                raw_frac = float(mr.get('fraction', 0.5))
+                                target_qty = float(prog.get('target_qty') or (
+                                    float(pos['qty_initial']) * raw_frac
+                                    if str(mr.get('quantity_basis') or 'remaining').lower() == 'initial'
+                                    else float(pos['qty_remaining']) * raw_frac
+                                ))
+                                already_qty = float(prog.get('exited_qty') or 0.0)
+                                rem_rule_qty = max(0.0, target_qty - already_qty)
+                                if rem_rule_qty <= 1e-9:
+                                    prog['completed'] = True
+                                    rule_prog_all[prog_key] = prog
+                                    rule_prog_dirty = True
+                                    continue
+                                req_frac = min(1.0, rem_rule_qty / max(1e-12, float(pos['qty_remaining'])))
+                                slice_idx = int(prog.get('slices') or 0)
+                                ev_id = f'mgmt_exit:{pos["position_id"]}:{rid}' if slice_idx == 0 else f'mgmt_exit:{pos["position_id"]}:{rid}:s{slice_idx}:{now}'
+                            ex_out = self._execute_market_exit_with_liquidity(
+                                prec=prec, pos=pos, tk=tk, price=price,
+                                requested_fraction=req_frac,
+                                event_id=ev_id,
+                                legacy_event_ids=(f't1mgmt:{pos["position_id"]}:{rid}',) if int(prog.get('slices') or 0) == 0 else (),
+                                reason=f'mgmt:{rid}',
+                                now_ms=now,
+                                rule_id=rid,
+                            )
+                            res = ex_out['result']
+                            if res.get('status') != 'duplicate_ignored':
+                                exited_now = float(res.get('exit_qty') or 0.0)
+                                new_slices = int(prog.get('slices') or 0) + 1
+                                new_exited = round(float(prog.get('exited_qty') or 0.0) + exited_now, 10)
+                                prog_target = float(prog.get('target_qty') or (float(pos['qty_remaining']) * req_frac))
+                                prog.update({
+                                    'target_qty': prog_target,
+                                    'exited_qty': new_exited,
+                                    'slices': new_slices,
+                                    'completed': bool(res.get('status') == 'closed' or new_exited >= prog_target - 1e-7),
+                                })
+                                rule_prog_all[prog_key] = prog
+                                rule_prog_dirty = True
+                                actions.append({'plan_id': pid, 'action': act, 'rule_id': rid, 'result': res})
+                            if res.get('status') == 'closed':
+                                pos = None
+                                break
+                            prec = self.store.get_plan(pid) or prec
+                            pos = self.store.get_open_position(pid) or pos
+                        elif act == 'MOVE_PROTECTION':
+                            target_stop = sem.compute_move_protection_stop(plan, pos, mr)
+                            if target_stop is not None:
+                                mres = self.store.apply_move_protection_atomic(
+                                    pid,
+                                    position_id=pos['position_id'],
+                                    event_id=f'mgmt_move:{pos["position_id"]}:{rid}',
+                                    legacy_event_ids=(f't1move:{pos["position_id"]}:{rid}',),
+                                    new_stop_level=float(target_stop),
+                                    reason=f'mgmt:{rid}',
+                                    expected_revision=prec['plan_revision'],
+                                    rule_id=rid,
+                                    ts_ms=now,
                                 )
-                                sat = (prec['plan'].get('stops_and_targets') or {})
-                                actions.append({'plan_id': pid, 'action': 'MOVE_PROTECTION', 'new_stop_level': float(target_stop)})
-                    elif act == 'REASSESS':
-                        wake_candidates.append({'plan_id': pid, 'reason': f'mgmt_reassess:{mr["id"]}', 'episode_key': f'mgmt:{mr["id"]}'})
+                                if mres.get('applied'):
+                                    prec = mres['plan'] or prec
+                                    pos = mres['position'] or pos
+                                    plan = prec['plan']
+                                    sat = (plan.get('stops_and_targets') or {})
+                                    actions.append({'plan_id': pid, 'action': 'MOVE_PROTECTION', 'new_stop_level': float(target_stop)})
+                        elif act == 'REASSESS':
+                            # WP3.1: Edge-triggered latch for persistent REASSESS expressions!
+                            # Acknowledged by applied `continue`; re-arms on reset, scheduled due,
+                            # material price/regime/plan move, or urgent protective stop proximity (<=35 bps).
+                            lkey = f'{pid}:mgmt:{rid}'
+                            lrec = dict(latches_all.get(lkey) or {})
+                            ack_ms = lrec.get('acknowledged_at_ms')
+                            emit_wake = True
+                            eff_reason = f'mgmt_reassess:{rid}'
+                            eff_ep = f'mgmt:{rid}'
+                            if lrec.get('active') and ack_ms is not None:
+                                emit_wake = False
+                                cur_reg = self.store.current_regime_revision()
+                                dep = prec.get('dependency') or {}
+                                is_idio = (dep.get('btc_sensitivity') == 'low_idiosyncratic' and dep.get('eth_sensitivity') == 'low_idiosyncratic')
+                                wakes_m = plan.get('wake_triggers') or {}
+                                mat_bps = float(wakes_m.get('material_change_bps') or 50.0)
+                                ack_px = lrec.get('ack_price')
+                                move_bps = (abs(price - float(ack_px)) / float(ack_px) * 10_000.0) if (ack_px and float(ack_px) > 0) else 0.0
+                                cur_stop = (pos or {}).get('stop_level') or sat.get('stop_level')
+                                stop_dist_bps = (abs(price - float(cur_stop)) / float(cur_stop) * 10_000.0) if (cur_stop and float(cur_stop) > 0) else 9999.0
+                                urgent_stop = (stop_dist_bps <= 35.0 and not lrec.get('urgent_stop_prox_fired'))
+                                sched_due = (lrec.get('next_reassess_ts') is not None and now >= int(lrec['next_reassess_ts']))
+                                mat_changed = (
+                                    (lrec.get('ack_plan_rev') is not None and int(prec['plan_revision']) != int(lrec['ack_plan_rev']))
+                                    or (not is_idio and lrec.get('ack_regime_rev') is not None and cur_reg != int(lrec['ack_regime_rev']))
+                                    or (mat_bps > 0 and move_bps >= mat_bps)
+                                )
+                                if urgent_stop:
+                                    emit_wake = True
+                                    eff_reason = f'mgmt_reassess:{rid}:urgent_stop_proximity'
+                                    eff_ep = f'mgmt:{rid}:stop_prox:{now // 60_000}'
+                                    lrec['urgent_stop_prox_fired'] = True
+                                    latches_dirty = True
+                                elif sched_due:
+                                    emit_wake = True
+                                    eff_ep = f'mgmt:{rid}:sched:{int(lrec["next_reassess_ts"])}'
+                                    lrec['acknowledged_at_ms'] = None
+                                    latches_dirty = True
+                                elif mat_changed:
+                                    emit_wake = True
+                                    eff_ep = f'mgmt:{rid}:mat:{now // 60_000}'
+                                    lrec['acknowledged_at_ms'] = None
+                                    latches_dirty = True
+                            if not lrec.get('active'):
+                                lrec['active'] = True
+                                lrec['triggered_ms'] = now
+                                latches_dirty = True
+                            latches_all[lkey] = lrec
+                            if emit_wake:
+                                wake_candidates.append({'plan_id': pid, 'reason': eff_reason, 'episode_key': eff_ep})
+                    if rule_prog_dirty:
+                        self.store.set_meta('mgmt_rule_exit_progress', rule_prog_all, ts_ms=now)
+            if latches_dirty:
+                self.store.set_meta('tier3_rule_latches', latches_all, ts_ms=now)
+            if pos is None:
+                continue
+            # WP1.5: Explicit open-position invalidation_expr evaluation (reassess | deterministic_exit | pre_entry_only)
+            open_inv_expr = plan.get('invalidation_expr')
+            if open_inv_expr is not None:
+                wa_open = plan.get('worker_autonomy') or {}
+                inv_policy = str(
+                    wa_open.get('open_position_invalidation_policy')
+                    or sat.get('open_position_invalidation_policy')
+                    or 'reassess'
+                ).lower()
+                if inv_policy != 'pre_entry_only':
+                    open_inv_val = engine.eval_expr(open_inv_expr, metrics_map, view, now)
+                    if open_inv_val is True:
+                        if inv_policy == 'deterministic_exit':
+                            ex_inv = self._execute_market_exit_with_liquidity(
+                                prec=prec, pos=pos, tk=tk, price=price,
+                                requested_fraction=1.0,
+                                event_id=f't1openinv:{pos["position_id"]}:{now}',
+                                reason='open_position_invalidation_exit',
+                                now_ms=now,
+                            )
+                            actions.append({'plan_id': pid, 'action': 'OPEN_POSITION_INVALIDATION_EXIT', 'result': ex_inv['result']})
+                            if ex_inv['result'].get('status') == 'closed':
+                                continue
+                            prec = self.store.get_plan(pid) or prec
+                            pos = self.store.get_open_position(pid)
+                        else:
+                            # Default 'reassess': latch once per trigger observation so open-pos invalidation
+                            # is never silently discarded AND never auto-liquidated without authored exit authority!
+                            inv_latch_all = dict(self.store.get_meta('open_pos_invalidation_latch') or {})
+                            # Anchor episode to latest closed bar observation on invalidation lane if closed-bar based
+                            inv_obs_ms = now
+                            for mid_i in ws1.expr_refs(open_inv_expr):
+                                mi = metrics_map.get(mid_i)
+                                if isinstance(mi, dict) and str(mi.get('capability') or '').startswith(('bar.', 'math.')) and mi.get('lane'):
+                                    bh = self.hub.bar_history(str(mi.get('symbol') or prec['symbol']), str(mi['lane']), closed_only=True)
+                                    if bh:
+                                        inv_obs_ms = int(bh[-1]['observation_end_ms'])
+                                        break
+                            prev_latch = inv_latch_all.get(pos['position_id'])
+                            if prev_latch != inv_obs_ms:
+                                inv_latch_all[pos['position_id']] = inv_obs_ms
+                                self.store.set_meta('open_pos_invalidation_latch', inv_latch_all, ts_ms=now)
+                                try:
+                                    import c05_decision_evidence as _de
+                                    self.store.record_decision_evidence(
+                                        _de.build_decision_evidence(
+                                            'open_position_invalidation_triggered',
+                                            plan_id=pid, symbol=prec['symbol'],
+                                            plan_revision=prec['plan_revision'],
+                                            state_from=prec['state'], state_to=prec['state'],
+                                            reason='open_position_invalidation_expr_triggered',
+                                            price=price, evaluation_ms=now, transition_ms=now,
+                                            metrics={'stop_level': stop_lv, 'policy': inv_policy},
+                                        ),
+                                        evidence_id=f'ev:openinv:{pos["position_id"]}:{inv_obs_ms}',
+                                        ts_ms=now,
+                                    )
+                                except Exception:
+                                    pass
+                            wake_candidates.append({
+                                'plan_id': pid,
+                                'reason': 'open_position_invalidation_expr_triggered',
+                                'episode_key': f'open_inv:{inv_obs_ms}',
+                            })
             if pos is None:
                 continue
             # Final destination target check if open position reached final target_levels[-1]
@@ -4218,30 +5065,26 @@ class Tier1Worker:
                 final_tgt = float(t_levels[-1])
                 hit_tgt = (price >= final_tgt) if pos['direction'] == 'long' else (price <= final_tgt)
                 if hit_tgt:
-                    fill = shadow_mod.compute_market_fill_price(
-                        direction=pos['direction'], is_entry=False, reference_price=price,
-                        notional_usd=pos['qty_remaining'] * price,
-                        l2_book=self._get_exit_l2(prec['symbol'], now),
-                        symbol=prec['symbol'],
+                    ex_tgt = self._execute_market_exit_with_liquidity(
+                        prec=prec, pos=pos, tk=tk, price=price,
+                        requested_fraction=1.0,
+                        event_id=f't1tgt:{pos["position_id"]}:{now}',
+                        reason='tier1_final_target',
+                        now_ms=now,
                     )
-                    res = self.shadow.exit_position(
-                        position_id=pos['position_id'], event_id=f't1tgt:{pos["position_id"]}:{now}',
-                        exit_price=fill['fill_price'], fraction=1.0, reason='tier1_final_target',
-                        slippage_model=fill['slippage_model'], slippage_bps=fill['slippage_bps'], ts_ms=now,
-                    )
-                    actions.append({'plan_id': pid, 'action': 'target_exit', 'result': res})
+                    actions.append({'plan_id': pid, 'action': 'target_exit', 'result': ex_tgt['result']})
                     continue
-            # Independent position_management_horizon_ts / reassessment_deadline_ts checks
+            # Independent position_management_horizon_ts / reassessment_deadline_ts checks via canonical schedule!
             # NOTE: entry_expiry_ts NEVER closes an active open position!
-            if clocks.get('position_management_horizon_ts') and now >= clocks['position_management_horizon_ts']:
+            eff_open = sem.evaluate_effective_reassessment_schedule(
+                self.store, prec, now_ms=now, current_price=price, include_horizon=True, open_position=pos,
+            )
+            if eff_open['due'] and eff_open.get('episode_key'):
                 wake_candidates.append({
-                    'plan_id': pid, 'reason': 'position_management_horizon_reached',
-                    'episode_key': f"horizon_deadline:{int(clocks['position_management_horizon_ts'])}",
+                    'plan_id': pid,
+                    'reason': eff_open['reason'] or 'reassessment_deadline_reached',
+                    'episode_key': eff_open['episode_key'],
                 })
-            else:
-                due, due_ep = self._is_reassessment_due(prec, clocks=clocks, now_ms=now, price=price)
-                if due and due_ep:
-                    wake_candidates.append({'plan_id': pid, 'reason': 'reassessment_deadline_reached', 'episode_key': due_ep})
 
         # 1b. Evaluate MONITOR_ONLY plans for invalidation, reassessment deadlines & promotion wakes (RC5 D-05/§18)
         # Never auto-promote directly on a single condition: emit a wake_candidate for LLM reassessment
@@ -4250,6 +5093,14 @@ class Tier1Worker:
             mpid = mrec['plan_id']
             mplan = mrec['plan']
             mclocks = mplan.get('clocks') or {}
+            # WP3.1: Deterministic entry_expiry_ts expiration for MONITOR_ONLY plans (eliminates zombie monitoring/wakes)
+            if mclocks.get('entry_expiry_ts') is not None and now >= int(mclocks['entry_expiry_ts']):
+                self.store.transition_plan(
+                    mpid, 'EXPIRED_ENTRY', expected_revision=mrec['plan_revision'],
+                    reason='monitor_only_entry_expiry_ts_reached', ts_ms=now,
+                )
+                actions.append({'plan_id': mpid, 'action': 'EXPIRED_ENTRY', 'from_state': 'MONITOR_ONLY'})
+                continue
             mtk = self.hub.latest_tick(mrec['symbol'])
             mmetrics = {m['id']: m for m in (mplan.get('metrics') or ()) if isinstance(m, dict) and 'id' in m}
             mview = V2MetricView(self.hub)
@@ -4483,10 +5334,6 @@ class Tier1Worker:
             else:
                 for prec in resolved['ordered']:
                     _, price, tick_bar = by_pid[prec['plan_id']]
-                    resv = self.portfolio.try_reserve_for_entry(prec, ts_ms=now)
-                    if not resv['reserved']:
-                        actions.append({'plan_id': prec['plan_id'], 'action': 'entry_blocked_capacity', 'reason': resv['reason']})
-                        continue
                     plan = prec['plan']
                     ep = plan['entry_policy']
                     sz = plan.get('sizing_and_costs') or {}
@@ -4494,31 +5341,37 @@ class Tier1Worker:
                     order_type = sz.get('order_type', 'limit')
                     stop_lv = (plan.get('stops_and_targets') or {}).get('stop_level') or (plan.get('stops_and_targets') or {}).get('invalidation_level')
                     if order_type in ('limit', 'stop_limit'):
-                        # RC5 D-14/§17: Anchor initial working limit to explicit limit_price / intended_entry_price / core edge.
-                        # When allow_elastic_repricing=True, bounded passive repricing works WITH explicit limit_price!
                         lim_px = sem.resting_price(plan, prec['direction']) or float(ep['region_high'] if prec['direction'] == 'long' else ep['region_low'])
-
                         wo_key = f'working_order:{prec["plan_id"]}'
                         wo = self.store.get_meta(wo_key) or {}
-                        # Persist working order activation timestamp on first submission
+                        # Atomically reserve portfolio risk + persist working_order + transition to SIM_ORDER_SUBMITTED (WP1.4)
                         if not wo.get('activated_ms'):
-                            wo = {
-                                'activated_ms': now,
-                                'order_type': order_type,
-                                'working_limit_price': lim_px,
-                                'initial_limit_price': lim_px,
-                                'stop_trigger_price': float(ep['stop_trigger_price']) if ep.get('stop_trigger_price') is not None else None,
-                                'stop_triggered_ms': None,
-                            }
-                            self.store.set_meta(wo_key, wo, ts_ms=now)
-                            if prec['state'] == 'ENTRY_ELIGIBLE':
-                                prec = self.store.transition_plan(
-                                    prec['plan_id'], 'SIM_ORDER_SUBMITTED',
-                                    expected_revision=prec['plan_revision'],
-                                    reason=f'passive_{order_type}_order_activated',
-                                    profile_tier='decision_critical', ts_ms=now,
-                                )
+                            with self.store.atomic():
+                                resv = self.portfolio.try_reserve_for_entry(prec, ts_ms=now)
+                                if not resv['reserved']:
+                                    actions.append({'plan_id': prec['plan_id'], 'action': 'entry_blocked_capacity', 'reason': resv['reason']})
+                                    continue
+                                wo = {
+                                    'activated_ms': now,
+                                    'order_type': order_type,
+                                    'working_limit_price': lim_px,
+                                    'initial_limit_price': lim_px,
+                                    'stop_trigger_price': float(ep['stop_trigger_price']) if ep.get('stop_trigger_price') is not None else None,
+                                    'stop_triggered_ms': None,
+                                }
+                                self.store.set_meta(wo_key, wo, ts_ms=now)
+                                if prec['state'] == 'ENTRY_ELIGIBLE':
+                                    prec = self.store.transition_plan(
+                                        prec['plan_id'], 'SIM_ORDER_SUBMITTED',
+                                        expected_revision=prec['plan_revision'],
+                                        reason=f'passive_{order_type}_order_activated',
+                                        profile_tier='decision_critical', ts_ms=now,
+                                    )
                         else:
+                            resv = self.portfolio.try_reserve_for_entry(prec, ts_ms=now)
+                            if not resv['reserved']:
+                                actions.append({'plan_id': prec['plan_id'], 'action': 'entry_blocked_capacity', 'reason': resv['reason']})
+                                continue
                             lim_px = float(wo['working_limit_price'])
                             notional = float(wo.get('working_notional_usd') or notional)
                             if ep.get('allow_elastic_repricing') is True and order_type == 'limit':
@@ -4726,11 +5579,22 @@ class Tier1Worker:
                         bar_id = matched_bar.get('t') if matched_bar.get('t') is not None else now
                         fill_event_id = f't1fill:{prec["plan_id"]}:{effective_activation_ms}:{bar_id}'
                     else:
+                        resv = self.portfolio.try_reserve_for_entry(prec, ts_ms=now)
+                        if not resv['reserved']:
+                            actions.append({'plan_id': prec['plan_id'], 'action': 'entry_blocked_capacity', 'reason': resv['reason']})
+                            continue
+                        fees_m = sem.resolve_plan_fee_and_slippage(plan)
+                        tk_m = self.hub.latest_tick(prec['symbol']) or {}
+                        bbo_m_ok = bool(tk_m.get('bbo_genuine')) and tk_m.get('bid') is not None and tk_m.get('ask') is not None
                         mres = shadow_mod.compute_market_fill_price(
                             direction=prec['direction'] or 'long', is_entry=True, reference_price=price,
                             notional_usd=notional,
                             l2_book=self.hub.latest_l2(prec['symbol'], now_ms=now, max_age_ms=15_000),
                             symbol=prec['symbol'],
+                            synthetic_slippage_bps=fees_m['synthetic_slippage_bps'],
+                            best_bid=(float(tk_m['bid']) if bbo_m_ok else None),
+                            best_ask=(float(tk_m['ask']) if bbo_m_ok else None),
+                            plan_assumed_slippage_bps=fees_m['assumed_slippage_bps'],
                         )
                         fill_px, is_maker, sl_model, sl_bps, f_conf = mres['fill_price'], False, mres['slippage_model'], mres['slippage_bps'], mres['fill_confidence']
                         fill_notional = round(notional * float(mres.get('filled_fraction', 1.0)), 6)
@@ -4745,9 +5609,13 @@ class Tier1Worker:
                     )
                     actions.append({'plan_id': prec['plan_id'], 'action': 'SIM_FILL', 'result': filled})
 
-        # Separate live observation cursor from verified historical recovery watermark:
+        if prot_health_dirty:
+            self.store.set_meta('position_protection_health', prot_health_map, ts_ms=now)
+
+        # Separate live observation cursor & worker continuity cursor from verified historical watermark:
         # NEVER overwrite last_seen_ms while unresolved historical recovery intervals remain!
         self.store.set_meta('live_observation_cursor_ms', now, ts_ms=now)
+        self.store.set_meta('worker_continuity_cursor_ms', now, ts_ms=now)
         unresolved_rec = self.store.get_meta('unresolved_recovery_intervals') or {}
         if not unresolved_rec:
             self.store.set_meta('last_seen_ms', now, ts_ms=now)

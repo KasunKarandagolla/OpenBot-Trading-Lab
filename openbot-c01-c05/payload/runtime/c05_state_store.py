@@ -307,10 +307,31 @@ CREATE TABLE IF NOT EXISTS host_requests (
     response_json TEXT,
     usage_json TEXT,
     host_meta_json TEXT,
+    freshness_diagnostics_json TEXT,
+    diagnostics_json TEXT,
+    thread_generation INTEGER,
     error TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_host_req_status ON host_requests(status, priority, created_ms);
 CREATE INDEX IF NOT EXISTS idx_host_req_plan ON host_requests(plan_id, status);
+
+CREATE TABLE IF NOT EXISTS consultation_diagnostics (
+    diag_id TEXT PRIMARY KEY,
+    request_id TEXT,
+    episode_key TEXT,
+    plan_id TEXT,
+    plan_revision INTEGER,
+    dependency_revision INTEGER,
+    stage TEXT NOT NULL,
+    trigger_reason TEXT,
+    priority TEXT,
+    disposition TEXT NOT NULL,
+    freshness_diagnostics_json TEXT,
+    payload_json TEXT NOT NULL,
+    ts_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_consult_diag_req ON consultation_diagnostics(request_id, ts_ms);
+CREATE INDEX IF NOT EXISTS idx_consult_diag_plan ON consultation_diagnostics(plan_id, ts_ms);
 
 CREATE TABLE IF NOT EXISTS market_bulletins (
     regime_revision INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -437,6 +458,33 @@ class C05StateStore:
                 conn.execute("ALTER TABLE host_requests ADD COLUMN apply_last_error TEXT")
             if 'apply_outcome' not in hcols:
                 conn.execute("ALTER TABLE host_requests ADD COLUMN apply_outcome TEXT")
+            if 'freshness_diagnostics_json' not in hcols:
+                conn.execute("ALTER TABLE host_requests ADD COLUMN freshness_diagnostics_json TEXT")
+            if 'diagnostics_json' not in hcols:
+                conn.execute("ALTER TABLE host_requests ADD COLUMN diagnostics_json TEXT")
+            if 'thread_generation' not in hcols:
+                conn.execute("ALTER TABLE host_requests ADD COLUMN thread_generation INTEGER")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS consultation_diagnostics (
+                    diag_id TEXT PRIMARY KEY,
+                    request_id TEXT,
+                    episode_key TEXT,
+                    plan_id TEXT,
+                    plan_revision INTEGER,
+                    dependency_revision INTEGER,
+                    stage TEXT NOT NULL,
+                    trigger_reason TEXT,
+                    priority TEXT,
+                    disposition TEXT NOT NULL,
+                    freshness_diagnostics_json TEXT,
+                    payload_json TEXT NOT NULL,
+                    ts_ms INTEGER NOT NULL
+                )
+                """
+            )
+            conn.execute('CREATE INDEX IF NOT EXISTS idx_consult_diag_req ON consultation_diagnostics(request_id, ts_ms)')
+            conn.execute('CREATE INDEX IF NOT EXISTS idx_consult_diag_plan ON consultation_diagnostics(plan_id, ts_ms)')
             icols = {r[1] for r in conn.execute('PRAGMA table_info(handover_intake)').fetchall()}
             if 'attempt_count' not in icols:
                 conn.execute("ALTER TABLE handover_intake ADD COLUMN attempt_count INTEGER NOT NULL DEFAULT 0")
@@ -567,9 +615,20 @@ class C05StateStore:
             'context_compact_after_turns': 40,
             'last_turn_ms': None,
             'rotation_reason': None,
+            'auto_rotation_supported': False,
+            'rotation_mode': 'operator_or_host_assisted',
+            'rotation_state': 'idle',
+            'last_handoff_id': None,
+            'last_handoff_ms': None,
         }
         cur = self.get_meta('c05_shared_thread', None)
-        return {**default, **(cur if isinstance(cur, dict) else {})}
+        merged = {**default, **(cur if isinstance(cur, dict) else {})}
+        turns = int(merged.get('turn_count') or 0)
+        limit = max(1, int(merged.get('context_compact_after_turns') or 40))
+        merged['needs_thread_rotation'] = bool(turns >= limit)
+        merged['rotation_overdue_turns'] = max(0, turns - limit)
+        merged['auto_rotation_supported'] = False
+        return merged
 
     def resolve_c05_agent_id(self, configured_agent_id: Optional[str] = None, *, required: bool = False) -> Optional[str]:
         """Resolve operational agent_id from config, persisted state, or env — never a hardcoded fallback."""
@@ -597,43 +656,210 @@ class C05StateStore:
         increment_turns: bool = False,
         rotate_reason: Optional[str] = None,
         context_compact_after_turns: Optional[int] = None,
+        allow_with_claimed: bool = False,
         ts_ms: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Persist or rotate the single shared Jackal C05 thread metadata atomically.
 
         Never fabricates thread IDs; ignores empty/whitespace-only `thread_id`.
+        Refuses unforced rotation while `claimed` host_requests exist.
         """
         now = _now_ms() if ts_ms is None else int(ts_ms)
-        cur = self.get_c05_thread_state()
-        clean_tid: Optional[str] = None
-        if thread_id is not None:
-            cand = str(thread_id).strip()
-            clean_tid = cand if cand else None
-        if agent_id is not None:
-            clean_aid = str(agent_id).strip()
-            if clean_aid:
-                cur['agent_id'] = clean_aid
-        if agent_name is not None:
-            clean_name = str(agent_name).strip()
-            if clean_name:
-                cur['agent_name'] = clean_name
-        if context_compact_after_turns is not None:
-            cur['context_compact_after_turns'] = max(1, int(context_compact_after_turns))
-        if rotate_reason is not None:
-            cur['thread_generation'] = int(cur.get('thread_generation') or 0) + 1
+        with self._tx() as conn:
+            if rotate_reason is not None and not allow_with_claimed:
+                claimed_cnt = int(conn.execute("SELECT COUNT(*) FROM host_requests WHERE status='claimed'").fetchone()[0])
+                if claimed_cnt > 0:
+                    raise C05StateError(
+                        f'cannot rotate shared C05 thread while {claimed_cnt} claimed host_request(s) are active; '
+                        'use prepare_thread_rotation()/complete_thread_rotation() after claims drain'
+                    )
+            cur = self.get_c05_thread_state()
+            clean_tid: Optional[str] = None
+            if thread_id is not None:
+                cand = str(thread_id).strip()
+                clean_tid = cand if cand else None
+            if agent_id is not None:
+                clean_aid = str(agent_id).strip()
+                if clean_aid:
+                    cur['agent_id'] = clean_aid
+            if agent_name is not None:
+                clean_name = str(agent_name).strip()
+                if clean_name:
+                    cur['agent_name'] = clean_name
+            if context_compact_after_turns is not None:
+                cur['context_compact_after_turns'] = max(1, int(context_compact_after_turns))
+            if rotate_reason is not None:
+                cur['thread_generation'] = max(int(cur.get('thread_generation') or 0) + 1, 2 if cur.get('turn_count') or cur.get('thread_id') else 1)
+                cur['thread_id'] = clean_tid
+                cur['turn_count'] = 0
+                cur['rotation_reason'] = str(rotate_reason)
+                cur['rotation_state'] = 'idle'
+            elif clean_tid is not None:
+                if cur.get('thread_id') != clean_tid:
+                    cur['thread_generation'] = int(cur.get('thread_generation') or 0) + 1
+                cur['thread_id'] = clean_tid
+            if increment_turns:
+                cur['turn_count'] = int(cur.get('turn_count') or 0) + 1
+                cur['last_turn_ms'] = now
+            turns = int(cur.get('turn_count') or 0)
+            limit = max(1, int(cur.get('context_compact_after_turns') or 40))
+            cur['needs_thread_rotation'] = bool(turns >= limit)
+            cur['rotation_overdue_turns'] = max(0, turns - limit)
+            cur['auto_rotation_supported'] = False
+            self.set_meta('c05_shared_thread', cur, ts_ms=now)
+            return cur
+
+    def prepare_thread_rotation(
+        self,
+        *,
+        reason: str = 'context_limit',
+        ts_ms: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Build a compact versioned thread-handoff checkpoint and fence rotation readiness (WP3.4).
+
+        Host thread creation is operator/host-assisted (`auto_rotation_supported=False`).
+        """
+        now = _now_ms() if ts_ms is None else int(ts_ms)
+        with self._tx() as conn:
+            cur = self.get_c05_thread_state()
+            claimed = conn.execute(
+                "SELECT request_id, kind, plan_id, priority, claimant, claim_epoch, claimed_ms "
+                "FROM host_requests WHERE status='claimed' ORDER BY priority ASC, created_ms ASC"
+            ).fetchall()
+            pending = conn.execute(
+                "SELECT request_id, kind, plan_id, priority, created_ms, deadline_ms "
+                "FROM host_requests WHERE status IN ('pending','response_queued') ORDER BY priority ASC, created_ms ASC"
+            ).fetchall()
+            open_pos = conn.execute(
+                "SELECT position_id, plan_id, symbol, direction, entry_avg_price, qty_remaining, stop_level "
+                "FROM positions WHERE status='OPEN' ORDER BY opened_ms ASC"
+            ).fetchall()
+            active_plans = conn.execute(
+                "SELECT plan_id, symbol, direction, state, plan_revision, profile_tier "
+                "FROM plans WHERE state NOT IN ('EXPIRED_ENTRY','INVALIDATED','CANCELLED','SUPERSEDED','SIM_CLOSED') "
+                "ORDER BY created_ms ASC"
+            ).fetchall()
+            handoff_id = f'thh-{uuid.uuid4().hex[:12]}'
+            handoff = {
+                'schema': 'openbot-c05-thread-handoff-v1',
+                'handoff_id': handoff_id,
+                'created_ms': now,
+                'reason': str(reason or 'context_limit'),
+                'prior_thread_id': cur.get('thread_id'),
+                'prior_thread_generation': int(cur.get('thread_generation') or 0),
+                'prior_turn_count': int(cur.get('turn_count') or 0),
+                'regime_revision': self.current_regime_revision(),
+                'open_positions': [dict(r) for r in open_pos],
+                'active_plans': [dict(r) for r in active_plans],
+                'pending_requests': [dict(r) for r in pending],
+                'claimed_requests_at_prepare': [dict(r) for r in claimed],
+                'position_protection_health': self.get_meta('position_protection_health') or {},
+                'execution_authorized': False,
+            }
+            self.set_meta('c05_thread_handoff', handoff, ts_ms=now)
+            cur['rotation_state'] = 'prepared'
+            cur['last_handoff_id'] = handoff_id
+            cur['last_handoff_ms'] = now
+            self.set_meta('c05_shared_thread', cur, ts_ms=now)
+            ev = dec_ev_mod.build_decision_evidence(
+                'thread_rotation_prepared',
+                reason=str(reason or 'context_limit'),
+                evaluation_ms=now,
+                transition_ms=now,
+                metrics={'prior_turn_count': cur['turn_count'], 'active_claimed_count': len(claimed), 'pending_count': len(pending)},
+                extra={'handoff_id': handoff_id},
+            )
+            self._insert_decision_evidence(conn, ev, evidence_id=f'ev:trot:prep:{handoff_id}', ts_ms=now)
+            return {
+                'prepared': True,
+                'handoff': handoff,
+                'active_claimed_count': len(claimed),
+                'claimed_request_ids': [r['request_id'] for r in claimed],
+                'pending_request_count': len(pending),
+                'can_complete_immediately': len(claimed) == 0,
+                'auto_rotation_supported': False,
+                'shared_c05_thread': cur,
+                'execution_authorized': False,
+            }
+
+    def complete_thread_rotation(
+        self,
+        *,
+        handoff_id: Optional[str] = None,
+        new_thread_id: Optional[str] = None,
+        force_requeue_claims: bool = False,
+        reason: Optional[str] = None,
+        ts_ms: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Atomically complete a fenced thread rotation while preserving pending P0/P1/P2 requests (WP3.4)."""
+        now = _now_ms() if ts_ms is None else int(ts_ms)
+        with self._tx() as conn:
+            claimed = conn.execute(
+                "SELECT request_id FROM host_requests WHERE status='claimed' ORDER BY priority ASC, created_ms ASC"
+            ).fetchall()
+            claimed_ids = [r['request_id'] for r in claimed]
+            if claimed_ids and not force_requeue_claims:
+                return {
+                    'rotated': False,
+                    'reason': 'active_claimed_requests_present',
+                    'active_claimed_count': len(claimed_ids),
+                    'claimed_request_ids': claimed_ids,
+                    'shared_c05_thread': self.get_c05_thread_state(),
+                    'execution_authorized': False,
+                }
+            saved_ho = self.get_meta('c05_thread_handoff')
+            if handoff_id is not None and isinstance(saved_ho, dict) and saved_ho.get('handoff_id') and saved_ho['handoff_id'] != handoff_id:
+                return {
+                    'rotated': False,
+                    'reason': 'handoff_id_mismatch',
+                    'expected_handoff_id': saved_ho.get('handoff_id'),
+                    'provided_handoff_id': handoff_id,
+                    'shared_c05_thread': self.get_c05_thread_state(),
+                    'execution_authorized': False,
+                }
+            requeued_ids: List[str] = []
+            if claimed_ids and force_requeue_claims:
+                for rid in claimed_ids:
+                    conn.execute(
+                        "UPDATE host_requests SET status='pending', claimant=NULL, claimed_ms=NULL, "
+                        "claim_epoch=claim_epoch+1, webhook_delivered_ms=NULL, webhook_attempts=0, "
+                        "error='requeued_for_thread_rotation' WHERE request_id=? AND status='claimed'",
+                        (rid,),
+                    )
+                    requeued_ids.append(rid)
+            cur = self.get_c05_thread_state()
+            eff_reason = str(reason or (saved_ho.get('reason') if isinstance(saved_ho, dict) else None) or 'context_limit')
+            clean_tid = (str(new_thread_id).strip() if new_thread_id is not None else '') or None
+            prior_gen = int(cur.get('thread_generation') or 0)
+            cur['thread_generation'] = max(prior_gen + 1, 2 if (cur.get('turn_count') or cur.get('thread_id') or prior_gen >= 1) else 1)
             cur['thread_id'] = clean_tid
             cur['turn_count'] = 0
-            cur['rotation_reason'] = str(rotate_reason)
-        elif clean_tid is not None:
-            if cur.get('thread_id') != clean_tid:
-                cur['thread_generation'] = int(cur.get('thread_generation') or 0) + 1
-            cur['thread_id'] = clean_tid
-        if increment_turns:
-            cur['turn_count'] = int(cur.get('turn_count') or 0) + 1
-            cur['last_turn_ms'] = now
-        cur['needs_thread_rotation'] = bool(cur['turn_count'] >= cur['context_compact_after_turns'])
-        self.set_meta('c05_shared_thread', cur, ts_ms=now)
-        return cur
+            cur['rotation_reason'] = eff_reason
+            cur['rotation_state'] = 'idle'
+            cur['needs_thread_rotation'] = False
+            cur['rotation_overdue_turns'] = 0
+            cur['last_rotated_ms'] = now
+            cur['auto_rotation_supported'] = False
+            self.set_meta('c05_shared_thread', cur, ts_ms=now)
+            pending_cnt = int(conn.execute("SELECT COUNT(*) FROM host_requests WHERE status IN ('pending','response_queued')").fetchone()[0])
+            ev_id = f'ev:trot:done:{handoff_id or now}:{cur["thread_generation"]}'
+            ev = dec_ev_mod.build_decision_evidence(
+                'thread_rotation_completed',
+                reason=eff_reason,
+                evaluation_ms=now,
+                transition_ms=now,
+                metrics={'new_generation': cur['thread_generation'], 'preserved_pending_count': pending_cnt, 'requeued_claims': len(requeued_ids)},
+                extra={'handoff_id': handoff_id, 'new_thread_id': clean_tid},
+            )
+            self._insert_decision_evidence(conn, ev, evidence_id=ev_id, ts_ms=now)
+            return {
+                'rotated': True,
+                'handoff_id': handoff_id or cur.get('last_handoff_id'),
+                'requeued_claim_ids': requeued_ids,
+                'preserved_pending_count': pending_cnt,
+                'shared_c05_thread': cur,
+                'execution_authorized': False,
+            }
 
     def current_regime_revision(self) -> int:
         with self._ro() as conn:
@@ -1410,6 +1636,137 @@ class C05StateStore:
             self._insert_decision_evidence(conn, ev_snap, evidence_id=f'ev:rev:{plan_id}:{new_rev}', ts_ms=now)
             return self._row_to_plan(conn.execute('SELECT * FROM plans WHERE plan_id=?', (plan_id,)).fetchone())
 
+    def apply_move_protection_atomic(
+        self,
+        plan_id: str,
+        *,
+        position_id: str,
+        event_id: str,
+        new_stop_level: float,
+        reason: str,
+        expected_revision: Optional[int] = None,
+        legacy_event_ids: Iterable[str] = (),
+        epistemic_class: str = 'observed_live_shadow_decision',
+        rule_id: Optional[str] = None,
+        ts_ms: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Atomically record MOVE_PROTECTION event, revise plan stop_level, and update open position stop.
+
+        Eliminates the split-transaction hazard where a crash between event insertion and
+        stop revision permanently suppresses protective stop updates on retry.
+        """
+        now = _now_ms() if ts_ms is None else int(ts_ms)
+        if (
+            new_stop_level is None
+            or isinstance(new_stop_level, bool)
+            or not isinstance(new_stop_level, (int, float))
+            or not math.isfinite(float(new_stop_level))
+            or float(new_stop_level) <= 0.0
+        ):
+            raise RiskInvariantError(f'invalid protective stop_level: {new_stop_level!r}')
+        stop_f = round(float(new_stop_level), 8)
+        check_ids = [str(event_id)] + [str(eid) for eid in (legacy_event_ids or ()) if eid]
+        with self._tx() as conn:
+            for cid in check_ids:
+                if conn.execute('SELECT 1 FROM events WHERE event_id=?', (cid,)).fetchone() is not None:
+                    row_cur = conn.execute('SELECT * FROM plans WHERE plan_id=?', (plan_id,)).fetchone()
+                    pos_cur = conn.execute('SELECT * FROM positions WHERE position_id=?', (position_id,)).fetchone()
+                    return {
+                        'status': 'duplicate_ignored',
+                        'applied': False,
+                        'event_id': cid,
+                        'plan': self._row_to_plan(row_cur) if row_cur is not None else None,
+                        'position': dict(pos_cur) if pos_cur is not None else None,
+                        'execution_authorized': False,
+                    }
+            row = conn.execute('SELECT * FROM plans WHERE plan_id=?', (plan_id,)).fetchone()
+            if row is None:
+                raise C05StateError(f'unknown plan_id: {plan_id}')
+            if row['state'] in TERMINAL_STATES:
+                raise TerminalStateError(f'cannot move protection on terminal plan {plan_id} ({row["state"]})')
+            if expected_revision is not None and row['plan_revision'] != int(expected_revision):
+                raise RevisionConflictError(f'expected rev {expected_revision}, actual {row["plan_revision"]}')
+            open_pos = conn.execute(
+                "SELECT * FROM positions WHERE position_id=? AND plan_id=? AND status='OPEN'",
+                (position_id, plan_id),
+            ).fetchone()
+            if open_pos is None:
+                raise C05StateError(f'open position not found for MOVE_PROTECTION: {position_id} ({plan_id})')
+            plan_obj = json.loads(row['plan_json'])
+            if plan_obj.get('execution_authorized') is not False:
+                raise C05StateError('execution_authorized must remain false')
+            before_lin = self._lineage_risk_snapshot(conn, row['exposure_lineage_id'])
+            after_lin = self._lineage_risk_snapshot(
+                conn,
+                row['exposure_lineage_id'],
+                override_open_plan_id=plan_id,
+                override_stop_level=stop_f,
+                override_direction=row['direction'],
+            )
+            auth_risk = before_lin['owner_authorized_risk_usd']
+            strictly_risk_reducing = (
+                after_lin['remaining_modeled_downside_usd'] < before_lin['remaining_modeled_downside_usd'] - 1e-6
+                and after_lin['cumulative_risk_usd'] < before_lin['cumulative_risk_usd'] - 1e-6
+            )
+            if after_lin['cumulative_risk_usd'] > auth_risk + 1e-6 and not strictly_risk_reducing:
+                raise RiskInvariantError(
+                    f'MOVE_PROTECTION breaches cumulative lineage risk: '
+                    f'{after_lin["cumulative_risk_usd"]} > {auth_risk}'
+                )
+            sat_new = dict(plan_obj.get('stops_and_targets') or {})
+            old_stop = open_pos['stop_level']
+            sat_new['stop_level'] = stop_f
+            plan_obj['stops_and_targets'] = sat_new
+            new_rev = row['plan_revision'] + 1
+            ledger = json.loads(row['decision_ledger_json'])
+            ledger.append({
+                'ts_ms': now, 'action': 'move_protection', 'rev': new_rev, 'reason': reason,
+                'old_stop': old_stop, 'new_stop': stop_f, 'rule_id': rule_id,
+                'strictly_risk_reducing': strictly_risk_reducing,
+            })
+            conn.execute(
+                'UPDATE plans SET plan_revision=?, plan_json=?, decision_ledger_json=?, updated_ms=? WHERE plan_id=?',
+                (new_rev, _dumps(plan_obj), _dumps(ledger[-64:]), now, plan_id),
+            )
+            conn.execute(
+                "UPDATE positions SET stop_level=? WHERE position_id=? AND status='OPEN'",
+                (stop_f, position_id),
+            )
+            conn.execute(
+                'INSERT INTO events(event_id,plan_id,position_id,ts_ms,event_type,epistemic_class,payload_json) '
+                'VALUES(?,?,?,?,?,?,?)',
+                (
+                    event_id, plan_id, position_id, now, 'MOVE_PROTECTION', epistemic_class,
+                    _dumps({'old_stop': old_stop, 'new_stop': stop_f, 'rule_id': rule_id, 'reason': reason, 'plan_revision': new_rev}),
+                ),
+            )
+            ev_snap = dec_ev_mod.build_decision_evidence(
+                'protective_action',
+                plan_id=plan_id,
+                plan_revision=new_rev,
+                symbol=row['symbol'],
+                state_from=row['state'],
+                state_to=row['state'],
+                reason=reason,
+                evaluation_ms=now,
+                transition_ms=now,
+                metrics={'old_stop': old_stop, 'new_stop': stop_f},
+                extra={'action': 'MOVE_PROTECTION', 'rule_id': rule_id, 'epistemic_class': epistemic_class},
+            )
+            self._insert_decision_evidence(conn, ev_snap, evidence_id=f'ev:move:{event_id}', ts_ms=now)
+            upd_plan = self._row_to_plan(conn.execute('SELECT * FROM plans WHERE plan_id=?', (plan_id,)).fetchone())
+            upd_pos = dict(conn.execute('SELECT * FROM positions WHERE position_id=?', (position_id,)).fetchone())
+            return {
+                'status': 'applied',
+                'applied': True,
+                'event_id': event_id,
+                'old_stop_level': old_stop,
+                'new_stop_level': stop_f,
+                'plan': upd_plan,
+                'position': upd_pos,
+                'execution_authorized': False,
+            }
+
     def fork_plan_with_position_continuity(
         self,
         parent_plan_id: str,
@@ -1419,6 +1776,7 @@ class C05StateStore:
         thesis_change_reason: str,
         open_position_action: str = 'transfer',
         max_cluster_risk_usd: Optional[float] = None,
+        exclude_request_id: Optional[str] = None,
         ts_ms: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Fork a materially new thesis linked via parent_plan_id + exposure_lineage_id.
@@ -1559,6 +1917,13 @@ class C05StateStore:
             conn.execute(
                 "UPDATE plans SET state='SUPERSEDED', plan_revision=?, thesis_change_reason=?, decision_ledger_json=?, updated_ms=? WHERE plan_id=?",
                 (parent['plan_revision'] + 1, thesis_change_reason, _dumps(p_ledger[-64:]), now, parent_plan_id),
+            )
+            self._cancel_obsolete_host_requests_unlocked(
+                conn,
+                parent_plan_id,
+                reason=f'plan_superseded_by_fork:{child_id}',
+                now_ms=now,
+                exclude_request_id=exclude_request_id,
             )
             conn.execute(
                 'INSERT OR IGNORE INTO events(event_id,plan_id,position_id,ts_ms,event_type,epistemic_class,payload_json) '
@@ -1983,8 +2348,121 @@ class C05StateStore:
             'response': json.loads(row['response_json']) if row['response_json'] else None,
             'usage': json.loads(row['usage_json']) if row['usage_json'] else None,
             'host_meta': json.loads(row['host_meta_json']) if row['host_meta_json'] else None,
+            'freshness_diagnostics': (
+                json.loads(row['freshness_diagnostics_json'])
+                if 'freshness_diagnostics_json' in row.keys() and row['freshness_diagnostics_json']
+                else None
+            ),
+            'diagnostics': (
+                json.loads(row['diagnostics_json'])
+                if 'diagnostics_json' in row.keys() and row['diagnostics_json']
+                else None
+            ),
+            'thread_generation': row['thread_generation'] if 'thread_generation' in row.keys() else None,
             'error': row['error'],
         }
+
+    def record_consultation_diagnostic(
+        self,
+        *,
+        stage: str,
+        disposition: str,
+        request_id: Optional[str] = None,
+        episode_key: Optional[str] = None,
+        plan_id: Optional[str] = None,
+        plan_revision: Optional[int] = None,
+        dependency_revision: Optional[int] = None,
+        trigger_reason: Optional[str] = None,
+        priority: Optional[str] = None,
+        freshness_diagnostics: Optional[Dict[str, Any]] = None,
+        payload: Optional[Dict[str, Any]] = None,
+        diag_id: Optional[str] = None,
+        max_rows: int = 10_000,
+        ts_ms: Optional[int] = None,
+    ) -> str:
+        """Durably persist full per-wake/per-request consultation diagnostics in SQLite (WP3.2/WP5.3)."""
+        now = _now_ms() if ts_ms is None else int(ts_ms)
+        did = diag_id or f'cdiag-{uuid.uuid4().hex[:16]}'
+        with self._tx() as conn:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO consultation_diagnostics (
+                    diag_id, request_id, episode_key, plan_id, plan_revision, dependency_revision,
+                    stage, trigger_reason, priority, disposition, freshness_diagnostics_json, payload_json, ts_ms
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    did, request_id, episode_key, plan_id, plan_revision, dependency_revision,
+                    str(stage)[:64], (str(trigger_reason)[:240] if trigger_reason else None),
+                    priority, str(disposition)[:64],
+                    (_dumps(freshness_diagnostics) if freshness_diagnostics is not None else None),
+                    _dumps(payload or {}), now,
+                ),
+            )
+            if max_rows > 0:
+                cnt = int(conn.execute('SELECT COUNT(*) FROM consultation_diagnostics').fetchone()[0])
+                if cnt > max_rows:
+                    conn.execute(
+                        'DELETE FROM consultation_diagnostics WHERE rowid IN ('
+                        'SELECT rowid FROM consultation_diagnostics ORDER BY ts_ms ASC, rowid ASC LIMIT ?'
+                        ')',
+                        (cnt - max_rows,),
+                    )
+        return did
+
+    def list_consultation_diagnostics(
+        self,
+        *,
+        request_id: Optional[str] = None,
+        plan_id: Optional[str] = None,
+        stage: Optional[str] = None,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        clauses: List[str] = []
+        params: List[Any] = []
+        if request_id is not None:
+            clauses.append('request_id=?')
+            params.append(request_id)
+        if plan_id is not None:
+            clauses.append('plan_id=?')
+            params.append(plan_id)
+        if stage is not None:
+            clauses.append('stage=?')
+            params.append(stage)
+        where = (' WHERE ' + ' AND '.join(clauses)) if clauses else ''
+        lim = max(1, min(1000, int(limit)))
+        with self._ro() as conn:
+            rows = conn.execute(
+                f'SELECT * FROM consultation_diagnostics{where} ORDER BY ts_ms ASC, rowid ASC LIMIT ?',
+                [*params, lim],
+            ).fetchall()
+        out: List[Dict[str, Any]] = []
+        for r in rows:
+            out.append({
+                'diag_id': r['diag_id'],
+                'request_id': r['request_id'],
+                'episode_key': r['episode_key'],
+                'plan_id': r['plan_id'],
+                'plan_revision': r['plan_revision'],
+                'dependency_revision': r['dependency_revision'],
+                'stage': r['stage'],
+                'trigger_reason': r['trigger_reason'],
+                'priority': r['priority'],
+                'disposition': r['disposition'],
+                'freshness_diagnostics': json.loads(r['freshness_diagnostics_json']) if r['freshness_diagnostics_json'] else None,
+                'payload': json.loads(r['payload_json']) if r['payload_json'] else {},
+                'ts_ms': r['ts_ms'],
+            })
+        return out
+
+    def get_latest_terminal_request_ms(self) -> int:
+        """Indexed aggregate query for latest response_queued/completed/rejected/failed activity timestamp."""
+        with self._ro() as conn:
+            row = conn.execute(
+                "SELECT COALESCE(MAX(MAX(COALESCE(submitted_ms, 0), COALESCE(completed_ms, 0))), 0) "
+                "FROM host_requests WHERE status IN ('response_queued', 'completed', 'rejected', 'failed')"
+            ).fetchone()
+            return int(row[0] or 0) if row is not None else 0
 
     def enqueue_host_request(
         self,
@@ -2241,6 +2719,7 @@ class C05StateStore:
     def release_host_request(
         self, request_id: str, *, claimant: Optional[str] = None,
         expected_claim_epoch: Optional[int] = None, reason: str = 'released_by_claimant',
+        ts_ms: Optional[int] = None,
     ) -> Optional[Dict[str, Any]]:
         """Explicitly return a claimed request to pending (fenced by claim_epoch if supplied)."""
         with self._tx() as conn:
@@ -2449,10 +2928,14 @@ class C05StateStore:
         error: str,
         expected_claim_epoch: Optional[int] = None,
         max_apply_attempts: int = 5,
+        freshness_diagnostics: Optional[Dict[str, Any]] = None,
+        diagnostics: Optional[Dict[str, Any]] = None,
         ts_ms: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Record a bounded deferral when live market evidence is temporarily unavailable."""
         now = _now_ms() if ts_ms is None else int(ts_ms)
+        fdiag_json = _dumps(freshness_diagnostics) if freshness_diagnostics is not None else None
+        diag_json = _dumps(diagnostics) if diagnostics is not None else None
         with self._tx() as conn:
             row = conn.execute('SELECT * FROM host_requests WHERE request_id=?', (request_id,)).fetchone()
             if row is None:
@@ -2467,17 +2950,21 @@ class C05StateStore:
                 err_txt = f'evidence_unavailable_exhausted:{str(error)[:420]}'
                 conn.execute(
                     "UPDATE host_requests SET status='rejected', completed_ms=?, apply_attempts=?, "
-                    "apply_last_ms=?, apply_last_error=?, apply_outcome='rejected', error=? "
+                    "apply_last_ms=?, apply_last_error=?, apply_outcome='rejected', error=?, "
+                    "freshness_diagnostics_json=COALESCE(?, freshness_diagnostics_json), "
+                    "diagnostics_json=COALESCE(?, diagnostics_json) "
                     "WHERE request_id=? AND status='response_queued' AND claim_epoch=?",
-                    (now, next_att, now, err_txt, err_txt, request_id, int(req['claim_epoch'])),
+                    (now, next_att, now, err_txt, err_txt, fdiag_json, diag_json, request_id, int(req['claim_epoch'])),
                 )
                 fin = self._row_to_host_request(conn.execute('SELECT * FROM host_requests WHERE request_id=?', (request_id,)).fetchone())
                 return {'ok': True, 'outcome': 'rejected', 'exhausted': True, 'apply_attempts': next_att, 'request': fin}
             err_txt = str(error)[:480]
             conn.execute(
-                "UPDATE host_requests SET apply_attempts=?, apply_last_ms=?, apply_last_error=?, apply_outcome='deferred' "
+                "UPDATE host_requests SET apply_attempts=?, apply_last_ms=?, apply_last_error=?, apply_outcome='deferred', "
+                "freshness_diagnostics_json=COALESCE(?, freshness_diagnostics_json), "
+                "diagnostics_json=COALESCE(?, diagnostics_json) "
                 "WHERE request_id=? AND status='response_queued' AND claim_epoch=?",
-                (next_att, now, err_txt, request_id, int(req['claim_epoch'])),
+                (next_att, now, err_txt, fdiag_json, diag_json, request_id, int(req['claim_epoch'])),
             )
             upd = self._row_to_host_request(conn.execute('SELECT * FROM host_requests WHERE request_id=?', (request_id,)).fetchone())
             return {'ok': True, 'outcome': 'deferred', 'exhausted': False, 'apply_attempts': next_att, 'request': upd}
@@ -2520,6 +3007,9 @@ class C05StateStore:
         status: str = 'completed',
         apply_outcome: Optional[str] = None,
         error: Optional[str] = None,
+        freshness_diagnostics: Optional[Dict[str, Any]] = None,
+        diagnostics: Optional[Dict[str, Any]] = None,
+        thread_generation: Optional[int] = None,
         expected_claim_epoch: Optional[int] = None,
         expected_claimant: Optional[str] = None,
         trusted_internal_override: bool = False,
@@ -2548,13 +3038,19 @@ class C05StateStore:
                 params.append(int(expected_claim_epoch))
             cur = conn.execute(
                 f"UPDATE host_requests SET status=?, completed_ms=?, response_json=?, usage_json=?, host_meta_json=?, "
-                f"apply_attempts=apply_attempts+1, apply_last_ms=?, apply_outcome=?, apply_last_error=?, error=? "
+                f"apply_attempts=apply_attempts+1, apply_last_ms=?, apply_outcome=?, apply_last_error=?, error=?, "
+                f"freshness_diagnostics_json=COALESCE(?, freshness_diagnostics_json), "
+                f"diagnostics_json=COALESCE(?, diagnostics_json), "
+                f"thread_generation=COALESCE(?, thread_generation) "
                 f"WHERE {' AND '.join(clauses)}",
                 [
                     status, now, _dumps(response),
                     _dumps(usage) if usage is not None else None,
                     _dumps(host_meta) if host_meta is not None else None,
                     now, eff_outcome, (str(error)[:480] if error else None), (str(error)[:480] if error else None),
+                    (_dumps(freshness_diagnostics) if freshness_diagnostics is not None else None),
+                    (_dumps(diagnostics) if diagnostics is not None else None),
+                    (int(thread_generation) if thread_generation is not None else None),
                     *params,
                 ],
             )

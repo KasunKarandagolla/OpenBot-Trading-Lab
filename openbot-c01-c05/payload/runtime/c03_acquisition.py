@@ -271,6 +271,8 @@ class SharedLedger:
             'total_attempts': 0,
             'stopped': False,
             'stop_reason': None,
+            'cooldown_until_s': 0.0,
+            'cooldown_reason': None,
             'note': 'run-owned accounting across processes; does not observe unrelated IP traffic',
             'domains': domains,
             'basis_accounting': {
@@ -482,9 +484,13 @@ class SharedLedger:
             em_backoff_rem = max(0.0, round(em_min_gap - (now_v - em_ts[-1]), 3)) if (em_ts and em_min_gap > 0.0) else 0.0
             normal_exhausted = bool((norm_rem_win is not None and norm_rem_win <= 0) or (norm_rem_day is not None and norm_rem_day <= 0))
             critical_exhausted = bool((crit_rem_win is not None and crit_rem_win <= 0) or (crit_rem_day is not None and crit_rem_day <= 0))
+            cd_until = float(data.get('cooldown_until_s') or 0.0)
+            cd_rem = max(0.0, round(cd_until - now_v, 3))
             degraded_reason = None
             if data.get('stopped'):
                 degraded_reason = data.get('stop_reason') or 'provider_denied_stopped'
+            elif cd_rem > 0.0:
+                degraded_reason = data.get('cooldown_reason') or 'rate_limit_cooldown'
             elif critical_exhausted:
                 degraded_reason = 'critical_budget_exhausted_emergency_only' if em_rem > 0 else 'all_attempt_budgets_exhausted'
             elif normal_exhausted:
@@ -493,6 +499,8 @@ class SharedLedger:
                 'is_rolling': is_roll,
                 'stopped': bool(data.get('stopped')),
                 'stop_reason': data.get('stop_reason'),
+                'cooldown_remaining_s': cd_rem,
+                'cooldown_reason': (data.get('cooldown_reason') if cd_rem > 0.0 else None),
                 'window_s': win if is_roll else None,
                 'used_in_window': in_win if is_roll else data.get('total_attempts', 0),
                 'max_attempts_per_window': max_win,
@@ -510,7 +518,7 @@ class SharedLedger:
                 'emergency_backoff_remaining_s': em_backoff_rem,
                 'normal_exhausted': normal_exhausted,
                 'critical_exhausted': critical_exhausted,
-                'degraded': bool(data.get('stopped') or normal_exhausted or critical_exhausted or len(em_ts) > 0),
+                'degraded': bool(data.get('stopped') or cd_rem > 0.0 or normal_exhausted or critical_exhausted or len(em_ts) > 0),
                 'degraded_reason': degraded_reason,
             }
 
@@ -520,6 +528,11 @@ class SharedLedger:
             data = self._read_unlocked()
             if data.get('stopped'):
                 raise core.ProviderDenied(data.get('stop_reason') or 'ledger stopped after denial')
+            cd_until = float(data.get('cooldown_until_s') or 0.0)
+            if cd_until > now_s:
+                raise core.BudgetExhausted(
+                    f'transient rate-limit cooldown active ({round(cd_until - now_s, 1)}s remaining)'
+                )
             self._check_attempt_budget_unlocked(data, now_s, count=1, priority=priority)
 
     def reserve_attempt(self, *, priority='normal'):
@@ -528,6 +541,11 @@ class SharedLedger:
             data = self._read_unlocked()
             if data.get('stopped'):
                 raise core.ProviderDenied(data.get('stop_reason') or 'ledger stopped after denial')
+            cd_until = float(data.get('cooldown_until_s') or 0.0)
+            if cd_until > now_s:
+                raise core.BudgetExhausted(
+                    f'transient rate-limit cooldown active ({round(cd_until - now_s, 1)}s remaining)'
+                )
             tier = self._check_attempt_budget_unlocked(data, now_s, count=1, priority=priority)
             data['total_attempts'] += 1
             if self.is_rolling_budget or data.get('rolling_attempt_window_s'):
@@ -545,6 +563,11 @@ class SharedLedger:
             data = self._read_unlocked()
             if data.get('stopped'):
                 raise core.ProviderDenied(data.get('stop_reason') or 'ledger stopped after denial')
+            cd_until = float(data.get('cooldown_until_s') or 0.0)
+            if cd_until > now_s:
+                raise core.BudgetExhausted(
+                    f'transient rate-limit cooldown active ({round(cd_until - now_s, 1)}s remaining)'
+                )
             d = data['domains'][domain]
             self._prune_domain(d, now_s)
             cap = d['cap']
@@ -573,7 +596,8 @@ class SharedLedger:
             self._write_unlocked(data)
             return None, delay
 
-    def finish_domain(self, domain, rid, observed_weight=None, retried=False, denied=False, stop_reason=None):
+    def finish_domain(self, domain, rid, observed_weight=None, retried=False, denied=False, stop_reason=None,
+                      *, retry_after_s=None, hard_stop=None):
         now_s = float(self.clock())
         minute = int(now_s // 60)
         with self._thread_lock, _file_lock(self.lock_path):
@@ -592,8 +616,19 @@ class SharedLedger:
                 d['retries'] += 1
             if denied:
                 d['denials'] += 1
-                data['stopped'] = True
-                data['stop_reason'] = stop_reason or f'{domain} denied'
+                is_roll = bool(self.is_rolling_budget or data.get('rolling_attempt_window_s'))
+                is_transient_429 = (
+                    hard_stop is False
+                    or (hard_stop is None and retry_after_s is not None)
+                    or (hard_stop is None and is_roll and 'HTTP 429' in str(stop_reason or ''))
+                )
+                if is_transient_429:
+                    wait_s = max(5.0, min(300.0, float(retry_after_s if retry_after_s is not None else 60.0)))
+                    data['cooldown_until_s'] = max(float(data.get('cooldown_until_s') or 0.0), now_s + wait_s)
+                    data['cooldown_reason'] = stop_reason or f'{domain} HTTP 429 cooldown'
+                else:
+                    data['stopped'] = True
+                    data['stop_reason'] = stop_reason or f'{domain} denied'
             self._write_unlocked(data)
 
     def record_external(self, domain, tool_name, count=1, retried=False, denied=False, stop_reason=None):
@@ -746,8 +781,11 @@ class SharedLedger:
             if not isinstance(dom, str) or not dom:
                 continue
             rb = rec.get('b')
+            tb = rec.get('tx')
             lat = rec.get('l')
             if rb is not None and (type(rb) is not int or rb < 0):
+                continue
+            if tb is not None and (type(tb) is not int or tb < 0):
                 continue
             if lat is not None and (isinstance(lat, bool) or not isinstance(lat, (int, float)) or lat < 0):
                 continue
@@ -756,6 +794,8 @@ class SharedLedger:
                 'denials': 0, 'total_weight': 0, 'by_path': {}})
             d['transfers'] = int(d.get('transfers', 0)) + 1
             d['bytes_rx'] = int(d.get('bytes_rx', 0)) + (rb or 0)
+            if tb is not None:
+                d['bytes_tx'] = int(d.get('bytes_tx', 0)) + tb
             d['latency_ms_total'] = float(d.get('latency_ms_total', 0.0)) + (float(lat) if lat is not None else 0.0)
             applied_set.add(tid)
             applied_list.append(tid)
@@ -846,7 +886,7 @@ class SharedLedger:
         with self._pending_lock:
             return self._pending_count
 
-    def record_transfer(self, domain, response_bytes=None, latency_ms=None, *, flush_immediate=False, transfer_id=None):
+    def record_transfer(self, domain, response_bytes=None, latency_ms=None, *, bytes_tx=None, flush_immediate=False, transfer_id=None):
         """Record measured response bytes/latency for one completed dispatch.
 
         Bytes are measured at the transport (actual received payload), never
@@ -864,6 +904,8 @@ class SharedLedger:
         """
         if response_bytes is not None and (type(response_bytes) is not int or response_bytes < 0):
             raise ValueError('invalid response_bytes')
+        if bytes_tx is not None and (type(bytes_tx) is not int or bytes_tx < 0):
+            raise ValueError('invalid bytes_tx')
         if latency_ms is not None and (isinstance(latency_ms, bool) or not isinstance(latency_ms, (int, float)) or latency_ms < 0):
             raise ValueError('invalid latency_ms')
         tid = str(transfer_id) if transfer_id else uuid.uuid4().hex
@@ -871,6 +913,7 @@ class SharedLedger:
             'id': tid,
             'd': str(domain),
             'b': response_bytes,
+            'tx': bytes_tx,
             'l': float(latency_ms) if latency_ms is not None else None,
             't': int(self.clock() * 1000),
         }
@@ -945,11 +988,13 @@ class SharedLedger:
                     'by_path': v['by_path'],
                     'transfers': int(v.get('transfers', 0)),
                     'bytes_rx': int(v.get('bytes_rx', 0)),
+                    'bytes_tx': (int(v['bytes_tx']) if v.get('bytes_tx') is not None else None),
                     'latency_ms_total': float(v.get('latency_ms_total', 0.0)),
                 }
                 for k, v in data['domains'].items()
                 if v['attempts'] > 0 or v['denials'] > 0 or v.get('transfers')
             }
+            tx_vals = [v['bytes_tx'] for v in domains.values() if v.get('bytes_tx') is not None]
             return {
                 'schema': data['schema'],
                 'run_id': data['run_id'],
@@ -959,6 +1004,7 @@ class SharedLedger:
                 'stop_reason': data['stop_reason'],
                 'basis_accounting': basis_summary,
                 'bytes_rx_total': sum(v['bytes_rx'] for v in domains.values()),
+                'bytes_tx_total': (sum(tx_vals) if tx_vals else None),
                 'latency_ms_total': sum(v['latency_ms_total'] for v in domains.values()),
                 'transfers_total': sum(v['transfers'] for v in domains.values()),
                 'pending_transfers_unflushed': self.pending_transfers(),
@@ -1018,9 +1064,12 @@ class MinutePacer:
                     raise core.BudgetExhausted('weight headroom wait exhausted')
             self.sleep(delay)
 
-    def finish(self, weight, observed=None, rid=None, retried=False, denied=False, stop_reason=None):
+    def finish(self, weight, observed=None, rid=None, retried=False, denied=False, stop_reason=None, *, retry_after_s=None, hard_stop=None):
         if self.ledger is not None:
-            self.ledger.finish_domain(self.domain, rid, observed_weight=observed, retried=retried, denied=denied, stop_reason=stop_reason)
+            self.ledger.finish_domain(
+                self.domain, rid, observed_weight=observed, retried=retried, denied=denied,
+                stop_reason=stop_reason, retry_after_s=retry_after_s, hard_stop=hard_stop,
+            )
             return
         with self.lock:
             self._roll(self.clock())
@@ -1072,9 +1121,12 @@ class SlidingWindowPacer:
                     raise core.BudgetExhausted(f'{self.domain} window headroom exhausted')
             self.sleep(delay)
 
-    def finish(self, count=1, observed=None, rid=None, retried=False, denied=False, stop_reason=None):
+    def finish(self, count=1, observed=None, rid=None, retried=False, denied=False, stop_reason=None, *, retry_after_s=None, hard_stop=None):
         if self.ledger is not None:
-            self.ledger.finish_domain(self.domain, rid, observed_weight=None, retried=retried, denied=denied, stop_reason=stop_reason)
+            self.ledger.finish_domain(
+                self.domain, rid, observed_weight=None, retried=retried, denied=denied,
+                stop_reason=stop_reason, retry_after_s=retry_after_s, hard_stop=hard_stop,
+            )
             return
         with self.lock:
             self.inflight -= count
@@ -1118,7 +1170,10 @@ class PooledPublicTransport:
 
     def __call__(self, path, params):
         self.local.weight = None
-        self.local.meta = {'bytes': None, 'latency_ms': None, 'status': None}
+        self.local.meta = {
+            'bytes': None, 'bytes_tx': None, 'latency_ms': None, 'status': None,
+            'path': path, 'symbol': (params or {}).get('symbol'),
+        }
         _t0 = time.perf_counter()
         w = request_weight(path, params)
         domain = ENDPOINT_DOMAIN[path]
@@ -1131,6 +1186,8 @@ class PooledPublicTransport:
         fapi_rid = None
         denied = False
         stop_reason = None
+        retry_after_s = None
+        hard_stop = None
         fapi_reserved = False
         try:
             if domain == 'binance_fapi_funding_5m':
@@ -1143,6 +1200,16 @@ class PooledPublicTransport:
                 with self.lock:
                     self.sessions.append(s)
             with self.local.session.get(base + path, params=params, timeout=(5, self.timeout), allow_redirects=False, stream=True) as r:
+                # Measure application-layer HTTP request TX size (request line + headers; TLS/TCP wire overhead remains unmeasured).
+                try:
+                    preq = r.request
+                    if preq is not None:
+                        req_line = f"{preq.method or 'GET'} {preq.path_url or path} HTTP/1.1\r\n"
+                        hdr_txt = ''.join(f"{hk}: {hv}\r\n" for hk, hv in (preq.headers or {}).items())
+                        body_b = len(preq.body) if isinstance(preq.body, (bytes, bytearray)) else (len(preq.body.encode('utf-8')) if isinstance(preq.body, str) else 0)
+                        self.local.meta['bytes_tx'] = len((req_line + hdr_txt + '\r\n').encode('utf-8')) + body_b
+                except Exception:
+                    pass
                 header = r.headers.get('X-MBX-USED-WEIGHT-1M', '')
                 if header.isdigit():
                     self.local.weight = int(header)
@@ -1160,12 +1227,23 @@ class PooledPublicTransport:
                     if err_bytes is not None:
                         self.local.meta['bytes'] = err_bytes
                         self.local.meta['error_response'] = True
-                    if r.status_code in (401, 403, 418, 429, 451):
+                    if r.status_code == 429:
                         denied = True
+                        hard_stop = False
+                        ra_hdr = str(r.headers.get('Retry-After') or '').strip()
+                        try:
+                            retry_after_s = max(5.0, min(300.0, float(ra_hdr))) if ra_hdr else 60.0
+                        except ValueError:
+                            retry_after_s = 60.0
+                        stop_reason = f'HTTP 429 on {path} (retry_after_s={retry_after_s})'
+                    elif r.status_code in (401, 403, 418, 451):
+                        denied = True
+                        hard_stop = True
                         stop_reason = f'HTTP {r.status_code} on {path}'
                     raise core.HttpStatusError(r.status_code, 'public endpoint HTTP failure', headers=dict(r.headers))
                 if path == '/fapi/v1/klines' and self.local.weight is None:
                     denied = True
+                    hard_stop = True
                     stop_reason = 'weight metadata unavailable on /fapi/v1/klines'
                     raise core.ProviderDenied('weight metadata unavailable; stop and qualify transport')
                 raw = bytearray()
@@ -1181,9 +1259,9 @@ class PooledPublicTransport:
             if getattr(self.local, 'meta', None) is not None:
                 self.local.meta['latency_ms'] = round((time.perf_counter() - _t0) * 1000.0, 3)
             obs = self.local.weight if domain in ('binance_fapi_weight', 'binance_spot_weight') else None
-            pacer.finish(unit, obs, rid=rid, denied=denied, stop_reason=stop_reason)
+            pacer.finish(unit, obs, rid=rid, denied=denied, stop_reason=stop_reason, retry_after_s=retry_after_s, hard_stop=hard_stop)
             if fapi_reserved:
-                self.pacers['binance_fapi_weight'].finish(1, self.local.weight, rid=fapi_rid, denied=denied, stop_reason=stop_reason)
+                self.pacers['binance_fapi_weight'].finish(1, self.local.weight, rid=fapi_rid, denied=denied, stop_reason=stop_reason, retry_after_s=retry_after_s, hard_stop=hard_stop)
 
     def close(self):
         for s in self.sessions:
@@ -1191,9 +1269,10 @@ class PooledPublicTransport:
 
 
 class C03BoundedClient(core.BoundedClient):
-    def __init__(self, transport, max_attempts=200, retry_backoff_s=0.0, max_used_weight_1m=None, ledger=None):
+    def __init__(self, transport, max_attempts=200, retry_backoff_s=0.0, max_used_weight_1m=None, ledger=None, on_transfer_recorded=None):
         super().__init__(transport, max_attempts=max_attempts, retry_backoff_s=retry_backoff_s, max_used_weight_1m=max_used_weight_1m)
         self.ledger = ledger
+        self.on_transfer_recorded = on_transfer_recorded
         self._req_priority = threading.local()
 
     def get(self, path, params=None, tag='', *, priority='normal'):
@@ -1218,23 +1297,45 @@ class C03BoundedClient(core.BoundedClient):
         }
 
     def _record_meta(self, rec, meta):
-        # P02 shared bandwidth accounting: persist measured native-transfer
-        # bytes/latency into the run ledger alongside exchange weight.
-        # Best-effort: a ledger write failure must not fail a completed fetch.
+        # P02 + RC7 WP4.3: persist exact measured native-transfer RX/TX bytes, symbol & endpoint per transfer!
         super()._record_meta(rec, meta)
-        if self.ledger is None or not meta:
+        if not meta:
             return
-        domain = ENDPOINT_DOMAIN.get(rec.get('path'))
-        if domain is None:
-            return
-        try:
-            self.ledger.record_transfer(
-                domain,
-                response_bytes=meta.get('bytes') if type(meta.get('bytes')) is int else None,
-                latency_ms=meta.get('latency_ms'),
-            )
-        except Exception:
-            pass
+        path = meta.get('path') or rec.get('path')
+        domain = ENDPOINT_DOMAIN.get(path)
+        rx_b = meta.get('bytes') if type(meta.get('bytes')) is int else None
+        tx_b = meta.get('bytes_tx') if type(meta.get('bytes_tx')) is int else None
+        lat_ms = meta.get('latency_ms')
+        sym = meta.get('symbol') or ((rec.get('params') or {}).get('symbol') if isinstance(rec.get('params'), dict) else None)
+        tid = uuid.uuid4().hex
+        if self.ledger is not None and domain is not None:
+            try:
+                self.ledger.record_transfer(
+                    domain,
+                    response_bytes=rx_b,
+                    bytes_tx=tx_b,
+                    latency_ms=lat_ms,
+                    transfer_id=tid,
+                )
+            except Exception:
+                pass
+        cb = self.on_transfer_recorded
+        if callable(cb):
+            try:
+                cb({
+                    'transfer_id': tid,
+                    'domain': domain,
+                    'path': path,
+                    'symbol': sym,
+                    'bytes_rx': rx_b,
+                    'bytes_tx': tx_b,
+                    'latency_ms': lat_ms,
+                    'status': meta.get('status'),
+                    'error_response': bool(meta.get('error_response')),
+                    'tag': rec.get('tag'),
+                })
+            except Exception:
+                pass
 
     def _reserve_attempt(self, rec):
         is_rolling = bool(self.ledger is not None and getattr(self.ledger, 'is_rolling_budget', False))

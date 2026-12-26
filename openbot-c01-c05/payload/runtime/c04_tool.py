@@ -194,6 +194,10 @@ def _build_workspace(cfg, *, config_path=None):
     )
     if type(cfg.get('initial_decision_ms')) is int and cfg['initial_decision_ms'] <= ws.effective_decision_ms:
         ws.initial_decision_ms = cfg['initial_decision_ms']
+    ws.funding_info_cache_path = (
+        cfg.get('funding_info_cache_path')
+        or (str(Path(cfg['registry_path']).resolve().parent / 'funding_info_cache.json') if cfg.get('registry_path') else None)
+    )
     return ws, snapshot
 
 
@@ -576,11 +580,31 @@ def main(argv=None):
             out_text = dump({'bundle_dir': str(dest), 'manifest': manifest, 'validation': compact_receipt(receipt), 'auto_bumped_revisions': auto_bumped})
         elapsed_ms = round((time.monotonic() - t0) * 1000, 2)
         _append_trace(cfg, tool_label, False, None, elapsed_ms, len(out_text.encode('utf-8')), args, cache_hit=False)
+        try:
+            if cfg.get('output_dir'):
+                import diagnostic_spans as _ds
+                e_ms = int(time.time() * 1000)
+                _ds.SpanRecorder(Path(cfg['output_dir']).resolve() / 'c04_task_spans.jsonl', run_id=cfg.get('c04_run_id') or cfg.get('run_id'), component='c04_cli').record(
+                    tool_label, started_ms=max(0, e_ms - int(round(elapsed_ms))), ended_ms=e_ms, elapsed_ms=elapsed_ms,
+                    stage=classify_tool_stage(tool_label), outcome='ok', meta={'output_bytes': len(out_text.encode('utf-8'))},
+                )
+        except Exception:
+            pass
         print(out_text, end='' if out_text.endswith('\n') else '\n')
     except Exception as exc:
         elapsed_ms = round((time.monotonic() - t0) * 1000, 2)
         msg = sanitize_error_message(f'{type(exc).__name__}: {exc}', max_len=240)
         _append_trace(cfg, tool_label, True, msg, elapsed_ms, len(msg.encode('utf-8')), args)
+        try:
+            if cfg.get('output_dir'):
+                import diagnostic_spans as _ds
+                e_ms = int(time.time() * 1000)
+                _ds.SpanRecorder(Path(cfg['output_dir']).resolve() / 'c04_task_spans.jsonl', run_id=cfg.get('c04_run_id') or cfg.get('run_id'), component='c04_cli').record(
+                    tool_label, started_ms=max(0, e_ms - int(round(elapsed_ms))), ended_ms=e_ms, elapsed_ms=elapsed_ms,
+                    stage=classify_tool_stage(tool_label), outcome='error', error=msg,
+                )
+        except Exception:
+            pass
         print(json.dumps({'error': msg}), file=sys.stderr)
         sys.exit(2)
     finally:

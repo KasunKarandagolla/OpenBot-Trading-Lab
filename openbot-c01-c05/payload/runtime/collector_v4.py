@@ -475,6 +475,7 @@ class CollectorV4Reader:
     def bandwidth_summary(self, *, window_ms: int = DAY_MS, now_ms: int | None = None) -> dict[str, Any]:
         now = int(time.time() * 1000) if now_ms is None else int(now_ms)
         since_ms = now - max(60_000, int(window_ms))
+        by_endpoint: dict[str, dict[str, int]] = {}
         with self._connect() as conn:
             row = conn.execute(
                 "SELECT COUNT(*), COALESCE(SUM(tx_bytes),0), COALESCE(SUM(rx_bytes),0), "
@@ -482,6 +483,20 @@ class CollectorV4Reader:
                 "FROM bandwidth_journal WHERE ts_ms>=?",
                 (since_ms,),
             ).fetchone()
+            bcols = {r[1] for r in conn.execute("PRAGMA table_info(bandwidth_journal)").fetchall()}
+            if "endpoint" in bcols:
+                for ep, cnt, tx_b, rx_b, ok_cnt in conn.execute(
+                    "SELECT COALESCE(endpoint, 'unknown'), COUNT(*), COALESCE(SUM(tx_bytes),0), "
+                    "COALESCE(SUM(rx_bytes),0), COALESCE(SUM(CASE WHEN succeeded=1 THEN 1 ELSE 0 END),0) "
+                    "FROM bandwidth_journal WHERE ts_ms>=? GROUP BY COALESCE(endpoint, 'unknown')",
+                    (since_ms,),
+                ).fetchall():
+                    by_endpoint[str(ep)] = {
+                        "requests": int(cnt),
+                        "succeeded": int(ok_cnt),
+                        "tx_bytes": int(tx_b),
+                        "rx_bytes": int(rx_b),
+                    }
         return {
             "window_ms": int(window_ms),
             "since_ms": since_ms,
@@ -489,6 +504,7 @@ class CollectorV4Reader:
             "succeeded": int(row[3]),
             "tx_bytes": int(row[1]),
             "rx_bytes": int(row[2]),
+            "by_endpoint": by_endpoint,
             "checked_ms": now,
         }
 

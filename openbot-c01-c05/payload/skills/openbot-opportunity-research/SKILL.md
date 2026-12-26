@@ -3,7 +3,7 @@ name: openbot-opportunity-research
 description: Develop, compare and retain conditional Binance USD-M opportunity hypotheses from accepted C01–C03 evidence; prepare C05 intelligence without orders or execution.
 ---
 
-# Component 04 — Opportunity research (bound release 1.4.0-rc6)
+# Component 04 — Opportunity research (bound release 1.4.0-rc7-dev1)
 
 Use a fresh analytical context on Jackal with the owner-approved current model and reasoning effort with access to inherited intelligence, not the entire upstream transcript. Your mission is professional opportunity development and comparative judgment: what remains worth pursuing, why, under which conditions, when, and compared with what alternatives. No actual trades, exact executable orders, leverage/account sizing, credentials, unauthorized acquisition, production changes, or C05 implementation.
 

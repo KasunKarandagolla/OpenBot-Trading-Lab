@@ -784,3 +784,302 @@ def propose_reprice(
         'best_ask': ba,
         'reason': 'bounded_passive_follow_qty_reduced' if qty_reduced else 'bounded_passive_follow',
     }
+
+
+# ----------------------------------------- RC7 S1 shared execution & schedule helpers
+DEFAULT_SYNTHETIC_SLIPPAGE_BPS = 5.0
+STOP_POLICY_MODES = frozenset(('breakeven', 'breakeven_plus_fees', 'entry_mid'))
+
+
+def resolve_plan_fee_and_slippage(
+    plan: Dict[str, Any],
+    *,
+    default_synthetic_slippage_bps: float = DEFAULT_SYNTHETIC_SLIPPAGE_BPS,
+) -> Dict[str, float]:
+    """Single shared fee and synthetic-slippage resolver for live and offline replay."""
+    sz = _sz(plan)
+    maker = _num(sz.get('assumed_maker_bps'))
+    taker = _num(sz.get('assumed_taker_bps'))
+    assumed_slip = _num(sz.get('assumed_slippage_bps'))
+    maker_bps = DEFAULT_MAKER_BPS if maker is None else max(0.0, maker)
+    taker_bps = DEFAULT_TAKER_BPS if taker is None else max(0.0, taker)
+    # Never silently assume 0.0 bps slippage for market/stop synthetic fallback when L2 is absent.
+    synth_bps = (
+        float(assumed_slip)
+        if (assumed_slip is not None and assumed_slip > 0.0)
+        else max(0.0, float(default_synthetic_slippage_bps))
+    )
+    return {
+        'maker_bps': maker_bps,
+        'taker_bps': taker_bps,
+        'assumed_slippage_bps': 0.0 if assumed_slip is None else max(0.0, assumed_slip),
+        'synthetic_slippage_bps': synth_bps,
+    }
+
+
+def compute_move_protection_stop(
+    plan: Dict[str, Any],
+    pos: Dict[str, Any],
+    mr: Dict[str, Any],
+) -> Optional[float]:
+    """Deterministic MOVE_PROTECTION target stop calculator shared by live monitoring & offline recovery.
+
+    Supports explicit `new_stop_level` and `stop_policy.mode` in
+    `breakeven` | `breakeven_plus_fees` | `entry_mid`.
+    Enforces protective direction (never widens an already tighter stop unless `allow_widen=True`).
+    """
+    import json as _json
+
+    target_stop = _num(mr.get('new_stop_level'))
+    sp = mr.get('stop_policy')
+    if target_stop is None and sp is None and isinstance(mr.get('target'), str) and mr['target'] in STOP_POLICY_MODES:
+        sp = {'mode': mr['target'], 'offset_bps': float(mr.get('offset_bps') or 0.0)}
+    direction = str(pos.get('direction') or plan.get('direction') or 'long')
+    if target_stop is None and isinstance(sp, dict):
+        mode = sp.get('mode')
+        off_bps = float(_num(sp.get('offset_bps')) or 0.0)
+        entry_px = _num(pos.get('entry_avg_price'))
+        if entry_px is None or entry_px <= 0:
+            return None
+        sz = _sz(plan)
+        ep = _ep(plan)
+        if mode == 'breakeven':
+            base_px = entry_px
+        elif mode == 'breakeven_plus_fees':
+            try:
+                pos_assump = _json.loads(pos.get('assumptions_json') or '{}')
+            except Exception:
+                pos_assump = {}
+            fees = resolve_plan_fee_and_slippage(plan)
+            entry_fee_bps = (
+                float(pos_assump['applied_fee_bps'])
+                if _num(pos_assump.get('applied_fee_bps')) is not None
+                else (
+                    fees['maker_bps']
+                    if pos_assump.get('slippage_model') == 'passive_limit'
+                    else fees['taker_bps']
+                )
+            )
+            exit_fee_bps = fees['taker_bps']
+            fee_pad_bps = entry_fee_bps + exit_fee_bps + off_bps
+            base_px = entry_px * (
+                1.0 + fee_pad_bps / 10_000.0 if direction == 'long' else 1.0 - fee_pad_bps / 10_000.0
+            )
+            off_bps = 0.0
+        elif mode == 'entry_mid':
+            rlo = _num(ep.get('region_low'))
+            rhi = _num(ep.get('region_high'))
+            base_px = ((rlo + rhi) / 2.0) if (rlo is not None and rhi is not None) else entry_px
+        else:
+            base_px = None
+        if base_px is not None:
+            target_stop = round(
+                base_px * (1.0 + off_bps / 10_000.0 if direction == 'long' else 1.0 - off_bps / 10_000.0),
+                8,
+            )
+    if target_stop is None or target_stop <= 0:
+        return None
+    cur_stop = _num(pos.get('stop_level'))
+    if cur_stop is not None and not bool(mr.get('allow_widen')):
+        # Protective move must not loosen an already tighter stop.
+        if direction == 'long' and target_stop < cur_stop - EPS:
+            return None
+        if direction == 'short' and target_stop > cur_stop + EPS:
+            return None
+    return round(float(target_stop), 8)
+
+
+def evaluate_effective_reassessment_schedule(
+    store: Any,
+    prec: Dict[str, Any],
+    *,
+    now_ms: int,
+    current_price: Optional[float] = None,
+    include_horizon: bool = True,
+    open_position: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Single canonical effective reassessment deadline evaluator shared by live, recovery & Tier 3.
+
+    Honors persisted `continue` schedules (`next_reassessment_ts` / `material_change_only`)
+    while ensuring genuine material overrides (regime revision change for non-idiosyncratic plans,
+    price move >= `material_change_bps`, or newly entered urgent stop proximity <= 35 bps)
+    remain immediately actionable.
+    """
+    plan = prec.get('plan') or {}
+    clocks = plan.get('clocks') or {}
+    pid = prec['plan_id']
+    state = str(prec.get('state') or '')
+    is_open = state in ('SIM_PARTIAL_FILL', 'SIM_POSITION_OPEN', 'SIM_PARTIAL_EXIT')
+    sched = store.get_reassessment_schedule(pid) if hasattr(store, 'get_reassessment_schedule') else {}
+    if not isinstance(sched, dict):
+        sched = {}
+
+    def _material_override() -> Tuple[Optional[str], Optional[str]]:
+        dep = prec.get('dependency') or plan.get('market_dependency_profile') or {}
+        is_idio = (
+            dep.get('btc_sensitivity') == 'low_idiosyncratic'
+            and dep.get('eth_sensitivity') == 'low_idiosyncratic'
+        )
+        cur_reg = store.current_regime_revision() if hasattr(store, 'current_regime_revision') else None
+        if (
+            cur_reg is not None
+            and sched.get('regime_rev_at_ack') is not None
+            and int(cur_reg) != int(sched['regime_rev_at_ack'])
+            and not is_idio
+        ):
+            return f'reassess_material_regime:{cur_reg}', 'regime_revision_changed'
+        wakes = plan.get('wake_triggers') or {}
+        min_move_bps = float(_num(wakes.get('material_change_bps')) or (50.0 if is_open else 75.0))
+        px_ack = _num(sched.get('price_at_ack'))
+        px_now = _num(current_price)
+        if min_move_bps > 0 and px_ack and px_ack > 0 and px_now and px_now > 0:
+            move_bps = abs(px_now - px_ack) / px_ack * 10_000.0
+            if move_bps >= min_move_bps:
+                ack_ref = int(sched.get('acknowledged_at_ms') or clocks.get('reassessment_deadline_ts') or now_ms)
+                return f'reassess_material_move:{ack_ref}', 'material_price_move'
+        if is_open and px_now and px_now > 0:
+            pos = open_position if open_position is not None else (
+                store.get_open_position(pid) if hasattr(store, 'get_open_position') else None
+            )
+            stop_lv = _num((pos or {}).get('stop_level') or (plan.get('stops_and_targets') or {}).get('stop_level'))
+            if stop_lv and stop_lv > 0:
+                stop_dist_bps = abs(px_now - stop_lv) / px_now * 10_000.0
+                prev_dist = _num(sched.get('stop_dist_bps_at_ack'))
+                if stop_dist_bps <= 35.0 and (prev_dist is None or prev_dist > 35.0):
+                    ack_ref = int(sched.get('acknowledged_at_ms') or clocks.get('reassessment_deadline_ts') or now_ms)
+                    return f'reassess_stop_proximity:{ack_ref}', 'urgent_stop_proximity'
+        return None, None
+
+    # 1. Open-position management horizon check (honors acknowledged horizon continue schedule too)
+    horizon_ts = clocks.get('position_management_horizon_ts')
+    if include_horizon and is_open and horizon_ts and now_ms >= int(horizon_ts):
+        h_int = int(horizon_ts)
+        horizon_acked = bool(
+            sched
+            and (
+                sched.get('acknowledged_horizon_ts') == h_int
+                or (
+                    sched.get('acknowledged_at_ms') is not None
+                    and int(sched['acknowledged_at_ms']) >= h_int
+                    and (sched.get('next_reassessment_ts') is not None or sched.get('material_change_only'))
+                )
+            )
+        )
+        if not horizon_acked:
+            return {
+                'due': True,
+                'effective_deadline_ts': h_int,
+                'episode_key': f'horizon_deadline:{h_int}',
+                'reason': 'position_management_horizon_reached',
+                'basis': 'position_management_horizon',
+                'override_reason': None,
+            }
+        ov_ep, ov_reason = _material_override()
+        if ov_ep is not None:
+            return {
+                'due': True,
+                'effective_deadline_ts': h_int,
+                'episode_key': ov_ep,
+                'reason': 'position_management_horizon_reached',
+                'basis': 'horizon_material_override',
+                'override_reason': ov_reason,
+            }
+        if sched.get('material_change_only'):
+            return {
+                'due': False,
+                'effective_deadline_ts': None,
+                'episode_key': None,
+                'reason': None,
+                'basis': 'horizon_material_change_only_acknowledged',
+                'override_reason': None,
+            }
+        next_ts = sched.get('next_reassessment_ts')
+        if next_ts is not None and now_ms < int(next_ts):
+            return {
+                'due': False,
+                'effective_deadline_ts': int(next_ts),
+                'episode_key': None,
+                'reason': None,
+                'basis': 'horizon_continue_schedule_acknowledged',
+                'override_reason': None,
+            }
+        eff_key_ts = int(next_ts) if next_ts is not None else h_int
+        return {
+            'due': True,
+            'effective_deadline_ts': eff_key_ts,
+            'episode_key': f'horizon_deadline:{eff_key_ts}',
+            'reason': 'position_management_horizon_reached',
+            'basis': 'horizon_continue_schedule_due',
+            'override_reason': None,
+        }
+
+    # 2. Reassessment deadline check (base plan clock + persisted continue schedule)
+    dl = clocks.get('reassessment_deadline_ts')
+    if not dl or now_ms < int(dl):
+        return {
+            'due': False,
+            'effective_deadline_ts': int(dl) if dl else None,
+            'episode_key': None,
+            'reason': None,
+            'basis': 'not_yet_due',
+            'override_reason': None,
+        }
+    dl_int = int(dl)
+    dl_acked = bool(
+        sched
+        and (
+            sched.get('acknowledged_deadline_ts') == dl_int
+            or (
+                sched.get('acknowledged_at_ms') is not None
+                and int(sched['acknowledged_at_ms']) >= dl_int
+                and (sched.get('next_reassessment_ts') is not None or sched.get('material_change_only'))
+            )
+        )
+    )
+    if not dl_acked:
+        return {
+            'due': True,
+            'effective_deadline_ts': dl_int,
+            'episode_key': f'reassess_deadline:{dl_int}',
+            'reason': 'reassessment_deadline_reached',
+            'basis': 'base_deadline',
+            'override_reason': None,
+        }
+    ov_ep, ov_reason = _material_override()
+    if ov_ep is not None:
+        return {
+            'due': True,
+            'effective_deadline_ts': int(sched['next_reassessment_ts']) if sched.get('next_reassessment_ts') is not None else dl_int,
+            'episode_key': ov_ep,
+            'reason': 'reassessment_deadline_reached',
+            'basis': 'material_override',
+            'override_reason': ov_reason,
+        }
+    if sched.get('material_change_only'):
+        return {
+            'due': False,
+            'effective_deadline_ts': None,
+            'episode_key': None,
+            'reason': None,
+            'basis': 'material_change_only_acknowledged',
+            'override_reason': None,
+        }
+    next_ts = sched.get('next_reassessment_ts')
+    if next_ts is not None and now_ms < int(next_ts):
+        return {
+            'due': False,
+            'effective_deadline_ts': int(next_ts),
+            'episode_key': None,
+            'reason': None,
+            'basis': 'continue_schedule_acknowledged',
+            'override_reason': None,
+        }
+    eff_key_ts = int(next_ts) if next_ts is not None else dl_int
+    return {
+        'due': True,
+        'effective_deadline_ts': eff_key_ts,
+        'episode_key': f'reassess_deadline:{eff_key_ts}',
+        'reason': 'reassessment_deadline_reached',
+        'basis': 'continue_schedule_due',
+        'override_reason': None,
+    }

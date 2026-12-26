@@ -157,6 +157,8 @@ def run_c01_routine_v2(
 
     acq_start_ms = int(time.time() * 1000)
     file_avail, sha_map = {}, {}
+    import diagnostic_spans as _ds
+    c01_spans = _ds.SpanRecorder(root / 'raw' / 'c01_task_spans.jsonl', run_id=run_id, component='c01')
 
     # 1. Request routing BEFORE heavy acquisition so targeted stays strictly targeted!
     routing = pf.route_request_scope(
@@ -180,7 +182,8 @@ def run_c01_routine_v2(
     )
     try:
         # 2. Lightweight exchange snapshots (dynamic universe taxonomy + watermarks)
-        snaps = acquire.fetch_binance_snapshots(client, root / 'raw')
+        with c01_spans.span('binance_snapshots', stage='native_acquisition'):
+            snaps = acquire.fetch_binance_snapshots(client, root / 'raw')
         cutoff_ms = snaps['cutoff_ms']
         snap_avail_ms = int(time.time() * 1000)
         for tag in ('server_time', 'exchange_info', 'ticker24h', 'premium_all', 'funding_info'):
@@ -229,14 +232,15 @@ def run_c01_routine_v2(
 
         # 3. Hybrid incremental cache sync (per-series watermarks + 15M->1H/4H splice + benchmark 1D)
         sync_mode = 'targeted' if sync_scope == 'targeted' else ('cold' if is_cold else 'auto')
-        sync_rep = mc.sync_cache_with_client(
-            cache, client, taxonomy, cutoff_ms,
-            symbols=active_syms,
-            include_1d_benchmarks=tuple(b for b in benchmarks if b in taxonomy['eligible_all']),
-            depths=ret_depths,
-            workers=workers,
-            mode=sync_mode,
-        )
+        with c01_spans.span('market_cache_sync', stage='native_acquisition', meta={'mode': sync_mode, 'symbol_count': len(active_syms)}):
+            sync_rep = mc.sync_cache_with_client(
+                cache, client, taxonomy, cutoff_ms,
+                symbols=active_syms,
+                include_1d_benchmarks=tuple(b for b in benchmarks if b in taxonomy['eligible_all']),
+                depths=ret_depths,
+                workers=workers,
+                mode=sync_mode,
+            )
         write_json(root / 'raw' / 'cache_sync_report.json', sync_rep)
         _record(file_avail, sha_map, root, root / 'raw' / 'cache_sync_report.json', int(time.time() * 1000))
 
@@ -455,6 +459,7 @@ def run_c01_routine_v2(
         _record(file_avail, sha_map, root, root / 'raw' / 'snapshot_summary.json', snap_avail_ms)
 
         acq_end_ms = int(time.time() * 1000)
+        c01_spans.record('c01_total_routine', started_ms=acq_start_ms, ended_ms=acq_end_ms, stage='c01_pipeline', meta={'sync_scope': sync_scope})
         klines_ok = sync_rep['error_symbols'] == 0 and not sync_rep['stopped']
         report = {
             'schema': 'c01-acquisition-report-v1',

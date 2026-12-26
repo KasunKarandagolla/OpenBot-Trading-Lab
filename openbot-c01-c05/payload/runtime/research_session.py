@@ -26,12 +26,12 @@ import intelligence_state as ist
 import market_cache as mc
 from active_research_lock import acquire_lease, verify_lease, renew_lease, release_lease, inspect_lease
 
-VERSION='1.4.0-rc6'  # Runtime version
-RELEASE_ID='1.4.0-rc6'  # Upgraded C01-C05 Architecture D release identity
+VERSION='1.4.0-rc7-dev1'  # Runtime version
+RELEASE_ID='1.4.0-rc7-dev1'  # Upgraded C01-C05 Architecture D release identity
 _ROOT_DIR=Path(__file__).resolve().parents[1]
 # Immutable install nests runtime under <root>/releases/<version>; legacy layouts differ.
 _SETTINGS_ROOT=_ROOT_DIR.parent.parent if _ROOT_DIR.parent.name=='releases' else _ROOT_DIR
-DEFAULT_SETTINGS=_SETTINGS_ROOT/'settings.1.4.0-rc6.json'
+DEFAULT_SETTINGS=_SETTINGS_ROOT/'settings.1.4.0-rc7-dev1.json'
 RUN_RE=re.compile(r'^research-[0-9]{8}T[0-9]{6}Z-[a-f0-9]{8}$')
 
 def now_ms():return int(time.time()*1000)
@@ -555,13 +555,94 @@ def _maybe_record_bandwidth(s,run_id,out):
         if not isinstance(ledger_sum,dict):return None
         from shared_evidence import DailyBandwidthLedger
         bw_path=Path(s.get('bandwidth_ledger_path') or (_state_dir(s)/'bandwidth_ledger.sqlite3'))
-        DailyBandwidthLedger(bw_path).record_run_native(run_id,ledger_sum)
+        DailyBandwidthLedger(bw_path).record_run_native(run_id,ledger_sum,transport='rest',component='c01_c03')
         return {'status':'recorded','path':str(bw_path),'bytes_rx_total':ledger_sum.get('bytes_rx_total')}
     except Exception as exc:
         return {'status':'failed','error':f'{type(exc).__name__}: {exc}'[:240]}
 
+def _emit_research_diagnostics(run, run_id, st, out, prov, acq_rep, handover_path, all_result_handles, finished_ms):
+    """Emit compact owner/research_diagnostics.json (WP5.4) without changing discovery or scoring."""
+    try:
+        import c03_tool as _c3t
+        import diagnostic_spans as _ds
+        trace_p = out / 'c03_tool_trace.jsonl'
+        trace_sum = _c3t.summarize_c03_trace(trace_p) if trace_p.is_file() else {'status': 'missing', 'total_calls': 0}
+        inspected_handles = set()
+        if trace_p.is_file():
+            for line in trace_p.read_text(encoding='utf-8', errors='replace').splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                    if rec.get('tool') in ('inspect_result_table', 'artifact', 'join_results'):
+                        a_obj = rec.get('args') or {}
+                        for k in ('handle', 'handle_id', 'left', 'right'):
+                            v = a_obj.get(k)
+                            if isinstance(v, str) and re.fullmatch(r'[a-f0-9]{32}', v):
+                                inspected_handles.add(v)
+                        for h_item in (a_obj.get('handles') or ()):
+                            if isinstance(h_item, str) and re.fullmatch(r'[a-f0-9]{32}', h_item):
+                                inspected_handles.add(h_item)
+                except ValueError:
+                    continue
+        ho_obj = read(handover_path) if handover_path.is_file() else {}
+        ho_priority = ho_obj.get('priority') or []
+        ho_reserve = ho_obj.get('reserve') or []
+        ho_handles = set()
+        for tier in (ho_priority, ho_reserve):
+            for it in tier:
+                if isinstance(it, dict):
+                    for hk in ('evidence_handles', 'dossier_handles'):
+                        for h in (it.get(hk) or ()):
+                            if isinstance(h, str):
+                                ho_handles.add(h)
+        spans_all = []
+        for sp_p in (run / 'c01_evidence' / 'raw' / 'c01_task_spans.jsonl', out / 'c03_task_spans.jsonl', run / 'owner' / 'research_task_spans.jsonl'):
+            if sp_p.is_file():
+                spans_all.extend(_ds.load_spans_jsonl(sp_p))
+        started_ms = st.get('started_ms') or st.get('created_ms')
+        total_wall = max(0, int(finished_ms) - int(started_ms)) if isinstance(started_ms, int) else None
+        diag = {
+            'schema': 'openbot-research-diagnostics-v1',
+            'run_id': run_id,
+            'cutoff_ms': st.get('cutoff_ms'),
+            'status': st.get('status'),
+            'sync_scope': st.get('sync_scope'),
+            'stage_funnel': {
+                'eligible_coin_count': acq_rep.get('eligible_coin_count'),
+                'cohort_count': acq_rep.get('cohort_count'),
+                'handover_priority_count': len(ho_priority),
+                'handover_reserve_count': len(ho_reserve),
+                'handover_total_count': len(ho_priority) + len(ho_reserve),
+            },
+            'handle_utilization': {
+                'handles_created_count': len(all_result_handles),
+                'handles_tool_inspected_count': len(inspected_handles & set(all_result_handles)),
+                'handles_bound_in_report_count': len((prov or {}).get('evidence_handles') or {}),
+                'handles_referenced_in_handover_count': len(ho_handles & set(all_result_handles)),
+                'note': 'Observable tool-call and report-binding counts only; does not measure internal LLM reading or comprehension.',
+            },
+            'c03_trace_summary': trace_sum,
+            'lifecycle_timestamps_ms': {
+                'started_ms': started_ms,
+                'acquisition_start_ms': acq_rep.get('acquisition_start_ms'),
+                'acquisition_end_ms': acq_rep.get('acquisition_end_ms'),
+                'finished_ms': finished_ms,
+            },
+            'task_spans_summary': _ds.summarize_spans(spans_all, total_wall_ms=total_wall),
+            'execution_authorized': False,
+        }
+        out_p = run / 'owner' / 'research_diagnostics.json'
+        write_json(out_p, diag)
+        return str(out_p)
+    except Exception:
+        return None
+
+
 def finish(s,run_id,partial=False,degraded=False,*,release_lease_on_finish=None,c04_invoker=None):
     run=run_dir(s,run_id);owner=run/'owner';research=run/'research'
+    _fin_t0 = now_ms()
     with acq._file_lock(owner/'lifecycle.lock',timeout_s=120):
         st=read(state_path(run))
         if st['status']!='c03_ready':raise ValueError('expected active C03 run')
@@ -822,7 +903,18 @@ def finish(s,run_id,partial=False,degraded=False,*,release_lease_on_finish=None,
                         raise ValueError(f"dropped priority symbols without disposition: {lineage_audit['dropped_priority']}")
                 state_pub_info={'revision':published['revision'],'publication_status':published['publication_status'],'scope_executed':published['scope_executed'],'last_complete_cutoff_ms':published['timestamps'].get('last_complete_cutoff_ms'),'evidence_promotion':promo_summary,'hypothesis_lineage_audit':lineage_audit}
         status='published_degraded' if degraded else ('published_partial' if partial else 'published')
-        st=update(run,status=status,finished_ms=now_ms(),report_sha256=digest(report),report_evidence_sha256=digest(out/'report_evidence.json'),report=str(report),observations=observations,handover=handover_info,run_manifest='run_manifest.json' if (snapshot_manifest or (run/'run_manifest.json').is_file()) else None,intelligence_state=state_pub_info,limitations_note='Publication integrity only; prose accuracy, capability scope and market relevance require evaluation.')
+        fin_ms=now_ms()
+        try:
+            import diagnostic_spans as _ds
+            _ds.SpanRecorder(owner/'research_task_spans.jsonl',run_id=run_id,component='research_session').record(
+                'finish_publish',started_ms=_fin_t0,ended_ms=fin_ms,stage='publication',meta={'status':status},
+            )
+        except Exception:
+            pass
+        st=update(run,status=status,finished_ms=fin_ms,report_sha256=digest(report),report_evidence_sha256=digest(out/'report_evidence.json'),report=str(report),observations=observations,handover=handover_info,run_manifest='run_manifest.json' if (snapshot_manifest or (run/'run_manifest.json').is_file()) else None,intelligence_state=state_pub_info,limitations_note='Publication integrity only; prose accuracy, capability scope and market relevance require evaluation.')
+        rdiag_p=_emit_research_diagnostics(run,run_id,st,out,prov,acq_rep,handover_path,all_result_handles,fin_ms)
+        if rdiag_p is not None:
+            st=update(run,research_diagnostics_path=rdiag_p)
         auto_prepared=None
         if s.get('auto_prepare_c04_session') is True:
             auto_prepared=_maybe_auto_prepare_c04(s,run_id,c04_invoker=c04_invoker)

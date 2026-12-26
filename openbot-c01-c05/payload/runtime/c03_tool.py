@@ -66,7 +66,7 @@ def main():
                 except (OSError, ValueError, TypeError):
                     res = None
             if res is None:
-                res = dispatch(r, {'method': 'tools/call', 'params': {'name': a.tool, 'arguments': args}})
+                res = dispatch(r, {'method': 'tools/call', 'params': {'name': a.tool, 'arguments': args}}, from_cli=True)
                 if not res.get('isError'):
                     try:
                         payload = json.loads(res['content'][0]['text'])
@@ -74,8 +74,10 @@ def main():
                     except (OSError, ValueError, TypeError):
                         pass
         else:
-            res = dispatch(r, {'method': 'tools/call', 'params': {'name': a.tool, 'arguments': args}})
+            res = dispatch(r, {'method': 'tools/call', 'params': {'name': a.tool, 'arguments': args}}, from_cli=True)
         elapsed_ms = round((time.monotonic() - t0) * 1000, 2)
+        ended_ms = int(time.time() * 1000)
+        started_ms = max(0, ended_ms - int(round(elapsed_ms)))
         is_err = bool(res.get('isError'))
         text = res['content'][0]['text']
         err_cat = res.get('errorCategory') if is_err else None
@@ -106,9 +108,10 @@ def main():
                 dup_of_ts_ms = None
         with open(trace_path, 'a', encoding='utf-8') as tf:
             tf.write(json.dumps({
-                'ts_ms': int(time.time() * 1000),
+                'ts_ms': ended_ms,
                 'tool': a.tool,
                 'stage': classify_c03_stage(a.tool),
+                'via': 'cli',
                 'args': args,
                 'query_context': query_ctx,
                 'is_error': is_err,
@@ -120,6 +123,15 @@ def main():
                 'is_duplicate_query': dup_of_ts_ms is not None,
                 'duplicate_of_ts_ms': dup_of_ts_ms,
             }, ensure_ascii=False) + '\n')
+        try:
+            import diagnostic_spans as _ds
+            _ds.SpanRecorder(Path(cfg['output_dir']).resolve() / 'c03_task_spans.jsonl', run_id=cfg.get('run_id'), component='c03_cli').record(
+                a.tool, started_ms=started_ms, ended_ms=ended_ms, elapsed_ms=elapsed_ms,
+                stage=classify_c03_stage(a.tool), outcome=('error' if is_err else 'ok'), error=err_msg,
+                meta={'cache_hit': cap_cache_hit, 'output_bytes': len(text.encode('utf-8'))},
+            )
+        except Exception:
+            pass
         print(text)
         if is_err:
             sys.exit(2)

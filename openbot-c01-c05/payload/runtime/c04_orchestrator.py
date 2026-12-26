@@ -14,7 +14,7 @@ import sys
 import time
 import uuid
 
-ORCHESTRATOR_VERSION = '1.4.0-rc6'
+ORCHESTRATOR_VERSION = '1.4.0-rc7-dev1'
 DEFAULT_RELEASE_DIR = Path(__file__).resolve().parents[1]
 DEFAULT_C04_SKILL_NAME = 'openbot-opportunity-research'
 DEFAULT_C04_SKILL_ID = 'resolve-enabled-skill-by-name-on-current-agent'
@@ -724,6 +724,63 @@ def publish_c04_bundle(
     _write_json_atomic(c05_ho_path, c05_handover)
     result['bundle_id'] = bundle_id
     result['c05_wp2_handover_path'] = str(c05_ho_path)
+    # WP4.3: Best-effort record C04 run native acquisition bytes into shared daily SQLite ledger
+    try:
+        acq_led_p = Path(cfg['acquisition_ledger']) if cfg.get('acquisition_ledger') else None
+        if acq_led_p is not None and acq_led_p.is_file():
+            import c03_acquisition as _acq
+            import shared_evidence as _se
+            led_sum = _acq.SharedLedger(acq_led_p).summary()
+            bw_p = Path(cfg.get('bandwidth_ledger_path') or (Path(cfg['registry_path']).resolve().parent / 'bandwidth_ledger.sqlite3'))
+            _se.DailyBandwidthLedger(bw_p).record_run_native(
+                draft['c04_run_id'], led_sum, transport='rest', component='c04', note='c04_run_ledger_summary',
+            )
+    except Exception:
+        pass
+    # WP5.4: Emit compact c04_diagnostics_summary.json (funnel, trace summary, timing milestones, spans)
+    try:
+        out_root_d = Path(cfg['output_dir']).resolve() if cfg.get('output_dir') else bdir.parent
+        import c04_tool as _c4t
+        import diagnostic_spans as _ds
+        trace_p = out_root_d / 'c04_tool_trace.jsonl'
+        trace_sum = _c4t.summarize_tool_trace(trace_p) if trace_p.is_file() else {'status': 'missing', 'total_calls': 0}
+        opps_list = draft.get('opportunities') or []
+        disp_counts = {}
+        for op in opps_list:
+            if isinstance(op, dict):
+                d_lbl = str(op.get('disposition') or op.get('status') or 'unspecified')
+                disp_counts[d_lbl] = disp_counts.get(d_lbl, 0) + 1
+        sp_p = out_root_d / 'c04_task_spans.jsonl'
+        sp_rec = _ds.SpanRecorder(sp_p, run_id=draft.get('c04_run_id'), component='c04_orchestrator')
+        s_start = cfg.get('c04_session_start_ms')
+        sp_rec.record('publish_c04_bundle', started_ms=int(published_ms), ended_ms=int(time.time() * 1000), stage='publication')
+        wall_ms = max(0, int(published_ms) - int(s_start)) if isinstance(s_start, int) else None
+        c04_diag = {
+            'schema': 'openbot-c04-diagnostics-v1',
+            'c04_run_id': draft.get('c04_run_id'),
+            'source_run_id': draft.get('source_run_id'),
+            'bundle_id': bundle_id,
+            'stage_funnel': {
+                'opportunity_count': len(opps_list),
+                'requested_preparation_count': pub_receipt.get('requested_preparation_count'),
+                'by_disposition': disp_counts,
+                'live_handle_count': len(live_auth or ()),
+            },
+            'c04_trace_summary': trace_sum,
+            'timing_milestones_ms': {
+                'source_cutoff_ms': int(cfg['cutoff_ms']),
+                'session_start_ms': s_start,
+                'decision_ms': int(cfg['decision_ms']),
+                'published_ms': int(published_ms),
+            },
+            'task_spans_summary': _ds.summarize_spans(sp_p, total_wall_ms=wall_ms),
+            'execution_authorized': False,
+        }
+        diag_out_p = out_root_d / 'c04_diagnostics_summary.json'
+        _write_json_atomic(diag_out_p, c04_diag)
+        result['c04_diagnostics_summary_path'] = str(diag_out_p)
+    except Exception:
+        pass
     _write_json_atomic(bdir / 'publication_receipt.json', result)
     if cfg.get('lease_token') is not None and type(cfg.get('fencing_generation')) is int:
         from active_research_lock import release_lease

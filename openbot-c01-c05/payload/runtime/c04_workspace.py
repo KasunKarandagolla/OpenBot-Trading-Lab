@@ -32,6 +32,53 @@ def _resolve_live_source_type(tool, extra_prov=None):
     raise ValueError(f'cannot determine authoritative source_type for live evidence tool={tool!r}')
 
 
+def _load_or_fetch_funding_info(native_client, symbol, *, cache_path=None, ttl_s=12 * 3600, now_ms=None):
+    """Reuse shared funding_info_cache.json (12h TTL) before hitting /fapi/v1/fundingInfo (WP4.2)."""
+    now = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    cp = Path(cache_path) if cache_path else None
+    if cp is not None:
+        try:
+            import market_cache as _mc
+            cached = _mc.read_cached_json_with_ttl(cp, ttl_s=int(ttl_s), now_ms=now)
+            if isinstance(cached, dict) and isinstance(cached.get('payload'), dict):
+                fi_map = cached['payload'].get('funding_info') if isinstance(cached['payload'].get('funding_info'), dict) else cached['payload']
+                hrs = fi_map.get(symbol)
+                return {
+                    'funding_interval_hours': (float(hrs) if isinstance(hrs, (int, float)) and not isinstance(hrs, bool) else None),
+                    'from_cache': True,
+                    'retrieved_ms': cached.get('fetched_ms') or now,
+                }
+        except Exception:
+            pass
+    if native_client is None:
+        return {'funding_interval_hours': None, 'from_cache': False, 'retrieved_ms': None}
+    try:
+        fi_raw = native_client.get('/fapi/v1/fundingInfo', {}, tag='c04_funding_info')
+        finfo_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
+        if isinstance(fi_raw, list):
+            fi_map = {}
+            for x in fi_raw:
+                if isinstance(x, dict) and x.get('symbol') and isinstance(x.get('fundingIntervalHours'), (int, float)) and not isinstance(x.get('fundingIntervalHours'), bool):
+                    fi_map[str(x['symbol'])] = float(x['fundingIntervalHours'])
+            if cp is not None and fi_map:
+                try:
+                    import market_cache as _mc
+                    _mc.write_cached_json(
+                        cp, {'funding_info': fi_map}, fetched_ms=finfo_ms, ttl_s=int(ttl_s),
+                        source='binance_fapi_fundingInfo', cache_key='funding_info',
+                    )
+                except Exception:
+                    pass
+            return {
+                'funding_interval_hours': fi_map.get(symbol),
+                'from_cache': False,
+                'retrieved_ms': finfo_ms,
+            }
+    except Exception:
+        pass
+    return {'funding_interval_hours': None, 'from_cache': False, 'retrieved_ms': None}
+
+
 def _compact_v4_card(card):
     """Compact summary view of a Collector V4 card (strips duplicated shard interval/gap arrays).
 
@@ -543,18 +590,15 @@ class C04Workspace:
                     prem_ms=self._now_ms()
                     if isinstance(p_raw,dict):prem=p_raw
                 except Exception:prem=None
-                try:
-                    fi_raw=self.native_client.get('/fapi/v1/fundingInfo',{},tag='c04_funding_info')
-                    finfo_ms=self._now_ms()
-                    if isinstance(fi_raw,list):
-                        finfo=next((x for x in fi_raw if isinstance(x,dict) and x.get('symbol')==sym),None)
-                except Exception:finfo=None
+                fi_cache = getattr(self, 'funding_info_cache_path', None)
+                fi_res = _load_or_fetch_funding_info(self.native_client, sym, cache_path=fi_cache, now_ms=self._now_ms())
+                cad = fi_res.get('funding_interval_hours')
+                finfo_ms = fi_res.get('retrieved_ms')
                 for _t in (prem_ms,finfo_ms):
                     if type(_t) is int:snap_avails.append(_t)
-                cad=finfo.get('fundingIntervalHours') if isinstance(finfo,dict) else None
                 ind_pct=(float(prem['lastFundingRate'])*100.0) if (isinstance(prem,dict) and prem.get('lastFundingRate') is not None) else None
                 snap_avail=max([t for t in (prem_ms,finfo_ms) if type(t) is int],default=None)
-                snap={'cadence_verified':cad is not None,'funding_interval_hours':cad,'indicative_funding_rate_pct':ind_pct,'rateType':'indicative_last_funding_rate' if ind_pct is not None else None,'retrieved_ms':snap_avail}
+                snap={'cadence_verified':cad is not None,'funding_interval_hours':cad,'funding_info_from_cache':bool(fi_res.get('from_cache')),'indicative_funding_rate_pct':ind_pct,'rateType':'indicative_last_funding_rate' if ind_pct is not None else None,'retrieved_ms':snap_avail}
                 if kind=='funding':
                     settled={'status':'evaluated' if rec['rows'] else 'unavailable','rows':[{'symbol':sym,'observation':r} for r in rec['rows']]}
             combined_avail=max(snap_avails) if snap_avails else self._now_ms()

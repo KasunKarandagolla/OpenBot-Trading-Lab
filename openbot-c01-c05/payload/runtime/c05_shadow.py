@@ -25,10 +25,15 @@ Key correctness guarantees:
 from __future__ import annotations
 
 import json
+import math
 import uuid
+from decimal import Decimal
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 import c04_economics as econ
+import c05_engine as engine
+import c05_schema as ws1
+import c05_semantics as sem
 import c05_state_store as store_mod
 from c05_state_store import (
     C05StateError,
@@ -173,8 +178,16 @@ def compute_market_fill_price(
     l2_book: Optional[Dict[str, Any]] = None,
     symbol: str = 'UNKNOWN',
     synthetic_slippage_bps: float = 5.0,
+    best_bid: Optional[float] = None,
+    best_ask: Optional[float] = None,
+    plan_assumed_slippage_bps: Optional[float] = None,
 ) -> Dict[str, Any]:
-    """Compute realistic market/stop fill price via L2 depth VWAP or explicit synthetic fallback."""
+    """Compute realistic market/stop fill price via L2 depth VWAP or explicit synthetic fallback.
+
+    Never reports synthetic fallback as measured liquidity (`liquidity_measured=False`,
+    `fully_covered=False`). When L2 is absent and fresh genuine BBO is supplied, anchors
+    adverse synthetic execution on the executable side (`ask` for buy, `bid` for sell).
+    """
     is_buy = (direction == 'long') if is_entry else (direction == 'short')
     if l2_book is not None:
         sl = econ.compute_native_l2_slippage(
@@ -196,6 +209,11 @@ def compute_market_fill_price(
                     'slippage_bps': float(bps),
                     'slippage_model': 'l2_depth_vwap',
                     'fully_covered': True,
+                    'filled_fraction': 1.0,
+                    'liquidity_measured': True,
+                    'achieved_notional_usd': round(float(notional_usd), 6),
+                    'residual_notional_usd': 0.0,
+                    'reference_price_basis': 'l2_vwap',
                     'fill_confidence': 'l2_measured',
                 }
             # Partial L2 depth coverage -> compute partial fraction honestly from observed depth
@@ -203,22 +221,51 @@ def compute_market_fill_price(
             if filled_notional > 0 and vwap is not None and mid > 0:
                 fill_px = float(vwap)
                 part_bps = ((fill_px - mid) / mid * 10_000.0) if is_buy else ((mid - fill_px) / mid * 10_000.0)
+                filled_frac = round(min(1.0, float(side.get('coverageRatio') or (filled_notional / notional_usd))), 6)
                 return {
                     'fill_price': round(fill_px, 8),
                     'slippage_bps': round(max(0.0, part_bps), 4),
                     'slippage_model': 'l2_depth_partial',
                     'fully_covered': False,
-                    'filled_fraction': round(min(1.0, float(side.get('coverageRatio') or (filled_notional / notional_usd))), 6),
+                    'filled_fraction': filled_frac,
+                    'liquidity_measured': True,
+                    'achieved_notional_usd': round(filled_notional, 6),
+                    'residual_notional_usd': round(max(0.0, float(notional_usd) - filled_notional), 6),
+                    'reference_price_basis': 'l2_vwap_partial',
                     'fill_confidence': 'l2_partial',
                 }
-    # Explicit synthetic fallback when L2 depth is unavailable
-    bps = max(0.0, float(synthetic_slippage_bps))
-    fill_px = reference_price * (1.0 + bps / 10_000.0) if is_buy else reference_price * (1.0 - bps / 10_000.0)
+    # Explicit synthetic fallback when L2 depth is unavailable (never claimed as measured liquidity!)
+    exec_side = best_ask if is_buy else best_bid
+    if (
+        exec_side is not None
+        and not isinstance(exec_side, bool)
+        and math.isfinite(float(exec_side))
+        and float(exec_side) > 0.0
+    ):
+        base_px = float(exec_side)
+        ref_basis = 'bbo_executable_side'
+    else:
+        base_px = float(reference_price)
+        ref_basis = 'reference_price_fallback'
+    if (
+        plan_assumed_slippage_bps is not None
+        and not isinstance(plan_assumed_slippage_bps, bool)
+        and float(plan_assumed_slippage_bps) > 0.0
+    ):
+        bps = float(plan_assumed_slippage_bps)
+    else:
+        bps = max(0.0, float(synthetic_slippage_bps))
+    fill_px = base_px * (1.0 + bps / 10_000.0) if is_buy else base_px * (1.0 - bps / 10_000.0)
     return {
         'fill_price': round(fill_px, 8),
         'slippage_bps': bps,
         'slippage_model': 'synthetic_fallback',
-        'fully_covered': True,
+        'fully_covered': False,
+        'filled_fraction': 1.0,
+        'liquidity_measured': False,
+        'achieved_notional_usd': round(float(notional_usd), 6),
+        'residual_notional_usd': 0.0,
+        'reference_price_basis': ref_basis,
         'fill_confidence': 'synthetic_fallback_no_l2',
     }
 
@@ -232,21 +279,26 @@ def check_intrabar_ambiguity(
     qty: float,
     entry_price: float,
     has_1m_disambiguation: bool = False,
+    sub_bar_disambiguated: bool = False,
+    target_requires_trade_through: bool = False,
 ) -> Dict[str, Any]:
-    """Detect intrabar stop/target ambiguity on coarse/recovery bars.
+    """Detect intrabar stop/target ambiguity on historical/recovery bars.
 
-    Never assumes the profitable sequence when both levels are touched without
-    1m disambiguation: stamps `ambiguous_intrabar`, applies conservative stop-first
-    state, and records dual bounds for evaluation.
+    Whenever BOTH stop and target are touched inside the SAME bar (including a single
+    1m OHLC bar!) without finer sub-bar tick/trade sequence disambiguation, NEVER
+    fabricate intrabar execution ordering: stamp `ambiguous_intrabar`, apply conservative
+    adverse-first stop state, and record `dual_bounds`.
     """
     hi, lo = float(bar['h']), float(bar['l'])
+    bs, be = _bar_bounds(bar)
+    bar_span_ms = max(1, be - bs)
     if direction == 'long':
         hit_stop = lo <= stop_level
-        hit_target = hi >= target_level
+        hit_target = (hi > target_level) if target_requires_trade_through else (hi >= target_level)
     else:
         hit_stop = hi >= stop_level
-        hit_target = lo <= target_level
-    if hit_stop and hit_target and not has_1m_disambiguation:
+        hit_target = (lo < target_level) if target_requires_trade_through else (lo <= target_level)
+    if hit_stop and hit_target and not sub_bar_disambiguated:
         cons_pnl = _signed_pnl(direction, entry_price, stop_level, qty)
         opt_pnl = _signed_pnl(direction, entry_price, target_level, qty)
         return {
@@ -254,16 +306,37 @@ def check_intrabar_ambiguity(
             'hit_stop': True,
             'hit_target': True,
             'conservative_exit_price': stop_level,
+            'within_single_bar_unresolved': True,
+            'finest_available_bar_ms': bar_span_ms,
+            'has_1m_bar': bool(has_1m_disambiguation),
             'dual_bounds': {
                 'conservative_pnl_usd': cons_pnl,
                 'optimistic_pnl_usd': opt_pnl,
             },
         }
     if hit_stop:
-        return {'sequencing_status': 'unambiguous_stop', 'hit_stop': True, 'hit_target': False, 'conservative_exit_price': stop_level}
+        return {
+            'sequencing_status': 'unambiguous_stop',
+            'hit_stop': True,
+            'hit_target': False,
+            'conservative_exit_price': stop_level,
+            'finest_available_bar_ms': bar_span_ms,
+        }
     if hit_target:
-        return {'sequencing_status': 'unambiguous_target', 'hit_stop': False, 'hit_target': True, 'conservative_exit_price': target_level}
-    return {'sequencing_status': 'none_touched', 'hit_stop': False, 'hit_target': False, 'conservative_exit_price': None}
+        return {
+            'sequencing_status': 'unambiguous_target',
+            'hit_stop': False,
+            'hit_target': True,
+            'conservative_exit_price': target_level,
+            'finest_available_bar_ms': bar_span_ms,
+        }
+    return {
+        'sequencing_status': 'none_touched',
+        'hit_stop': False,
+        'hit_target': False,
+        'conservative_exit_price': None,
+        'finest_available_bar_ms': bar_span_ms,
+    }
 
 
 class ShadowExecutionEngine:
@@ -327,7 +400,7 @@ class ShadowExecutionEngine:
             enforce_res = (
                 bool(require_active_reservation)
                 if require_active_reservation is not None
-                else (plan['state'] in ('ENTRY_ELIGIBLE', 'SIM_ORDER_SUBMITTED'))
+                else (plan['state'] in ('ENTRY_ELIGIBLE', 'SIM_ORDER_SUBMITTED', 'SIM_PARTIAL_FILL'))
             )
             if enforce_res:
                 active_res = conn.execute(
@@ -463,10 +536,17 @@ class ShadowExecutionEngine:
         is_maker: bool = False,
         maker_bps: float = 2.0,
         taker_bps: float = 5.0,
-        slippage_model: str = 'l2_depth_vwap',
+        slippage_model: str = 'unmeasured_unspecified',
         slippage_bps: float = 0.0,
         sequencing_status: str = 'unambiguous',
         dual_bounds: Optional[Dict[str, float]] = None,
+        liquidity_measured: Optional[bool] = None,
+        fully_covered: Optional[bool] = None,
+        filled_fraction: Optional[float] = None,
+        residual_unfilled_notional_usd: Optional[float] = None,
+        reference_price_basis: Optional[str] = None,
+        ohlc_inferred_only: bool = False,
+        legacy_event_ids: Iterable[str] = (),
         epistemic_class: str = 'hypothetical_simulated_execution',
         ts_ms: Optional[int] = None,
     ) -> Dict[str, Any]:
@@ -474,19 +554,37 @@ class ShadowExecutionEngine:
 
         Records actual outcome WITHOUT clipping even if adverse execution exceeds
         owner_authorized_risk_usd; involuntary breach NEVER blocks protective exit!
+        Enforces exact quantity conservation and explicit liquidity provenance.
         """
         if not (0.0 < fraction <= 1.0):
             raise C05StateError('exit fraction must be in (0, 1]')
         now = store_mod._now_ms() if ts_ms is None else int(ts_ms)
+        eff_liq_measured = (
+            bool(liquidity_measured)
+            if liquidity_measured is not None
+            else (slippage_model in ('l2_depth_vwap', 'l2_depth_partial'))
+        )
+        check_ids = [str(event_id)] + [str(eid) for eid in (legacy_event_ids or ()) if eid]
         with self.store._tx() as conn:
-            if conn.execute('SELECT event_id FROM events WHERE event_id=?', (event_id,)).fetchone():
-                pos = conn.execute('SELECT * FROM positions WHERE position_id=?', (position_id,)).fetchone()
-                return {'status': 'duplicate_ignored', 'event_id': event_id, 'position': dict(pos) if pos else None, 'execution_authorized': False}
+            for cid in check_ids:
+                if conn.execute('SELECT event_id FROM events WHERE event_id=?', (cid,)).fetchone():
+                    pos = conn.execute('SELECT * FROM positions WHERE position_id=?', (position_id,)).fetchone()
+                    return {'status': 'duplicate_ignored', 'event_id': cid, 'position': dict(pos) if pos else None, 'execution_authorized': False}
             pos = conn.execute("SELECT * FROM positions WHERE position_id=? AND status='OPEN'", (position_id,)).fetchone()
             if pos is None:
                 raise C05StateError(f'open position not found: {position_id}')
-            exit_qty = pos['qty_remaining'] if fraction >= 0.999999 else round(pos['qty_remaining'] * fraction, 10)
-            rem_qty = round(max(0.0, pos['qty_remaining'] - exit_qty), 10)
+            q_rem_before = float(pos['qty_remaining'])
+            if fraction >= 0.999999:
+                exit_qty = q_rem_before
+                rem_qty = 0.0
+            else:
+                exit_qty = round(q_rem_before * fraction, 10)
+                rem_qty = round(max(0.0, q_rem_before - exit_qty), 10)
+                if rem_qty <= 1e-9:
+                    exit_qty = q_rem_before
+                    rem_qty = 0.0
+            if exit_qty <= 0.0:
+                raise C05StateError(f'computed exit_qty must be positive (qty_remaining={q_rem_before}, fraction={fraction})')
             gross_pnl = _signed_pnl(pos['direction'], pos['entry_avg_price'], exit_price, exit_qty)
             fee_bps = maker_bps if is_maker else taker_bps
             exit_fee = round(exit_qty * exit_price * (fee_bps / 10_000.0), 6)
@@ -519,9 +617,17 @@ class ShadowExecutionEngine:
                 'VALUES(?,?,?,?,?,?,?)',
                 (event_id, pos['plan_id'], position_id, now, 'SIM_EXIT' if fully_closed else 'SIM_PARTIAL_EXIT', epistemic_class,
                  store_mod._dumps({
-                     'exit_price': exit_price, 'exit_qty': exit_qty, 'gross_pnl_usd': gross_pnl,
-                     'exit_fee_usd': exit_fee, 'net_pnl_usd': net_pnl, 'reason': reason,
+                     'exit_price': exit_price, 'exit_qty': exit_qty, 'qty_remaining_after': rem_qty,
+                     'gross_pnl_usd': gross_pnl,
+                     'exit_fee_usd': exit_fee, 'applied_fee_bps': fee_bps, 'net_pnl_usd': net_pnl, 'reason': reason,
                      'slippage_model': slippage_model, 'slippage_bps': slippage_bps,
+                     'liquidity_measured': eff_liq_measured,
+                     'fully_covered': fully_covered,
+                     'filled_fraction': filled_fraction,
+                     'residual_unfilled_notional_usd': residual_unfilled_notional_usd,
+                     'reference_price_basis': reference_price_basis,
+                     'ohlc_inferred_only': bool(ohlc_inferred_only),
+                     'queue_position_certainty': False,
                      'sequencing_status': sequencing_status, 'dual_bounds': dual_bounds,
                      'involuntary_risk_breach': bool(breached),
                      'fee_source': 'assumed_config', 'verified_account_fees': None,
@@ -531,10 +637,13 @@ class ShadowExecutionEngine:
             return {
                 'status': 'closed' if fully_closed else 'partial_exit',
                 'plan_state': new_plan_state,
+                'exit_qty': exit_qty,
+                'qty_remaining': rem_qty,
                 'net_pnl_usd': net_pnl,
                 'involuntary_risk_breach': bool(breached),
                 'sequencing_status': sequencing_status,
                 'dual_bounds': dual_bounds,
+                'liquidity_measured': eff_liq_measured,
                 'position': pos_out,
                 'execution_authorized': False,
             }
@@ -725,6 +834,246 @@ def merge_verified_coverage(
     }
 
 
+def _expr_uses_prefix(expr: Any, metrics_map: Dict[str, Dict[str, Any]], prefixes: Tuple[str, ...]) -> bool:
+    for mid in ws1.expr_refs(expr):
+        m = metrics_map.get(mid)
+        if isinstance(m, dict) and str(m.get('capability') or '').startswith(prefixes):
+            return True
+    return False
+
+
+def _expr_lanes(expr: Any, metrics_map: Dict[str, Dict[str, Any]]) -> List[str]:
+    lanes: List[str] = []
+    for mid in ws1.expr_refs(expr):
+        m = metrics_map.get(mid)
+        if isinstance(m, dict) and m.get('lane') in ws1.LANES:
+            ln = str(m['lane'])
+            if ln not in lanes:
+                lanes.append(ln)
+    return lanes
+
+
+def _extract_live_cmp_threshold(expr: Any, metrics_map: Dict[str, Dict[str, Any]], symbol: str) -> Optional[float]:
+    """Extract numeric price threshold from a live-price comparison AST when unambiguous."""
+    if not isinstance(expr, dict):
+        return None
+    if expr.get('kind') == 'cmp':
+        m = metrics_map.get(str(expr.get('metric') or ''))
+        if isinstance(m, dict) and str(m.get('capability') or '').startswith('live.') and (m.get('symbol') or symbol) == symbol:
+            try:
+                v = float(expr['value'])
+                return v if math.isfinite(v) and v > 0 else None
+            except (KeyError, TypeError, ValueError):
+                return None
+    if expr.get('kind') in ('all', 'any'):
+        for ch in expr.get('children') or ():
+            val = _extract_live_cmp_threshold(ch, metrics_map, symbol)
+            if val is not None:
+                return val
+    return None
+
+
+def aggregate_contiguous_closed_bars(
+    bars_1m: Iterable[Dict[str, Any]],
+    target_lane: str,
+    *,
+    prior_bars: Optional[Iterable[Dict[str, Any]]] = None,
+    v4_integrity_ok: bool = True,
+) -> List[Dict[str, Any]]:
+    """Aggregate strictly contiguous closed 1m bars into closed higher-TF UTC buckets.
+
+    Never fabricates partial/gapped higher-TF buckets: a bucket is emitted ONLY when
+    every constituent 1m bar is present and valid. Merges with optional `prior_bars`.
+    """
+    span_ms = int(ws1.LANES.get(str(target_lane), 60_000))
+    by_open: Dict[int, Dict[str, Any]] = {}
+    for pb in prior_bars or ():
+        if not _is_valid_closed_recovery_bar(pb, v4_integrity_ok=v4_integrity_ok):
+            continue
+        bs, be = _bar_bounds(pb, default_step_ms=span_ms)
+        by_open[bs] = {**pb, 't': bs, 'ct': be - 1, 'observation_end_ms': be, 'available_ms': be, 'closed': True}
+    if span_ms <= 60_000:
+        for b in bars_1m or ():
+            if not _is_valid_closed_recovery_bar(b, v4_integrity_ok=v4_integrity_ok):
+                continue
+            bs, be = _bar_bounds(b, default_step_ms=60_000)
+            if (be - bs) <= 90_000:
+                by_open[bs] = {**b, 't': bs, 'ct': be - 1, 'observation_end_ms': be, 'available_ms': be, 'closed': True}
+        return [by_open[k] for k in sorted(by_open.keys())]
+
+    need_mins = max(1, span_ms // 60_000)
+    buckets: Dict[int, Dict[int, Dict[str, Any]]] = {}
+    for b in bars_1m or ():
+        if not _is_valid_closed_recovery_bar(b, v4_integrity_ok=v4_integrity_ok):
+            continue
+        bs, be = _bar_bounds(b, default_step_ms=60_000)
+        if (be - bs) > 90_000:
+            # Already a higher-TF bar matching target_lane
+            if abs((be - bs) - span_ms) <= 2_000:
+                by_open[bs] = {**b, 't': bs, 'ct': be - 1, 'observation_end_ms': be, 'available_ms': be, 'closed': True}
+            continue
+        b0 = (bs // span_ms) * span_ms
+        idx = (bs - b0) // 60_000
+        if 0 <= idx < need_mins:
+            buckets.setdefault(b0, {})[idx] = b
+    for b0, parts in sorted(buckets.items()):
+        if len(parts) != need_mins:
+            continue  # Incomplete bucket -> never fabricate closed bar!
+        ordered = [parts[i] for i in range(need_mins)]
+        agg = {
+            't': b0,
+            'ct': b0 + span_ms - 1,
+            'observation_end_ms': b0 + span_ms,
+            'available_ms': b0 + span_ms,
+            'o': float(ordered[0].get('o', ordered[0].get('c'))),
+            'h': max(float(x['h']) for x in ordered),
+            'l': min(float(x['l']) for x in ordered),
+            'c': float(ordered[-1].get('c', ordered[-1].get('o'))),
+            'v': sum(float(x.get('v') or 0.0) for x in ordered),
+            'qv': sum(float(x.get('qv') or 0.0) for x in ordered),
+            'closed': True,
+            'source': 'offline_aggregated_1m',
+        }
+        if b0 not in by_open:
+            by_open[b0] = agg
+    return [by_open[k] for k in sorted(by_open.keys())]
+
+
+class _HistoricalReplayView:
+    """Deterministic read-only AST evaluation view for offline recovery replay.
+
+    Enforces closed-bar causality (`observation_end_ms <= t`) and strict step
+    contiguity for `consecutive_bars` and `cross`.
+    """
+
+    def __init__(
+        self,
+        *,
+        bars_by_sym_lane: Dict[Tuple[str, str], List[Dict[str, Any]]],
+        live_price_by_sym: Dict[str, float],
+    ):
+        self.bars_by_sym_lane = bars_by_sym_lane
+        self.live_price_by_sym = live_price_by_sym
+
+    def _closed_bars_at(self, sym: str, lane: str, t: int) -> List[Dict[str, Any]]:
+        bars = self.bars_by_sym_lane.get((sym, lane)) or ()
+        out: List[Dict[str, Any]] = []
+        for b in bars:
+            _bs, be = _bar_bounds(b, default_step_ms=int(ws1.LANES.get(lane, 60_000)))
+            if be <= t:
+                out.append(b)
+        return out
+
+    def _bar_field(self, bar: Dict[str, Any], key: str, params: Dict[str, Any]) -> Optional[float]:
+        bmap = {'open': 'o', 'high': 'h', 'low': 'l', 'close': 'c', 'quote_volume': 'qv', 'base_volume': 'v', 'trade_count': 'tc'}
+        bk = bmap.get(key)
+        if bk and bar.get(bk) is not None:
+            return float(bar[bk])
+        if key in ('taker_buy_share', 'taker_delta'):
+            basis = params.get('basis', 'quote')
+            tot_k, buy_k = ('qv', 'tq') if basis == 'quote' else ('v', 'tb')
+            if bar.get(tot_k) is None or bar.get(buy_k) is None:
+                return None
+            av, bv = float(bar[tot_k]), float(bar[buy_k])
+            return (bv / av if av > 0 else None) if key == 'taker_buy_share' else (2.0 * bv - av)
+        return None
+
+    def metric(self, m: Dict[str, Any], t: int) -> Optional[Dict[str, Any]]:
+        cap = str(m.get('capability') or '')
+        sym = str(m.get('symbol') or '')
+        if cap.startswith('live.'):
+            px = self.live_price_by_sym.get(sym)
+            return {'value': str(px), 'event_ms': t} if px is not None else None
+        if cap.startswith('bar.'):
+            lane = str(m.get('lane') or '1m')
+            key = cap.split('.', 1)[1]
+            hist = self._closed_bars_at(sym, lane, t)
+            if not hist:
+                return None
+            val = self._bar_field(hist[-1], key, m.get('params') or {})
+            if val is None:
+                return None
+            _bs, be = _bar_bounds(hist[-1], default_step_ms=int(ws1.LANES.get(lane, 60_000)))
+            return {'value': str(val), 'event_ms': be}
+        return None
+
+    value = metric
+
+    def consecutive_bars(self, m: Dict[str, Any], t: int, op: str, val: str, count: int) -> Optional[bool]:
+        cap = str(m.get('capability') or '')
+        if not cap.startswith('bar.'):
+            return None
+        sym = str(m.get('symbol') or '')
+        lane = str(m.get('lane') or '1m')
+        step = int(ws1.LANES.get(lane, 60_000))
+        key = cap.split('.', 1)[1]
+        hist = self._closed_bars_at(sym, lane, t)
+        if len(hist) < count:
+            return None
+        tail = hist[-count:]
+        for prev_b, cur_b in zip(tail, tail[1:]):
+            if int(cur_b['t']) - int(prev_b['t']) != step:
+                return None
+        target = Decimal(val)
+        fn = engine.OPS[op]
+        for b in tail:
+            fv = self._bar_field(b, key, m.get('params') or {})
+            if fv is None:
+                return None
+            if not fn(Decimal(str(fv)), target):
+                return False
+        return True
+
+    def cross(self, m: Dict[str, Any], t: int, direction: str, level: str) -> Optional[bool]:
+        cap = str(m.get('capability') or '')
+        if not cap.startswith('bar.'):
+            return None
+        sym = str(m.get('symbol') or '')
+        lane = str(m.get('lane') or '1m')
+        step = int(ws1.LANES.get(lane, 60_000))
+        key = cap.split('.', 1)[1]
+        hist = self._closed_bars_at(sym, lane, t)
+        if len(hist) < 2:
+            return None
+        prev_b, cur_b = hist[-2], hist[-1]
+        if int(cur_b['t']) - int(prev_b['t']) != step:
+            return None
+        va = self._bar_field(prev_b, key, m.get('params') or {})
+        vb = self._bar_field(cur_b, key, m.get('params') or {})
+        if va is None or vb is None:
+            return None
+        a, b, x = Decimal(str(va)), Decimal(str(vb)), Decimal(level)
+        return (a <= x < b) if direction == 'above' else (a >= x > b)
+
+
+def _adverse_offline_stop_price(direction: str, stop_lv: float, bar: Dict[str, Any], slippage_bps: float) -> Tuple[float, bool]:
+    """Compute conservative gap-through + adverse slippage stop fill price on a historical bar."""
+    open_raw = bar.get('o')
+    open_px = float(open_raw) if (open_raw is not None and not isinstance(open_raw, bool)) else None
+    gapped = False
+    if direction == 'long':
+        if open_px is not None and open_px < stop_lv:
+            base_px = open_px
+            gapped = True
+        else:
+            base_px = stop_lv
+        fill_px = base_px * (1.0 - max(0.0, slippage_bps) / 10_000.0)
+    else:
+        if open_px is not None and open_px > stop_lv:
+            base_px = open_px
+            gapped = True
+        else:
+            base_px = stop_lv
+        fill_px = base_px * (1.0 + max(0.0, slippage_bps) / 10_000.0)
+    return round(fill_px, 8), gapped
+
+
+def _adverse_offline_exit_price(direction: str, ref_price: float, slippage_bps: float) -> float:
+    bps = max(0.0, float(slippage_bps))
+    px = ref_price * (1.0 - bps / 10_000.0) if direction == 'long' else ref_price * (1.0 + bps / 10_000.0)
+    return round(px, 8)
+
+
 def recover_offline_gap(
     store: C05StateStore,
     *,
@@ -737,15 +1086,19 @@ def recover_offline_gap(
     has_1m_disambiguation: Optional[bool] = None,
     benchmark_coverage: Optional[Dict[str, Dict[str, Any]]] = None,
     prior_verified_intervals: Optional[Dict[str, List[List[int]]]] = None,
+    bars_by_symbol_lane: Optional[Dict[Tuple[str, str], List[Dict[str, Any]]]] = None,
+    funding_events_by_symbol: Optional[Dict[str, List[Dict[str, Any]]]] = None,
 ) -> Dict[str, Any]:
-    """Laptop shutdown & disconnect recovery with interval-level coverage & watermark integrity.
+    """Laptop shutdown & disconnect recovery with strategy-faithful replay & watermark integrity.
 
     1. Assesses leading, internal, and terminal coverage per affected symbol using closed valid bars only.
-    2. Replays ONLY supported deterministic decisions chronologically over `[last_seen_ms, now_ms]`.
-    3. Applies per-symbol, per-bar mixed-resolution disambiguation (1m vs 5m/15m coarse bars).
+    2. Replays authored strategy rules chronologically via shared semantics (`PARTIAL_EXIT`, `REDUCE`,
+       `MOVE_PROTECTION` atomically, `EXIT`, `TIME_STOP`, final destination, gap-through stops,
+       closed-bar invalidation, open-position invalidation policy, and effective reassessment schedules).
+    3. Preserves intrabar stop/target ambiguity even inside a single 1m bar (`ambiguous_intrabar` + `dual_bounds`).
     4. NEVER silently advances `last_seen_ms` / `recovery_watermark_ms` past unresolved gaps;
        persists unresolved intervals durably and separates `live_observation_cursor_ms`.
-    5. Idempotent across repeated restarts via deterministic event IDs.
+    5. Idempotent across repeated restarts via shared deterministic rule event IDs.
     """
     if now_ms < last_seen_ms:
         raise C05StateError('now_ms precedes last_seen_ms')
@@ -790,102 +1143,476 @@ def recover_offline_gap(
         if cov['unresolved_intervals']:
             unresolved_by_symbol[sym] = cov['unresolved_intervals']
 
-    # 1. Restore & replay OPEN positions first (decision-critical priority!)
+    # Build contiguous closed higher-TF bars per (symbol, lane) needed by active plans
+    replay_bars_by_sym_lane: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+    needed_sym_lanes: set = set()
     for pos in open_positions:
-        pid = pos['plan_id']
+        pr = store.get_plan(pos['plan_id'])
+        if pr:
+            for m in (pr['plan'].get('metrics') or ()):
+                if isinstance(m, dict) and m.get('lane') in ws1.LANES:
+                    needed_sym_lanes.add((str(m.get('symbol') or pos['symbol']), str(m['lane'])))
+    for pr in pre_entry_plans:
+        for m in (pr['plan'].get('metrics') or ()):
+            if isinstance(m, dict) and m.get('lane') in ws1.LANES:
+                needed_sym_lanes.add((str(m.get('symbol') or pr['symbol']), str(m['lane'])))
+    if bars_by_symbol_lane:
+        for k in bars_by_symbol_lane.keys():
+            needed_sym_lanes.add((str(k[0]), str(k[1])))
+    for sym, lane in sorted(needed_sym_lanes):
+        prior = (bars_by_symbol_lane or {}).get((sym, lane))
+        replay_bars_by_sym_lane[(sym, lane)] = aggregate_contiguous_closed_bars(
+            valid_bars_by_symbol.get(sym) or bars_by_symbol.get(sym) or (),
+            lane,
+            prior_bars=prior,
+            v4_integrity_ok=v4_integrity_ok,
+        )
+
+    def _event_already_applied(ev_ids: Iterable[str]) -> bool:
+        with store._ro() as conn:
+            for eid in ev_ids:
+                if conn.execute('SELECT 1 FROM events WHERE event_id=?', (eid,)).fetchone() is not None:
+                    return True
+        return False
+
+    # 1. Restore & replay OPEN positions first (decision-critical priority!)
+    for pos_init in open_positions:
+        pid = pos_init['plan_id']
         prec = store.get_plan(pid)
         if prec is None:
             continue
+        pos: Optional[Dict[str, Any]] = store.get_open_position(pid) or pos_init
         sym = pos['symbol']
-        sat = (prec['plan'].get('stops_and_targets') or {})
-        stop_lv = pos.get('stop_level') or sat.get('stop_level') or sat.get('invalidation_level')
-        targets = sat.get('target_levels') or []
-        target_lv = float(targets[0]) if targets else None
+        plan = prec['plan']
+        sat = plan.get('stops_and_targets') or {}
+        fees = sem.resolve_plan_fee_and_slippage(plan)
+        synth_bps = fees['synthetic_slippage_bps']
+        metrics_map = {m['id']: m for m in (plan.get('metrics') or ()) if isinstance(m, dict) and 'id' in m}
+        mgmt_rules = list(plan.get('management_rules') or ())
+        has_explicit_exit_rules = any(
+            isinstance(mr, dict) and mr.get('action') in ('PARTIAL_EXIT', 'REDUCE', 'EXIT')
+            for mr in mgmt_rules
+        )
+        targets = [float(t) for t in (sat.get('target_levels') or ()) if sem._num(t) is not None]
+        final_tgt_lv = targets[-1] if targets else None
+
+        # Accrue explicit historical funding events if supplied; else disclose unverified funding if gap >= 8h
+        fund_events = sorted(
+            (funding_events_by_symbol or {}).get(sym) or (),
+            key=lambda x: int(x.get('settlement_ts_ms', 0)),
+        )
+        if not fund_events and (now_ms - max(last_seen_ms, int(pos.get('last_funding_ms') or pos['opened_ms']))) >= 8 * 3_600_000:
+            evidence_uncertainty.append(f'funding_settlement_unverified_offline:{sym}')
+
         bars = valid_bars_by_symbol.get(sym) or []
         closed_in_gap = False
+        last_bar_close: Optional[float] = None
         for bar in bars:
+            if pos is None or pos.get('status') != 'OPEN':
+                closed_in_gap = True
+                break
+            bs, be = _bar_bounds(bar)
             bts = int(bar.get('ct', bar.get('T', bar.get('t'))))
+            if be <= int(pos['opened_ms']):
+                continue
+            if bs < int(pos['opened_ms']) < be:
+                evidence_uncertainty.append(f'bar_straddles_position_open:{sym}:{bs}')
+                continue
+            last_bar_close = float(bar.get('c', bar.get('o', pos['entry_avg_price'])))
+            # Accrue any funding settlements falling inside (last_funding_ms, be]
+            for fe in fund_events:
+                sts = int(fe.get('settlement_ts_ms', 0))
+                if sts <= be and sts > int(pos.get('last_funding_ms') or pos['opened_ms']):
+                    shadow.accrue_funding(
+                        position_id=pos['position_id'],
+                        settlement_ts_ms=sts,
+                        rate_pct=float(fe['rate_pct']),
+                        mark_price=float(fe.get('mark_price', last_bar_close)),
+                        cadence_hours=fe.get('cadence_hours'),
+                        cadence_source=fe.get('cadence_source'),
+                        epistemic_class=epistemic,
+                    )
+                    pos = store.get_open_position(pid) or pos
+
+            prec = store.get_plan(pid) or prec
+            plan = prec['plan']
+            sat = plan.get('stops_and_targets') or {}
+            stop_lv = pos.get('stop_level') or sat.get('stop_level') or sat.get('invalidation_level')
+            direction = pos['direction']
             bar_1m = _bar_has_1m_disambiguation(bar, has_1m_disambiguation)
-            if stop_lv is not None and target_lv is not None:
+            hi, lo = float(bar['h']), float(bar['l'])
+            fav_px = hi if direction == 'long' else lo
+            hit_stop = (
+                stop_lv is not None
+                and ((lo <= float(stop_lv)) if direction == 'long' else (hi >= float(stop_lv)))
+            )
+
+            # Determine which authored management rules trigger on this bar
+            view_fav = _HistoricalReplayView(bars_by_sym_lane=replay_bars_by_sym_lane, live_price_by_sym={sym: fav_px})
+            triggered_rules: List[Tuple[Dict[str, Any], Optional[float]]] = []
+            for mr in mgmt_rules:
+                if not isinstance(mr, dict) or mr.get('when') is None:
+                    continue
+                act = mr.get('action')
+                rid = str(mr.get('id') or '')
+                if act in ('PARTIAL_EXIT', 'REDUCE', 'EXIT', 'TIME_STOP'):
+                    if _event_already_applied((f'mgmt_exit:{pos["position_id"]}:{rid}', f't1mgmt:{pos["position_id"]}:{rid}')):
+                        continue
+                elif act == 'MOVE_PROTECTION':
+                    if _event_already_applied((f'mgmt_move:{pos["position_id"]}:{rid}', f't1move:{pos["position_id"]}:{rid}')):
+                        continue
+                when_expr = mr['when']
+                if _expr_uses_prefix(when_expr, metrics_map, ('live.',)):
+                    if engine.eval_expr(when_expr, metrics_map, view_fav, be) is True:
+                        thr = _extract_live_cmp_threshold(when_expr, metrics_map, sym)
+                        # Strict trade-through check for target-style live rule if price barely equaled level?
+                        # Note: management_rules use market/synthetic exits on threshold touch/cross matching Tier1Worker.
+                        triggered_rules.append((mr, thr))
+                else:
+                    if engine.eval_expr(when_expr, metrics_map, view_fav, be) is True:
+                        triggered_rules.append((mr, last_bar_close))
+
+            # Fallback final target check (applies when no explicit EXIT rule covers it, or legacy single-target plans)
+            hit_fallback_target = (
+                final_tgt_lv is not None
+                and ((hi >= final_tgt_lv) if direction == 'long' else (lo <= final_tgt_lv))
+                and not any(mr.get('action') == 'EXIT' for mr, _ in triggered_rules)
+                and (not has_explicit_exit_rules or final_tgt_lv is not None)
+            )
+            # If explicit management_rules exist and a PARTIAL_EXIT is still pending below final_tgt, only treat
+            # final_tgt as hit when price actually reached final_tgt_lv!
+            profitable_exit_triggered = any(
+                mr.get('action') in ('PARTIAL_EXIT', 'REDUCE', 'EXIT') for mr, _ in triggered_rules
+            ) or hit_fallback_target
+
+            # A. Stop + Target/Exit touched inside the SAME bar -> conservative ambiguous_intrabar!
+            if hit_stop and profitable_exit_triggered and stop_lv is not None:
+                comp_tgt = (
+                    next((thr for mr, thr in triggered_rules if mr.get('action') in ('PARTIAL_EXIT', 'REDUCE', 'EXIT') and thr is not None), None)
+                    or final_tgt_lv
+                    or last_bar_close
+                )
                 amb = check_intrabar_ambiguity(
-                    direction=pos['direction'], bar=bar, stop_level=float(stop_lv),
-                    target_level=target_lv, qty=pos['qty_remaining'],
+                    direction=direction,
+                    bar=bar,
+                    stop_level=float(stop_lv),
+                    target_level=float(comp_tgt),
+                    qty=pos['qty_remaining'],
                     entry_price=pos['entry_avg_price'],
                     has_1m_disambiguation=bar_1m,
+                    sub_bar_disambiguated=False,
                 )
-                if amb['hit_stop'] or amb['hit_target']:
-                    res = shadow.exit_position(
-                        position_id=pos['position_id'],
-                        event_id=f'offline_exit:{pos["position_id"]}:{bts}',
-                        exit_price=float(amb['conservative_exit_price']),
-                        fraction=1.0,
-                        reason=f'offline_recovery:{amb["sequencing_status"]}',
-                        slippage_model='synthetic_fallback',
-                        sequencing_status=amb['sequencing_status'],
-                        dual_bounds=amb.get('dual_bounds'),
-                        epistemic_class=epistemic,
-                        ts_ms=bts,
-                    )
-                    outcomes.append({
-                        'plan_id': pid, 'position_id': pos['position_id'], 'outcome': res['status'],
-                        'sequencing_status': amb['sequencing_status'], 'dual_bounds': amb.get('dual_bounds'),
-                        'bar_has_1m_disambiguation': bar_1m, 'epistemic_class': epistemic,
-                    })
-                    closed_in_gap = True
+                stop_fill_px, gapped = _adverse_offline_stop_price(direction, float(stop_lv), bar, synth_bps)
+                res = shadow.exit_position(
+                    position_id=pos['position_id'],
+                    event_id=f'offline_exit:{pos["position_id"]}:{bts}',
+                    exit_price=stop_fill_px,
+                    fraction=1.0,
+                    reason=f'offline_recovery:{amb["sequencing_status"]}',
+                    maker_bps=fees['maker_bps'],
+                    taker_bps=fees['taker_bps'],
+                    slippage_model='synthetic_fallback',
+                    slippage_bps=synth_bps,
+                    liquidity_measured=False,
+                    fully_covered=False,
+                    reference_price_basis='ohlc_gap_open_adverse' if gapped else 'ohlc_stop_adverse',
+                    ohlc_inferred_only=True,
+                    sequencing_status=amb['sequencing_status'],
+                    dual_bounds=amb.get('dual_bounds'),
+                    epistemic_class=epistemic,
+                    ts_ms=bts,
+                )
+                outcomes.append({
+                    'plan_id': pid, 'position_id': pos['position_id'], 'outcome': res['status'],
+                    'sequencing_status': amb['sequencing_status'], 'dual_bounds': amb.get('dual_bounds'),
+                    'bar_has_1m_disambiguation': bar_1m, 'gap_through_stop': gapped,
+                    'epistemic_class': epistemic,
+                })
+                pos = None
+                closed_in_gap = True
+                break
+
+            # B. Unambiguous stop hit (no target hit on this bar)
+            if hit_stop and stop_lv is not None:
+                stop_fill_px, gapped = _adverse_offline_stop_price(direction, float(stop_lv), bar, synth_bps)
+                res = shadow.exit_position(
+                    position_id=pos['position_id'],
+                    event_id=f'offline_stop:{pos["position_id"]}:{bts}',
+                    exit_price=stop_fill_px,
+                    fraction=1.0,
+                    reason='offline_recovery:stop_hit',
+                    maker_bps=fees['maker_bps'],
+                    taker_bps=fees['taker_bps'],
+                    slippage_model='synthetic_fallback',
+                    slippage_bps=synth_bps,
+                    liquidity_measured=False,
+                    fully_covered=False,
+                    reference_price_basis='ohlc_gap_open_adverse' if gapped else 'ohlc_stop_adverse',
+                    ohlc_inferred_only=True,
+                    sequencing_status='unambiguous_stop',
+                    epistemic_class=epistemic,
+                    ts_ms=bts,
+                )
+                outcomes.append({
+                    'plan_id': pid, 'position_id': pos['position_id'], 'outcome': 'closed_stop',
+                    'sequencing_status': 'unambiguous_stop', 'bar_has_1m_disambiguation': bar_1m,
+                    'gap_through_stop': gapped, 'epistemic_class': epistemic,
+                })
+                pos = None
+                closed_in_gap = True
+                break
+
+            # C. Execute triggered authored management_rules atomically in authored order
+            if triggered_rules:
+                with store.atomic():
+                    for mr, thr_px in triggered_rules:
+                        if pos is None or pos.get('status') != 'OPEN':
+                            break
+                        act = mr['action']
+                        rid = str(mr.get('id') or '')
+                        if act in ('PARTIAL_EXIT', 'REDUCE', 'EXIT', 'TIME_STOP'):
+                            if act in ('EXIT', 'TIME_STOP'):
+                                frac = 1.0
+                            else:
+                                raw_frac = float(mr.get('fraction', 0.5))
+                                if str(mr.get('quantity_basis') or 'remaining').lower() == 'initial':
+                                    target_qty = float(pos['qty_initial']) * raw_frac
+                                    frac = min(1.0, target_qty / max(1e-12, float(pos['qty_remaining'])))
+                                else:
+                                    frac = raw_frac
+                            ref_px = float(thr_px) if (thr_px is not None and act != 'TIME_STOP') else last_bar_close
+                            exit_px = _adverse_offline_exit_price(direction, ref_px, synth_bps)
+                            res = shadow.exit_position(
+                                position_id=pos['position_id'],
+                                event_id=f'mgmt_exit:{pos["position_id"]}:{rid}',
+                                legacy_event_ids=(f't1mgmt:{pos["position_id"]}:{rid}',),
+                                exit_price=exit_px,
+                                fraction=frac,
+                                reason=f'offline_recovery:mgmt:{rid}',
+                                maker_bps=fees['maker_bps'],
+                                taker_bps=fees['taker_bps'],
+                                slippage_model='synthetic_fallback',
+                                slippage_bps=synth_bps,
+                                liquidity_measured=False,
+                                fully_covered=False,
+                                reference_price_basis='ohlc_rule_trigger_adverse',
+                                ohlc_inferred_only=True,
+                                sequencing_status='unambiguous_target' if act != 'TIME_STOP' else 'unambiguous_time_stop',
+                                epistemic_class=epistemic,
+                                ts_ms=bts,
+                            )
+                            if res.get('status') != 'duplicate_ignored':
+                                outcomes.append({
+                                    'plan_id': pid, 'position_id': pos['position_id'], 'rule_id': rid,
+                                    'action': act, 'outcome': res['status'], 'exit_qty': res.get('exit_qty'),
+                                    'qty_remaining': res.get('qty_remaining'),
+                                    'sequencing_status': 'unambiguous_target' if act != 'TIME_STOP' else 'unambiguous_time_stop',
+                                    'bar_has_1m_disambiguation': bar_1m, 'epistemic_class': epistemic,
+                                })
+                            if res.get('status') == 'closed':
+                                pos = None
+                                closed_in_gap = True
+                                break
+                            prec = store.get_plan(pid) or prec
+                            pos = store.get_open_position(pid)
+                        elif act == 'MOVE_PROTECTION':
+                            new_stop = sem.compute_move_protection_stop(plan, pos, mr)
+                            if new_stop is not None:
+                                mres = store.apply_move_protection_atomic(
+                                    pid,
+                                    position_id=pos['position_id'],
+                                    event_id=f'mgmt_move:{pos["position_id"]}:{rid}',
+                                    legacy_event_ids=(f't1move:{pos["position_id"]}:{rid}',),
+                                    new_stop_level=new_stop,
+                                    reason=f'offline_recovery:mgmt:{rid}',
+                                    expected_revision=prec['plan_revision'],
+                                    epistemic_class=epistemic,
+                                    rule_id=rid,
+                                    ts_ms=bts,
+                                )
+                                if mres.get('applied'):
+                                    prec = mres['plan'] or prec
+                                    pos = mres['position'] or pos
+                                    plan = prec['plan']
+                                    sat = plan.get('stops_and_targets') or {}
+                                    outcomes.append({
+                                        'plan_id': pid, 'position_id': pos['position_id'], 'rule_id': rid,
+                                        'action': 'MOVE_PROTECTION', 'outcome': 'stop_moved',
+                                        'new_stop_level': new_stop, 'epistemic_class': epistemic,
+                                    })
+                                    # Check if the SAME bar ALSO touched the newly moved stop (within-bar order unknown)
+                                    touched_new_stop = (lo <= new_stop) if direction == 'long' else (hi >= new_stop)
+                                    if touched_new_stop:
+                                        evidence_uncertainty.append(f'ambiguous_intrabar_post_partial:{pos["position_id"]}:{bts}')
+                        elif act == 'REASSESS':
+                            tier3_wake_plan_ids.append(pid)
+                            missed_discretionary.append({'plan_id': pid, 'reason': f'mgmt_reassess_triggered_offline:{rid}'})
+                if closed_in_gap:
                     break
-            elif stop_lv is not None:
-                hit = (float(bar['l']) <= float(stop_lv)) if pos['direction'] == 'long' else (float(bar['h']) >= float(stop_lv))
-                if hit:
-                    res = shadow.exit_position(
-                        position_id=pos['position_id'],
-                        event_id=f'offline_stop:{pos["position_id"]}:{bts}',
-                        exit_price=float(stop_lv),
-                        fraction=1.0,
-                        reason='offline_recovery:stop_hit',
-                        slippage_model='synthetic_fallback',
-                        sequencing_status='unambiguous_stop',
-                        epistemic_class=epistemic,
-                        ts_ms=bts,
-                    )
-                    outcomes.append({'plan_id': pid, 'position_id': pos['position_id'], 'outcome': 'closed_stop', 'epistemic_class': epistemic})
-                    closed_in_gap = True
-                    break
-        if not closed_in_gap:
-            clocks = prec['plan'].get('clocks') or {}
-            if clocks.get('position_management_horizon_ts') and now_ms >= clocks['position_management_horizon_ts']:
+
+            # D. Fallback final destination target (when not already exited by management rules)
+            if pos is not None and hit_fallback_target and final_tgt_lv is not None:
+                exit_px = _adverse_offline_exit_price(direction, float(final_tgt_lv), synth_bps)
+                res = shadow.exit_position(
+                    position_id=pos['position_id'],
+                    event_id=f'offline_exit:{pos["position_id"]}:{bts}',
+                    exit_price=exit_px,
+                    fraction=1.0,
+                    reason='offline_recovery:unambiguous_target',
+                    maker_bps=fees['maker_bps'],
+                    taker_bps=fees['taker_bps'],
+                    slippage_model='synthetic_fallback',
+                    slippage_bps=synth_bps,
+                    liquidity_measured=False,
+                    fully_covered=False,
+                    reference_price_basis='ohlc_target_adverse',
+                    ohlc_inferred_only=True,
+                    sequencing_status='unambiguous_target',
+                    epistemic_class=epistemic,
+                    ts_ms=bts,
+                )
+                outcomes.append({
+                    'plan_id': pid, 'position_id': pos['position_id'], 'outcome': res['status'],
+                    'sequencing_status': 'unambiguous_target', 'bar_has_1m_disambiguation': bar_1m,
+                    'epistemic_class': epistemic,
+                })
+                pos = None
+                closed_in_gap = True
+                break
+
+            # E. Open-position invalidation_expr policy (WP1.5: explicit reassess | deterministic_exit | pre_entry_only)
+            if pos is not None and plan.get('invalidation_expr') is not None:
+                wa = plan.get('worker_autonomy') or {}
+                inv_policy = str(
+                    wa.get('open_position_invalidation_policy')
+                    or sat.get('open_position_invalidation_policy')
+                    or 'reassess'
+                ).lower()
+                if inv_policy != 'pre_entry_only':
+                    inv_expr = plan['invalidation_expr']
+                    inv_view = _HistoricalReplayView(bars_by_sym_lane=replay_bars_by_sym_lane, live_price_by_sym={sym: last_bar_close})
+                    if engine.eval_expr(inv_expr, metrics_map, inv_view, be) is True:
+                        if inv_policy == 'deterministic_exit':
+                            exit_px = _adverse_offline_exit_price(direction, last_bar_close, synth_bps)
+                            res = shadow.exit_position(
+                                position_id=pos['position_id'],
+                                event_id=f'offline_openinv:{pos["position_id"]}:{bts}',
+                                exit_price=exit_px,
+                                fraction=1.0,
+                                reason='offline_recovery:open_position_invalidation_exit',
+                                maker_bps=fees['maker_bps'],
+                                taker_bps=fees['taker_bps'],
+                                slippage_model='synthetic_fallback',
+                                slippage_bps=synth_bps,
+                                liquidity_measured=False,
+                                fully_covered=False,
+                                reference_price_basis='ohlc_close_adverse',
+                                ohlc_inferred_only=True,
+                                sequencing_status='unambiguous_invalidation',
+                                epistemic_class=epistemic,
+                                ts_ms=bts,
+                            )
+                            outcomes.append({
+                                'plan_id': pid, 'position_id': pos['position_id'],
+                                'outcome': 'closed_open_invalidation', 'epistemic_class': epistemic,
+                            })
+                            pos = None
+                            closed_in_gap = True
+                            break
+                        else:
+                            tier3_wake_plan_ids.append(pid)
+                            missed_discretionary.append({'plan_id': pid, 'reason': 'open_position_invalidation_expr_triggered_offline'})
+
+        if not closed_in_gap and pos is not None:
+            prec_cur = store.get_plan(pid) or prec
+            eff_sched = sem.evaluate_effective_reassessment_schedule(
+                store, prec_cur, now_ms=now_ms, current_price=last_bar_close,
+                include_horizon=True, open_position=pos,
+            )
+            if eff_sched['due']:
                 tier3_wake_plan_ids.append(pid)
-                missed_discretionary.append({'plan_id': pid, 'reason': 'position_management_horizon_passed_offline'})
-            elif clocks.get('reassessment_deadline_ts') and now_ms >= clocks['reassessment_deadline_ts']:
-                tier3_wake_plan_ids.append(pid)
-                missed_discretionary.append({'plan_id': pid, 'reason': 'reassessment_deadline_passed_offline'})
+                missed_discretionary.append({
+                    'plan_id': pid,
+                    'reason': (
+                        'position_management_horizon_passed_offline'
+                        if eff_sched['reason'] == 'position_management_horizon_reached'
+                        else 'reassessment_deadline_passed_offline'
+                    ),
+                    'episode_key': eff_sched['episode_key'],
+                    'effective_deadline_ts': eff_sched['effective_deadline_ts'],
+                })
             if sym in unresolved_by_symbol:
                 tier3_wake_plan_ids.append(pid)
                 missed_discretionary.append({'plan_id': pid, 'reason': 'incomplete_offline_history_reassess_open_position'})
 
-    # 2. Replay surviving pre-entry armed plans (non-resurrectable invalidations & passed entry_expiry_ts)
+    # 2. Replay surviving pre-entry armed plans (closed-bar faithful invalidations & passed entry_expiry_ts)
     for prec in pre_entry_plans:
         pid = prec['plan_id']
         sym = prec['symbol']
         plan = prec['plan']
         clocks = plan.get('clocks') or {}
-        inv_lv = (plan.get('stops_and_targets') or {}).get('invalidation_level')
+        sat = plan.get('stops_and_targets') or {}
+        inv_lv = sat.get('invalidation_level')
+        hard_wick_lv = sat.get('hard_wick_invalidation_level')
+        inv_expr = plan.get('invalidation_expr')
+        metrics_map = {m['id']: m for m in (plan.get('metrics') or ()) if isinstance(m, dict) and 'id' in m}
+        inv_uses_closed_only = bool(
+            inv_expr is not None
+            and _expr_uses_prefix(inv_expr, metrics_map, ('bar.', 'math.', 'v4.'))
+            and not _expr_uses_prefix(inv_expr, metrics_map, ('live.',))
+        )
+        inv_lanes = _expr_lanes(inv_expr, metrics_map) if inv_expr is not None else []
         bars = valid_bars_by_symbol.get(sym) or []
         invalidated = False
-        if inv_lv is not None:
-            for bar in bars:
-                bts = int(bar.get('ct', bar.get('T', bar.get('t'))))
-                breached = (float(bar['l']) <= float(inv_lv)) if prec['direction'] == 'long' else (float(bar['h']) >= float(inv_lv))
-                if breached:
-                    store.transition_plan(
-                        pid, 'INVALIDATED', expected_revision=prec['plan_revision'],
-                        reason=f'offline_recovery:invalidation_breached_at_{bts}',
-                        epistemic_class=epistemic, event_id=f'offline_inv:{pid}:{bts}', ts_ms=bts,
-                    )
-                    outcomes.append({'plan_id': pid, 'outcome': 'INVALIDATED', 'at_ms': bts, 'epistemic_class': epistemic})
-                    invalidated = True
-                    break
+        last_pre_close: Optional[float] = None
+        plan_created_ms = int(prec.get('created_ms') or 0)
+
+        for bar in bars:
+            bs, be = _bar_bounds(bar)
+            bts = int(bar.get('ct', bar.get('T', bar.get('t'))))
+            if be <= plan_created_ms:
+                continue
+            last_pre_close = float(bar.get('c', bar.get('o', 0.0)))
+            breached = False
+            breach_reason = f'offline_recovery:invalidation_breached_at_{bts}'
+            if inv_uses_closed_only:
+                # NEVER let a 1m intrabar wick bypass closed-bar invalidation_expr semantics!
+                # Check explicit hard_wick_invalidation_level intrabar only if explicitly authored.
+                if hard_wick_lv is not None:
+                    hw_hit = (float(bar['l']) <= float(hard_wick_lv)) if prec['direction'] == 'long' else (float(bar['h']) >= float(hard_wick_lv))
+                    if hw_hit:
+                        breached = True
+                        breach_reason = f'offline_recovery:hard_wick_invalidation_breached_at_{bts}'
+                if not breached:
+                    # Evaluate closed-bar AST only at closed boundaries of the authored lane(s)
+                    on_boundary = any((be % int(ws1.LANES[ln])) == 0 for ln in inv_lanes if ln in ws1.LANES) if inv_lanes else True
+                    if on_boundary:
+                        rview = _HistoricalReplayView(bars_by_sym_lane=replay_bars_by_sym_lane, live_price_by_sym={sym: last_pre_close})
+                        if engine.eval_expr(inv_expr, metrics_map, rview, be) is True:
+                            breached = True
+                            breach_reason = f'offline_recovery:closed_bar_invalidation_at_{bts}'
+            else:
+                if inv_expr is not None:
+                    adv_px = float(bar['l']) if prec['direction'] == 'long' else float(bar['h'])
+                    rview = _HistoricalReplayView(bars_by_sym_lane=replay_bars_by_sym_lane, live_price_by_sym={sym: adv_px})
+                    if engine.eval_expr(inv_expr, metrics_map, rview, be) is True:
+                        breached = True
+                        breach_reason = f'offline_recovery:invalidation_expr_at_{bts}'
+                if not breached and inv_lv is not None and inv_expr is None:
+                    breached = (float(bar['l']) <= float(inv_lv)) if prec['direction'] == 'long' else (float(bar['h']) >= float(inv_lv))
+            if breached:
+                store.transition_plan(
+                    pid, 'INVALIDATED', expected_revision=prec['plan_revision'],
+                    reason=breach_reason,
+                    epistemic_class=epistemic, event_id=f'offline_inv:{pid}:{bts}', ts_ms=bts,
+                )
+                outcomes.append({'plan_id': pid, 'outcome': 'INVALIDATED', 'at_ms': bts, 'reason': breach_reason, 'epistemic_class': epistemic})
+                invalidated = True
+                break
         if invalidated:
             continue
+        if inv_uses_closed_only and sym in unresolved_by_symbol:
+            evidence_uncertainty.append(f'invalidation_closed_lane_incomplete:{sym}')
         exp_ts = clocks.get('entry_expiry_ts')
         if type(exp_ts) is int and now_ms >= exp_ts:
             store.transition_plan(
@@ -895,9 +1622,17 @@ def recover_offline_gap(
             )
             outcomes.append({'plan_id': pid, 'outcome': 'EXPIRED_ENTRY', 'at_ms': exp_ts, 'epistemic_class': epistemic})
             continue
-        if clocks.get('reassessment_deadline_ts') and now_ms >= clocks['reassessment_deadline_ts']:
+        eff_pre = sem.evaluate_effective_reassessment_schedule(
+            store, prec, now_ms=now_ms, current_price=last_pre_close, include_horizon=False,
+        )
+        if eff_pre['due']:
             tier3_wake_plan_ids.append(pid)
-            missed_discretionary.append({'plan_id': pid, 'reason': 'reassessment_deadline_passed_offline'})
+            missed_discretionary.append({
+                'plan_id': pid,
+                'reason': 'reassessment_deadline_passed_offline',
+                'episode_key': eff_pre['episode_key'],
+                'effective_deadline_ts': eff_pre['effective_deadline_ts'],
+            })
 
     # 3. Determine watermark integrity (NEVER advance recovery watermark or last_seen_ms past unresolved gaps!)
     still_active_syms = sorted(

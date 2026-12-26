@@ -28,6 +28,7 @@ import sqlite3
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 
 import comp01_core as core
@@ -377,7 +378,14 @@ class DailyBandwidthLedger:
                     transport TEXT,
                     direction_scope TEXT,
                     window_ms INTEGER,
-                    note TEXT
+                    note TEXT,
+                    component TEXT,
+                    symbol TEXT,
+                    endpoint TEXT,
+                    attempts INTEGER,
+                    responses INTEGER,
+                    wire_bytes_rx INTEGER,
+                    wire_bytes_tx INTEGER
                 );
                 CREATE INDEX IF NOT EXISTS idx_bw_ts_source ON bandwidth_events(ts_ms, source);
                 CREATE INDEX IF NOT EXISTS idx_bw_day_source ON bandwidth_events(day_utc, source);
@@ -394,16 +402,62 @@ class DailyBandwidthLedger:
                     run_id TEXT,
                     output_bytes INTEGER,
                     cache_hit INTEGER NOT NULL DEFAULT 0,
-                    error TEXT
+                    error TEXT,
+                    request_id TEXT,
+                    episode_key TEXT,
+                    thread_id TEXT,
+                    thread_generation INTEGER,
+                    component TEXT,
+                    cached_tokens INTEGER,
+                    reasoning_tokens INTEGER,
+                    input_bytes INTEGER,
+                    usage_basis TEXT,
+                    usage_source TEXT,
+                    budget_est_tokens INTEGER,
+                    budget_est_usd REAL,
+                    outcome TEXT,
+                    dedup_key TEXT
                 );
                 CREATE INDEX IF NOT EXISTS idx_llm_ts_stage ON llm_telemetry(ts_ms, stage);
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_llm_dedup ON llm_telemetry(dedup_key) WHERE dedup_key IS NOT NULL;
                 """
             )
-            # Safe additive migration for pre-RC5 RC4 SQLite bandwidth ledgers.
+            # Safe additive migrations for pre-RC7 SQLite bandwidth ledgers.
             existing_cols = {r[1] for r in conn.execute("PRAGMA table_info(bandwidth_events)")}
-            for col_name, col_type in (('bytes_tx', 'INTEGER'), ('transport', 'TEXT'), ('direction_scope', 'TEXT')):
+            for col_name, col_type in (
+                ('bytes_tx', 'INTEGER'),
+                ('transport', 'TEXT'),
+                ('direction_scope', 'TEXT'),
+                ('component', 'TEXT'),
+                ('symbol', 'TEXT'),
+                ('endpoint', 'TEXT'),
+                ('attempts', 'INTEGER'),
+                ('responses', 'INTEGER'),
+                ('wire_bytes_rx', 'INTEGER'),
+                ('wire_bytes_tx', 'INTEGER'),
+            ):
                 if col_name not in existing_cols:
                     conn.execute(f"ALTER TABLE bandwidth_events ADD COLUMN {col_name} {col_type}")
+            llm_cols = {r[1] for r in conn.execute("PRAGMA table_info(llm_telemetry)")}
+            for col_name, col_type in (
+                ('request_id', 'TEXT'),
+                ('episode_key', 'TEXT'),
+                ('thread_id', 'TEXT'),
+                ('thread_generation', 'INTEGER'),
+                ('component', 'TEXT'),
+                ('cached_tokens', 'INTEGER'),
+                ('reasoning_tokens', 'INTEGER'),
+                ('input_bytes', 'INTEGER'),
+                ('usage_basis', 'TEXT'),
+                ('usage_source', 'TEXT'),
+                ('budget_est_tokens', 'INTEGER'),
+                ('budget_est_usd', 'REAL'),
+                ('outcome', 'TEXT'),
+                ('dedup_key', 'TEXT'),
+            ):
+                if col_name not in llm_cols:
+                    conn.execute(f"ALTER TABLE llm_telemetry ADD COLUMN {col_name} {col_type}")
+            conn.execute('CREATE UNIQUE INDEX IF NOT EXISTS idx_llm_dedup ON llm_telemetry(dedup_key) WHERE dedup_key IS NOT NULL')
             conn.commit()
         finally:
             conn.close()
@@ -413,9 +467,19 @@ class DailyBandwidthLedger:
         conn.execute('PRAGMA busy_timeout=5000;')
         return conn
 
+    @contextmanager
+    def _conn(self):
+        conn = self._open()
+        try:
+            yield conn
+        finally:
+            conn.close()
+
     def record_bytes(self, source, bytes_rx, *, bytes_tx=None, run_id=None, ts_ms=None,
                      bytes_basis='measured', transport=None, direction_scope=None,
-                     window_ms=None, dedup_key=None, note=None):
+                     window_ms=None, dedup_key=None, note=None,
+                     component=None, symbol=None, endpoint=None,
+                     attempts=None, responses=None, wire_bytes_rx=None, wire_bytes_tx=None):
         if source not in _LEDGER_SOURCES:
             raise ValueError(f'unknown bandwidth source: {source!r}')
         if bytes_basis not in _BYTES_BASIS:
@@ -430,6 +494,8 @@ class DailyBandwidthLedger:
         else:
             bytes_rx = _measured_bytes(bytes_rx, 'bytes_rx')
             bytes_tx = _measured_bytes(bytes_tx, 'bytes_tx')
+        wire_bytes_rx = _measured_bytes(wire_bytes_rx, 'wire_bytes_rx')
+        wire_bytes_tx = _measured_bytes(wire_bytes_tx, 'wire_bytes_tx')
         if direction_scope is None:
             if bytes_rx is not None and bytes_tx is not None:
                 direction_scope = 'rx_tx'
@@ -447,9 +513,10 @@ class DailyBandwidthLedger:
                 """
                 INSERT INTO bandwidth_events (
                     ts_ms, day_utc, source, run_id, dedup_key, bytes_rx, bytes_tx,
-                    bytes_basis, transport, direction_scope, window_ms, note
+                    bytes_basis, transport, direction_scope, window_ms, note,
+                    component, symbol, endpoint, attempts, responses, wire_bytes_rx, wire_bytes_tx
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(dedup_key) DO UPDATE SET
                     ts_ms=excluded.ts_ms,
                     day_utc=excluded.day_utc,
@@ -464,9 +531,20 @@ class DailyBandwidthLedger:
                     transport=COALESCE(excluded.transport, bandwidth_events.transport),
                     direction_scope=COALESCE(excluded.direction_scope, bandwidth_events.direction_scope),
                     window_ms=COALESCE(excluded.window_ms, bandwidth_events.window_ms),
-                    note=COALESCE(excluded.note, bandwidth_events.note)
+                    note=COALESCE(excluded.note, bandwidth_events.note),
+                    component=COALESCE(excluded.component, bandwidth_events.component),
+                    symbol=COALESCE(excluded.symbol, bandwidth_events.symbol),
+                    endpoint=COALESCE(excluded.endpoint, bandwidth_events.endpoint),
+                    attempts=COALESCE(excluded.attempts, bandwidth_events.attempts),
+                    responses=COALESCE(excluded.responses, bandwidth_events.responses),
+                    wire_bytes_rx=COALESCE(excluded.wire_bytes_rx, bandwidth_events.wire_bytes_rx),
+                    wire_bytes_tx=COALESCE(excluded.wire_bytes_tx, bandwidth_events.wire_bytes_tx)
                 """,
-                (ts, _utc_day(ts), source, run_id, dedup_key, bytes_rx, bytes_tx, bytes_basis, transport, direction_scope, win, note),
+                (
+                    ts, _utc_day(ts), source, run_id, dedup_key, bytes_rx, bytes_tx,
+                    bytes_basis, transport, direction_scope, win, note,
+                    component, symbol, endpoint, attempts, responses, wire_bytes_rx, wire_bytes_tx,
+                ),
             )
             conn.commit()
         finally:
@@ -474,6 +552,7 @@ class DailyBandwidthLedger:
 
     def record_bytes_buffered(self, source, bytes_rx, *, bytes_tx=None, run_id=None,
                               bytes_basis='measured', transport='ws', note='ws_buffered',
+                              component=None, symbol=None, endpoint=None,
                               ts_ms=None, non_blocking=False):
         """Accumulate high-frequency payload bytes (e.g. WebSocket frames) in memory without per-frame SQLite writes.
 
@@ -493,7 +572,7 @@ class DailyBandwidthLedger:
         if (b is None or b == 0) and (b_tx is None or b_tx == 0):
             return False
         ts = int(time.time() * 1000) if ts_ms is None else _ms(ts_ms, 'ts_ms')
-        key = (source, bytes_basis, str(note or 'buffered'), transport or 'unknown', run_id)
+        key = (source, bytes_basis, str(note or 'buffered'), transport or 'unknown', run_id, component, symbol, endpoint)
         should_flush = False
         with self._buf_lock:
             slot = self._buf.get(key)
@@ -579,6 +658,9 @@ class DailyBandwidthLedger:
                     src, basis, note = key[0], key[1], key[2]
                     transport = key[3] if len(key) > 3 else 'ws'
                     run_id = key[4] if len(key) > 4 else None
+                    comp = key[5] if len(key) > 5 else None
+                    sym = key[6] if len(key) > 6 else None
+                    ep = key[7] if len(key) > 7 else None
                     tot_b, ev_cnt, max_ts = slot[0], slot[1], slot[2]
                     tot_tx = slot[3] if len(slot) > 3 else 0
                     eff_ts = max_ts if ts_ms is None else _ms(ts_ms, 'ts_ms')
@@ -588,9 +670,10 @@ class DailyBandwidthLedger:
                         """
                         INSERT INTO bandwidth_events (
                             ts_ms, day_utc, source, run_id, dedup_key, bytes_rx, bytes_tx,
-                            bytes_basis, transport, direction_scope, window_ms, note
+                            bytes_basis, transport, direction_scope, window_ms, note,
+                            component, symbol, endpoint, responses
                         )
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)
                         ON CONFLICT(dedup_key) DO NOTHING
                         """,
                         (
@@ -598,6 +681,7 @@ class DailyBandwidthLedger:
                             int(tot_b) if tot_b > 0 else None,
                             int(tot_tx) if tot_tx > 0 else None,
                             basis, transport, dir_scope, f'{note} (events={ev_cnt})',
+                            comp, sym, ep, int(ev_cnt),
                         ),
                     )
                 conn.commit()
@@ -633,26 +717,42 @@ class DailyBandwidthLedger:
         except Exception:
             pass
 
-    def record_run_native(self, run_id, ledger_summary, *, ts_ms=None, note=None):
+    def record_run_native(self, run_id, ledger_summary, *, ts_ms=None, note=None,
+                          transport='rest', component='c01_c03'):
         """Idempotently record a run's measured native transfer total (never double-counted)."""
         if not run_id or not isinstance(run_id, str):
             raise ValueError('run_id required')
         rx = (ledger_summary or {}).get('bytes_rx_total')
-        basis = 'measured' if rx is not None else 'unmeasured'
+        tx = (ledger_summary or {}).get('bytes_tx_total')
+        basis = 'measured' if (rx is not None or tx is not None) else 'unmeasured'
         self.record_bytes(
-            'native', rx, run_id=run_id, ts_ms=ts_ms, bytes_basis=basis,
+            'native', rx, bytes_tx=tx, run_id=run_id, ts_ms=ts_ms, bytes_basis=basis,
+            transport=transport, component=component,
+            attempts=(ledger_summary or {}).get('total_attempts'),
+            responses=(ledger_summary or {}).get('transfers_total'),
             dedup_key=f'native_run:{run_id}',
             note=note or 'research_run_ledger_summary',
         )
 
     def record_llm_call(self, stage, call_purpose, *, model=None, prompt_tokens=None,
                         completion_tokens=None, latency_ms=None, estimated_usd=None,
-                        run_id=None, output_bytes=None, cache_hit=False, error=None, ts_ms=None):
-        for name, val in (('prompt_tokens', prompt_tokens), ('completion_tokens', completion_tokens),
-                          ('output_bytes', output_bytes)):
+                        run_id=None, output_bytes=None, cache_hit=False, error=None, ts_ms=None,
+                        request_id=None, episode_key=None, thread_id=None, thread_generation=None,
+                        component=None, cached_tokens=None, reasoning_tokens=None, input_bytes=None,
+                        usage_basis=None, usage_source=None, budget_est_tokens=None,
+                        budget_est_usd=None, outcome=None, dedup_key=None):
+        for name, val in (
+            ('prompt_tokens', prompt_tokens), ('completion_tokens', completion_tokens),
+            ('output_bytes', output_bytes), ('cached_tokens', cached_tokens),
+            ('reasoning_tokens', reasoning_tokens), ('input_bytes', input_bytes),
+            ('budget_est_tokens', budget_est_tokens),
+        ):
             if val is not None and (type(val) is not int or val < 0):
                 raise ValueError(f'invalid {name}')
-        for name, val in (('latency_ms', latency_ms), ('estimated_usd', estimated_usd)):
+        for name, val in (
+            ('latency_ms', latency_ms), ('estimated_usd', estimated_usd),
+            ('budget_est_usd', budget_est_usd),
+        ):
             if val is not None and (isinstance(val, bool) or not isinstance(val, (int, float)) or val < 0):
                 raise ValueError(f'invalid {name}')
         ts = int(time.time() * 1000) if ts_ms is None else _ms(ts_ms, 'ts_ms')
@@ -660,10 +760,13 @@ class DailyBandwidthLedger:
         try:
             conn.execute(
                 """
-                INSERT INTO llm_telemetry (
+                INSERT OR IGNORE INTO llm_telemetry (
                     ts_ms, stage, model, prompt_tokens, completion_tokens,
-                    latency_ms, estimated_usd, call_purpose, run_id, output_bytes, cache_hit, error
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    latency_ms, estimated_usd, call_purpose, run_id, output_bytes, cache_hit, error,
+                    request_id, episode_key, thread_id, thread_generation, component,
+                    cached_tokens, reasoning_tokens, input_bytes, usage_basis, usage_source,
+                    budget_est_tokens, budget_est_usd, outcome, dedup_key
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     ts, str(stage), model, prompt_tokens, completion_tokens,
@@ -671,6 +774,13 @@ class DailyBandwidthLedger:
                     float(estimated_usd) if estimated_usd is not None else None,
                     str(call_purpose), run_id, output_bytes, 1 if cache_hit else 0,
                     str(error) if error else None,
+                    request_id, episode_key, thread_id,
+                    (int(thread_generation) if thread_generation is not None else None),
+                    component or str(stage),
+                    cached_tokens, reasoning_tokens, input_bytes,
+                    usage_basis, usage_source, budget_est_tokens,
+                    (float(budget_est_usd) if budget_est_usd is not None else None),
+                    outcome, dedup_key,
                 ),
             )
             conn.commit()
@@ -787,3 +897,258 @@ class DailyBandwidthLedger:
             combined['llm_usage_status'] = 'recorded_measured'
             combined['llm_tokens_total'] = int(llm_row[1] or 0) + int(llm_row[2] or 0)
         return combined
+
+
+def unified_resource_summary(
+    *,
+    ledger_paths,
+    native_json_summary=None,
+    v4_summary=None,
+    window_ms=DAY_MS,
+    now_ms=None,
+    daily_target_bytes=DEFAULT_DAILY_TARGET_BYTES,
+):
+    """Deduplicated unified bandwidth & LLM telemetry summary across SQLite ledgers (WP4.3/WP5.2).
+
+    Merges rows across multiple DailyBandwidthLedger files (e.g. `c05/bandwidth_ledger.sqlite3`
+    and `state/bandwidth_ledger.sqlite3`) without double-counting shared `dedup_key`s, breaks down
+    by transport/component/symbol/endpoint, reconciles native JSON vs SQLite totals, and keeps
+    unmeasured wire/TLS/TCP overhead and unavailable host provider tokens strictly explicit.
+    """
+    now = int(time.time() * 1000) if now_ms is None else _ms(now_ms, 'now_ms')
+    if type(window_ms) is not int or window_ms <= 0:
+        raise ValueError('invalid window_ms')
+    since = now - window_ms
+
+    seen_bw_keys = set()
+    seen_llm_keys = set()
+    native_rest_rx = 0
+    native_rest_tx = 0
+    native_rest_tx_measured = False
+    native_ws_rx = 0
+    native_ws_tx = 0
+    native_ws_tx_measured = False
+    native_unknown_rx = 0
+    v4_stored_rx = 0
+    v4_stored_tx = 0
+    v4_stored_present = False
+    llm_bytes_total = None
+
+    by_component = {}
+    by_symbol = {}
+    by_endpoint = {}
+    by_source_transport = {}
+    ledgers_read = []
+
+    llm_calls = 0
+    llm_errors = 0
+    llm_prompt_tok = 0
+    llm_comp_tok = 0
+    llm_cached_tok = 0
+    llm_reasoning_tok = 0
+    llm_usd = 0.0
+    llm_measured_calls = 0
+    llm_prompt_present = False
+    llm_comp_present = False
+    llm_cached_present = False
+    llm_reasoning_present = False
+    llm_measured_usd_present = False
+    llm_legacy_usd = 0.0
+    llm_legacy_present = False
+    llm_input_bytes = 0
+    llm_output_bytes = 0
+    llm_usage_sources = {}
+
+    for raw_p in (ledger_paths or ()):
+        if not raw_p:
+            continue
+        p = Path(raw_p)
+        if not p.is_file():
+            continue
+        ledgers_read.append(str(p))
+        conn = sqlite3.connect(str(p), timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute('PRAGMA busy_timeout=5000;')
+            cols = {r[1] for r in conn.execute('PRAGMA table_info(bandwidth_events)').fetchall()}
+            sel_cols = ['ts_ms', 'source', 'run_id', 'dedup_key', 'bytes_rx', 'bytes_tx', 'bytes_basis', 'transport', 'note']
+            for opt in ('component', 'symbol', 'endpoint', 'attempts', 'responses'):
+                if opt in cols:
+                    sel_cols.append(opt)
+            for row in conn.execute(
+                f"SELECT {', '.join(sel_cols)} FROM bandwidth_events WHERE ts_ms >= ? AND ts_ms <= ?",
+                (since, now),
+            ).fetchall():
+                d = dict(row)
+                dk = d.get('dedup_key')
+                uniq = ('dk', dk) if dk else ('row', str(p), d['ts_ms'], d['source'], d.get('transport'), d.get('bytes_rx'), d.get('bytes_tx'), d.get('note'))
+                if uniq in seen_bw_keys:
+                    continue
+                seen_bw_keys.add(uniq)
+                if d.get('bytes_basis') != 'measured':
+                    continue
+                src = str(d['source'])
+                tr = str(d.get('transport') or 'unknown')
+                rx = int(d['bytes_rx']) if d.get('bytes_rx') is not None else 0
+                tx = int(d['bytes_tx']) if d.get('bytes_tx') is not None else None
+                comp = str(d.get('component') or ('c05_ws' if tr == 'ws' else (d.get('run_id') or src)))
+                sym = d.get('symbol')
+                ep = d.get('endpoint')
+
+                st_slot = by_source_transport.setdefault(f'{src}:{tr}', {'events': 0, 'rx_bytes': 0, 'tx_bytes': None})
+                st_slot['events'] += 1
+                st_slot['rx_bytes'] += rx
+                if tx is not None:
+                    st_slot['tx_bytes'] = (st_slot['tx_bytes'] or 0) + tx
+
+                c_slot = by_component.setdefault(comp, {'events': 0, 'rx_bytes': 0, 'tx_bytes': None})
+                c_slot['events'] += 1
+                c_slot['rx_bytes'] += rx
+                if tx is not None:
+                    c_slot['tx_bytes'] = (c_slot['tx_bytes'] or 0) + tx
+
+                if sym:
+                    s_slot = by_symbol.setdefault(str(sym), {'events': 0, 'rx_bytes': 0, 'tx_bytes': None})
+                    s_slot['events'] += 1
+                    s_slot['rx_bytes'] += rx
+                    if tx is not None:
+                        s_slot['tx_bytes'] = (s_slot['tx_bytes'] or 0) + tx
+                if ep:
+                    e_slot = by_endpoint.setdefault(str(ep), {'events': 0, 'rx_bytes': 0, 'tx_bytes': None})
+                    e_slot['events'] += 1
+                    e_slot['rx_bytes'] += rx
+                    if tx is not None:
+                        e_slot['tx_bytes'] = (e_slot['tx_bytes'] or 0) + tx
+
+                if src == 'native':
+                    if tr == 'rest':
+                        native_rest_rx += rx
+                        if tx is not None:
+                            native_rest_tx += tx
+                            native_rest_tx_measured = True
+                    elif tr == 'ws':
+                        native_ws_rx += rx
+                        if tx is not None:
+                            native_ws_tx += tx
+                            native_ws_tx_measured = True
+                    else:
+                        native_unknown_rx += rx
+                elif src == 'collector_v4':
+                    v4_stored_present = True
+                    v4_stored_rx += rx
+                    if tx is not None:
+                        v4_stored_tx += tx
+                elif src == 'llm':
+                    llm_bytes_total = (llm_bytes_total or 0) + rx + (tx or 0)
+
+            lcols = {r[1] for r in conn.execute('PRAGMA table_info(llm_telemetry)').fetchall()}
+            lsel = ['ts_ms', 'stage', 'prompt_tokens', 'completion_tokens', 'estimated_usd', 'output_bytes', 'error']
+            for opt in ('dedup_key', 'request_id', 'cached_tokens', 'reasoning_tokens', 'input_bytes', 'usage_source', 'usage_basis'):
+                if opt in lcols:
+                    lsel.append(opt)
+            for row in conn.execute(
+                f"SELECT {', '.join(lsel)} FROM llm_telemetry WHERE ts_ms >= ? AND ts_ms <= ?",
+                (since, now),
+            ).fetchall():
+                d = dict(row)
+                ldk = d.get('dedup_key') or (f"req:{d.get('request_id')}" if d.get('request_id') else None)
+                luniq = ('ldk', ldk) if ldk else ('lrow', str(p), d['ts_ms'], d['stage'], d.get('output_bytes'))
+                if luniq in seen_llm_keys:
+                    continue
+                seen_llm_keys.add(luniq)
+                llm_calls += 1
+                if d.get('error'):
+                    llm_errors += 1
+                _basis = d.get('usage_basis')
+                _has_token_measure = any(
+                    d.get(k) is not None
+                    for k in ('prompt_tokens', 'completion_tokens', 'cached_tokens', 'reasoning_tokens')
+                )
+                _is_measured = (
+                    _basis == 'measured_host'
+                    or (_basis is None and (str(d.get('usage_source') or '').startswith('measured_host') or _has_token_measure))
+                )
+                if _is_measured:
+                    llm_measured_calls += 1
+                    if d.get('prompt_tokens') is not None:
+                        llm_prompt_tok += int(d['prompt_tokens'])
+                        llm_prompt_present = True
+                    if d.get('completion_tokens') is not None:
+                        llm_comp_tok += int(d['completion_tokens'])
+                        llm_comp_present = True
+                    if d.get('cached_tokens') is not None:
+                        llm_cached_tok += int(d['cached_tokens'])
+                        llm_cached_present = True
+                    if d.get('reasoning_tokens') is not None:
+                        llm_reasoning_tok += int(d['reasoning_tokens'])
+                        llm_reasoning_present = True
+                    if d.get('estimated_usd') is not None:
+                        llm_usd += float(d['estimated_usd'])
+                        llm_measured_usd_present = True
+                elif d.get('estimated_usd') is not None:
+                    # Legacy unverified estimate: never reported as measured cost.
+                    llm_legacy_usd += float(d['estimated_usd'])
+                    llm_legacy_present = True
+                if d.get('input_bytes') is not None:
+                    llm_input_bytes += int(d['input_bytes'])
+                if d.get('output_bytes') is not None:
+                    llm_output_bytes += int(d['output_bytes'])
+                usrc = str(d.get('usage_source') or ('measured_host' if d.get('prompt_tokens') is not None else 'unavailable_from_openbot_host'))
+                llm_usage_sources[usrc] = llm_usage_sources.get(usrc, 0) + 1
+        finally:
+            conn.close()
+
+    total_native_rx = native_rest_rx + native_ws_rx + native_unknown_rx
+    total_native_tx = (
+        (native_rest_tx if native_rest_tx_measured else 0) + (native_ws_tx if native_ws_tx_measured else 0)
+        if (native_rest_tx_measured or native_ws_tx_measured) else None
+    )
+    v4_obj = dict(v4_summary) if v4_summary is not None else (
+        {'rx_bytes': v4_stored_rx, 'tx_bytes': v4_stored_tx, 'window_ms': window_ms} if v4_stored_present else None
+    )
+    native_obj = {'bytes_rx_total': total_native_rx} if (total_native_rx > 0 or total_native_tx is not None) else None
+    combined = combined_bandwidth(
+        v4_summary=v4_obj,
+        native_summary=native_obj,
+        llm_bytes=llm_bytes_total,
+        daily_target_bytes=daily_target_bytes,
+        native_window_ms=(window_ms if native_obj is not None else None),
+        llm_window_ms=(window_ms if llm_bytes_total is not None else None),
+    )
+    reconciliation = reconcile_native_ledgers(
+        native_json_summary,
+        {'native_rx_bytes': native_rest_rx, 'native_tx_bytes': (native_rest_tx if native_rest_tx_measured else None)},
+    )
+    combined.update({
+        'window_ms': window_ms,
+        'since_ms': since,
+        'now_ms': now,
+        'ledgers_read': ledgers_read,
+        'native_rest_rx_bytes': native_rest_rx,
+        'native_rest_tx_bytes': (native_rest_tx if native_rest_tx_measured else None),
+        'native_ws_rx_bytes': native_ws_rx,
+        'native_ws_tx_bytes': (native_ws_tx if native_ws_tx_measured else None),
+        'native_unknown_transport_rx_bytes': native_unknown_rx,
+        'native_tx_bytes_total': total_native_tx,
+        'by_source_transport': by_source_transport,
+        'by_component': by_component,
+        'by_symbol': by_symbol,
+        'by_endpoint': by_endpoint,
+        'collector_v4_by_endpoint': (v4_summary.get('by_endpoint') if isinstance(v4_summary, dict) else None),
+        'native_reconciliation': reconciliation,
+        'llm_telemetry': {
+            'calls': llm_calls,
+            'measured_host_calls': llm_measured_calls,
+            'errors': llm_errors,
+            'prompt_tokens_total': (llm_prompt_tok if llm_prompt_present else None),
+            'completion_tokens_total': (llm_comp_tok if llm_comp_present else None),
+            'cached_tokens_total': (llm_cached_tok if llm_cached_present else None),
+            'reasoning_tokens_total': (llm_reasoning_tok if llm_reasoning_present else None),
+            'measured_usd_total': (round(llm_usd, 8) if llm_measured_usd_present else None),
+            'legacy_unverified_usd_total': (round(llm_legacy_usd, 8) if llm_legacy_present else None),
+            'serialized_input_bytes_proxy': llm_input_bytes,
+            'serialized_output_bytes_proxy': llm_output_bytes,
+            'usage_sources': llm_usage_sources,
+        },
+    })
+    return combined
