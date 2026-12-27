@@ -540,8 +540,16 @@ class BinanceBookTickerWS:
         self.reconnect_count = 0
         self.silent_reconnect_count = 0
         self.selective_resub_count = 0
+        self.recovery_attempts = 0
+        self.recovery_successes = 0
+        self.recovery_failures = 0
+        self.overload_events = 0
+        self.rejected_invalid_frames = 0
         self.dynamic_sub_updates = 0
         self._sub_msg_id = 0
+        self._sub_check_interval_s = 2.0
+        min_sil_s = min(v / 1000.0 for v in self.silence_timeouts_ms.values())
+        self._watchdog_interval_s = max(0.25, min(2.0, min_sil_s / 2.0))
         self.last_error: Optional[str] = None
         self._active_streams: Tuple[str, ...] = ()
         self._last_stream_frame_ms: Dict[str, Optional[int]] = {
@@ -553,8 +561,9 @@ class BinanceBookTickerWS:
         }
         self._symbol_streams: Dict[Tuple[str, str], Dict[str, Any]] = {}
         self._pending_controls: Dict[int, Dict[str, Any]] = {}
+        self._last_resub_ms: Dict[Tuple[str, str], int] = {}
         self._recent_reconnects: deque = deque(maxlen=32)
-        self._unprocessed_outages: List[Dict[str, Any]] = []
+        self._unprocessed_outages: deque = deque(maxlen=32)
         self._channels: Dict[str, Dict[str, Any]] = {
             ch: {
                 'connected': False,
@@ -768,6 +777,11 @@ class BinanceBookTickerWS:
                 'bytes_sent': int(self.bytes_sent),
                 'silent_reconnect_count': int(self.silent_reconnect_count),
                 'selective_resub_count': int(self.selective_resub_count),
+                'recovery_attempts': int(self.recovery_attempts),
+                'recovery_successes': int(self.recovery_successes),
+                'recovery_failures': int(self.recovery_failures),
+                'overload_events': int(self.overload_events),
+                'rejected_invalid_frames': int(self.rejected_invalid_frames),
                 'recent_reconnects': list(self._recent_reconnects),
                 'symbol_streams': sym_summary,
                 'channels': channels_out,
@@ -834,15 +848,23 @@ class BinanceBookTickerWS:
         symbol: Optional[str] = None,
         obs_ms: Optional[int] = None,
         stream: Optional[str] = None,
-    ) -> None:
+    ) -> bool:
+        """Record a received stream frame; reject future/out-of-order observations from declaring health/recovery."""
+        eff_obs = int(obs_ms) if obs_ms is not None else int(ts_avail)
+        lim_ms = int(self.silence_timeouts_ms.get(kind, 30_000))
+        # Reject invalid future observations (obs > receipt) and stale-on-arrival frames from marking fresh/recovered
+        is_future = eff_obs > int(ts_avail)
+        is_stale_on_arrival = (int(ts_avail) - eff_obs) > lim_ms
         with self._state_lock:
             ch = self._channels.get(channel)
             if ch is not None:
                 ch['frames_received'] += 1
                 ch['bytes_received'] += nbytes
-                ch['last_frame_ms'] = ts_avail
-            if kind in self._last_stream_frame_ms:
-                self._last_stream_frame_ms[kind] = ts_avail
+                if not is_future:
+                    ch['last_frame_ms'] = ts_avail
+            if is_future:
+                self.rejected_invalid_frames += 1
+                return False
             if symbol:
                 sym_u = str(symbol).upper()
                 ss = self._symbol_streams.setdefault((sym_u, kind), {
@@ -851,12 +873,176 @@ class BinanceBookTickerWS:
                     'subscribed': True, 'subscribe_sent_ms': ts_avail,
                     'ack_received': True, 'ack_ms': None, 'ack_error': None,
                     'frame_count': 0, 'bytes_received': 0, 'resub_attempts': 0,
+                    'recovery_state': 'healthy',
                 })
-                ss['last_receipt_ms'] = ts_avail
-                ss['last_observation_ms'] = obs_ms if obs_ms is not None else ts_avail
+                prev_obs = ss.get('last_observation_ms')
+                if prev_obs is not None and eff_obs < int(prev_obs):
+                    # Out-of-order delayed frame: count bytes, do NOT advance freshness or clear recovery!
+                    ss['frame_count'] = int(ss.get('frame_count') or 0) + 1
+                    ss['bytes_received'] = int(ss.get('bytes_received') or 0) + nbytes
+                    self.rejected_invalid_frames += 1
+                    return False
                 ss['frame_count'] = int(ss.get('frame_count') or 0) + 1
                 ss['bytes_received'] = int(ss.get('bytes_received') or 0) + nbytes
+                if is_stale_on_arrival:
+                    # Delayed old observation received now: do NOT make old evidence appear fresh!
+                    ss['last_observation_ms'] = max(int(prev_obs or 0), eff_obs)
+                    return False
+                was_recovering = (ss.get('recovery_state') in ('resubscribing', 'reconnecting') or int(ss.get('resub_attempts') or 0) > 0)
+                ss['last_receipt_ms'] = ts_avail
+                ss['last_observation_ms'] = eff_obs
                 ss['silent_since_ms'] = None
+                ss['resub_attempts'] = 0
+                ss['recovery_state'] = 'healthy'
+                if was_recovering:
+                    self.recovery_successes += 1
+            if not is_stale_on_arrival and kind in self._last_stream_frame_ms:
+                prev_k = self._last_stream_frame_ms.get(kind)
+                if prev_k is None or ts_avail >= int(prev_k):
+                    self._last_stream_frame_ms[kind] = ts_avail
+        return True
+
+    def evaluate_channel_watchdog(
+        self,
+        channel: str,
+        *,
+        now_ms: Optional[int] = None,
+        max_resub_attempts: int = 2,
+    ) -> Dict[str, Any]:
+        """Deterministic per-channel silence & bounded recovery decision (runs regardless of recv() traffic!).
+
+        - Separates transport connectivity from per-stream data liveness.
+        - When SOME streams on the channel are still healthy (partial silence, even if a full stream kind
+          like `markPrice` went silent while `markPrice_3s`/`kline_1m` remain live), tries bounded selective
+          UNSUBSCRIBE+SUBSCRIBE first so healthy streams on the same socket are not disrupted.
+        - Escalates to channel reconnect ONLY when all streams on the channel are silent OR bounded
+          selective resubscribe attempts failed to restore fresh eligible observations.
+        - Applies per-stream cooldown so recovery never causes resubscribe/connection storms.
+        """
+        now = store_mod._now_ms() if now_ms is None else int(now_ms)
+        h_now = self.ws_health(now_ms=now)
+        ch_info = (h_now.get('channels') or {}).get(channel) or {}
+        if not ch_info.get('connected'):
+            return {'action': 'ok', 'channel': channel, 'reason': 'not_connected'}
+        ch_silent_kinds = list(ch_info.get('silent_stream_kinds') or ())
+        ch_silent_syms = list(ch_info.get('silent_symbol_streams') or ())
+        if not ch_silent_kinds and not ch_silent_syms:
+            return {'action': 'ok', 'channel': channel}
+
+        with self._state_lock:
+            st = self._channels[channel]
+            active_streams = tuple(st.get('active_streams') or ())
+            active_tags = {
+                f'{_ws_stream_symbol(s)}:{_ws_stream_kind(s)}'
+                for s in active_streams
+                if _ws_stream_kind(s) != 'other'
+            }
+            silent_tag_set = set(ch_silent_syms)
+            # If only kind-level silence fired without explicit per-symbol tags, expand to active streams of that kind
+            if not silent_tag_set and ch_silent_kinds:
+                for s in active_streams:
+                    k_s = _ws_stream_kind(s)
+                    if k_s in ch_silent_kinds:
+                        silent_tag_set.add(f'{_ws_stream_symbol(s)}:{k_s}')
+            healthy_live_tags = set()
+            for tag_a in (active_tags - silent_tag_set):
+                if ':' in tag_a:
+                    sym_a, kind_a = tag_a.split(':', 1)
+                    ss_a = self._symbol_streams.get((sym_a, kind_a))
+                    if ss_a is not None and int(ss_a.get('frame_count') or 0) > 0:
+                        healthy_live_tags.add(tag_a)
+            # Only treat the channel as partially healthy if at least one non-silent peer stream has ACTUALLY
+            # delivered frames; a socket with 0 total frames after a silence timeout must reconnect directly!
+            all_silent = bool(active_tags) and (int(st.get('frames_received') or 0) == 0 or not healthy_live_tags)
+
+            if all_silent:
+                err_txt = f'stream_silent:{channel}:{",".join(sorted(ch_silent_kinds or silent_tag_set))}'
+                st['silent_reconnect_count'] += 1
+                self.silent_reconnect_count += 1
+                self.recovery_attempts += 1
+                self.recovery_failures += 1
+                st['consecutive_failures'] = int(st.get('consecutive_failures') or 0) + 1
+                st['last_error'] = err_txt
+                st['last_reconnect_initiator'] = 'silence_timeout'
+                self.last_error = err_txt
+                for s in active_streams:
+                    ss = self._symbol_streams.get((_ws_stream_symbol(s), _ws_stream_kind(s)))
+                    if ss is not None:
+                        ss['recovery_state'] = 'reconnecting'
+                return {
+                    'action': 'reconnect',
+                    'channel': channel,
+                    'initiator': 'silence_timeout',
+                    'error': err_txt,
+                    'silent_kinds': ch_silent_kinds,
+                    'silent_symbol_streams': sorted(silent_tag_set),
+                }
+
+            # Partial channel silence: try bounded selective resubscribe before full channel reconnect!
+            resub_streams: List[str] = []
+            waiting_streams: List[str] = []
+            escalate_full = False
+            for tag in sorted(silent_tag_set):
+                if ':' not in tag:
+                    continue
+                sym_t, kind_t = tag.split(':', 1)
+                ss = self._symbol_streams.get((sym_t, kind_t))
+                if ss is None:
+                    continue
+                lim_ms = int(self.silence_timeouts_ms.get(kind_t, 30_000))
+                last_rs = int(self._last_resub_ms.get((sym_t, kind_t), 0))
+                att = int(ss.get('resub_attempts') or 0)
+                if last_rs > 0 and (now - last_rs) < lim_ms:
+                    waiting_streams.append(ss['stream'])
+                    continue
+                if att >= int(max_resub_attempts):
+                    escalate_full = True
+                    ss['recovery_state'] = 'failed'
+                else:
+                    ss['resub_attempts'] = att + 1
+                    ss['subscribe_sent_ms'] = now
+                    ss['recovery_state'] = 'resubscribing'
+                    self._last_resub_ms[(sym_t, kind_t)] = now
+                    resub_streams.append(ss['stream'])
+
+            if escalate_full:
+                err_txt = f'selective_resub_failed:{channel}:{",".join(sorted(silent_tag_set))}'
+                st['silent_reconnect_count'] += 1
+                self.silent_reconnect_count += 1
+                self.recovery_attempts += 1
+                self.recovery_failures += 1
+                st['consecutive_failures'] = int(st.get('consecutive_failures') or 0) + 1
+                st['last_error'] = err_txt
+                st['last_reconnect_initiator'] = 'selective_resub_failed'
+                self.last_error = err_txt
+                for s in active_streams:
+                    ss = self._symbol_streams.get((_ws_stream_symbol(s), _ws_stream_kind(s)))
+                    if ss is not None and f'{_ws_stream_symbol(s)}:{_ws_stream_kind(s)}' in silent_tag_set:
+                        ss['recovery_state'] = 'reconnecting'
+                return {
+                    'action': 'reconnect',
+                    'channel': channel,
+                    'initiator': 'selective_resub_failed',
+                    'error': err_txt,
+                    'silent_kinds': ch_silent_kinds,
+                    'silent_symbol_streams': sorted(silent_tag_set),
+                }
+            if resub_streams:
+                st['selective_resub_count'] += 1
+                self.selective_resub_count += 1
+                self.recovery_attempts += 1
+                return {
+                    'action': 'selective_resub',
+                    'channel': channel,
+                    'streams': resub_streams,
+                    'silent_symbol_streams': sorted(silent_tag_set),
+                }
+            return {
+                'action': 'cooldown',
+                'channel': channel,
+                'waiting_streams': waiting_streams,
+                'silent_symbol_streams': sorted(silent_tag_set),
+            }
 
     def process_frame(self, raw: Any, *, avail_ms: Optional[int] = None) -> Dict[str, Any]:
         """Process one raw Binance combined-stream WS frame (`bookTicker`, `markPrice`, `miniTicker`, `kline_1m`, or control ACK/error)."""
@@ -1081,83 +1267,72 @@ class BinanceBookTickerWS:
                         st['last_error'] = None
                         self._sync_aggregate_locked()
                     healthy_frames_since_conn = 0
+                    last_sub_check_mono = time.monotonic()
+                    last_watchdog_mono = time.monotonic()
                     while not self._stop.is_set():
-                        want = tuple(sorted(streams_fn()))
-                        if not want:
-                            reconnect_initiator = 'stream_set_empty'
-                            break
-                        with self._state_lock:
-                            cur = self._channels[channel]['active_streams']
-                        if want != cur:
-                            cmds = self.build_stream_diff_commands(cur, want)
-                            upd_ms = store_mod._now_ms()
-                            for cmd in cmds:
-                                raw_cmd = json.dumps(cmd, separators=(',', ':'))
-                                await ws.send(raw_cmd)
-                                self.register_pending_control(cmd, channel=channel, sent_ms=upd_ms)
+                        mono_now = time.monotonic()
+                        # Throttle dynamic subscription diff checks to <= 0.5 Hz so high-frequency WS frames
+                        # never execute synchronous SQLite queries per frame on the shared asyncio event loop!
+                        if (mono_now - last_sub_check_mono) >= self._sub_check_interval_s:
+                            last_sub_check_mono = mono_now
+                            want = tuple(sorted(streams_fn()))
+                            if not want:
+                                reconnect_initiator = 'stream_set_empty'
+                                break
                             with self._state_lock:
-                                st = self._channels[channel]
-                                new_kinds = {_ws_stream_kind(s) for s in want} - {'other'}
-                                prev_ksub = dict(st.get('kind_subscribed_ms') or {})
-                                st['kind_subscribed_ms'] = {
-                                    k: prev_ksub.get(k, upd_ms) for k in new_kinds
-                                }
-                                st['active_streams'] = want
-                                st['dynamic_sub_updates'] += 1
-                                self.dynamic_sub_updates += 1
-                                self._sync_aggregate_locked()
-                        try:
-                            raw = await asyncio.wait_for(ws.recv(), timeout=1.0)
-                        except asyncio.TimeoutError:
-                            # Connected-but-silent detection: prefer selective single-stream resub before full teardown!
-                            h_now = self.ws_health()
-                            ch_info = h_now['channels'].get(channel) or {}
-                            ch_silent_kinds = ch_info.get('silent_stream_kinds') or []
-                            ch_silent_syms = ch_info.get('silent_symbol_streams') or []
-                            if ch_silent_syms and not ch_silent_kinds:
-                                # Selective resubscription for isolated silent symbol(s) without dropping healthy peers
-                                resub_streams = []
-                                escalate_full = False
-                                with self._state_lock:
-                                    for tag in ch_silent_syms:
-                                        sym_t, kind_t = tag.split(':', 1)
-                                        ss = self._symbol_streams.get((sym_t, kind_t))
-                                        if ss is None:
-                                            continue
-                                        if int(ss.get('resub_attempts') or 0) >= 2:
-                                            escalate_full = True
-                                        else:
-                                            ss['resub_attempts'] = int(ss.get('resub_attempts') or 0) + 1
-                                            ss['subscribe_sent_ms'] = store_mod._now_ms()
-                                            resub_streams.append(ss['stream'])
-                                if resub_streams and not escalate_full:
-                                    t_rs = store_mod._now_ms()
-                                    self._sub_msg_id += 1
-                                    unsub_cmd = {'method': 'UNSUBSCRIBE', 'params': resub_streams, 'id': self._sub_msg_id}
-                                    self._sub_msg_id += 1
-                                    sub_cmd = {'method': 'SUBSCRIBE', 'params': resub_streams, 'id': self._sub_msg_id}
-                                    await ws.send(json.dumps(unsub_cmd, separators=(',', ':')))
-                                    self.register_pending_control(unsub_cmd, channel=channel, sent_ms=t_rs)
-                                    await ws.send(json.dumps(sub_cmd, separators=(',', ':')))
-                                    self.register_pending_control(sub_cmd, channel=channel, sent_ms=t_rs)
-                                    with self._state_lock:
-                                        self._channels[channel]['selective_resub_count'] += 1
-                                        self.selective_resub_count += 1
-                                    continue
-                            if ch_silent_kinds or ch_silent_syms:
-                                reconnect_initiator = 'silence_timeout' if ch_silent_kinds else 'selective_resub_failed'
-                                err_txt = f'stream_silent:{channel}:{",".join(ch_silent_kinds or ch_silent_syms)}'
+                                cur = self._channels[channel]['active_streams']
+                                # Prune stale unacked control entries (>120s) to keep memory strictly bounded
+                                now_prune = store_mod._now_ms()
+                                stale_cids = [cid for cid, pc in self._pending_controls.items() if (now_prune - int(pc.get('sent_ms') or 0)) > 120_000]
+                                for cid in stale_cids:
+                                    self._pending_controls.pop(cid, None)
+                            if want != cur:
+                                cmds = self.build_stream_diff_commands(cur, want)
+                                upd_ms = store_mod._now_ms()
+                                for cmd in cmds:
+                                    raw_cmd = json.dumps(cmd, separators=(',', ':'))
+                                    await ws.send(raw_cmd)
+                                    self.register_pending_control(cmd, channel=channel, sent_ms=upd_ms)
                                 with self._state_lock:
                                     st = self._channels[channel]
-                                    st['silent_reconnect_count'] += 1
-                                    self.silent_reconnect_count += 1
-                                    st['consecutive_failures'] = int(st.get('consecutive_failures') or 0) + 1
-                                    st['last_error'] = err_txt
-                                    st['last_reconnect_initiator'] = reconnect_initiator
-                                    self.last_error = err_txt
+                                    new_kinds = {_ws_stream_kind(s) for s in want} - {'other'}
+                                    prev_ksub = dict(st.get('kind_subscribed_ms') or {})
+                                    st['kind_subscribed_ms'] = {
+                                        k: prev_ksub.get(k, upd_ms) for k in new_kinds
+                                    }
+                                    st['active_streams'] = want
+                                    st['dynamic_sub_updates'] += 1
+                                    self.dynamic_sub_updates += 1
+                                    self._sync_aggregate_locked()
+                        # Periodic silence & bounded recovery watchdog: runs REGARDLESS of whether recv()
+                        # timed out or other streams on the same combined socket kept delivering frames!
+                        if (mono_now - last_watchdog_mono) >= self._watchdog_interval_s:
+                            last_watchdog_mono = mono_now
+                            wd = self.evaluate_channel_watchdog(channel)
+                            if wd.get('action') == 'selective_resub' and wd.get('streams'):
+                                resub_streams = list(wd['streams'])
+                                t_rs = store_mod._now_ms()
+                                self._sub_msg_id += 1
+                                unsub_cmd = {'method': 'UNSUBSCRIBE', 'params': resub_streams, 'id': self._sub_msg_id}
+                                self._sub_msg_id += 1
+                                sub_cmd = {'method': 'SUBSCRIBE', 'params': resub_streams, 'id': self._sub_msg_id}
+                                await ws.send(json.dumps(unsub_cmd, separators=(',', ':')))
+                                self.register_pending_control(unsub_cmd, channel=channel, sent_ms=t_rs)
+                                await ws.send(json.dumps(sub_cmd, separators=(',', ':')))
+                                self.register_pending_control(sub_cmd, channel=channel, sent_ms=t_rs)
+                            elif wd.get('action') == 'reconnect':
+                                reconnect_initiator = str(wd.get('initiator') or 'silence_timeout')
                                 break
+                        recv_to = max(0.2, min(1.0, self._watchdog_interval_s))
+                        try:
+                            raw = await asyncio.wait_for(ws.recv(), timeout=recv_to)
+                        except asyncio.TimeoutError:
                             continue
+                        t_proc0 = time.monotonic()
                         self.process_frame(raw)
+                        if (time.monotonic() - t_proc0) > 0.25:
+                            with self._state_lock:
+                                self.overload_events += 1
                         healthy_frames_since_conn += 1
                         if healthy_frames_since_conn >= 5 and (store_mod._now_ms() - conn_ms) >= 10_000:
                             with self._state_lock:
@@ -1332,6 +1507,7 @@ class C05WorkerLoop:
         self._last_funding_attempt_ms: int = 0
         self._last_premium_index_ms: int = 0
         self._last_premium_index_attempt_ms: int = 0
+        self._last_rest_fallback_ms: Dict[str, int] = {}
         self._acq_backoff: Dict[str, Dict[str, int]] = {}
         self._last_shock_ms: int = 0
         self._last_ws_reconnect_seen: int = 0
@@ -1339,6 +1515,7 @@ class C05WorkerLoop:
         self._last_tick_now_ms: Optional[int] = None
         self.last_recovery_summary: Optional[Dict[str, Any]] = None
         self._bench_history: Dict[str, deque] = {'BTCUSDT': deque(maxlen=600), 'ETHUSDT': deque(maxlen=600)}
+        self.ticks_attempted: int = 0
         self.ticks_executed: int = 0
         self.last_tick_summary: Optional[Dict[str, Any]] = None
         # WP3/WP6: Coalesced tick-batching flag, log-dedup state, and lifecycle observability counters
@@ -2298,6 +2475,14 @@ class C05WorkerLoop:
                         err_msg = f"compile_validation_failed:{compiled_rejected or sorted(set(missing_disps))}"
                         failed = self.runtime.store.fail_host_request(
                             request_id, error=err_msg,
+                            response=response if isinstance(response, dict) else {'raw_plans': response},
+                            diagnostics={
+                                'bundle_id': ho.get('bundle_id'),
+                                'accepted_count': len(compiled_accepted),
+                                'rejected_plans': compiled_rejected,
+                                'missing_dispositions': sorted(set(missing_disps)),
+                                'latency_breakdown_ms': latency_breakdown,
+                            },
                             expected_claim_epoch=expected_claim_epoch, expected_claimant=claimant_arg,
                             trusted_internal_override=trusted_internal_override, ts_ms=now,
                         )
@@ -3346,6 +3531,9 @@ class C05WorkerLoop:
                 k: v for k, v in self._acq_backoff.items()
                 if v.get('failures', 0) > 0
             }
+        if len(self._last_rest_fallback_ms) > 128:
+            active_syms = set(deps.get('all_symbols') or ())
+            self._last_rest_fallback_ms = {k: v for k, v in self._last_rest_fallback_ms.items() if k in active_syms}
 
     def _acq_can_attempt(self, key: str, now_ms: int) -> bool:
         st = self._acq_backoff.get(key)
@@ -3418,6 +3606,7 @@ class C05WorkerLoop:
 
     def run_once(self, *, now_ms: Optional[int] = None) -> Dict[str, Any]:
         """Execute one complete non-blocking operational cycle with fresh evaluation timestamps (RC5 D-11/§37)."""
+        self.ticks_attempted += 1
         fixed_now = int(now_ms) if now_ms is not None else None
         now_start = store_mod._now_ms() if fixed_now is None else fixed_now
         prev_batch_flag = self._in_tick_batch
@@ -3543,62 +3732,157 @@ class C05WorkerLoop:
         if self.enable_public_network and self.runtime.hub.native_client is not None:
             open_positions = self.runtime.store.list_positions(status='OPEN')
             open_pos_syms = {p['symbol'] for p in open_positions}
+            working_order_syms = {
+                p['symbol'] for p in self.runtime.store.list_plans(states=('SIM_ORDER_SUBMITTED',))
+            }
             book_ticker_set = set(deps.get('book_ticker_symbols') or ())
             mon_only_set = set(deps.get('monitor_only_symbols') or ())
-            need_rest = []
             mark_idx_set = set(deps['mark_index_symbols'])
-            # WP2 2.01 + WP4.2 + RC6-V03: Per-symbol tier-appropriate staleness threshold!
-            # When WS socket is connected, raise open-position REST fallback staleness to >= 15s
-            # so brief WS pauses do not prematurely burn emergency/critical REST budgets.
-            ws_sock_up = bool(self._ws_client is not None and (self._ws_client.ws_health(now_ms=now) or {}).get('socket_connected'))
-            for s in syms:
+            raw_bs = self.runtime.hub.native_budget_status()
+            b_stat_pre = raw_bs if isinstance(raw_bs, dict) else {}
+            norm_rem_pre = b_stat_pre.get('normal_remaining_in_window')
+            normal_budget_low = bool(
+                b_stat_pre.get('normal_exhausted') is True
+                or b_stat_pre.get('stopped') is True
+                or (type(norm_rem_pre) is int and norm_rem_pre <= 45)
+            )
+            # WP03: Strictly prioritize open-position protection & working orders; use endpoint-minimal
+            # /fapi/v1/premiumIndex for non-BBO symbols; enforce per-symbol minimum REST fallback pacing
+            # even after successful fallback calls so silent WS streams never trigger a REST storm!
+            ws_h_cur = self._ws_client.ws_health(now_ms=now) if self._ws_client is not None else None
+            ws_sock_up = bool(ws_h_cur and ws_h_cur.get('socket_connected'))
+            need_rest_bbo: List[str] = []
+            need_rest_mark: List[str] = []
+            # Priority ordering: open positions -> working orders -> imminent BBO -> benchmarks/far ARMED -> MONITOR_ONLY
+            def _sym_prio_rank(sym_x: str) -> Tuple[int, str]:
+                if sym_x in open_pos_syms:
+                    return (0, sym_x)
+                if sym_x in working_order_syms:
+                    return (1, sym_x)
+                if sym_x in book_ticker_set:
+                    return (2, sym_x)
+                if sym_x in ('BTCUSDT', 'ETHUSDT'):
+                    return (3, sym_x)
+                if sym_x not in mon_only_set:
+                    return (4, sym_x)
+                return (5, sym_x)
+
+            for s in sorted(syms, key=_sym_prio_rank):
                 tk = self.runtime.hub.latest_tick(s)
-                if s in open_pos_syms or s in book_ticker_set:
-                    base_stale = 15_000 if ws_sock_up else 5_000
+                is_open_s = s in open_pos_syms
+                is_work_s = s in working_order_syms
+                needs_bbo_s = is_open_s or is_work_s or (s in book_ticker_set)
+                is_mon_s = (s in mon_only_set) and not needs_bbo_s
+                if is_open_s:
+                    base_stale = 15_000 if ws_sock_up else 10_000
                     sym_stale_ms = max(base_stale, int(self.current_tick_interval_s() * 2500))
-                elif s in mon_only_set:
-                    sym_stale_ms = 30_000
+                    min_fb_gap_ms = 15_000 if ws_sock_up else 10_000
+                elif is_work_s:
+                    sym_stale_ms = 15_000 if ws_sock_up else 10_000
+                    min_fb_gap_ms = 20_000
+                elif needs_bbo_s:
+                    sym_stale_ms = 20_000 if ws_sock_up else 15_000
+                    min_fb_gap_ms = 60_000 if normal_budget_low else 30_000
+                elif is_mon_s:
+                    if normal_budget_low:
+                        acq_info['backoff_skipped'].append(f'budget_shed_monitor:{s}')
+                        continue
+                    sym_stale_ms = 60_000
+                    min_fb_gap_ms = 120_000
                 else:
-                    sym_stale_ms = 15_000
-                if tk is None or (now - int(tk['available_ms'])) > sym_stale_ms:
-                    if self._acq_can_attempt(f'rest_tick:{s}', now):
-                        need_rest.append(s)
+                    if normal_budget_low and s not in ('BTCUSDT', 'ETHUSDT'):
+                        acq_info['backoff_skipped'].append(f'budget_shed_far:{s}')
+                        continue
+                    sym_stale_ms = 30_000 if ws_sock_up else 20_000
+                    min_fb_gap_ms = 180_000 if normal_budget_low else 60_000
+                # Check both local availability age and exchange observation market age (delayed old data is not fresh!)
+                tk_stale = True
+                if tk is not None:
+                    av_age = now - int(tk.get('available_ms') or 0)
+                    obs_age = now - int(tk.get('observation_end_ms') or tk.get('available_ms') or 0)
+                    if is_open_s and tk.get('bbo_genuine') and tk.get('bbo_observation_ms') is not None:
+                        bbo_age_c = now - int(tk['bbo_observation_ms'])
+                        tk_stale = (bbo_age_c > sym_stale_ms) or (av_age > sym_stale_ms)
                     else:
-                        acq_info['backoff_skipped'].append(f'rest_tick:{s}')
+                        tk_stale = (av_age > sym_stale_ms) or (obs_age > max(sym_stale_ms, 30_000))
+                if not tk_stale:
+                    continue
+                last_fb_s = self._last_rest_fallback_ms.get(s, 0)
+                if last_fb_s > 0 and (now - last_fb_s) < min_fb_gap_ms:
+                    acq_info['backoff_skipped'].append(f'rest_pace:{s}')
+                    continue
+                acq_key = f'rest_tick:{s}' if needs_bbo_s else f'rest_mark:{s}'
+                if not self._acq_can_attempt(acq_key, now):
+                    acq_info['backoff_skipped'].append(acq_key)
+                    continue
+                if needs_bbo_s:
+                    need_rest_bbo.append(s)
+                else:
+                    need_rest_mark.append(s)
+
             fund_due = (now - self._last_funding_refresh_ms) >= int(self.funding_refresh_interval_s * 1000)
             include_fund = fund_due and self._acq_can_attempt('funding_refresh', now)
             if fund_due and not include_fund:
                 acq_info['backoff_skipped'].append('funding_refresh')
             funding_attempted_this_tick = False
             funding_succeeded_this_tick = False
-            if need_rest:
+            if need_rest_bbo:
                 if include_fund:
                     funding_attempted_this_tick = True
                     self._last_funding_attempt_ms = now
+                for s in need_rest_bbo:
+                    self._last_rest_fallback_ms[s] = now
                 poll = self._poll_with_priority(
                     self.runtime.hub.poll_native_ticks,
-                    need_rest,
+                    need_rest_bbo,
                     open_pos_syms=open_pos_syms,
                     include_funding=include_fund,
-                    mark_index_symbols=mark_idx_set,
+                    mark_index_symbols=(mark_idx_set & set(need_rest_bbo)),
                     now_ms=poll_now_arg,
                 )
                 upd_ticks = set(poll.get('updated') or ())
                 acq_info['polled_symbols'] = sorted(upd_ticks)
                 if poll.get('emergency_used'):
                     acq_info['emergency_protective_used'].extend(f'tick:{s}' for s in poll['emergency_used'])
-                for s in need_rest:
+                for s in need_rest_bbo:
                     self._acq_record_attempt(f'rest_tick:{s}', now, ok=(s in upd_ticks), base_backoff_ms=5_000, max_backoff_ms=120_000)
                 if include_fund and upd_ticks:
+                    funding_succeeded_this_tick = True
+                    self._last_funding_refresh_ms = now
+            # Non-BBO symbols fall back via lightweight 1-call /fapi/v1/premiumIndex (weight=1, half the REST cost!)
+            if need_rest_mark:
+                for s in need_rest_mark:
+                    self._last_rest_fallback_ms[s] = now
+                inc_f_mark = include_fund and not funding_succeeded_this_tick
+                if inc_f_mark:
+                    funding_attempted_this_tick = True
+                    self._last_funding_attempt_ms = now
+                pm_fb = self._poll_with_priority(
+                    self.runtime.hub.poll_native_premium_index,
+                    need_rest_mark,
+                    open_pos_syms=open_pos_syms,
+                    include_funding=inc_f_mark,
+                    now_ms=poll_now_arg,
+                )
+                upd_mark_fb = set(pm_fb.get('updated') or ())
+                acq_info['polled_symbols'] = sorted(set(acq_info['polled_symbols']) | upd_mark_fb)
+                acq_info['premium_index_polled'] = sorted(set(acq_info['premium_index_polled']) | upd_mark_fb)
+                for s in need_rest_mark:
+                    self._acq_record_attempt(f'rest_mark:{s}', now, ok=(s in upd_mark_fb), base_backoff_ms=15_000, max_backoff_ms=300_000)
+                if inc_f_mark and upd_mark_fb:
                     funding_succeeded_this_tick = True
                     self._last_funding_refresh_ms = now
             # Independent /fapi/v1/premiumIndex refresh ONLY for symbols with stale/missing index/mark
             # on its own 45s timer with per-symbol failure backoff (RC6-V03)!
             pm_due = (now - self._last_premium_index_ms) >= int(self.premium_index_refresh_interval_s * 1000)
-            if (mark_idx_set or include_fund) and (pm_due or include_fund):
+            if (mark_idx_set or (include_fund and not funding_succeeded_this_tick)) and (pm_due or (include_fund and not funding_succeeded_this_tick)):
                 need_pm = []
-                for s in sorted(mark_idx_set | ({'BTCUSDT', 'ETHUSDT'} if include_fund else set())):
-                    if s in (acq_info.get('polled_symbols') or ()):
+                already_polled = set(acq_info.get('polled_symbols') or ()) | set(acq_info.get('premium_index_polled') or ())
+                for s in sorted(mark_idx_set | ({'BTCUSDT', 'ETHUSDT'} if (include_fund and not funding_succeeded_this_tick) else set())):
+                    if s in already_polled:
+                        continue
+                    if normal_budget_low and s not in open_pos_syms and s not in working_order_syms:
+                        acq_info['backoff_skipped'].append(f'budget_shed_pm:{s}')
                         continue
                     tk = self.runtime.hub.latest_tick(s)
                     idx_av = tk.get('index_available_ms') if isinstance(tk, dict) else None
@@ -3609,25 +3893,26 @@ class C05WorkerLoop:
                             acq_info['backoff_skipped'].append(f'premium_index:{s}')
                 if need_pm:
                     self._last_premium_index_attempt_ms = now
-                    if include_fund:
+                    inc_f_pm = include_fund and not funding_succeeded_this_tick
+                    if inc_f_pm:
                         funding_attempted_this_tick = True
                         self._last_funding_attempt_ms = now
                     pm_res = self._poll_with_priority(
                         self.runtime.hub.poll_native_premium_index,
                         need_pm,
                         open_pos_syms=open_pos_syms,
-                        include_funding=include_fund,
+                        include_funding=inc_f_pm,
                         now_ms=poll_now_arg,
                     )
                     upd_pm = set(pm_res.get('updated') or ())
-                    acq_info['premium_index_polled'] = sorted(upd_pm)
+                    acq_info['premium_index_polled'] = sorted(set(acq_info['premium_index_polled']) | upd_pm)
                     if pm_res.get('emergency_used'):
                         acq_info['emergency_protective_used'].extend(f'pm:{s}' for s in pm_res['emergency_used'])
                     for s in need_pm:
                         self._acq_record_attempt(f'premium_index:{s}', now, ok=(s in upd_pm), base_backoff_ms=15_000, max_backoff_ms=300_000)
                     if upd_pm:
                         self._last_premium_index_ms = now
-                        if include_fund:
+                        if inc_f_pm:
                             funding_succeeded_this_tick = True
                             self._last_funding_refresh_ms = now
             if funding_attempted_this_tick:
@@ -3914,7 +4199,7 @@ class C05WorkerLoop:
                 act_name = str(act.get('action') or act.get('type') or '')
                 pid_a = act.get('plan_id')
                 dec_kind = dec_ev_mod.classify_tier1_action(act)
-                if dec_kind is not None:
+                if dec_kind is not None and act.get('evidence_recorded') is not True:
                     try:
                         prec_a = self.runtime.store.get_plan(pid_a) if pid_a else None
                         sym_a = act.get('symbol') or (prec_a or {}).get('symbol')
@@ -3955,9 +4240,12 @@ class C05WorkerLoop:
                     self.logger.info(
                         'tier1_transition',
                         plan_id=pid_a,
-                        symbol=act.get('symbol'),
+                        symbol=act.get('symbol') or (self.runtime.store.get_plan(pid_a) or {}).get('symbol') if pid_a else act.get('symbol'),
                         action=act_name,
-                        reason=act.get('reason'),
+                        reason=act.get('reason') or act.get('missed_move_reason'),
+                        rule=act.get('rule'),
+                        price=act.get('price'),
+                        threshold=act.get('threshold'),
                         state=act.get('to') or act.get('state'),
                         evaluation_ms=now_eval,
                     )
@@ -4015,7 +4303,9 @@ class C05WorkerLoop:
                 try:
                     self.runtime.store.set_meta('worker_lifecycle_heartbeat', {
                         'pid': os.getpid(), 'status': 'running', 'ts_ms': now_post,
+                        'ticks_attempted': self.ticks_attempted,
                         'ticks_executed': self.ticks_executed,
+                        'budget_degraded_ticks': self._budget_degraded_ticks,
                         'ws_connected': bool(ws_h['healthy']) if ws_h is not None else False,
                         'ws_socket_connected': bool(ws_h['socket_connected']) if ws_h is not None else False,
                         'ws_healthy': bool(ws_h['healthy']) if ws_h is not None else False,
@@ -4027,13 +4317,21 @@ class C05WorkerLoop:
                         'ws_mark_price_frames_received': int(ws_h['mark_price_frames_received']) if ws_h is not None else 0,
                         'ws_mini_ticker_frames_received': int(ws_h.get('mini_ticker_frames_received') or 0) if ws_h is not None else 0,
                         'ws_kline_frames_received': int(ws_h['kline_frames_received']) if ws_h is not None else 0,
+                        'ws_recovery_attempts': int(ws_h.get('recovery_attempts') or 0) if ws_h is not None else 0,
+                        'ws_recovery_successes': int(ws_h.get('recovery_successes') or 0) if ws_h is not None else 0,
+                        'ws_recovery_failures': int(ws_h.get('recovery_failures') or 0) if ws_h is not None else 0,
+                        'ws_overload_events': int(ws_h.get('overload_events') or 0) if ws_h is not None else 0,
+                        'ws_rejected_invalid_frames': int(ws_h.get('rejected_invalid_frames') or 0) if ws_h is not None else 0,
                         'position_protection_health': self.runtime.store.get_meta('position_protection_health') or {},
+                        'protection_degraded_mode': self.runtime.store.get_meta('protection_degraded_mode') or {'active': False},
                     }, ts_ms=now_post)
                 except Exception:
                     pass
                 self.logger.info(
                     'health_heartbeat',
                     tick_number=self.ticks_executed,
+                    ticks_attempted=self.ticks_attempted,
+                    ticks_executed=self.ticks_executed,
                     monitoring_tier=cur_tier,
                     next_interval_s=cur_interval_s,
                     active_symbols=len(syms),
@@ -4050,7 +4348,12 @@ class C05WorkerLoop:
                     ws_mark_price_frames=int(ws_h['mark_price_frames_received']) if ws_h is not None else 0,
                     ws_mini_ticker_frames=int(ws_h.get('mini_ticker_frames_received') or 0) if ws_h is not None else 0,
                     ws_kline_frames=int(ws_h['kline_frames_received']) if ws_h is not None else 0,
+                    ws_recovery_attempts=int(ws_h.get('recovery_attempts') or 0) if ws_h is not None else 0,
+                    ws_recovery_successes=int(ws_h.get('recovery_successes') or 0) if ws_h is not None else 0,
+                    ws_recovery_failures=int(ws_h.get('recovery_failures') or 0) if ws_h is not None else 0,
+                    ws_overload_events=int(ws_h.get('overload_events') or 0) if ws_h is not None else 0,
                     position_protection_health=(self.runtime.store.get_meta('position_protection_health') or {}),
+                    protection_degraded_mode=(self.runtime.store.get_meta('protection_degraded_mode') or {'active': False}),
                     queued_responses=len(submitted_outcomes),
                     lifecycle_counters=dict(self._lifecycle_counters),
                     budget_degraded_ticks=self._budget_degraded_ticks,
@@ -4251,7 +4554,8 @@ class C05WorkerLoop:
                 end_ms = store_mod._now_ms()
                 self.runtime.store.set_meta('worker_lifecycle_heartbeat', {
                     'pid': os.getpid(), 'status': 'stopped', 'exit_reason': exit_reason,
-                    'ts_ms': end_ms, 'ticks_executed': self.ticks_executed,
+                    'ts_ms': end_ms, 'ticks_attempted': self.ticks_attempted, 'ticks_executed': self.ticks_executed,
+                    'budget_degraded_ticks': self._budget_degraded_ticks,
                 }, ts_ms=end_ms)
             except Exception:
                 pass
@@ -4260,12 +4564,16 @@ class C05WorkerLoop:
                     'worker_shutdown',
                     pid=os.getpid(),
                     reason=exit_reason,
+                    ticks_attempted=self.ticks_attempted,
                     ticks_executed=self.ticks_executed,
+                    budget_degraded_ticks=self._budget_degraded_ticks,
                     elapsed_s=round(time.monotonic() - t0, 3),
                 )
         ws_h_final = self._ws_client.ws_health() if self._ws_client else None
         return {
+            'ticks_attempted': self.ticks_attempted,
             'ticks_executed': self.ticks_executed,
+            'budget_degraded_ticks': self._budget_degraded_ticks,
             'elapsed_s': round(time.monotonic() - t0, 3),
             'exit_reason': exit_reason,
             'ws_healthy': bool(ws_h_final['healthy']) if ws_h_final is not None else False,

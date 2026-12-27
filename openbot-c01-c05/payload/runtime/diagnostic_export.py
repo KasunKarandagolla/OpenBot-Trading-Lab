@@ -322,6 +322,36 @@ def export_diagnostic_bundle(
             if hr.get('status') in ('rejected', 'failed', 'expired') or hr.get('error'):
                 failed_consults.append(row_out)
 
+        # WP07: Aggregate total C05 compilation duration across ALL attempts per bundle_id (including failures/retries!)
+        compile_by_bundle: Dict[str, List[Dict[str, Any]]] = {}
+        for hr in hreqs_compact:
+            if hr.get('kind') == 'c05_compile' and hr.get('bundle_id'):
+                compile_by_bundle.setdefault(str(hr['bundle_id']), []).append(hr)
+        compile_telemetry: Dict[str, Dict[str, Any]] = {}
+        for bid, rows_b in sorted(compile_by_bundle.items()):
+            rows_sorted = sorted(rows_b, key=lambda r: int(r.get('created_ms') or 0))
+            first_c = min((int(r['created_ms']) for r in rows_sorted if r.get('created_ms') is not None), default=None)
+            last_done = max((int(r['completed_ms']) for r in rows_sorted if r.get('completed_ms') is not None), default=None)
+            per_att = [
+                {
+                    'request_id': r.get('request_id'),
+                    'status': r.get('status'),
+                    'duration_ms': (
+                        max(0, int(r['completed_ms']) - int(r['created_ms']))
+                        if r.get('completed_ms') is not None and r.get('created_ms') is not None
+                        else None
+                    ),
+                }
+                for r in rows_sorted
+            ]
+            compile_telemetry[bid] = {
+                'attempt_count': len(rows_sorted),
+                'failed_attempts': sum(1 for r in rows_sorted if r.get('status') in ('failed', 'rejected', 'expired')),
+                'total_wall_ms': (max(0, last_done - first_c) if first_c is not None and last_done is not None else None),
+                'last_attempt_ms': (per_att[-1]['duration_ms'] if per_att else None),
+                'per_attempt': per_att,
+            }
+
         summary['c05'] = {
             'plan_count': len(plans),
             'plans_by_state': {st: sum(1 for p in plans if p['state'] == st) for st in sorted({p['state'] for p in plans})},
@@ -332,9 +362,11 @@ def export_diagnostic_bundle(
             'failed_or_rejected_consult_count': len(failed_consults),
             'consultation_diagnostic_count': len(c_diags),
             'decision_evidence_count': len(dec_ev),
+            'compile_telemetry_by_bundle': compile_telemetry,
             'c05_shared_thread': meta_rows.get('c05_shared_thread'),
             'worker_lifecycle_heartbeat': meta_rows.get('worker_lifecycle_heartbeat'),
             'position_protection_health': meta_rows.get('position_protection_health'),
+            'protection_degraded_mode': meta_rows.get('protection_degraded_mode'),
             'offline_recovery_episode_state': meta_rows.get('offline_recovery_episode_state'),
             'unresolved_recovery_intervals': meta_rows.get('unresolved_recovery_intervals'),
             'webhook_notification_state': meta_rows.get('webhook_notification_state'),

@@ -386,7 +386,10 @@ class DailyBandwidthLedger:
                     attempts INTEGER,
                     responses INTEGER,
                     wire_bytes_rx INTEGER,
-                    wire_bytes_tx INTEGER
+                    wire_bytes_tx INTEGER,
+                    http_status INTEGER,
+                    request_weight INTEGER,
+                    error_kind TEXT
                 );
                 CREATE INDEX IF NOT EXISTS idx_bw_ts_source ON bandwidth_events(ts_ms, source);
                 CREATE INDEX IF NOT EXISTS idx_bw_day_source ON bandwidth_events(day_utc, source);
@@ -439,6 +442,9 @@ class DailyBandwidthLedger:
                 ('responses', 'INTEGER'),
                 ('wire_bytes_rx', 'INTEGER'),
                 ('wire_bytes_tx', 'INTEGER'),
+                ('http_status', 'INTEGER'),
+                ('request_weight', 'INTEGER'),
+                ('error_kind', 'TEXT'),
             ):
                 if col_name not in existing_cols:
                     conn.execute(f"ALTER TABLE bandwidth_events ADD COLUMN {col_name} {col_type}")
@@ -483,7 +489,8 @@ class DailyBandwidthLedger:
                      bytes_basis='measured', transport=None, direction_scope=None,
                      window_ms=None, dedup_key=None, note=None,
                      component=None, symbol=None, endpoint=None,
-                     attempts=None, responses=None, wire_bytes_rx=None, wire_bytes_tx=None):
+                     attempts=None, responses=None, wire_bytes_rx=None, wire_bytes_tx=None,
+                     http_status=None, request_weight=None, error_kind=None):
         if source not in _LEDGER_SOURCES:
             raise ValueError(f'unknown bandwidth source: {source!r}')
         if bytes_basis not in _BYTES_BASIS:
@@ -500,6 +507,9 @@ class DailyBandwidthLedger:
             bytes_tx = _measured_bytes(bytes_tx, 'bytes_tx')
         wire_bytes_rx = _measured_bytes(wire_bytes_rx, 'wire_bytes_rx')
         wire_bytes_tx = _measured_bytes(wire_bytes_tx, 'wire_bytes_tx')
+        http_status_i = int(http_status) if (type(http_status) is int and not isinstance(http_status, bool)) else None
+        req_weight_i = int(request_weight) if (type(request_weight) is int and not isinstance(request_weight, bool) and request_weight >= 0) else None
+        err_kind_s = str(error_kind)[:120] if error_kind else None
         if direction_scope is None:
             if bytes_rx is not None and bytes_tx is not None:
                 direction_scope = 'rx_tx'
@@ -518,9 +528,10 @@ class DailyBandwidthLedger:
                 INSERT INTO bandwidth_events (
                     ts_ms, day_utc, source, run_id, dedup_key, bytes_rx, bytes_tx,
                     bytes_basis, transport, direction_scope, window_ms, note,
-                    component, symbol, endpoint, attempts, responses, wire_bytes_rx, wire_bytes_tx
+                    component, symbol, endpoint, attempts, responses, wire_bytes_rx, wire_bytes_tx,
+                    http_status, request_weight, error_kind
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(dedup_key) DO UPDATE SET
                     ts_ms=excluded.ts_ms,
                     day_utc=excluded.day_utc,
@@ -542,12 +553,16 @@ class DailyBandwidthLedger:
                     attempts=COALESCE(excluded.attempts, bandwidth_events.attempts),
                     responses=COALESCE(excluded.responses, bandwidth_events.responses),
                     wire_bytes_rx=COALESCE(excluded.wire_bytes_rx, bandwidth_events.wire_bytes_rx),
-                    wire_bytes_tx=COALESCE(excluded.wire_bytes_tx, bandwidth_events.wire_bytes_tx)
+                    wire_bytes_tx=COALESCE(excluded.wire_bytes_tx, bandwidth_events.wire_bytes_tx),
+                    http_status=COALESCE(excluded.http_status, bandwidth_events.http_status),
+                    request_weight=COALESCE(excluded.request_weight, bandwidth_events.request_weight),
+                    error_kind=COALESCE(excluded.error_kind, bandwidth_events.error_kind)
                 """,
                 (
                     ts, _utc_day(ts), source, run_id, dedup_key, bytes_rx, bytes_tx,
                     bytes_basis, transport, direction_scope, win, note,
                     component, symbol, endpoint, attempts, responses, wire_bytes_rx, wire_bytes_tx,
+                    http_status_i, req_weight_i, err_kind_s,
                 ),
             )
             conn.commit()

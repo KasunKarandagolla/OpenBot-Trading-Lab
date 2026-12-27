@@ -1170,12 +1170,13 @@ class PooledPublicTransport:
 
     def __call__(self, path, params):
         self.local.weight = None
+        w = request_weight(path, params)
         self.local.meta = {
             'bytes': None, 'bytes_tx': None, 'latency_ms': None, 'status': None,
             'path': path, 'symbol': (params or {}).get('symbol'),
+            'weight': w, 'error_kind': None,
         }
         _t0 = time.perf_counter()
-        w = request_weight(path, params)
         domain = ENDPOINT_DOMAIN[path]
         if 'symbol' in params and not valid_symbol(params['symbol']):
             raise ValueError('invalid symbol')
@@ -1227,6 +1228,7 @@ class PooledPublicTransport:
                     if err_bytes is not None:
                         self.local.meta['bytes'] = err_bytes
                         self.local.meta['error_response'] = True
+                    self.local.meta['error_kind'] = f'http_{r.status_code}'
                     if r.status_code == 429:
                         denied = True
                         hard_stop = False
@@ -1254,6 +1256,8 @@ class PooledPublicTransport:
                 self.local.meta['bytes'] = len(raw)
                 return json.loads(raw)
         except self.requests.exceptions.RequestException as e:
+            if getattr(self.local, 'meta', None) is not None:
+                self.local.meta['error_kind'] = f'transport_{type(e).__name__}'
             raise OSError('public HTTPS transport failed') from e
         finally:
             if getattr(self.local, 'meta', None) is not None:
@@ -1274,14 +1278,54 @@ class C03BoundedClient(core.BoundedClient):
         self.ledger = ledger
         self.on_transfer_recorded = on_transfer_recorded
         self._req_priority = threading.local()
+        self._inflight_lock = threading.Lock()
+        self._inflight_gets = {}
+        self.inflight_dedup_hits = 0
+
+    @staticmethod
+    def _inflight_key(path, params):
+        items = tuple(sorted((str(k), str(v)) for k, v in (params or {}).items()))
+        return (str(path), items)
 
     def get(self, path, params=None, tag='', *, priority='normal'):
+        import copy as _copy
+        eff_params = params or {}
+        key = self._inflight_key(path, eff_params)
+        slot = None
+        is_leader = False
+        with self._inflight_lock:
+            existing = self._inflight_gets.get(key)
+            if existing is not None:
+                slot = existing
+                self.inflight_dedup_hits += 1
+            else:
+                slot = {'ev': threading.Event(), 'ok': False, 'res': None, 'err': None}
+                self._inflight_gets[key] = slot
+                is_leader = True
+        if not is_leader:
+            slot['ev'].wait(timeout=30.0)
+            if slot['ok']:
+                return _copy.deepcopy(slot['res'])
+            if slot['err'] is not None:
+                raise slot['err']
         prev = getattr(self._req_priority, 'value', 'normal')
         self._req_priority.value = str(priority or 'normal').lower()
         try:
-            return super().get(path, params or {}, tag=tag)
+            res = super().get(path, eff_params, tag=tag)
+            if is_leader:
+                slot['ok'] = True
+                slot['res'] = res
+            return res
+        except BaseException as exc:
+            if is_leader:
+                slot['err'] = exc
+            raise
         finally:
             self._req_priority.value = prev
+            if is_leader:
+                with self._inflight_lock:
+                    self._inflight_gets.pop(key, None)
+                slot['ev'].set()
 
     def budget_status(self, now_s=None):
         if self.ledger is not None:
@@ -1322,6 +1366,12 @@ class C03BoundedClient(core.BoundedClient):
         cb = self.on_transfer_recorded
         if callable(cb):
             try:
+                req_w = meta.get('weight')
+                if req_w is None and path in PUBLIC_PATHS:
+                    try:
+                        req_w = request_weight(path, rec.get('params') or {})
+                    except Exception:
+                        req_w = None
                 cb({
                     'transfer_id': tid,
                     'domain': domain,
@@ -1331,6 +1381,8 @@ class C03BoundedClient(core.BoundedClient):
                     'bytes_tx': tx_b,
                     'latency_ms': lat_ms,
                     'status': meta.get('status'),
+                    'request_weight': req_w,
+                    'error_kind': meta.get('error_kind'),
                     'error_response': bool(meta.get('error_response')),
                     'tag': rec.get('tag'),
                 })

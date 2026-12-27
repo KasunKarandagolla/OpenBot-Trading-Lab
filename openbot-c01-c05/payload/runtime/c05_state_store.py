@@ -1151,9 +1151,9 @@ class C05StateStore:
                 'VALUES(?,?,NULL,?,?,?, ?,?,?) '
                 'ON CONFLICT(bundle_id) DO UPDATE SET '
                 'status=excluded.status, attempt_count=excluded.attempt_count, last_error=excluded.last_error, updated_ms=excluded.updated_ms',
-                (bundle_id, c04_run_id, new_status, now, '[]', next_attempts, str(error)[:500], now),
+                (bundle_id, c04_run_id, new_status, now, '[]', next_attempts, str(error)[:4096], now),
             )
-            return {'bundle_id': bundle_id, 'status': new_status, 'attempt_count': next_attempts, 'last_error': str(error)[:500]}
+            return {'bundle_id': bundle_id, 'status': new_status, 'attempt_count': next_attempts, 'last_error': str(error)[:4096]}
 
     def reset_handover_for_retry(self, bundle_id: str, *, ts_ms: Optional[int] = None) -> Dict[str, Any]:
         """Explicitly authorize retry of a QUARANTINED or FAILED_TERMINAL handover bundle."""
@@ -3082,6 +3082,8 @@ class C05StateStore:
 
     def fail_host_request(
         self, request_id: str, *, error: str, status: str = 'failed',
+        response: Optional[Dict[str, Any]] = None,
+        diagnostics: Optional[Dict[str, Any]] = None,
         expected_claim_epoch: Optional[int] = None, expected_claimant: Optional[str] = None,
         trusted_internal_override: bool = False, ts_ms: Optional[int] = None,
     ) -> Optional[Dict[str, Any]]:
@@ -3106,8 +3108,16 @@ class C05StateStore:
                 clauses.append("claim_epoch=?")
                 params.append(int(expected_claim_epoch))
             cur = conn.execute(
-                f"UPDATE host_requests SET status=?, completed_ms=?, error=? WHERE {' AND '.join(clauses)}",
-                [status, now, str(error)[:500], *params],
+                f"UPDATE host_requests SET status=?, completed_ms=?, error=?, "
+                f"response_json=COALESCE(?, response_json), "
+                f"diagnostics_json=COALESCE(?, diagnostics_json) "
+                f"WHERE {' AND '.join(clauses)}",
+                [
+                    status, now, str(error)[:4096],
+                    (_dumps(response) if response is not None else None),
+                    (_dumps(diagnostics) if diagnostics is not None else None),
+                    *params,
+                ],
             )
             if cur.rowcount != 1:
                 return None
