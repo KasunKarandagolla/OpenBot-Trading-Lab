@@ -369,6 +369,20 @@ def validate_handover(
         if not isinstance(obj.get(tier), list):
             raise ValueError(f'handover {tier} must be a list')
 
+    c02_context = obj.get('c02_context')
+    lens_ids = set()
+    if c02_context is not None:
+        if (not isinstance(c02_context, dict) or not isinstance(c02_context.get('lenses'), dict) or
+                not re.fullmatch('[a-f0-9]{64}', str(c02_context.get('source_sha256', '')))):
+            raise ValueError('c02_context requires the sealed anticipation hash and a lens map')
+        lens_ids = set(c02_context['lenses'])
+    for item in (*obj['priority'], *obj['reserve']):
+        if isinstance(item, dict) and 'source_lens_ids' in item:
+            ids = item['source_lens_ids']
+            if (not isinstance(ids, list) or any(not isinstance(lid, str) or lid not in lens_ids for lid in ids)
+                    or len(ids) != len(set(ids))):
+                raise ValueError('source_lens_ids must be unique keys in the sealed C02 context')
+
     seen_opps = set()
     if is_v1_1:
         for tier in ('priority', 'reserve'):

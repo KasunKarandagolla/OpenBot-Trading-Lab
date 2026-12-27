@@ -33,6 +33,13 @@ For separately authorized dynamic focus, inspect `dynamic-status` and start one 
 5. **Optional Revalidation & Publication:** Use `revalidate --run-id <id> --symbols ... --authorize-public-network` only if a time-sensitive claim needs a separate post-cutoff observation. Call `finish --run-id <id> --keep-lease-for-c04` for the combined C01–C04 workflow (or `--release-lease` for C03-only terminal work) (with `--partial`/`--degraded` if applicable) to validate `c03_handover.json`, audit hypothesis lineage, export immutable `evidence_snapshot.sqlite`, promote referenced evidence handles, and publish revision-checked `state/intelligence_state.json`.
 
 ## Tool Invocation (Windows PowerShell UTF-8 Stdin — Literal `$` Safe)
+Read the advertised schema once per context. Use retained handles instead of repeating acquisition or pasting result tables.
+
+- Composite auction: `v4_primitives({"op":"composite_auction","handles":["<profile-handle-1>","<profile-handle-2>"],"symbol":"AAVEUSDT"})`. Use compatible, non-overlapping, cutoff-eligible profile inputs. The admission checks still apply.
+- Discovery preview: `preview_per_group` accepts 0 through 5. Use `inspect_result_table` with named columns, filters and a small `limit` for consequential rows beyond the preview.
+- Correlation: call `candidate_correlation_matrix` with `symbols`, a common `lane`, integer `lookback` (return bars) and `min_overlap` (aligned returns, at most the lookback).
+- For `render_report`, pass `markdown` and `independent_discovery`. A completed record needs the current population handle in `evidence_handles`, `method_or_query`, `material_findings` and `comparative_decisions`. Record a specific `exception_reason` if discovery cannot complete. Read validation errors before retrying.
+
 ```powershell
 $py = '@PYTHON@'
 $cli = '@RELEASE@/runtime/c03_tool.py'

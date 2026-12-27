@@ -461,6 +461,7 @@ def scenario_economics(
     entry_role: str = 'maker', exit_role: str = 'taker',
     maker_bps: float = DEFAULT_MAKER_BPS, taker_bps: float = DEFAULT_TAKER_BPS,
     slippage_bps: float = 0.0, funding_bps: float = 0.0,
+    after_partial_stop: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Deterministic gross/net R and USD for one entry/stop/target scenario (no thresholds)."""
     sign = 1.0 if direction == 'long' else -1.0
@@ -468,32 +469,59 @@ def scenario_economics(
     fee = lambda r: maker_bps if r == 'maker' else taker_bps  # noqa: E731
     entry_cost = entry * (fee(entry_role) + slippage_bps) / 10_000.0
     exit_fee = fee(exit_role)
+    target_rate = (exit_fee + slippage_bps) / 10_000.0
+    stop_rate = (taker_bps + slippage_bps) / 10_000.0
+    carry_per_unit = entry * funding_bps / 10_000.0
+    net_risk = risk_gross + entry_cost + stop * stop_rate + carry_per_unit
+    valid_net_risk = risk_gross > 0 and net_risk > 0
     alloc = allocations or ([1.0 / len(targets_)] * len(targets_) if targets_ else [])
     legs, w_reward_gross, w_cost = [], 0.0, 0.0
     for tp, a in zip(targets_, alloc):
         g = sign * (tp - entry)
-        c = tp * (exit_fee + slippage_bps) / 10_000.0
+        c = tp * target_rate
         w_reward_gross += a * g
         w_cost += a * c
         legs.append({'target': tp, 'allocation': a, 'gross_r': (g / risk_gross) if risk_gross > 0 else None,
-                     'net_r': ((g - entry_cost - c) / (risk_gross + entry_cost + stop * (exit_fee + slippage_bps) / 10_000.0))
-                     if risk_gross > 0 else None})
-    stop_cost = stop * (taker_bps + slippage_bps) / 10_000.0  # stop executes as taker
-    net_risk = risk_gross + entry_cost + stop_cost
-    net_reward = w_reward_gross - entry_cost - w_cost
+                     'net_r': ((g - entry_cost - c - carry_per_unit) / net_risk) if valid_net_risk else None})
+    net_reward = w_reward_gross - entry_cost - w_cost - carry_per_unit
+    # Use the same assumed cost scenario for all paths. Neither the path nor its
+    # fee/slippage/funding assumptions establish an expected return.
+    stop_break_even = (sign * entry + entry_cost + carry_per_unit) / (sign - stop_rate) if stop_rate < 1 else None
+    partial_paths = []
+    completed_payoff, completed_allocation = 0.0, 0.0
+    for leg in legs[:-1]:
+        completed_allocation += leg['allocation']
+        remaining = max(0.0, 1.0 - completed_allocation)
+        if remaining <= EPS:
+            break
+        completed_payoff += leg['allocation'] * (sign * leg['target'] - leg['target'] * target_rate)
+        full_cost = sign * entry + entry_cost + carry_per_unit
+        remainder_stop = stop if after_partial_stop is None else after_partial_stop
+        net_payoff = completed_payoff + remaining * remainder_stop * (sign - stop_rate) - full_cost
+        break_even = (full_cost - completed_payoff) / (remaining * (sign - stop_rate)) if stop_rate < 1 else None
+        partial_paths.append({
+            'through_target': leg['target'], 'closed_fraction': completed_allocation,
+            'remainder_stop': remainder_stop,
+            'whole_trade_net_r': net_payoff / net_risk if valid_net_risk else None,
+            'remainder_stop_for_whole_trade_break_even': break_even if break_even is not None and break_even > 0 else None,
+        })
     out = {
         'direction': direction, 'entry': entry, 'stop': stop,
         'risk_per_unit_gross': risk_gross, 'risk_per_unit_net': net_risk,
         'weighted_reward_gross': w_reward_gross, 'weighted_reward_net': net_reward,
         'gross_r': (w_reward_gross / risk_gross) if risk_gross > 0 else None,
-        'net_r': (net_reward / net_risk) if net_risk > 0 else None,
+        'net_r': (net_reward / net_risk) if valid_net_risk else None,
         'stop_distance_bps': (risk_gross / entry * 10_000.0) if entry > 0 else None,
         'legs': legs, 'fee_source': 'assumed_config', 'funding_bps': funding_bps,
+        'payoff_scope': 'conditional_on_path_and_cost_assumptions',
+        'stop_for_whole_trade_break_even': stop_break_even if stop_break_even is not None and stop_break_even > 0 else None,
+        'partial_then_stop_paths': partial_paths,
     }
     if notional_usd and entry > 0:
         qty = notional_usd / entry
-        out.update(quantity=qty, loss_at_stop_usd=qty * net_risk + notional_usd * funding_bps / 10_000.0,
-                   expected_reward_usd=qty * net_reward)
+        out.update(quantity=qty, loss_at_stop_usd=qty * net_risk,
+                   conditional_reward_usd=qty * net_reward,
+                   expected_reward_usd=qty * net_reward)  # compatibility alias; no probability weighting
     return out
 
 

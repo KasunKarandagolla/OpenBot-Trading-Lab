@@ -26,12 +26,12 @@ import intelligence_state as ist
 import market_cache as mc
 from active_research_lock import acquire_lease, verify_lease, renew_lease, release_lease, inspect_lease
 
-VERSION='1.4.0-rc7-dev5'  # Runtime version
-RELEASE_ID='1.4.0-rc7-dev5'  # Upgraded C01-C05 Architecture D release identity
+VERSION='1.4.0-rc7-dev6'  # Runtime version
+RELEASE_ID='1.4.0-rc7-dev6'  # Upgraded C01-C05 Architecture D release identity
 _ROOT_DIR=Path(__file__).resolve().parents[1]
 # Immutable install nests runtime under <root>/releases/<version>; legacy layouts differ.
 _SETTINGS_ROOT=_ROOT_DIR.parent.parent if _ROOT_DIR.parent.name=='releases' else _ROOT_DIR
-DEFAULT_SETTINGS=_SETTINGS_ROOT/'settings.1.4.0-rc7-dev5.json'
+DEFAULT_SETTINGS=_SETTINGS_ROOT/'settings.1.4.0-rc7-dev6.json'
 RUN_RE=re.compile(r'^research-[0-9]{8}T[0-9]{6}Z-[a-f0-9]{8}$')
 
 def now_ms():return int(time.time()*1000)
@@ -767,6 +767,20 @@ def finish(s,run_id,partial=False,degraded=False,*,release_lease_on_finish=None,
                 known_symbols=known_syms,
             )
             audit=((prov.get('independent_discovery') or {}).get('audit') or {})
+            if ho_obj.get('c02_context') is not None:
+                if not cfg.get('c02_anticipation'):
+                    raise ValueError('C03 handover C02 context has no sealed anticipation')
+                from c01_c02_context import validate_c03_lens_lineage
+                from c03_evidence import ResultStore
+                anticipation_path = Path(cfg['c02_anticipation'])
+                if digest(anticipation_path) != cfg['c02_anticipation_sha256']:
+                    raise ValueError('sealed C02 anticipation changed before C03 publication')
+                lens_audit = validate_c03_lens_lineage(
+                    ho_obj, anticipation=read(anticipation_path), source_sha256=cfg['c02_anticipation_sha256'],
+                    evidence=ev, store=ResultStore(out/'results'),
+                    comparative_handle=(audit.get('comparative_population') or {}).get('handle'),
+                )
+                handover_info = {**handover_info, 'c02_lineage': lens_audit}
             compared={item['symbol']:item['disposition'] for item in audit.get('comparative_decisions') or ()}
             if compared:
                 transfer_policy={'priority':{'develop'},'reserve':{'reserve','monitor','develop'}}
@@ -951,6 +965,20 @@ def finish(s,run_id,partial=False,degraded=False,*,release_lease_on_finish=None,
                         runs_root=Path(s['runs_dir']).resolve(),
                         current_run_id=run_id,
                     )
+                lineage_audit=None
+                if isinstance(ho_for_promo,dict):
+                    lineage_audit=ist.reconcile_hypothesis_lineage(
+                        cand_state, ho_for_promo, prior_cur, strict=bool(s.get('strict_hypothesis_lineage', False)),
+                    )
+                    context = ho_for_promo.get('c02_context')
+                    if context is not None:
+                        lens_ids = {(item['opportunity_id'], item['symbol']): item['source_lens_ids']
+                                    for tier in ('priority', 'reserve') for item in ho_for_promo[tier]
+                                    if item.get('source_lens_ids')}
+                        for hypothesis in cand_state.get('hypotheses', []):
+                            key = (hypothesis.get('opportunity_id') or hypothesis.get('id'), hypothesis.get('symbol'))
+                            if key in lens_ids:
+                                hypothesis.update(source_lens_ids=lens_ids[key], c02_source_sha256=context['source_sha256'])
                 published=ist.publish_intelligence_state(
                     st_dir/'intelligence_state.json',cand_state,
                     expected_revision=exp_rev,
@@ -960,11 +988,6 @@ def finish(s,run_id,partial=False,degraded=False,*,release_lease_on_finish=None,
                     fencing_generation=st.get('fencing_generation'),
                     run_id=run_id,
                 )
-                lineage_audit=None
-                if isinstance(ho_for_promo,dict):
-                    lineage_audit=ist.reconcile_hypothesis_lineage(ho_for_promo,published)
-                    if s.get('strict_hypothesis_lineage', False) and lineage_audit.get('dropped_priority'):
-                        raise ValueError(f"dropped priority symbols without disposition: {lineage_audit['dropped_priority']}")
                 state_pub_info={'revision':published['revision'],'publication_status':published['publication_status'],'scope_executed':published['scope_executed'],'last_complete_cutoff_ms':published['timestamps'].get('last_complete_cutoff_ms'),'evidence_promotion':promo_summary,'hypothesis_lineage_audit':lineage_audit}
         status='published_degraded' if degraded else ('published_partial' if partial else 'published')
         fin_ms=now_ms()

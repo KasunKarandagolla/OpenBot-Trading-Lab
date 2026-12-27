@@ -42,7 +42,7 @@ def sanitize_error_message(msg,max_len=200,secrets=()):
 TOOL_EXAMPLES={
     'inspect_result_table':'{"handle":"<32hex>","columns":["symbol","values.ret4_16_pct"],"filters":[{"column":"values.rrp4_32","op":"lte","value":25}],"sort":[{"column":"values.ret4_16_pct","direction":"desc"}],"limit":20}',
     'run_local_python':'{"lanes":["4h","1h"],"markets":["futures"],"snapshot_kinds":["ticker24h"],"positioning":[{"kind":"oi","period":"1h","limit":48}],"code":"result={s:{\'status\':\'evaluated\',\'rrp\':core.rolling_range_percentile(data[s][\'4h\'],32,past_only=True,tie_mode=\'midrank\')[\'percentile\']} for s in data}"}',
-    'render_report':'{"markdown":"...","independent_discovery":{"status":"exception","exception_reason":"specific evidence limitation"}}',
+    'render_report':'{"markdown":"...","independent_discovery":{"status":"completed","method_or_query":"closed-evidence comparisons","material_findings":[],"evidence_handles":["<32hex>"],"shortlisted_symbols":[],"comparative_decisions":[],"no_investigation_reason":"no material lead after comparison"}}',
     'batch_measure':'{"lane":"4h","measurements":[{"op":"frozen_range_chronology","as":"frc","args":{"ref_bars":24,"obs_bars":8}}]}',
     'directional_references':'{"target_lane":"15m","reference_lanes":["4h","1h"],"atr_length":14,"atr_lane":"1h","k":3}',
     'positioning':'{"symbol":"BTCUSDT","kind":"oi","period":"4h","limit":16}',
@@ -55,15 +55,17 @@ TOOL_EXAMPLES={
     'collector_market':'{"start_ms":1734825600000,"end_ms":1734829200000,"symbols":["BTCUSDT","ETHUSDT"]}',
     'candidate_dossier':'{"symbol":"BTCUSDT","lane":"1h","vp_bins":24,"delta_window":32}',
     'batch_candidate_bundle':'{"symbols":["BTCUSDT","ETHUSDT"],"period":"4h","positioning_limit":48,"include_l2":true,"notionals_usd":[10000,100000],"collector_lane":"profile","collector_start_ms":1734825600000,"collector_end_ms":1734829200000}',
-    'v4_primitives':'{"op":"flow_breadth","handle":"<32hex>","cohorts":{"majors":["BTCUSDT","ETHUSDT"]}}',
+    'v4_primitives':'{"op":"composite_auction","handles":["<prior-profile-handle>","<next-profile-handle>"],"symbol":"BTCUSDT"}',
+    'opportunity_discovery':'{"preview_per_group":3,"profile_handle":"<frozen-profile-handle>","flow_handles":["<closed-1h-flow-handle>"]}',
+    'candidate_correlation_matrix':'{"symbols":["BTCUSDT","ETHUSDT"],"lane":"1h","lookback":48,"min_overlap":16}',
 }
 
 def schema(required,properties):return {'type':'object','properties':properties,'required':required,'additionalProperties':False}
 
 TOOLS={
-'opportunity_discovery':('Compare all eligible futures by independent closed-evidence families. Retained rows are readable via inspect_result_table. Optional profile_handle qualifies a frozen value comparison for the covered symbols. Verify liquidity and alternatives before promotion.',schema([],{'preview_per_group':I,'profile_handle':S})),
+'opportunity_discovery':('Compare eligible futures within closed-evidence families. Inspect targeted rows beyond the preview. Reuse profile_handle ending before the interaction bar and flow_handles covering exact latest closed 15m/1h/4h price windows for targeted Collector V4 comparisons. Verify liquidity and alternatives before promotion.',schema([],{'preview_per_group':I,'profile_handle':S,'flow_handles':STRINGS})),
 'capabilities':('Actual operation signatures, units and enabled capabilities.',schema([],{})),
-'context':('Compact operator-staged C01/C02 identity and evidence coverage. Read full narrative with context_text pages, or include_text=true if transport supports it.',schema([],{'include_text':B})),
+'context':('Compact staged C01/C02 identity, sealed C02 context for the handover, and evidence coverage. Read a specific narrative page with context_text only if needed.',schema([],{'include_text':B})),
 'context_text':('Read staged market_context, c02_output, c02_anticipation, c01_v131_context, c02_digest_sanitized or c01_catalyst_freshness narrative in newline-normalized character pages (raw hash preserved). Follow next_offset; read once and reuse.',schema(['name'],{'name':S,'offset':I,'limit':I})),
 'read_resource':('Read approved intellectual resource by exact name. Load static mission/shared and C03 guidance as enabled by evaluation arm; optional lenses/examples only when useful.',schema(['name'],{'name':S})),
 'evidence_summary':('Validated history coverage and indexed source availability, separate from narrative; no network.',schema([],{})),
@@ -110,7 +112,7 @@ TOOLS={
 'candidate_correlation_matrix':('Aligned same-horizon pairwise return correlation matrix among investigated symbols; informative diagnostic only.',schema(['symbols'],{'symbols':STRINGS,'lane':S,'lookback':I,'min_overlap':I})),
 'batch_measure_multi_lane':('Bounded parallel_safe host batching across multiple lanes returning deterministic lane-keyed handles.',schema(['lanes','measurements'],{'lanes':STRINGS,'measurements':{'type':'array','items':{'type':'object','required':['op'],'properties':{'op':S,'as':S,'args':O},'additionalProperties':False}},'symbols':STRINGS,'workers':I})),
 'candidate_dossier':('Build compact native-Python candidate dossier (anchored daily/weekly VWAP, bar-approximated VP, candle taker-delta proxy) for one authorized symbol.',{'type':'object','additionalProperties':False,'required':['symbol'],'properties':{'symbol':{'type':'string'},'lane':{'type':'string','enum':['15m','1h','4h','1d']},'vp_bins':{'type':'integer','minimum':4,'maximum':200},'delta_window':{'type':'integer','minimum':1,'maximum':240},'supporting_handles':{'type':'array','items':{'type':'string'}},'outstanding_questions':{'type':'array','items':{'type':'string'}}}}),
-'render_report':('Host writes C03_RESEARCH.md and report_evidence.json. Use {{table:key}} in Markdown, tables={key:{handle,columns,filters,sort,offset,limit}}; host inserts actual values. Enabled v1.3.1 requires independent_discovery with current native batch_measure handles for 4h/1h/15m, or documented exception. No final shortlist or trade plan.',schema(['markdown'],{'markdown':S,'tables':O,'evidence_handles':STRINGS,'specialist_review':{'type':'array','items':O},'independent_discovery':O})),
+'render_report':('Write C03_RESEARCH.md and the evidence receipt. Completed independent_discovery requires status=completed, method_or_query, material_findings and current evidence_handles. Bind shortlisted_symbols to comparative_decisions and supply no_investigation_reason when empty. Document a real evidence exception with status=exception and exception_reason. Use {{table:key}} with exact handle columns when useful.',schema(['markdown'],{'markdown':S,'tables':O,'evidence_handles':STRINGS,'specialist_review':{'type':'array','items':O},'independent_discovery':O})),
 }
 
 
@@ -229,7 +231,7 @@ def dispatch(research,msg,*,from_cli=False):
     method=msg.get('method');params=msg.get('params') or {}
     if method=='initialize':
         requested=params.get('protocolVersion');version=requested if requested in ('2024-11-05','2025-03-26','2025-06-18') else '2025-03-26'
-        return {'protocolVersion':version,'capabilities':{'tools':{}},'serverInfo':{'name':'openbot-c03','version':'1.4.0-rc7-dev5'}}
+        return {'protocolVersion':version,'capabilities':{'tools':{}},'serverInfo':{'name':'openbot-c03','version':'1.4.0-rc7-dev6'}}
     if method=='ping':return {}
     if method=='tools/list':return {'tools':[{'name':n,'description':d,'inputSchema':s,'input_schema':s} for n,(d,s) in TOOLS.items() if n not in RETIRED_TOOLS and n not in HIDDEN_COMPAT_TOOLS]}
     if method=='tools/call':

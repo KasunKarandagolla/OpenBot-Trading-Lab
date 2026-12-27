@@ -333,8 +333,8 @@ class SharedEvidenceHub:
                     levels.append(float(pos['stop_level']))
                 elif sat.get('stop_level') is not None:
                     levels.append(float(sat['stop_level']))
-                # WP06: Track proximity to protective stop and FINAL destination target (target_levels[-1]),
-                # not intermediate partial TP1 (which is served cleanly by 1s @miniTicker executed last).
+                # The lightweight executed last serves partial targets; only the
+                # stop and final destination drive high-frequency quote promotion.
                 t_list = sat.get('target_levels') or ()
                 if t_list:
                     try:
@@ -1000,7 +1000,12 @@ class SharedEvidenceHub:
                     'retained_observation_end_ms': existing.get('observation_end_ms'),
                 }
             if existing is not None and not tmeta['clock_inconsistent']:
-                existing.pop('recent_clock_inconsistent_ms', None)
+                if existing.get('clock_inconsistent'):
+                    # On a cold start, a bad first observation must not set
+                    # the chronological floor for the first valid price.
+                    existing = None
+                else:
+                    existing.pop('recent_clock_inconsistent_ms', None)
             if mark_index_only:
                 if existing is not None:
                     # RC6-V06: Update ONLY mark/index fields with independent timestamps & sources.
@@ -1027,7 +1032,15 @@ class SharedEvidenceHub:
                         tm_up = se.timing(existing['observation_end_ms'], existing['available_ms'], decision_ms=existing['available_ms'], now_ms=existing['available_ms'])
                         existing['delivery_latency_ms'] = tm_up['delivery_latency_ms']
                         existing['clock_inconsistent'] = tm_up['clock_inconsistent']
-                    if mark_advanced and ((not existing.get('bbo_genuine')) or (avail - int(existing.get('bbo_available_ms') or existing.get('available_ms') or 0)) > 5_000):
+                    # Between quote subscriptions a mark frame must not replace a
+                    # newer or recently received executed trade used by TP1 rules.
+                    last_obs = existing.get('last_observation_ms')
+                    last_basis = existing.get('last_price_basis')
+                    if mark_advanced and (
+                        last_basis == 'mark_reference'
+                        or last_obs is None
+                        or (obs >= last_obs and avail - last_obs > 5_000)
+                    ):
                         existing['last'] = float(mark if mark is not None else last)
                         existing['last_source'] = src_name
                         existing['last_price_basis'] = 'mark_reference'
@@ -1166,6 +1179,21 @@ class SharedEvidenceHub:
             if existing is None or obs >= int(existing['observation_end_ms']):
                 self._live_ticks[symbol] = rec
             else:
+                # Streams are independent. A quote can follow a newer mark
+                # frame on arrival and still advance its own observation.
+                if has_bbo and obs >= int(existing.get('bbo_observation_ms') or 0):
+                    existing.update(
+                        bid=float(bid), ask=float(ask), bbo_genuine=True,
+                        bbo_observation_ms=obs, bbo_available_ms=avail, bbo_source=src_name,
+                    )
+                if (
+                    not has_bbo and existing.get('last_price_basis') == 'mark_reference'
+                    and obs >= int(existing['observation_end_ms']) - 5_000 and avail - obs <= 5_000
+                ):
+                    existing.update(
+                        last=float(last), last_price_basis=last_basis, last_source=src_name,
+                        last_observation_ms=obs, last_available_ms=avail,
+                    )
                 if mark is not None and obs >= int(existing.get('mark_observation_ms') or 0):
                     existing['mark'] = float(mark)
                     existing['mark_genuine'] = True
@@ -1507,7 +1535,7 @@ class SharedEvidenceHub:
             cad_val, cad_src = self.funding_cadence(symbol)
         with self._lock:
             existing = self._funding_state.get(symbol)
-            if existing is not None and obs < int(existing['observation_end_ms']):
+            if obs > avail or (existing is not None and obs < int(existing['observation_end_ms'])):
                 return
             self._funding_state[symbol] = {
                 'symbol': symbol,
@@ -2721,6 +2749,11 @@ class V2MetricView:
                 else:
                     val = tk.get(field)
                 src_f = tk.get('bbo_source')
+            elif field == 'last':
+                obs_f = tk.get('last_observation_ms', tk.get('observation_end_ms', tk.get('ts_ms')))
+                avail_f = tk.get('last_available_ms', tk.get('available_ms', tk.get('ts_ms')))
+                val = tk.get('last')
+                src_f = tk.get('last_source')
             else:
                 obs_f = tk.get('observation_end_ms', tk.get('ts_ms'))
                 avail_f = tk.get('available_ms', tk.get('ts_ms'))
@@ -3744,6 +3777,10 @@ class Tier3ConsultationManager:
                         ):
                             return True, 'open_position_episode_dedup'
             else:
+                # A shared regime assessment or an imminent entry is a new
+                # decision episode even if an unrelated routine review just ran.
+                if prev_ep != episode_key and self._priority_for(prec, reason) == 'P1':
+                    return False, None
                 if prev_ep == episode_key and (now_ms - prev_ts) < max(cooldown, 1):
                     return True, 'episode_dedup_cooldown'
                 if cooldown > 0 and (now_ms - prev_ts) < cooldown:
@@ -3813,6 +3850,9 @@ class Tier3ConsultationManager:
         plan_obj = prec.get('plan') or {}
         sat = plan_obj.get('stops_and_targets') or {}
         if prec['state'] not in OPEN_POSITION_STATES:
+            expiry_ms = (plan_obj.get('clocks') or {}).get('entry_expiry_ts')
+            if type(expiry_ms) is int and now_ms >= expiry_ms:
+                hard_reasons.append('entry_expired_during_latency')
             inv_expr = plan_obj.get('invalidation_expr')
             metrics_map = {m['id']: m for m in (plan_obj.get('metrics') or ()) if isinstance(m, dict) and 'id' in m}
             inv_uses_closed_only = bool(
@@ -3820,7 +3860,9 @@ class Tier3ConsultationManager:
                 and compiler._expr_uses_capability_prefix(inv_expr, metrics_map, ('bar.', 'math.', 'v4.'))
                 and not compiler._expr_uses_capability_prefix(inv_expr, metrics_map, ('live.',))
             )
-            if (plan_obj.get('strategy_source') or {}).get('closed_invalidation'):
+            source = plan_obj.get('strategy_source') or {}
+            source_typed_invalidation = (source.get('typed_conditions') or {}).get('invalidation') is not None
+            if source.get('closed_invalidation') or source_typed_invalidation:
                 inv_uses_closed_only = True
                 if inv_expr is not None and engine.eval_expr(inv_expr, metrics_map, V2MetricView(self.hub), now_ms) is True:
                     hard_reasons.append('closed_bar_invalidation_confirmed_during_latency')
@@ -4003,6 +4045,21 @@ class Tier3ConsultationManager:
                     'validation': {'status': 'invalid_promotion_contract', 'errors': val_res['errors']},
                     'execution_authorized': False,
                 }
+            typed = (merged_plan.get('strategy_source') or {}).get('typed_conditions') or {}
+            if typed.get('invalidation') is not None or typed.get('readiness') is not None:
+                metrics = {metric['id']: metric for metric in merged_plan.get('metrics') or ()}
+                view = V2MetricView(self.hub)
+                required_verdicts = (
+                    ('invalidation', 'invalidation_expr', False),
+                    ('readiness', 'confirmation_expr', True),
+                )
+                for condition, expression, required in required_verdicts:
+                    if typed.get(condition) is not None and engine.eval_expr(merged_plan[expression], metrics, view, now) is not required:
+                        return {
+                            'applied': False,
+                            'validation': {'status': f'c04_{condition}_not_verified_at_promotion'},
+                            'execution_authorized': False,
+                        }
             sequence_status = self.hub.entry_sequence_status(merged_plan, now)
             if sequence_status is not None and not sequence_status['satisfied']:
                 return {
@@ -4790,6 +4847,15 @@ class Tier1Worker:
                     book = self.hub.latest_l2(symbol, now_ms=now_ms, max_age_ms=15_000) or book
         return book if isinstance(book, dict) else None
 
+    @staticmethod
+    def _executable_bbo_age(tk: Dict[str, Any], now_ms: int) -> Optional[int]:
+        if not tk.get('bbo_genuine') or tk.get('bid') is None or tk.get('ask') is None:
+            return None
+        obs, avail = tk.get('bbo_observation_ms'), tk.get('bbo_available_ms')
+        if type(obs) is not int or type(avail) is not int or not 0 < obs <= avail <= now_ms:
+            return None
+        return now_ms - obs
+
     def _execute_market_exit_with_liquidity(
         self,
         *,
@@ -4809,7 +4875,8 @@ class Tier1Worker:
         """Execute a market/stop/management exit respecting actual L2 filled_fraction & residual qty (WP1.3)."""
         plan = prec['plan']
         fees = sem.resolve_plan_fee_and_slippage(plan)
-        bbo_ok = (not force_synthetic) and bool(tk and tk.get('bbo_genuine') and tk.get('bid') is not None and tk.get('ask') is not None)
+        bbo_age = self._executable_bbo_age(tk or {}, now_ms)
+        bbo_ok = not force_synthetic and bbo_age is not None and bbo_age <= 15_000
         best_bid = float(tk['bid']) if bbo_ok else None
         best_ask = float(tk['ask']) if bbo_ok else None
         target_notional = float(pos['qty_remaining']) * float(requested_fraction) * float(price)
@@ -4890,16 +4957,8 @@ class Tier1Worker:
                 'checked_ms': now_ms,
             }
         # 1. Genuine executable BBO freshness
-        bbo_ok = False
-        bbo_age = None
-        if tk.get('bbo_genuine') and tk.get('bid') is not None and tk.get('ask') is not None:
-            b_obs = tk.get('bbo_observation_ms')
-            b_av = tk.get('bbo_available_ms')
-            if b_obs is not None and b_av is not None:
-                bt = se.timing(int(b_obs), int(b_av), decision_ms=now_ms, now_ms=now_ms)
-                bbo_age = bt.get('market_age_ms')
-                if bt.get('eligible_at_decision') is True and not bt.get('clock_inconsistent') and bbo_age is not None and 0 <= int(bbo_age) <= int(max_bbo_age_ms):
-                    bbo_ok = True
+        bbo_age = self._executable_bbo_age(tk, now_ms)
+        bbo_ok = bbo_age is not None and bbo_age <= max_bbo_age_ms
         # 2. Genuine mark reference freshness
         mark_ok = False
         mark_age = None
@@ -5572,7 +5631,8 @@ class Tier1Worker:
                 and compiler._expr_uses_capability_prefix(minv_expr, mmetrics, ('bar.', 'math.', 'v4.'))
                 and not compiler._expr_uses_capability_prefix(minv_expr, mmetrics, ('live.',))
             )
-            minv_uses_closed_only |= bool((mplan.get('strategy_source') or {}).get('closed_invalidation'))
+            source = mplan.get('strategy_source') or {}
+            minv_uses_closed_only |= bool(source.get('closed_invalidation') or (source.get('typed_conditions') or {}).get('invalidation') is not None)
             minv_lv = (mplan.get('stops_and_targets') or {}).get('invalidation_level')
             minv_hard_wick = (mplan.get('stops_and_targets') or {}).get('hard_wick_invalidation_level')
             eff_minv_px_lv = minv_hard_wick if minv_uses_closed_only else minv_lv
@@ -5703,8 +5763,10 @@ class Tier1Worker:
                 and compiler._expr_uses_capability_prefix(inv_expr, metrics_map, ('bar.', 'math.', 'v4.'))
                 and not compiler._expr_uses_capability_prefix(inv_expr, metrics_map, ('live.',))
             )
-            source_closed_invalidation = bool((plan.get('strategy_source') or {}).get('closed_invalidation'))
-            inv_uses_closed_only |= source_closed_invalidation
+            source = plan.get('strategy_source') or {}
+            typed_conditions = source.get('typed_conditions') or {}
+            source_invalidation = bool(source.get('closed_invalidation') or typed_conditions.get('invalidation') is not None)
+            inv_uses_closed_only |= source_invalidation
             can_eval_inv_ast = bool(
                 inv_expr is not None
                 and (price is not None or inv_uses_closed_only)
@@ -5812,7 +5874,7 @@ class Tier1Worker:
             conf_mode = str(ep.get('confirmation_mode') or 'mandatory').lower()
             sequence_status = self.hub.entry_sequence_status(plan, now)
             sequence_ok = sequence_status is None or sequence_status['satisfied']
-            invalidation_available = not source_closed_invalidation or inv_ast is False
+            invalidation_available = not source_invalidation or inv_ast is False
             confirmation_ok = conf_val is True or conf_mode == 'advisory'
             entry_gates_ok = sequence_ok and invalidation_available and confirmation_ok
             # Emit authored wake immediately only when the plan is NOT undergoing its initial activation transition.
@@ -5828,9 +5890,18 @@ class Tier1Worker:
             wo_flag_key = f'working_order:{pid}'
             wo_flag = self.store.get_meta(wo_flag_key) or {} if prec['state'] == 'SIM_ORDER_SUBMITTED' else {}
             if prec['state'] == 'SIM_ORDER_SUBMITTED':
+                # Preserve existing booked exposure and its reservation. Pause
+                # new simulated fills while other open exposure is unobservable.
+                if prot_degraded_mode['active'] and 'protection_pause_ms' not in wo_flag:
+                    wo_flag['protection_pause_ms'] = prot_degraded_mode['since_ms']
+                    self.store.set_meta(wo_flag_key, wo_flag, ts_ms=now)
+                elif not prot_degraded_mode['active'] and 'protection_pause_ms' in wo_flag:
+                    wo_flag.pop('protection_pause_ms')
+                    wo_flag['protection_resumed_ms'] = now
+                    self.store.set_meta(wo_flag_key, wo_flag, ts_ms=now)
                 # Pause once on a mandatory gate loss. On recovery, ignore
                 # bars printed during the paused interval, including across restart.
-                guarded_plan = sequence_status is not None or source_closed_invalidation
+                guarded_plan = sequence_status is not None or source_invalidation or typed_conditions.get('readiness') is not None
                 gate_was_blocked = bool(wo_flag.get('strategy_gate_blocked'))
                 if guarded_plan and not entry_gates_ok and not gate_was_blocked:
                     wo_flag['strategy_gate_blocked'] = True
@@ -5965,6 +6036,7 @@ class Tier1Worker:
                     order_type = sz.get('order_type', 'limit')
                     stop_lv = (plan.get('stops_and_targets') or {}).get('stop_level') or (plan.get('stops_and_targets') or {}).get('invalidation_level')
                     if order_type in ('limit', 'stop_limit'):
+                        protection_pause = None
                         lim_px = sem.resting_price(plan, prec['direction']) or float(ep['region_high'] if prec['direction'] == 'long' else ep['region_low'])
                         wo_key = f'working_order:{prec["plan_id"]}'
                         wo = self.store.get_meta(wo_key) or {}
@@ -6000,7 +6072,8 @@ class Tier1Worker:
                                 continue
                             lim_px = float(wo['working_limit_price'])
                             notional = float(wo.get('working_notional_usd') or notional)
-                            if ep.get('allow_elastic_repricing') is True and order_type == 'limit':
+                            protection_pause = wo.get('protection_pause_ms')
+                            if ep.get('allow_elastic_repricing') is True and order_type == 'limit' and protection_pause is None:
                                 tk_sym = self.hub.latest_tick(prec['symbol']) or {}
                                 reprice_px = price if price is not None else (float(tk_sym['last']) if tk_sym.get('last') is not None else None)
                                 if reprice_px is None:
@@ -6138,12 +6211,33 @@ class Tier1Worker:
                         # Candidate executed bars from independent hub bar history (never evicted by quote churn!)
                         hub_bars = self.hub.bar_history(prec['symbol'], '1m', closed_only=False)
                         # Only accept bars with real executed OHLC evidence (never quote_only)
-                        cand_bars = [b for b in hub_bars if b.get('evidence_kind') != 'quote_only']
-                        if not cand_bars and isinstance(tick_bar, dict) and tick_bar.get('evidence_kind') != 'quote_only':
+                        cand_bars = [
+                            b for b in hub_bars
+                            if b.get('evidence_kind') != 'quote_only'
+                            and 0 < b['observation_end_ms'] <= b['available_ms'] <= now
+                        ]
+                        if not cand_bars and price is not None and isinstance(tick_bar, dict) and tick_bar.get('evidence_kind') != 'quote_only':
                             cand_bars = [tick_bar]
+                        if protection_pause is not None:
+                            # Pre-pause evidence may settle an earlier simulated
+                            # fill. A bar learned during the outage cannot.
+                            cand_bars = [
+                                b for b in cand_bars
+                                if type(b.get('observation_end_ms')) is int
+                                and type(b.get('available_ms')) is int
+                                and 0 < b['observation_end_ms'] <= b['available_ms'] < protection_pause
+                            ]
+                            if not cand_bars or (order_type == 'stop_limit' and wo.get('stop_triggered_ms') is None):
+                                actions.append({'plan_id': prec['plan_id'], 'symbol': prec['symbol'],
+                                                'action': 'ENTRY_BLOCKED_PROTECTION_DEGRADED'})
+                                continue
 
                         # F-01: Stop-limit trigger semantics — must trigger stop_trigger_price BEFORE limit fill!
-                        eligibility_floor = int(wo.get('strategy_gate_resumed_ms') or wo['activated_ms'])
+                        eligibility_floor = max(
+                            int(wo['activated_ms']),
+                            int(wo.get('strategy_gate_resumed_ms') or 0),
+                            int(wo.get('protection_resumed_ms') or 0),
+                        )
                         effective_activation_ms = max(int(wo['activated_ms']), eligibility_floor)
                         if order_type == 'stop_limit':
                             trig_px = wo.get('stop_trigger_price')
@@ -6218,7 +6312,10 @@ class Tier1Worker:
                             continue
                         fees_m = sem.resolve_plan_fee_and_slippage(plan)
                         tk_m = self.hub.latest_tick(prec['symbol']) or {}
-                        bbo_m_ok = bool(tk_m.get('bbo_genuine')) and tk_m.get('bid') is not None and tk_m.get('ask') is not None
+                        quote_age = self._executable_bbo_age(tk_m, now)
+                        max_quote_age = ep.get('max_bbo_age_ms')
+                        max_quote_age = max_quote_age if type(max_quote_age) is int and max_quote_age >= 0 else 15_000
+                        bbo_m_ok = quote_age is not None and quote_age <= max_quote_age
                         mres = shadow_mod.compute_market_fill_price(
                             direction=prec['direction'] or 'long', is_entry=True, reference_price=price,
                             notional_usd=notional,

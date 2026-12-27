@@ -323,6 +323,7 @@ def plan_compilation_batches(
                     'live_output_dir': handover.get('live_output_dir'),
                     'live_handles': list(handover.get('live_handles') or ()),
                     'regime_context': copy.deepcopy(shared_regime_context or {}),
+                    'research_regime_context': copy.deepcopy(handover.get('research_regime_context')),
                     'surviving_plans_summary': copy.deepcopy(surviving_plans_summary or []),
                     'portfolio_risk_capacity': copy.deepcopy(portfolio_risk_capacity),
                 },
@@ -505,7 +506,7 @@ def validate_plan_v2(
             if closed is not None and (not isinstance(closed, dict) or set(closed) != {'symbol', 'lane', 'level', 'direction'}):
                 err('strategy_source.closed_invalidation', 'invalid inherited closed-bar boundary')
             else:
-                errors.extend(_closed_invalidation_errors(plan, metrics_map, closed))
+                errors.extend(_source_condition_errors(plan, metrics_map, source))
     if isinstance(wakes, dict) and wakes.get('trigger_expr') is not None:
         try:
             ws1.expression(wakes['trigger_expr'], metrics_map, 'wake_triggers.trigger_expr', count)
@@ -751,14 +752,16 @@ def render_capability_reference_card() -> str:
         "  * `l2.rt_slippage_bps` (`lane: null`, `params: {notional_usd}`), `snapshot.depth_impact_bps` (`lane: null`, `params: {side, notional_quote, depth_limit}`).\n"
         "- Plan state (`lane: null`): `plan.remaining_r_ratio`, `plan.distance_to_entry_bps`.\n"
         "- Expression AST nodes (Kleene 3-valued; canonical decimal strings without trailing `.0`): `all`, `any`, `not`, `cmp` (`gt|gte|lt|lte|eq`), `between`, `cross` (closed lane), `consecutive_bars` (`metric`, `op`, `value`, `count` in 2..16; supported on closed `bar.*`, closed-bar `math.*`, and windowed `v4.*`; rejected on `live.*`/`snapshot.*`/`l2.*`/`plan.*`/`math.oi_change_fraction`), `after` (`at_ms`).\n"
+        "- `between` example: {\"kind\":\"between\",\"metric\":\"price\",\"low\":\"98\",\"high\":\"102\",\"inclusive_low\":true,\"inclusive_high\":true}. The metric ID must be declared.\n"
+        "- `entry_policy.style`: `limit`, `confirmation`, `breakout_acceptance`, `retest`, `staged`, or `adaptive`. Order types are separate.\n"
         "- Semantic Fidelity Rules (no mandatory indicators; preserve professional discretion):\n"
-        "  1. Closed-bar discipline: when C04 specifies `observation_type: 'closed_bar'`, every invalidation path must preserve the exact instrument, timeframe and level using `bar.close`. Any catastrophic wick guard is a separate protective field.\n"
+        "  1. Preserve each authored typed invalidation alternative, instrument, source, timeframe, age, strictness, and level. For a closed bar use `bar.close`. Keep optional catastrophic wick protection separate.\n"
         "  2. Separate Entry Band vs Confirmation: `entry_policy.region_low/high` + `limit_price` govern price eligibility; NEVER duplicate `[region_low, region_high]` inside `confirmation_expr`.\n"
         "  3. Explicit windows & requirement: thesis-defining `v4.*`/`snapshot.*`/`l2.*` gates should specify `params.window_ms` and `required: true` (or declare `confirmation_mode: 'advisory'`).\n"
         "  4. Elastic repricing economics: enable `allow_elastic_repricing: true` only if repricing within `elastic_tolerance` remains above `min_remaining_r_ratio`.\n"
         "  5. Individualized clocks & priority: tailor `entry_expiry_ts`, `reassessment_deadline_ts`, and `position_management_horizon_ts` per thesis; assign distinct integer `priority_rank` (1 = highest) to competing `prepare` plans.\n"
         "  6. Adaptive authority: author `worker_autonomy` (`contradiction_reassess_ms`, `wake_on_reprice_defer: false`) and `fallback_behavior` cleanly.\n"
-        "  7. Select the exact C04 `scenario_id` for a multi-scenario prepare. The host preserves its `entry_sequence` in `strategy_source`; neither copy it into simultaneous predicates nor echo or edit `strategy_source`."
+        "  7. Use exact source `opportunity_id` and `scenario_id`. Preserve mandatory C04 readiness, including closed-bar guards. A filled price band or inverse invalidation is not confirmation. Where an essential professional or event condition has no executable equivalent, select `monitor_only` and state what must be checked. The host inherits `strategy_source` and any ordered `entry_sequence`; do not echo or edit them."
     )
 
 
@@ -804,6 +807,126 @@ def _source_invalidation(opportunity, scenario):
         'symbol': opportunity.get('symbol'), 'lane': source.get('lane'), 'level': source.get('level'),
         'direction': (scenario or {}).get('direction') or opportunity.get('direction'),
     }
+
+
+def _condition_signature(node, metrics=None):
+    """Compare C04 typed conditions to C05 predicates, independent of metric IDs."""
+    if not isinstance(node, dict):
+        return None
+    kind = node.get('kind')
+    if metrics is not None and kind == 'between':
+        lo = _condition_signature({'kind': 'cmp', 'metric': node.get('metric'), 'value': node.get('low'),
+                                   'op': 'gte' if node.get('inclusive_low') is True else 'gt'}, metrics)
+        hi = _condition_signature({'kind': 'cmp', 'metric': node.get('metric'), 'value': node.get('high'),
+                                   'op': 'lte' if node.get('inclusive_high') is True else 'lt'}, metrics)
+        return ('all', frozenset((lo, hi))) if lo is not None and hi is not None else None
+    if kind in ('all', 'any'):
+        children = [_condition_signature(child, metrics) for child in node.get('conditions' if metrics is None else 'children') or ()]
+        if not children or None in children:
+            return None
+        members = frozenset(member for child in children for member in (child[1] if child[0] == kind else (child,)))
+        return next(iter(members)) if len(members) == 1 else (kind, members)
+    if metrics is None and kind == 'price':
+        # C04 live_snapshot is not bound to a specific C05 quote basis.
+        capability = 'bar.close' if node.get('observation_type') == 'closed_bar' else None
+        symbol, lane, age, level = (node.get(k) for k in ('symbol', 'lane', 'max_age_ms', 'level'))
+    elif metrics is not None and kind == 'cmp':
+        metric_id = node.get('metric')
+        m = metrics.get(metric_id, {}) if isinstance(metric_id, str) else {}
+        if m.get('required') is not True:
+            return None
+        capability, symbol, lane, age = (m.get(k) for k in ('capability', 'symbol', 'lane', 'max_age_ms'))
+        level = node.get('value')
+    else:
+        return None
+    op = node.get('op')
+    if (capability != 'bar.close' or not isinstance(symbol, str)
+            or (lane is not None and not isinstance(lane, str)) or type(age) is not int or age <= 0
+            or op not in ('gt', 'gte', 'lt', 'lte', 'eq')):
+        return None
+    try:
+        price = Decimal(str(level))
+    except (InvalidOperation, ValueError):
+        return None
+    if not price.is_finite():
+        return None
+    return ('price', capability, symbol, lane, age, op, price)
+
+
+def _signature_includes_closed_boundary(signature, closed):
+    if signature[0] in ('all', 'any'):
+        return any(_signature_includes_closed_boundary(child, closed) for child in signature[1])
+    _, cap, symbol, lane, _, op, level = signature
+    expected_ops = ('gt', 'gte') if closed.get('direction') == 'short' else ('lt', 'lte')
+    return (cap == 'bar.close' and symbol == closed.get('symbol') and lane == closed.get('lane')
+            and op in expected_ops and (closed.get('level') is None or level == Decimal(str(closed['level']))))
+
+
+def _source_condition_errors(plan, metrics, source):
+    typed = source.get('typed_conditions') or {}
+    closed = source.get('closed_invalidation')
+    if not isinstance(typed, dict):
+        return [{'path': 'strategy_source.typed_conditions', 'message': 'invalid inherited conditions'}]
+    if not typed:
+        return _closed_invalidation_errors(plan, metrics, closed)
+    errors = []
+    preparing = plan.get('disposition') == 'prepare'
+    invalidation = typed.get('invalidation')
+    expected = _condition_signature(invalidation)
+    inv_expr = plan.get('invalidation_expr')
+    if expected is not None:
+        if (preparing or inv_expr is not None) and _condition_signature(inv_expr, metrics) != expected:
+            errors.append({
+                'path': 'invalidation_expr',
+                'message': '[c04_invalidation_unmapped] preserve all C04 alternatives with exact source, operator, timeframe and maximum age',
+            })
+        if preparing and closed is not None and not _signature_includes_closed_boundary(expected, closed):
+            errors.append({
+                'path': 'disposition',
+                'message': '[c04_invalidation_conflict] typed C04 invalidation omits the selected scenario closed boundary; clarify at C04 or monitor_only',
+            })
+    elif invalidation is not None and (preparing or inv_expr is not None):
+        errors.append({
+            'path': 'disposition' if preparing else 'invalidation_expr',
+            'message': '[c04_invalidation_requires_review] use monitor_only and review the source condition without substituting a terminal predicate',
+        })
+    else:
+        errors.extend(_closed_invalidation_errors(plan, metrics, closed))
+
+    readiness = typed.get('readiness')
+    if preparing and readiness is not None:
+        expected = _condition_signature(readiness)
+        expr = plan.get('confirmation_expr')
+        actual = _condition_signature(expr, metrics)
+        same = expected is not None and expected == actual
+        # Additional confirmation conjuncts may be stronger, but may not replace
+        # a required term or allow an alternative path around the authored gate.
+        if expected is not None and not same and isinstance(expr, dict) and expr.get('kind') == 'all':
+            terms = set()
+            for child in expr.get('children') or ():
+                term = _condition_signature(child, metrics)
+                if term is not None:
+                    terms.update(term[1] if term[0] == 'all' else (term,))
+            same = set(expected[1] if expected[0] == 'all' else (expected,)) <= terms
+        policy = plan.get('entry_policy')
+        advisory = isinstance(policy, dict) and policy.get('confirmation_mode') == 'advisory'
+        if not same or advisory:
+            errors.append({
+                'path': 'confirmation_expr' if expected is not None else 'disposition',
+                'message': ('[c04_readiness_unmapped] preserve the authored mandatory C04 readiness branch or use monitor_only'
+                            if expected is not None else
+                            '[c04_readiness_requires_review] unresolved professional/event confirmation cannot arm a plan; use monitor_only'),
+            })
+    expiry = typed.get('expiry')
+    if isinstance(expiry, dict) and expiry.get('kind') == 'clock_at_or_after':
+        deadline = expiry.get('at_ms')
+        clocks = plan.get('clocks')
+        expiry_ms = clocks.get('entry_expiry_ts') if isinstance(clocks, dict) else None
+        if type(deadline) is int and type(expiry_ms) is int and expiry_ms > deadline:
+            errors.append({'path': 'clocks.entry_expiry_ts', 'message': 'cannot outlive the authored C04 thesis expiry'})
+    elif expiry is not None and preparing:
+        errors.append({'path': 'disposition', 'message': '[c04_expiry_requires_review] use monitor_only for a non-clock expiry'})
+    return errors
 
 
 def _closed_invalidation_errors(plan, metrics, source):
@@ -858,7 +981,8 @@ def _inherit_strategy_source(proposal, opportunity, context):
         return proposal
     scenario = _selected_scenario(proposal, opportunity)
     thesis = opportunity.get('thesis')
-    if scenario or thesis or opportunity.get('scenarios'):
+    typed_conditions = (scenario or {}).get('conditions') or opportunity.get('conditions')
+    if scenario or thesis or opportunity.get('scenarios') or typed_conditions:
         authored_ms = context.get('decision_ms')
         published_ms = context.get('c04_published_ms')
         start_ms = max(authored_ms, published_ms) if type(authored_ms) is int and type(published_ms) is int else authored_ms
@@ -874,6 +998,17 @@ def _inherit_strategy_source(proposal, opportunity, context):
             'closed_invalidation': _source_invalidation(opportunity, scenario),
             'entry_sequence': copy.deepcopy((scenario or {}).get('entry_sequence')),
         }
+        if isinstance(typed_conditions, dict) and any(typed_conditions.get(key) is not None for key in ('readiness', 'invalidation', 'expiry')):
+            proposal['strategy_source']['typed_conditions'] = copy.deepcopy(typed_conditions)
+        if opportunity.get('research_lineage') is not None:
+            proposal['strategy_source']['research_lineage'] = copy.deepcopy(opportunity['research_lineage'])
+        if context.get('research_regime_context') is not None:
+            proposal['strategy_source']['research_regime_context'] = copy.deepcopy(context['research_regime_context'])
+        entry = (scenario or {}).get('entry_region') or {}
+        if isinstance(entry.get('condition'), str):
+            proposal['strategy_source']['entry_condition'] = entry['condition']
+        if opportunity.get('c05_obligations'):
+            proposal['strategy_source']['c05_obligations'] = copy.deepcopy(opportunity['c05_obligations'])
     return proposal
 
 
@@ -939,8 +1074,12 @@ def check_c04_semantic_fidelity(
     override_reason = str(plan.get('semantic_override_reason') or plan.get('invalidation_override_reason') or '').strip()
 
     if isinstance(opportunity, dict) and 'strategy_source' not in plan:
-        source = _source_invalidation(opportunity, _selected_scenario(plan, opportunity))
-        errors.extend(_closed_invalidation_errors(plan, metrics_map, source))
+        scenario = _selected_scenario(plan, opportunity)
+        source = {
+            'closed_invalidation': _source_invalidation(opportunity, scenario),
+            'typed_conditions': (scenario or {}).get('conditions') or opportunity.get('conditions'),
+        }
+        errors.extend(_source_condition_errors(plan, metrics_map, source))
 
     # 2. Entry band conflated inside confirmation_expr (4.15): prevents WLDUSDT 139x false confirmation_contradicted blocks
     if plan.get('disposition') == 'prepare' and plan.get('confirmation_expr') is not None:

@@ -1290,41 +1290,60 @@ class C03BoundedClient(core.BoundedClient):
     def get(self, path, params=None, tag='', *, priority='normal'):
         import copy as _copy
         eff_params = params or {}
-        key = self._inflight_key(path, eff_params)
+        priority = str(priority or 'normal').lower()
+        # Different budget classes must be able to admit their own request.
+        # In particular, normal exhaustion must not consume a protective
+        # caller's opportunity to use critical or emergency capacity.
+        key = (*self._inflight_key(path, eff_params), priority)
+        self._meta_local.cache_meta = None
+        self._meta_local.last_retrieved_ms = None
         slot = None
         is_leader = False
         with self._inflight_lock:
             existing = self._inflight_gets.get(key)
             if existing is not None:
                 slot = existing
+                slot['shared'] = True
                 self.inflight_dedup_hits += 1
             else:
-                slot = {'ev': threading.Event(), 'ok': False, 'res': None, 'err': None}
+                slot = {'ev': threading.Event(), 'res': None, 'err': None, 'retrieved_ms': None, 'shared': False}
                 self._inflight_gets[key] = slot
                 is_leader = True
         if not is_leader:
-            slot['ev'].wait(timeout=30.0)
-            if slot['ok']:
-                return _copy.deepcopy(slot['res'])
+            if not slot['ev'].wait(timeout=30.0):
+                raise TimeoutError(f'in-flight request timed out: {path}')
             if slot['err'] is not None:
                 raise slot['err']
+            retrieved_ms = slot['retrieved_ms']
+            self._meta_local.last_retrieved_ms = retrieved_ms
+            self._meta_local.cache_meta = {
+                'path': path, 'retrieved_ms': retrieved_ms, 'cache_hit': True,
+                'inflight_shared': True, 'hit_ms': int(time.time() * 1000),
+            }
+            return _copy.deepcopy(slot['res'])
         prev = getattr(self._req_priority, 'value', 'normal')
-        self._req_priority.value = str(priority or 'normal').lower()
+        self._req_priority.value = priority
         try:
             res = super().get(path, eff_params, tag=tag)
-            if is_leader:
-                slot['ok'] = True
-                slot['res'] = res
+            retrieved_ms = self.last_retrieved_ms() or int(time.time() * 1000)
+            self._meta_local.last_retrieved_ms = retrieved_ms
+            slot['retrieved_ms'] = retrieved_ms
+            slot['res'] = res
             return res
         except BaseException as exc:
-            if is_leader:
-                slot['err'] = exc
+            slot['err'] = exc
             raise
         finally:
             self._req_priority.value = prev
-            if is_leader:
-                with self._inflight_lock:
-                    self._inflight_gets.pop(key, None)
+            with self._inflight_lock:
+                self._inflight_gets.pop(key, None)
+            try:
+                if slot['shared'] and slot['err'] is None:
+                    slot['res'] = _copy.deepcopy(slot['res'])
+            except BaseException as exc:
+                slot['err'] = exc
+                raise
+            finally:
                 slot['ev'].set()
 
     def budget_status(self, now_s=None):

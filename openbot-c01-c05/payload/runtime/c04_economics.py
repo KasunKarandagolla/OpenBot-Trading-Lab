@@ -559,7 +559,8 @@ def _evaluate_single_scenario(sc):
 
     notional_usd = number(sc['notional_usd'], 'notional_usd', positive=True) if sc.get('notional_usd') is not None else None
     max_risk_usd = number(sc['max_dollar_risk_usd'], 'max_dollar_risk_usd', positive=True) if sc.get('max_dollar_risk_usd') is not None else None
-    funding_bps = carry_info['cost_bps'] if carry_info is not None else (number(sc['funding_bps'], 'funding_bps') if sc.get('funding_bps') is not None else 0.0)
+    funding_bps = carry_info['cost_bps'] if carry_info is not None else (number(sc['funding_bps'], 'funding_bps') if sc.get('funding_bps') is not None else None)
+    after_partial_stop = number(sc['after_partial_stop'], 'after_partial_stop', positive=True) if sc.get('after_partial_stop') is not None else None
 
     sem_econ = None
     if target_prices:
@@ -575,11 +576,14 @@ def _evaluate_single_scenario(sc):
             maker_bps=maker_bps,
             taker_bps=taker_bps,
             slippage_bps=slip_one_way_bps,
-            funding_bps=funding_bps,
+            funding_bps=funding_bps if funding_bps is not None else 0.0,
+            after_partial_stop=after_partial_stop,
         )
         sem_econ['stop_source'] = stop_source
         sem_econ['entry_source'] = intended_source
         sem_econ['slippage_basis'] = slip_basis
+        sem_econ['funding_basis'] = 'assumed_sensitivity' if funding_bps is not None else 'excluded_unknown'
+        sem_econ['assumed_funding_bps'] = funding_bps
         sem_econ['verified_account_fees'] = None
         if max_risk_usd is not None and sem_econ.get('risk_per_unit_net') and sem_econ['risk_per_unit_net'] > 0:
             max_qty = max_risk_usd / sem_econ['risk_per_unit_net']
@@ -613,7 +617,8 @@ def _evaluate_single_scenario(sc):
                     maker_bps=maker_bps,
                     taker_bps=taker_bps,
                     slippage_bps=slip_one_way_bps,
-                    funding_bps=funding_bps,
+                    funding_bps=funding_bps if funding_bps is not None else 0.0,
+                    after_partial_stop=after_partial_stop,
                 )
                 comparative.append({'label': str(ce.get('label') or f'{ce_role}@{ce_px}'), 'entry_role': ce_role, 'economics': ce_econ})
         else:
@@ -640,7 +645,8 @@ def _evaluate_single_scenario(sc):
                     maker_bps=maker_bps,
                     taker_bps=taker_bps,
                     slippage_bps=slip_one_way_bps,
-                    funding_bps=funding_bps,
+                    funding_bps=funding_bps if funding_bps is not None else 0.0,
+                    after_partial_stop=after_partial_stop,
                 )
                 comparative.append({'label': lbl, 'entry_role': role, 'economics': ce_econ})
 
@@ -650,7 +656,7 @@ def _evaluate_single_scenario(sc):
         for tmeta, leg in zip(target_items, sem_econ['legs']):
             target_scenarios.append({**tmeta, **leg})
 
-    return {
+    result = {
         'id': sid,
         'symbol': symbol,
         'status': 'ok',
@@ -675,6 +681,15 @@ def _evaluate_single_scenario(sc):
         'verified_account_fees': None,
         'scoring_applied': False,
     }
+    if sc.get('max_chase_level') is not None and sc.get('reference_price') is not None:
+        chase = number(sc['max_chase_level'], 'max_chase_level', positive=True)
+        price = number(sc['reference_price'], 'reference_price', positive=True)
+        result['reachability_sensitivity'] = {
+            'reference_price': price, 'max_chase_level': chase,
+            'beyond_chase_at_reference': direction_sign(direction) * (price - chase) > 0,
+            'scope': 'supplied_reference_only_recheck_eligible_evidence_at_activation',
+        }
+    return result
 
 
 def evaluate_scenarios_batch(scenarios):

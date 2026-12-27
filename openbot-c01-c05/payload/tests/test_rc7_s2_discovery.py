@@ -10,6 +10,7 @@ from unittest.mock import patch
 from test_c03 import bars, core, dispatch, prepare_manifest, Research
 from test_rc7_s1_compound_failure import _compound_plan, rt_mod, worker_mod
 
+from c01_c02_context import compact_c02_context, validate_c03_lens_lineage
 import opportunity_discovery as discovery
 import dynamic_discovery as dynamic
 from active_research_lock import acquire_lease, release_lease
@@ -77,6 +78,38 @@ class ComparativeDiscoveryTests(unittest.TestCase):
                             if r["symbol"] == "ALTUSDT" and r["lane"] == "1h")
             self.assertIn("value_interaction", enriched["nominations"])
             self.assertEqual(supplemental["family_coverage"]["1h"]["value_interaction"]["eligible"], 1)
+            flow_start = cutoff + 1 - core.IV_MS["1h"]
+            flow = research.store.put([{
+                "symbol": "ALTUSDT", "status": "evaluated",
+                "source_class": "collector_v4_binance_usdm_aggtrade",
+                "availability_known": True, "availability_ms": cutoff + 2,
+                "start_ms": flow_start, "end_ms": cutoff + 1,
+                "observed_minutes": 60, "expected_minutes": 60, "proof_sha256": "2"*64,
+                "first_open_display": 107, "last_close_display": 108, "delta_fraction": [-18, 60],
+            }], research.provenance("collector_cards", arguments={
+                "lane": "flow", "start_ms": flow_start, "end_ms": cutoff + 1,
+            }))
+            with_flow = research.opportunity_discovery(profile_handle=profile["handle"], flow_handles=[flow["handle"]])
+            self.assertEqual(with_flow["family_coverage"]["1h"]["flow_price_divergence"]["nominated"], 1)
+            self.assertEqual(with_flow["family_coverage"]["4h"]["flow_price_divergence"]["nominated"], 0)
+            flow_row = next(r for r in research.store.load(with_flow["handle"])["rows"]
+                            if r["symbol"] == "ALTUSDT" and r["lane"] == "1h")
+            self.assertEqual(flow_row["nominations"]["flow_price_divergence"]["direction"], "undetermined")
+            anticipation = {"lenses": [{"lens_id": "flow_stall", "falsifier": "price follows executed aggression"}]}
+            witness = {"symbol": "ALTUSDT", "lane": "1h", "family": "flow_price_divergence",
+                       "evidence_handle": with_flow["handle"]}
+            handover = {
+                "c02_context": compact_c02_context(anticipation, "a"*64),
+                "c02_lens_dispositions": [{"lens_id": "flow_stall", "disposition": "investigated_supported", "witness": witness}],
+                "priority": [{"symbol": "ALTUSDT", "source_lens_ids": ["flow_stall"]}], "reserve": [],
+            }
+            lineage = dict(anticipation=anticipation, source_sha256="a"*64,
+                           evidence=research.evidence, store=research.store, comparative_handle=with_flow["handle"])
+            self.assertEqual(validate_c03_lens_lineage(handover, **lineage)["attributed_items"], 1)
+            with self.assertRaisesRegex(ValueError, "no matching symbol/lane/family nomination"):
+                validate_c03_lens_lineage(dict(handover, c02_lens_dispositions=[
+                    dict(handover["c02_lens_dispositions"][0], witness=dict(witness, lane="4h"))
+                ]), **lineage)
             decision = {
                 "symbol": "ALTUSDT", "disposition": "defer", "reason": "displayed depth missing",
                 "alternative": "benchmark-relative move may extend or fail", "evidence_handles": [handle],
@@ -88,6 +121,8 @@ class ComparativeDiscoveryTests(unittest.TestCase):
             audit = proof["independent_discovery"]["audit"]
             self.assertEqual(audit["comparative_population"]["eligible_symbols"], 3)
             self.assertEqual(audit["comparative_decisions"][0]["disposition"], "defer")
+            with self.assertRaisesRegex(ValueError, "shortlisted leads missing comparative disposition"):
+                research.render_report("An omitted lead.", independent_discovery=dict(record, shortlisted_symbols=["UNKNOWNUSDT"]))
 
     def test_collector_precision_and_quality_carry_forward(self):
         card = dict(status="evaluated", source_class="collector_v4_binance_usdm_aggtrade",

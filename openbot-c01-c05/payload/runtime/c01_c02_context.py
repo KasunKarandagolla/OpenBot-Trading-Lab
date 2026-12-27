@@ -411,6 +411,16 @@ def validate_c03_independent_discovery(record, *, evidence=None, store=None, com
             )
             if not audit['comparative_decisions'] and not _text(record.get('no_investigation_reason')):
                 raise ValueError('empty comparison requires no_investigation_reason')
+            shortlist = record.get('shortlisted_symbols')
+            if shortlist is not None:
+                compared = {item['symbol'] for item in audit['comparative_decisions']}
+                if (not isinstance(shortlist, list) or len(shortlist) > 48 or
+                        any(not isinstance(symbol, str) for symbol in shortlist) or len(set(shortlist)) != len(shortlist)):
+                    raise ValueError('shortlisted_symbols must list up to 48 distinct material leads')
+                missing = set(shortlist) - compared
+                if missing:
+                    raise ValueError(f"shortlisted leads missing comparative disposition: {', '.join(sorted(missing))}")
+                audit['shortlisted_symbols'] = sorted(shortlist)
         except (OSError, ValueError, TypeError, KeyError) as exc:
             errors.append(str(exc))
             audit.update(valid=False, coverage_verified=False)
@@ -625,8 +635,8 @@ def validate_c02_lens_dispositions(lenses, dispositions):
             raise ValueError('lens disposition must be object')
         lid = d.get('lens_id')
         disp = d.get('disposition')
-        if not _text(lid):
-            raise ValueError('lens_id required in disposition')
+        if not _text(lid) or lid not in lens_ids or lid in disp_map:
+            raise ValueError('lens disposition requires a unique known lens_id')
         if disp not in C02_LENS_DISPOSITIONS:
             raise ValueError(f'invalid C02 lens disposition: {disp!r}')
         if disp == 'subsumed' and not _text(d.get('referenced_investigation')):
@@ -640,6 +650,66 @@ def validate_c02_lens_dispositions(lenses, dispositions):
         'missing_lens_ids': missing,
         'basis_outage_censors_lenses': False,
     }
+
+
+def compact_c02_context(anticipation, source_sha256):
+    """A contextual reference to the sealed C02 artifact, with no executable semantics."""
+    return {
+        'source_sha256': source_sha256,
+        'regime_summary': anticipation.get('status_rationale'),
+        'regime_condition': anticipation.get('cross_lens_correlation_stress'),
+        'lenses': {
+            lens['lens_id']: {key: lens.get(key) for key in ('falsifier', 'uncertainty', 'c01_evidence_refs')}
+            for lens in anticipation.get('lenses', [])
+        },
+    }
+
+
+def validate_c03_lens_lineage(handover, *, anticipation, source_sha256, evidence, store, comparative_handle=None):
+    """Prove claimed discovery lineage against the sealed lens and an exact nominated row."""
+    context = handover.get('c02_context')
+    attributed = [item for tier in ('priority', 'reserve') for item in handover[tier]
+                  if item.get('source_lens_ids')]
+    if context is None and not attributed:
+        return None  # Legacy handovers did not claim structured C02 lineage.
+    if context != compact_c02_context(anticipation, source_sha256):
+        raise ValueError('handover C02 context differs from the sealed anticipation')
+    dispositions = handover.get('c02_lens_dispositions')
+    if not isinstance(dispositions, list):
+        raise ValueError('structured C02 lineage requires c02_lens_dispositions')
+    audit = validate_c02_lens_dispositions(anticipation.get('lenses'), dispositions)
+    if not audit['valid']:
+        raise ValueError('missing C02 lens dispositions: ' + ', '.join(audit['missing_lens_ids']))
+    artifacts = {}
+    supported = {}
+    for disposition in dispositions:
+        if disposition['disposition'] != 'investigated_supported':
+            continue
+        lens_id, witness = disposition['lens_id'], disposition.get('witness')
+        if not isinstance(witness, dict) or not all(_text(witness.get(key)) for key in (
+                'symbol', 'lane', 'family', 'evidence_handle')):
+            raise ValueError(f'supported lens {lens_id} requires a discovery row witness')
+        handle, lane, family = (witness[key] for key in ('evidence_handle', 'lane', 'family'))
+        if comparative_handle is not None and handle != comparative_handle:
+            raise ValueError(f'supported lens {lens_id} must cite the reported discovery population')
+        if handle not in artifacts:
+            artifact = store.load(handle)
+            provenance = artifact['provenance']
+            if (provenance.get('tool'), provenance.get('market'), provenance.get('run_id'),
+                    provenance.get('cutoff_ms'), provenance.get('manifest_sha256'), provenance.get('mode')) != (
+                    'opportunity_discovery', 'futures', evidence.run_id, evidence.cutoff, evidence.manifest_sha, evidence.mode):
+                raise ValueError(f'supported lens {lens_id} cites discovery outside the current run')
+            artifacts[handle] = artifact['rows']
+        nominated = {row['symbol'] for row in artifacts[handle] if row.get('lane') == lane and
+                     row.get('status') == 'evaluated' and family in row.get('nominations', {})}
+        if witness['symbol'] not in nominated:
+            raise ValueError(f'supported lens {lens_id} has no matching symbol/lane/family nomination')
+        supported[lens_id] = nominated
+    for item in attributed:
+        for lens_id in item['source_lens_ids']:
+            if item['symbol'] not in supported.get(lens_id, ()):
+                raise ValueError(f'{item["symbol"]} has no matching discovery nomination for source lens {lens_id}')
+    return {**audit, 'supported': len(supported), 'attributed_items': len(attributed)}
 
 
 def render_c01_inline_brief(bundle, *, full_json_ref=None, soft_target_bytes=3072):

@@ -167,11 +167,14 @@ def rank_population(rows, *, eligible_symbols, lanes, cutoff_ms):
         out.append(row)
     for peers in matches.values():
         peers.sort(key=lambda pair: (-pair[1]["strength"], pair[0]))
+        ties = Counter(item["strength"] for _, item in peers)
         previous, rank = None, 0
         for position, (_, item) in enumerate(peers, 1):
             if item["strength"] != previous:
                 previous, rank = item["strength"], position
             item["rank"] = rank
+            item["peer_count"] = len(peers)
+            item["tie_count"] = ties[item["strength"]]
     return {
         "schema": SCHEMA, "cutoff_ms": cutoff_ms, "eligible_symbols": len(symbols),
         "processed_symbols": len({r["symbol"] for r in out if r["status"] == "evaluated"}),
@@ -204,7 +207,8 @@ def collector_window_facts(card, *, mode=None, observation_cutoff_ms=None, decis
     )}
     if (card.get("status") != "evaluated" or
             card.get("source_class") != "collector_v4_binance_usdm_aggtrade" or
-            not card.get("proof_sha256") or card.get("observed_minutes") != card.get("expected_minutes") or
+            not card.get("proof_sha256") or type(card.get("expected_minutes")) is not int or
+            card["expected_minutes"] <= 0 or card.get("observed_minutes") != card["expected_minutes"] or
             card.get("partial_reasons") or card.get("cross_boot_overlap") or card.get("gaps_in_window")):
         return {"status": "unavailable", **timing, "reason": card.get("reason") or "window is incomplete or unqualified"}
     if mode not in (None, "archive_reconstruction", "strict_asof", "live_closed"):

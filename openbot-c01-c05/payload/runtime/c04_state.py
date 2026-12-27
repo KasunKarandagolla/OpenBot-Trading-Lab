@@ -10,7 +10,7 @@ import hashlib
 import json
 
 from c04_conditions import ms
-from c04_context import HANDLE, EvidenceReader, permitted_evidence_scope
+from c04_context import HANDLE, EvidenceReader, candidate_lineage, permitted_evidence_scope
 from c04_handover import _walk, validate_draft
 from c04_retention import merge_revisions
 from c04_scenario_state import contract_blockers
@@ -440,6 +440,10 @@ def prepare_c04_state_update(
                     raise err_cls(f"opportunity '{oid}' scenario '{sc_c['scenario_id']}' blocked: {sc_c['contract_blockers'][0]}")
 
         entry = copy.deepcopy(o)
+        entry.pop('research_lineage', None)
+        lineage = candidate_lineage(context, o)
+        if lineage is not None:
+            entry['research_lineage'] = lineage
         entry['c04_run_id'] = draft['c04_run_id']
         entry['source_run_id'] = draft['source_run_id']
         entry['source_cutoff_ms'] = draft['source_cutoff_ms']

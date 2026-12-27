@@ -949,7 +949,9 @@ class BinanceBookTickerWS:
                 if ':' in tag_a:
                     sym_a, kind_a = tag_a.split(':', 1)
                     ss_a = self._symbol_streams.get((sym_a, kind_a))
-                    if ss_a is not None and int(ss_a.get('frame_count') or 0) > 0:
+                    if ss_a is not None and ss_a.get('last_receipt_ms') is not None and (
+                        now - int(ss_a['last_receipt_ms']) <= self.silence_timeouts_ms.get(kind_a, 30_000)
+                    ):
                         healthy_live_tags.add(tag_a)
             # Only treat the channel as partially healthy if at least one non-silent peer stream has ACTUALLY
             # delivered frames; a socket with 0 total frames after a silence timeout must reconnect directly!

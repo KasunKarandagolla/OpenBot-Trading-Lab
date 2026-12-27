@@ -16,7 +16,7 @@ from c03_sandbox import IsolatedRunner
 import c03_retained as retained
 import collector_evidence as collector
 
-VERSION='1.4.0-rc7-dev5'
+VERSION='1.4.0-rc7-dev6'
 OPERATIONS={n:getattr(core,n) for n in ('returns_at','efficiency_at','block_table','episode_metrics','range_at','rolling_range_percentile','atr_pct','vwap','vol_split')}
 OPERATIONS.update({n:getattr(cm,n) for n in ('wilder_atr','signed_efficiency','strict_swings_causal','frozen_range_chronology','lag_trained_residual_split','reference_distance')})
 OPERATIONS.update(range_at=cm.range_with_time,episode_metrics=cm.episode_with_time,pearson_corr_beta=cm.pearson_aligned,anchored_vwap=cm.anchored_vwap)
@@ -396,15 +396,42 @@ class Research:
                 close_price=last_close if last_close is not None else card.get('last_close_display'),
             )
         if op == 'composite_auction':
-            if not handles:
-                raise ValueError('composite_auction requires handles list')
+            from opportunity_discovery import collector_window_facts
+
+            if not isinstance(handles, list) or not 1 <= len(handles) <= 16 or len(set(handles)) != len(handles):
+                raise ValueError('composite_auction requires 1 to 16 distinct profile handles')
             profs = []
+            decision_ms = int(time.time() * 1000) if self.evidence.mode == 'live_closed' else None
             for h in handles:
                 obj = self.store.load(h)
+                provenance = obj['provenance']
+                if (provenance.get('tool') != 'collector_cards' or
+                        provenance.get('arguments', {}).get('lane') not in ('profile', 'daily') or
+                        provenance.get('run_id') != self.run_id or
+                        provenance.get('manifest_sha256') != self.evidence.manifest_sha or
+                        provenance.get('cutoff_ms') != self.cutoff or provenance.get('mode') != self.evidence.mode):
+                    raise ValueError('composite_auction requires current-run Collector V4 profile or daily cards')
                 for r in obj.get('rows') or []:
                     if not symbol or r.get('symbol') == symbol:
+                        facts = collector_window_facts(r, mode=self.evidence.mode, observation_cutoff_ms=self.cutoff,
+                                                       decision_ms=decision_ms)
+                        if facts['status'] != 'evaluated' or not facts.get('value'):
+                            return {'status': 'insufficient', 'reason': 'composite requires qualified value on every selected window'}
                         profs.append(r)
-            return am.v4_composite_auction(profs)
+            if len({r['symbol'] for r in profs}) > 1:
+                raise ValueError('composite_auction requires one symbol')
+            profs.sort(key=lambda row: row['start_ms'])
+            if any(a['end_ms'] > b['start_ms'] for a, b in zip(profs, profs[1:])):
+                raise ValueError('composite_auction windows overlap')
+            # A mix of summary and detailed cards can compare values but cannot merge an incomplete ladder.
+            grids = {tuple(row.get('grid') or ()) for row in profs}
+            merge_levels = len(grids) == 1 and () not in grids and all(row.get('levels') for row in profs)
+            result = am.v4_composite_auction(profs if merge_levels else [dict(row, levels=None) for row in profs])
+            if profs:
+                result['handles'] = handles
+                result['composite_levels_complete'] = bool(merge_levels)
+                result['window_gaps'] = sum(a['end_ms'] < b['start_ms'] for a, b in zip(profs, profs[1:]))
+            return result
         if op == 'flow_persistence':
             if handle:
                 obj = self.store.load(handle)
@@ -516,6 +543,10 @@ class Research:
                 else:records[key]={'status':'unavailable','reason':'not supplied by operator'}
             self._context_inputs=records
         out['inputs']={k:{**{x:v for x,v in rec.items() if x!='text'},**({'text_chars':len(rec['text'])} if 'text' in rec else {}),**({'text':rec['text']} if include_text and 'text' in rec else {})} for k,rec in self._context_inputs.items()}
+        anticipation = self._context_inputs['c02_anticipation']
+        if anticipation['status'] == 'provided':
+            from c01_c02_context import compact_c02_context
+            out['c02_context'] = compact_c02_context(json.loads(anticipation['text']), anticipation['sha256'])
         return out
     def context_text(self,name,offset=0,limit=6000):
         """Read staged narrative in normalized newline character pages; original source bytes/hash unchanged."""
@@ -526,7 +557,7 @@ class Research:
         if rec['status']!='provided':return rec.copy()
         text=rec['text'];end=min(len(text),offset+limit)
         return dict(name=name,sha256=rec['sha256'],offset=offset,next_offset=end if end<len(text) else None,total_chars=len(text),text=text[offset:end])
-    def opportunity_discovery(self, preview_per_group=2, profile_handle=None):
+    def opportunity_discovery(self, preview_per_group=2, profile_handle=None, flow_handles=None):
         """Compare the full eligible population before targeted investigation."""
         from c01_c02_context import discovery_scope
         from opportunity_discovery import (
@@ -536,6 +567,12 @@ class Research:
 
         if type(preview_per_group) is not int or not 0 <= preview_per_group <= 5:
             raise ValueError("preview_per_group must be between 0 and 5")
+        if flow_handles is None:
+            flow_handles = []
+        if (not isinstance(flow_handles, list) or len(flow_handles) > len(discovery_lanes) or
+                any(not isinstance(handle, str) for handle in flow_handles) or
+                len(set(flow_handles)) != len(flow_handles)):
+            raise ValueError("flow_handles must contain at most one current-run closed window per price lane")
         symbols = discovery_scope(self.evidence)
         def window_facts(card, decision_ms=None):
             return collector_window_facts(
@@ -543,15 +580,22 @@ class Research:
                 decision_ms=decision_ms if self.evidence.mode=="live_closed" else None,
             )
         cache = getattr(self, "_opportunity_scan", None)
-        if cache is None:
+        if cache is None or cache[0] != self._index_stamp:
             rows = []
             end = ((self.cutoff + 1) // core.IV_MS["15m"]) * core.IV_MS["15m"]
-            flow_by_symbol, handles = {}, []
-            if self.collector_db and symbols and end >= core.IV_MS["15m"]:
-                flow = self.collector_market(end - core.IV_MS["15m"], end, symbols)
-                handles.append(flow["handle"])
-                decision_ms = int(time.time() * 1000)
-                flow_by_symbol = {r["symbol"]: window_facts(r, decision_ms) for r in self.store.load(flow["handle"])["rows"]}
+            decision_ms = int(time.time() * 1000)
+            broad_flow = getattr(self, '_opportunity_broad_flow', None)
+            if broad_flow is None:
+                flow_by_symbol, handles = {}, []
+                if self.collector_db and symbols and end >= core.IV_MS["15m"]:
+                    flow = self.collector_market(end - core.IV_MS["15m"], end, symbols)
+                    handles.append(flow["handle"])
+                    decision_ms = int(time.time() * 1000)
+                    flow_by_symbol = {r['symbol']: window_facts(r, decision_ms)
+                                      for r in self.store.load(flow['handle'])['rows']}
+                self._opportunity_broad_flow = (flow_by_symbol, handles)
+            else:
+                flow_by_symbol, handles = broad_flow
             for lane in discovery_lanes:
                 benchmark = {}
                 if "BTCUSDT" in self.evidence.symbols:
@@ -575,7 +619,9 @@ class Research:
                             position = self.position_record(symbol,'oi',lane,limit=9,fetch=False)
                             step = core.IV_MS[lane]
                             end_stamp = row['last_close_ms'] + 1
+                            available = position.get('available_ms')
                             if (position['status']=='evaluated' and
+                                    (self.evidence.mode!='live_closed' or type(available) is int and available <= decision_ms) and
                                     position['last_observation_ms'] in (end_stamp-1,end_stamp)):
                                 changes = core.oi_changes(position['rows'],{'eight_intervals':8},expected_interval_ms=step)
                                 quantity = (changes.get('changes') or {}).get('eight_intervals',{})
@@ -608,45 +654,84 @@ class Research:
             obj = self.store.put(population["rows"], self.provenance(
                 "opportunity_discovery", market="futures", handles=handles, discovery=trace,
             ))
-            cache = (obj["handle"], trace, population)
+            cache = (self._index_stamp, obj["handle"], trace, population)
             self._opportunity_scan = cache
-        handle, trace, population = cache
-        if profile_handle is not None:
-            artifact = self.store.load(profile_handle)
-            provenance = artifact['provenance']
-            if (provenance.get('tool') != 'collector_cards' or
-                    provenance.get('arguments',{}).get('lane') != 'profile' or
-                    provenance.get('run_id') != self.run_id or provenance.get('cutoff_ms') != self.cutoff or
-                    provenance.get('manifest_sha256') != self.evidence.manifest_sha):
-                raise ValueError("profile_handle must bind current-run Collector V4 profile cards")
-            cached_profile = getattr(self,'_opportunity_profile_scan',None)
-            if cached_profile is not None and cached_profile[0] == profile_handle:
-                _, handle, trace, population = cached_profile
+        _, handle, trace, population = cache
+        if profile_handle is not None or flow_handles:
+            key = (handle, profile_handle, tuple(sorted(flow_handles)))
+            cached_enrichment = getattr(self, '_opportunity_enrichment', None)
+            if cached_enrichment is not None and cached_enrichment[0] == key:
+                _, handle, trace, population = cached_enrichment
             else:
+                from collections import Counter
                 from opportunity_discovery import number
-                decision_ms = int(time.time() * 1000)
-                profiles = {card['symbol']:window_facts(card, decision_ms) for card in artifact['rows']}
+
+                def load_cards(card_handle, expected_lane):
+                    artifact = self.store.load(card_handle)
+                    provenance = artifact['provenance']
+                    tool = ('collector_cards', 'collector_market') if expected_lane == 'flow' else ('collector_cards',)
+                    args = provenance.get('arguments', {})
+                    if (provenance.get('tool') not in tool or args.get('lane') != expected_lane or
+                            provenance.get('run_id') != self.run_id or provenance.get('cutoff_ms') != self.cutoff or
+                            provenance.get('manifest_sha256') != self.evidence.manifest_sha or
+                            provenance.get('mode') != self.evidence.mode):
+                        raise ValueError(f"{expected_lane} handle must bind current-run Collector V4 cards")
+                    decision_ms = int(time.time() * 1000)
+                    return args, {card['symbol']:window_facts(card, decision_ms) for card in artifact['rows']}
+
+                profiles = load_cards(profile_handle, 'profile')[1] if profile_handle is not None else {}
+                flows = {}
+                for flow_handle in key[2]:
+                    args, cards = load_cards(flow_handle, 'flow')
+                    start, end = args.get('start_ms'), args.get('end_ms')
+                    lane = next((name for name in discovery_lanes if type(start) is int and
+                                 end == ((self.cutoff + 1) // core.IV_MS[name]) * core.IV_MS[name] and
+                                 start == end - core.IV_MS[name]), None)
+                    if lane is None or lane in flows:
+                        raise ValueError("flow handle must cover exactly one latest closed 15m, 1h or 4h price window")
+                    flows[lane] = {symbol: facts for symbol, facts in cards.items()
+                                   if facts.get('start_ms') == start and facts.get('end_ms') == end}
+
                 enriched = []
+                profile_exclusions = Counter()
                 for base in population['rows']:
-                    facts = profiles.get(base['symbol'],{})
+                    symbol, lane = base['symbol'], base['lane']
+                    facts = profiles.get(symbol, {})
                     value = facts.get('value') or {}
                     row = dict(base)
+                    if row['status'] != 'evaluated':
+                        enriched.append(row)
+                        continue
+                    row['features'] = dict(base['features'])
+                    flow = flows.get(lane, {}).get(symbol)
+                    if flow is not None:
+                        row['flow_evidence'] = flow
+                        for field in ('flow_delta_fraction', 'flow_return_pct'):
+                            row['features'].pop(field, None)
+                        if flow['status'] == 'evaluated':
+                            row['features'].update(flow_delta_fraction=flow.get('delta_fraction'),
+                                                   flow_return_pct=flow.get('return_pct'))
                     end = facts.get('end_ms')
-                    if (row['status']=='evaluated' and facts.get('status')=='evaluated' and
+                    if (facts.get('status')=='evaluated' and
                             type(end) is int and
-                            row['last_close_ms']-86_400_000 <= end <= row['last_close_ms']+1-core.IV_MS[row['lane']] and
-                            all(number(value.get(key)) for key in ('vah','val'))):
-                        row['features']=dict(row['features'],profile_vah=value['vah'],profile_val=value['val'])
+                            row['last_close_ms']-86_400_000 <= end <= row['last_close_ms']+1-core.IV_MS[lane] and
+                            all(number(value.get(field)) for field in ('vah','val')) and 0 < value['val'] < value['vah']):
+                        row['features'].update(profile_vah=value['vah'], profile_val=value['val'])
                         row['profile_evidence']={key:facts.get(key) for key in ('start_ms','end_ms','availability_ms','proof_sha256')}
+                    elif facts:
+                        profile_exclusions[facts.get('reason') or 'profile not frozen before price bar or unusable value bounds'] += 1
                     enriched.append(row)
                 population=rank_population(enriched,eligible_symbols=symbols,lanes=discovery_lanes,cutoff_ms=self.cutoff)
                 trace=dict(trace,lane_coverage=population['lane_coverage'],family_coverage=population['family_coverage'])
-                from collections import Counter
-                trace['profile_exclusions'] = dict(Counter(f['reason'] for f in profiles.values() if f['status']!='evaluated'))
+                trace['profile_exclusions'] = dict(profile_exclusions)
+                trace['targeted_flow_lanes'] = sorted(flows)
+                dependencies = [handle, *key[2]]
+                if profile_handle is not None:
+                    dependencies.append(profile_handle)
                 handle=self.store.put(population['rows'],self.provenance(
-                    'opportunity_discovery',market='futures',handles=[handle,profile_handle],discovery=trace,
+                    'opportunity_discovery',market='futures',handles=dependencies,discovery=trace,
                 ))['handle']
-                self._opportunity_profile_scan=(profile_handle,handle,trace,population)
+                self._opportunity_enrichment=(key,handle,trace,population)
         return {"handle": handle, **trace, "family_preview": investigation_preview(population, preview_per_group)}
 
     def batch_measure(self,lane,measurements,symbols=None,market='futures'):

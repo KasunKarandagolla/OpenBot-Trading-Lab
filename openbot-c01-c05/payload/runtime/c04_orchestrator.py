@@ -14,7 +14,7 @@ import sys
 import time
 import uuid
 
-ORCHESTRATOR_VERSION = '1.4.0-rc7-dev5'
+ORCHESTRATOR_VERSION = '1.4.0-rc7-dev6'
 DEFAULT_RELEASE_DIR = Path(__file__).resolve().parents[1]
 DEFAULT_C04_SKILL_NAME = 'openbot-opportunity-research'
 DEFAULT_C04_SKILL_ID = 'resolve-enabled-skill-by-name-on-current-agent'
@@ -692,34 +692,10 @@ def publish_c04_bundle(
         'execution_authorized': False,
         'production_routable': False,
     }
-    bundle_identity = {
-        'c04_run_id': draft['c04_run_id'],
-        'source_run_id': draft['source_run_id'],
-        'draft_sha256': files['c04_handover.draft.json'],
-        'receipt_sha256': files['validation_receipt.json'],
-        'state_revision': pub_state['revision'],
-    }
-    bundle_id = 'c04b-' + hashlib.sha256(json.dumps(bundle_identity, sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest()[:24]
-    c05_handover = {
-        'schema': 'openbot-c05-wp2-handover-v1',
-        'bundle_id': bundle_id,
-        'bundle_identity': bundle_identity,
-        'published_ms': published_ms,
-        'state_path': result['state_path'],
-        'state_revision': pub_state['revision'],
-        'c04_run_id': draft['c04_run_id'],
-        'source_run_id': draft['source_run_id'],
-        'source_cutoff_ms': int(cfg['cutoff_ms']),
-        'decision_ms': int(cfg['decision_ms']),
-        'clock_mode': cfg.get('clock_mode', 'historical_fixed'),
-        'live_output_dir': (str(live_out) if live_out is not None else None),
-        'live_handles': live_auth,
-        'opportunities': draft.get('opportunities') or [],
-        'book_views': draft.get('book_views'),
-        'bundle_dir': str(bdir),
-        'execution_authorized': False,
-        'preserves_surviving_c05_state': True,
-    }
+    bundle_id, c05_handover = _build_c05_handover_payload(
+        cfg=cfg, bdir=bdir, draft=draft, files=files, state_revision=pub_state['revision'],
+        published_ms=published_ms, live_out=live_out, live_auth=live_auth, lineage_context=ws.context,
+    )
     c05_ho_path = bdir / 'c05_wp2_handover.json'
     _write_json_atomic(c05_ho_path, c05_handover)
     result['bundle_id'] = bundle_id
@@ -920,8 +896,30 @@ def _build_c05_handover_payload(
     published_ms,
     live_out=None,
     live_auth=None,
+    lineage_context=None,
 ):
     """Deterministically construct the idempotent C05 WP2 handover payload & bundle_id."""
+    from c04_context import candidate_lineage, load_case
+
+    if lineage_context is None and cfg.get('case_root') and draft.get('source_handover_sha256'):
+        pin = draft['source_handover_sha256']
+        original, _, digest = load_case(
+            cfg['case_root'], expected_run_id=draft['source_run_id'],
+            expected_cutoff_ms=cfg['cutoff_ms'], expected_handover_sha256=pin,
+        )
+        lineage_context = {
+            'c02_context': original.get('c02_context'), 'candidates': original['priority'] + original['reserve'],
+            'handover_digest_pinned': True, 'handover_sha256': digest,
+        }
+    context = lineage_context or {}
+    opportunities = []
+    for item in draft.get('opportunities') or ():
+        opportunity = dict(item)
+        opportunity.pop('research_lineage', None)
+        lineage = candidate_lineage(context, item)
+        if lineage is not None:
+            opportunity['research_lineage'] = lineage
+        opportunities.append(opportunity)
     bundle_identity = {
         'c04_run_id': draft.get('c04_run_id') or cfg.get('c04_run_id') or cfg.get('run_id'),
         'source_run_id': draft['source_run_id'],
@@ -946,12 +944,17 @@ def _build_c05_handover_payload(
         'clock_mode': cfg.get('clock_mode', 'historical_fixed'),
         'live_output_dir': (str(live_out) if live_out is not None else None),
         'live_handles': list(live_auth or ()),
-        'opportunities': draft.get('opportunities') or [],
+        'opportunities': opportunities,
         'book_views': draft.get('book_views'),
         'bundle_dir': str(Path(bdir).resolve()),
         'execution_authorized': False,
         'preserves_surviving_c05_state': True,
     }
+    c02 = context.get('c02_context')
+    if context.get('handover_digest_pinned') and isinstance(c02, dict):
+        c05_handover['research_regime_context'] = {
+            key: c02.get(key) for key in ('source_sha256', 'regime_summary', 'regime_condition')
+        }
     return bundle_id, c05_handover
 
 
@@ -1046,14 +1049,16 @@ def reconcile_publication_receipt(
 
     def _ensure_handover_and_inbox(state_rev, pub_ms, files_local, draft_local):
         live_out, live_auth = _collect_live_handles_from_dir(cfg)
+        ho_path = bdir / 'c05_wp2_handover.json'
+        already_written = ho_path.is_file()
         bid, c05_ho = _build_c05_handover_payload(
             cfg=cfg, bdir=bdir, draft=draft_local, files=files_local,
             state_revision=state_rev, published_ms=pub_ms,
             live_out=live_out, live_auth=live_auth,
+            lineage_context={} if already_written else None,
         )
-        ho_path = bdir / 'c05_wp2_handover.json'
         reconstructed_ho = False
-        if not ho_path.is_file():
+        if not already_written:
             _write_json_atomic(ho_path, c05_ho)
             reconstructed_ho = True
         delivered_path = _deliver_handover_to_inbox(ho_path, bid, c05_inbox_dir)
