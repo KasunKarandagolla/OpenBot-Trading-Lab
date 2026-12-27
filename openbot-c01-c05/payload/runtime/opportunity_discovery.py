@@ -195,18 +195,48 @@ def investigation_preview(population, limit=3):
     ]
 
 
-def collector_window_facts(card):
+def collector_window_facts(card, *, mode=None, observation_cutoff_ms=None, decision_ms=None):
     """Compact view of a qualified V4 aggregate and its exact proof reference."""
     timing = {key: card.get(key) for key in (
         "start_ms", "end_ms", "availability_ms", "retrieved_after_cutoff",
+        "source_publication_ms", "receipt_ms", "retrieved_ms",
         "observed_minutes", "expected_minutes", "proof_sha256", "quality",
     )}
     if (card.get("status") != "evaluated" or
             card.get("source_class") != "collector_v4_binance_usdm_aggtrade" or
-            card.get("availability_known") is not True or type(card.get("availability_ms")) is not int or
             not card.get("proof_sha256") or card.get("observed_minutes") != card.get("expected_minutes") or
             card.get("partial_reasons") or card.get("cross_boot_overlap") or card.get("gaps_in_window")):
         return {"status": "unavailable", **timing, "reason": card.get("reason") or "window is incomplete or unqualified"}
+    if mode not in (None, "archive_reconstruction", "strict_asof", "live_closed"):
+        raise ValueError("unknown Collector V4 evidence mode")
+    start, end = timing["start_ms"], timing["end_ms"]
+    available, receipt = timing["availability_ms"], timing["receipt_ms"]
+    timing["evidence_mode"] = mode
+    timing["decision_ms"] = decision_ms
+    timing["observation_cutoff_ms"] = observation_cutoff_ms
+    reason = None
+    if mode is not None and (type(start) is not int or type(end) is not int or not 0 <= start < end):
+        reason = "missing or invalid observation window"
+    # Native candle cutoffs are inclusive, and Collector window ends are exclusive.
+    elif observation_cutoff_ms is not None and end > observation_cutoff_ms + 1:
+        reason = "window contains observations after cutoff"
+    elif mode == "strict_asof":
+        boundary = observation_cutoff_ms if decision_ms is None else decision_ms
+        if type(boundary) is not int or type(receipt) is not int or receipt < end:
+            reason = "historical decision-time receipt is unproved"
+        elif (receipt > boundary or (type(available) is int and available > boundary) or
+              (type(timing["source_publication_ms"]) is int and timing["source_publication_ms"] > boundary)):
+            reason = "evidence became available after historical decision"
+    elif mode != "archive_reconstruction":
+        if card.get("availability_known") is not True or type(available) is not int:
+            reason = "window availability is unknown"
+        elif decision_ms is not None and any(
+            type(timing[key]) is int and timing[key] > decision_ms
+            for key in ("availability_ms", "source_publication_ms", "receipt_ms", "retrieved_ms")
+        ):
+            reason = "evidence became available after live decision"
+    if reason:
+        return {"status": "unavailable", **timing, "reason": reason}
     delta = card.get("delta_fraction")
     first, last = card.get("first_open_display"), card.get("last_close_display")
     displacement = ratio(last, first)
@@ -222,7 +252,7 @@ def collector_window_facts(card):
     }
 
 
-def validate_comparison(decisions, *, symbols, load, run_id, cutoff_ms, manifest_sha256):
+def validate_comparison(decisions, *, symbols, load, run_id, cutoff_ms, manifest_sha256, mode=None):
     """Validate submitted comparison citations without attributing model comprehension."""
     if not isinstance(decisions, list) or len(decisions) > 48:
         raise ValueError("comparative_decisions must contain up to 48 dispositions")
@@ -252,8 +282,29 @@ def validate_comparison(decisions, *, symbols, load, run_id, cutoff_ms, manifest
                     run_id, cutoff_ms, manifest_sha256,
                 ):
                     raise ValueError("comparison evidence does not match run and cutoff")
-                by_handle[handle] = {r.get("symbol") for r in artifact["rows"] if isinstance(r, dict)}
-            covers_symbol |= symbol in by_handle[handle]
+                raw_collector = provenance.get("tool") in ("collector_cards", "collector_market")
+                if raw_collector:
+                    by_handle[handle] = ({
+                        r["symbol"] for r in artifact["rows"]
+                        if collector_window_facts(
+                            r, mode=mode, observation_cutoff_ms=cutoff_ms,
+                            decision_ms=provenance.get("created_ms") if mode=="live_closed" else None,
+                        )["status"] == "evaluated"
+                    }, True)
+                elif mode == "strict_asof":
+                    by_handle[handle] = ({
+                        r.get("symbol") for r in artifact["rows"]
+                        if provenance.get("mode")==mode and r.get("status")=="evaluated"
+                    }, False)
+                else:
+                    by_handle[handle] = ({r.get("symbol") for r in artifact["rows"] if isinstance(r, dict)}, False)
+            eligible_symbols, raw_collector = by_handle[handle]
+            if symbol not in eligible_symbols:
+                if mode == "strict_asof":
+                    raise ValueError("decision citation lacks strict historical evidence for the named symbol")
+                if raw_collector:
+                    raise ValueError("decision citation lacks qualified Collector V4 evidence for the named symbol")
+            covers_symbol |= symbol in eligible_symbols
         if not covers_symbol:
             raise ValueError("comparison evidence must include the named symbol")
         seen.add(symbol)

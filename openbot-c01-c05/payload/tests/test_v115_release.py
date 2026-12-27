@@ -69,7 +69,7 @@ class PriorReuseRegression(unittest.TestCase):
     def test_published_prior_passed_to_next_acquisition_and_tamper_rejected(self):
         import test_v114_release as old
         import research_session as session
-        f=old.Lifecycle();f.setUp();self.addCleanup(f.doCleanups);f.s['reuse_prior_histories']=True
+        f=old.Lifecycle();f.setUp();self.addCleanup(f.doCleanups);f.s['reuse_prior_histories']=True;f.s.update(comparative_discovery_required=False,comparative_discovery_bypass_reason='offline legacy lifecycle fixture; comparative policy covered separately')
         with patch.object(session.c01_routine,'run_c01_routine',f.fake_routine): first=session.start(f.s,True)
         Path(first['market_context_output']).write_text('prior context, not current conclusions',encoding='utf-8'); phase=session.attach(f.s,first['run_id'])
         r=research.Research(session.read(phase['config']));r.render_report('offline prior');r.close();session.finish(f.s,first['run_id'])

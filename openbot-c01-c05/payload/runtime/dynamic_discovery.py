@@ -14,6 +14,7 @@ EXPIRY_MS = 12 * STEP_MS
 MIN_SCAN_MS = 60_000
 MAX_PENDING = 12
 MAX_BOOK = 96
+MAX_DEFERRED = MAX_BOOK - MAX_PENDING
 STATE_FILE = "dynamic_opportunities.json"
 
 
@@ -124,12 +125,17 @@ def _expire(state, now_ms):
             candidate["status"] = "expired"
 
 
-def _advance(state, population, *, now_ms):
+def _advance(state, population, *, now_ms, retention):
     _expire(state, now_ms)
     queue = state["candidates"]
     active = state["active"]
     cursors = state["cursors"]
-    considered = []
+    deferred = defaultdict(dict)
+    for lead in state.get("deferred", []):
+        if now_ms - lead["evidence"]["end_ms"] > MAX_AGE_MS:
+            retention["deferred_expired"] += 1
+        else:
+            deferred[lead["symbol"]][lead["key"]] = lead
     for symbol, observation in population.items():
         evidence = observation["evidence"]
         end = evidence["end_ms"]
@@ -143,18 +149,26 @@ def _advance(state, population, *, now_ms):
             for key in list(active_families):
                 if key not in hits:
                     active_families.pop(key)
+            for key in list(deferred.get(symbol, {})):
+                comparable = not key.startswith("relative_rotation:") or "btc_relative_pct" in evidence
+                if comparable and key not in hits:
+                    del deferred[symbol][key]
+                    retention["deferred_disconfirmed"] += 1
         for key, strength in hits.items():
             previous = active_families.get(key)
             if previous and strength <= previous["strength"] * 1.3:
                 continue
             if previous and queue.get(previous["id"], {}).get("status") in ("investigating", "pending_investigation"):
                 continue
-            considered.append((symbol, key, strength, evidence))
+            lead = deferred[symbol].get(key)
+            if lead is None or strength > lead["strength"] * 1.3:
+                deferred[symbol][key] = {"symbol": symbol, "key": key, "strength": strength, "evidence": evidence}
     groups = defaultdict(list)
-    for item in considered:
-        groups[item[1]].append(item)
+    for leads in deferred.values():
+        for key, item in leads.items():
+            groups[key].append(item)
     for items in groups.values():
-        items.sort(key=lambda item: (-item[2], item[0]))
+        items.sort(key=lambda item: (-item["strength"], item["symbol"]))
     # Round-robin across incomparable families, with at most two new investigations per poll.
     already = sum(c["status"] in ("investigating", "pending_investigation") for c in queue.values())
     slots = max(0, min(2, MAX_PENDING - already))
@@ -164,24 +178,27 @@ def _advance(state, population, *, now_ms):
         offset = state.get("next_family_offset", 0) % len(group_order)
         group_order = group_order[offset:] + group_order[:offset]
         state["next_family_offset"] = (offset + slots) % len(group_order)
-    # Do not advance an unadmitted lead into the active latch. It may be
-    # reconsidered only when a later qualified interval becomes available.
-    for level in range(2):
+    # Fill the existing admission slots first. Keep the next best bounded set
+    # using the same cross-family rotation, without latching unadmitted leads.
+    ordered = []
+    for level in range(max(map(len, groups.values()), default=0)):
         for key in group_order:
-            if created >= slots:
-                break
-            if level >= len(groups[key]):
-                continue
-            symbol, key, strength, evidence = groups[key][level]
-            event_id = hashlib.sha256(f"{symbol}|{key}|{evidence['end_ms']}".encode()).hexdigest()[:32]
-            family, direction = key.split(":")
-            queue[event_id] = {
-                "id": event_id, "symbol": symbol, "family": family, "direction_hint": direction,
-                "status": "pending_investigation", "evidence": evidence, "strength": strength,
-                "expires_ms": evidence["end_ms"] + EXPIRY_MS, "execution_authorized": False,
-            }
-            active[symbol][key] = {"strength": strength, "id": event_id}
-            created += 1
+            if level < len(groups[key]):
+                ordered.append(groups[key][level])
+    for lead in ordered[:slots]:
+        symbol, key, strength, evidence = (lead[k] for k in ("symbol", "key", "strength", "evidence"))
+        event_id = hashlib.sha256(f"{symbol}|{key}|{evidence['end_ms']}".encode()).hexdigest()[:32]
+        family, direction = key.split(":")
+        queue[event_id] = {
+            "id": event_id, "symbol": symbol, "family": family, "direction_hint": direction,
+            "status": "pending_investigation", "evidence": evidence, "strength": strength,
+            "expires_ms": evidence["end_ms"] + EXPIRY_MS, "execution_authorized": False,
+        }
+        active[symbol][key] = {"strength": strength, "id": event_id}
+        created += 1
+    state["deferred"] = ordered[created:created + MAX_DEFERRED]
+    retention["deferred"] = len(state["deferred"])
+    retention["deferred_evicted_capacity"] = max(0, len(ordered) - created - MAX_DEFERRED)
     for symbol, end in list(cursors.items()):
         if now_ms - end > 2 * EXPIRY_MS:
             del cursors[symbol]
@@ -194,15 +211,22 @@ def _advance(state, population, *, now_ms):
     return created
 
 
-def poll(state_dir, reader, *, now_ms):
+def poll(state_dir, reader, *, now_ms, stop_event=None):
     """Read one bounded local batch after checking the existing research lease."""
     from active_research_lock import inspect_lease
 
     root = Path(state_dir)
+    def stopped():
+        return stop_event is not None and stop_event.is_set()
+
+    if stopped():
+        return {"status": "cancelled"}
     lease = inspect_lease(root, current_ms=now_ms)
     if lease["locked"] or lease["corrupt"]:
         return {"status": "research_active"}
     with _file_lock(root / "dynamic_opportunities.lock", timeout_s=1):
+        if stopped():
+            return {"status": "cancelled"}
         state = read_queue(root)
         if now_ms - state.get("last_scan_ms", -MIN_SCAN_MS) < MIN_SCAN_MS:
             return {"status": "rate_limited"}
@@ -211,10 +235,18 @@ def poll(state_dir, reader, *, now_ms):
         if end <= start:
             return {"status": "insufficient_clock"}
         result = reader.query_flow(start_ms=start, end_ms=end, cutoff_ms=now_ms, now_ms=now_ms, limit=9_000)
+        if stopped():
+            return {"status": "cancelled"}
         population, status = qualified_population(result, now_ms=now_ms)
-        created = _advance(state, population, now_ms=now_ms)
+        retention = dict(deferred_expired=0, deferred_disconfirmed=0)
+        created = _advance(state, population, now_ms=now_ms, retention=retention)
         state["last_scan_ms"] = now_ms
-        state["last_scan"] = {"status": status, "qualified": len(population), "created": created, "rows": len(result.get("rows", []))}
+        state["last_scan"] = {"status": status, "qualified": len(population), "created": created, "rows": len(result.get("rows", [])), **retention}
+        lease = inspect_lease(root, current_ms=now_ms)
+        if lease["locked"] or lease["corrupt"]:
+            return {"status": "research_active"}
+        if stopped():
+            return {"status": "cancelled"}
         write_json(root / STATE_FILE, state)
         return state["last_scan"]
 

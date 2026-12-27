@@ -345,7 +345,21 @@ def discovery_scope(evidence):
     return [s for s in evidence.symbols if evidence.metadata.get(s,{}).get('contract_type') != 'INDEX'
             and evidence.metadata.get(s,{}).get('underlyingType') != 'INDEX'] or list(evidence.symbols)
 
-def validate_c03_independent_discovery(record, *, evidence=None, store=None):
+def comparative_discovery_policy(config, mode):
+    """Resolve the owner setting against the actual acquisition scope."""
+    if config.get('sync_scope') == 'targeted':
+        return {'required': False, 'reason': 'targeted_scope'}
+    requested = config.get('comparative_discovery_required')
+    reason = config.get('comparative_discovery_bypass_reason')
+    if mode != 'live_closed' and requested is not True:
+        return {'required': False, 'reason': 'historical_compatibility'}
+    if requested is False and _text(reason):
+        return {'required': False, 'reason': 'owner_exception', 'owner_reason': reason.strip()}
+    return {'required': True, 'reason': ('explicit_enabled' if requested is True else
+                                        'missing_bypass_reason' if requested is False else 'full_universe_default')}
+
+
+def validate_c03_independent_discovery(record, *, evidence=None, store=None, comparative_required=False):
     errors=[]; checked={}; comparative=None
     if not isinstance(record,dict):return {'valid':False,'errors':['independent discovery record required']}
     st=record.get('status')
@@ -377,12 +391,30 @@ def validate_c03_independent_discovery(record, *, evidence=None, store=None):
                     checked[lane]['evaluated_symbols'].update(evaluated);checked[lane]['handles'].append(h)
                 if pv['tool']=='opportunity_discovery':
                     if comparative is not None:raise ValueError('only one comparative population result is allowed')
+                    if evidence.mode=='strict_asof' and pv.get('mode')!='strict_asof':raise ValueError('ranking is not strict historical evidence')
                     comparative={'handle':h, **pv['discovery']}
             except (OSError,ValueError,KeyError,IndexError,TypeError) as exc:errors.append(f'{h}: {exc}')
         for lane in LANES:
             if lane not in checked or not checked[lane]['evaluated_symbols']:errors.append(f'{lane}: no verified native full-scope result with evaluated rows')
+    if comparative_required and comparative is None:
+        errors.append('completed discovery requires the current opportunity_discovery handle')
     coverage={l:{'requested':v['requested'],'evaluated':len(v['evaluated_symbols']),'unevaluable':v['requested']-len(v['evaluated_symbols']),'handles':v['handles']} for l,v in checked.items()}
-    return {'valid':not errors,'errors':errors,'status':st,'coverage_verified':evidence is not None and store is not None and not errors,'coverage':coverage,'scope_note':'Authorized futures scope only; INDEX-only scope, if present, is not crypto breadth.','findings_count':len(record.get('material_findings') or []),'comparative_population':comparative}
+    audit={'valid':not errors,'errors':errors,'status':st,'coverage_verified':evidence is not None and store is not None and not errors,'coverage':coverage,'scope_note':'Authorized futures scope only; INDEX-only scope, if present, is not crypto breadth.','findings_count':len(record.get('material_findings') or []),'comparative_population':comparative}
+    decisions=record.get('comparative_decisions')
+    if audit['valid'] and evidence is not None and store is not None and (decisions is not None or comparative is not None):
+        from opportunity_discovery import validate_comparison
+        try:
+            audit['comparative_decisions']=validate_comparison(
+                decisions,symbols=set(discovery_scope(evidence)),load=store.load,
+                run_id=evidence.run_id,cutoff_ms=evidence.cutoff,manifest_sha256=evidence.manifest_sha,
+                mode=evidence.mode,
+            )
+            if not audit['comparative_decisions'] and not _text(record.get('no_investigation_reason')):
+                raise ValueError('empty comparison requires no_investigation_reason')
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            errors.append(str(exc))
+            audit.update(valid=False, coverage_verified=False)
+    return audit
 
 def build_c01_v131_context_bundle(evidence_dir,manifest,*,cutoff_ms,receipt=None,expected_run_id=None,prior_cohort_symbols=None,min_turnover_usdt=20_000_000.0,benchmarks=BENCHMARKS,sync_scope=None):
     # Manifest must be the real receipt-bound path; use Evidence's canonical root, hashes, timestamp and scope checks.
@@ -696,11 +728,31 @@ def render_c01_inline_brief(bundle, *, full_json_ref=None, soft_target_bytes=307
                     bits.append(f"top 10 quote share={concentration:.0%}")
                 lines.append(f"- **{ln}**: " + ' | '.join(bits))
 
-    for symbol, facts in sorted((b.get('benchmark_collector') or {}).items()):
-        flow, profile = facts.get('flow') or {}, facts.get('profile') or {}
-        delta, value = flow.get('delta_fraction'), profile.get('value') or {}
-        if _finite(delta) or value:
-            lines.append(f"- {symbol} V4: delta fraction={delta if _finite(delta) else 'unknown'}, POC={value.get('poc')}, VAL={value.get('val')}, VAH={value.get('vah')}")
+    for symbol, windows in sorted((b.get('benchmark_collector') or {}).items()):
+        for lane, facts in sorted(windows.items()):
+            def stamp(key):
+                value = facts.get(key)
+                return value if type(value) is int else 'unknown'
+            mode = facts.get('evidence_mode') or b.get('evidence_mode') or 'unknown'
+            retrieved = facts.get('retrieved_ms')
+            after = retrieved > cutoff if type(retrieved) is int and type(cutoff) is int else 'unknown'
+            reported_after = facts.get('retrieved_after_cutoff')
+            reported_after = reported_after if type(reported_after) is bool else 'unknown'
+            line = (f"- {symbol} V4 {lane} {facts.get('status','unknown')} ({mode}) "
+                    f"window_ms=[{stamp('start_ms')},{stamp('end_ms')}) avail_ms={stamp('availability_ms')} "
+                    f"receipt_ms={stamp('receipt_ms')} retrieved_ms={stamp('retrieved_ms')} "
+                    f"retrieved_after_cutoff={after} collector_after_cutoff={reported_after}")
+            if type(facts.get('source_publication_ms')) is int:
+                line += f" source_publication_ms={stamp('source_publication_ms')}"
+            if facts.get('status') == 'evaluated':
+                delta, value = facts.get('delta_fraction'), facts.get('value') or {}
+                if _finite(delta):
+                    line += f" delta_fraction={delta:.4g}"
+                if value:
+                    line += f" POC={value.get('poc')} VAL={value.get('val')} VAH={value.get('vah')}"
+            elif facts.get('reason'):
+                line += f" ({str(facts['reason'])[:100]})"
+            lines.append(line)
 
     # Session / Weekend Contextual Baseline if attached
     sess = b.get('session_baseline')

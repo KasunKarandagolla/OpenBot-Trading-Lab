@@ -26,12 +26,12 @@ import intelligence_state as ist
 import market_cache as mc
 from active_research_lock import acquire_lease, verify_lease, renew_lease, release_lease, inspect_lease
 
-VERSION='1.4.0-rc7-dev2'  # Runtime version
-RELEASE_ID='1.4.0-rc7-dev2'  # Upgraded C01-C05 Architecture D release identity
+VERSION='1.4.0-rc7-dev3'  # Runtime version
+RELEASE_ID='1.4.0-rc7-dev3'  # Upgraded C01-C05 Architecture D release identity
 _ROOT_DIR=Path(__file__).resolve().parents[1]
 # Immutable install nests runtime under <root>/releases/<version>; legacy layouts differ.
 _SETTINGS_ROOT=_ROOT_DIR.parent.parent if _ROOT_DIR.parent.name=='releases' else _ROOT_DIR
-DEFAULT_SETTINGS=_SETTINGS_ROOT/'settings.1.4.0-rc7-dev2.json'
+DEFAULT_SETTINGS=_SETTINGS_ROOT/'settings.1.4.0-rc7-dev3.json'
 RUN_RE=re.compile(r'^research-[0-9]{8}T[0-9]{6}Z-[a-f0-9]{8}$')
 
 def now_ms():return int(time.time()*1000)
@@ -62,6 +62,10 @@ def settings(path):
     for k in ('run_max_attempts','routine_max_attempts','weight_cap','top_n','workers'):
         core._integer(s[k],k)
     if 'c01_c02_v131_enabled' in s and type(s['c01_c02_v131_enabled']) is not bool:raise ValueError('explicit boolean c01_c02_v131_enabled')
+    if 'comparative_discovery_required' in s and type(s['comparative_discovery_required']) is not bool:raise ValueError('explicit boolean comparative_discovery_required')
+    if 'comparative_discovery_bypass_reason' in s:
+        reason=s['comparative_discovery_bypass_reason']
+        if not isinstance(reason,str) or not reason.strip() or len(reason)>400:raise ValueError('comparative discovery bypass requires a bounded reason')
     if s['routine_max_attempts']>s['run_max_attempts']:raise ValueError('stage cap exceeds run cap')
     if 'collector_enabled' in s and type(s['collector_enabled']) is not bool:raise ValueError('explicit boolean collector_enabled')
     if 'collector_cache_max_mib' in s and (type(s['collector_cache_max_mib']) is not int or not 64<=s['collector_cache_max_mib']<=32768):raise ValueError('collector cache ceiling')
@@ -334,7 +338,8 @@ def _start_locked(s,*,run_id,scope=None,target_symbols=None,request_text='Perfor
                 if end >= 3_600_000:
                     for lane in ('flow','profile'):
                         for card in query_collector(str(cp), binding, list(qualified), lane, end - 3_600_000, end, cutoff):
-                            qualified[card['symbol']][lane] = collector_window_facts(card)
+                            qualified[card['symbol']][lane] = collector_window_facts(
+                                card,mode='live_closed',observation_cutoff_ms=cutoff,decision_ms=now_ms())
                 v131['context_bundle']['benchmark_collector'] = qualified
             c01_v131_path=owner/'c01_v131_context.json';write_json(c01_v131_path,v131['context_bundle'])
             membership=owner/'c01_reference_membership.json';write_json(membership,{'source_run_id':run_id,'cutoff_ms':rep['cutoff_ms'],'symbols':v131['reference_cohort_symbols']})
@@ -344,7 +349,10 @@ def _start_locked(s,*,run_id,scope=None,target_symbols=None,request_text='Perfor
                 c02_digest_sanitized_path=owner/'c02_digest_sanitized.json';write_json(c02_digest_sanitized_path,v131['sanitized_digest'])
                 extra_cfg.update(c02_digest_sanitized=str(c02_digest_sanitized_path),c02_digest_sanitized_sha256=digest(c02_digest_sanitized_path),c02_digest_sanitized_available_ms=now_ms())
         # Basis is permanently retired from active runtime dependencies regardless of legacy settings.
-        cfg=dict(run_id=run_id,manifest=str(man),acquisition_receipt=str(receipt),output_dir=str(out),intellectual_arm='enhanced',native_enabled=True,native_max_attempts=s['run_max_attempts'],native_weight_cap=s['weight_cap'],native_workers=s['workers'],acquisition_ledger=str(ledger),run_max_attempts=s['run_max_attempts'],domain_caps=caps,basis_enabled=False,basis_retired=True,basis_qualified_tools=[],basis_policy=None,basis_private_root=str(s.get('basis_private_root') or root.parent/'basis_private'),comparative_discovery_required=s.get('comparative_discovery_required',False),**extra_cfg,**worker)
+        from c01_c02_context import comparative_discovery_policy
+        comparative_policy=comparative_discovery_policy(
+            {**s,'sync_scope':rep.get('sync_scope') or scope or 'legacy_acquisition'},'live_closed')
+        cfg=dict(run_id=run_id,manifest=str(man),acquisition_receipt=str(receipt),output_dir=str(out),intellectual_arm='enhanced',native_enabled=True,native_max_attempts=s['run_max_attempts'],native_weight_cap=s['weight_cap'],native_workers=s['workers'],acquisition_ledger=str(ledger),run_max_attempts=s['run_max_attempts'],domain_caps=caps,basis_enabled=False,basis_retired=True,basis_qualified_tools=[],basis_policy=None,basis_private_root=str(s.get('basis_private_root') or root.parent/'basis_private'),comparative_discovery_required=comparative_policy['required'],comparative_discovery_policy=comparative_policy,**extra_cfg,**worker)
         if dynamic_candidate is not None:
             cfg['dynamic_candidate']=dynamic_candidate
         write_json(config_path(run,'c01'),cfg)
@@ -352,6 +360,7 @@ def _start_locked(s,*,run_id,scope=None,target_symbols=None,request_text='Perfor
         try:header=r.evidence_summary()
         finally:r.close()
         write_json(owner/'EVIDENCE_CAPABILITIES.json',header)
+        update(run,comparative_discovery_policy=comparative_policy)
         update(run,status='c01_ready',cutoff_ms=rep['cutoff_ms'],acquisition_report_sha256=digest(ev/'acquisition_report.json'),acquisition_status=rep['klines_status'],sync_scope=rep.get('sync_scope'),suggested_analytical_scope=rep.get('suggested_analytical_scope'),universe_hash=rep.get('universe_hash'),prior_state_revision=prior_state_rev)
         basis_health={'state':'retired','status':'retired','active':False,'probe_executed':False,'remaining_research':0,'remaining_total':0,'reason':'basis_permanently_excluded'}
         update(run,basis_health=basis_health)
@@ -690,9 +699,13 @@ def finish(s,run_id,partial=False,degraded=False,*,release_lease_on_finish=None,
         original=read(original_path) if original_path.is_file() else {}
         if st.get('release')=='1.3.1-dev' and original.get('c01_c02_v131_enabled') is not True:raise ValueError('missing owner activation binding')
         if (original.get('c01_c02_v131_enabled') is True)!=(cfg.get('c01_c02_v131_enabled') is True):raise ValueError('changed C01/C02 upgrade activation')
+        policy=original.get('comparative_discovery_policy')
+        if st.get('comparative_discovery_policy') is not None and st['comparative_discovery_policy']!=policy:
+            raise ValueError('missing or changed sealed comparative discovery policy')
+        if policy is not None and (cfg.get('comparative_discovery_policy')!=policy or cfg.get('comparative_discovery_required') is not policy['required']):
+            raise ValueError('changed comparative discovery policy')
+        comparative_required=bool(policy and policy['required'])
         if cfg.get('c01_c02_v131_enabled') is True:
-            from c01_c02_context import validate_c03_independent_discovery
-            from c03_evidence import ResultStore
             required=('c01_v131_context','c02_anticipation','c02_output','c01_catalyst_freshness','c01_reference_membership')
             for k in required:
                 if not cfg.get(k) or not cfg.get(k+'_sha256'):raise ValueError('missing v1.3.1 context binding: '+k)
@@ -701,12 +714,17 @@ def finish(s,run_id,partial=False,degraded=False,*,release_lease_on_finish=None,
             for k in ('c01_v131_context','c02_digest_sanitized','c02_anticipation','c02_output','c01_catalyst_freshness'):
                 if cfg.get(k) and (digest(Path(cfg[k]))!=cfg[k+'_sha256'] or prov['context_inputs'].get(k,{}).get('sha256')!=cfg[k+'_sha256']):raise ValueError('v1.3.1 context changed: '+k)
             if digest(Path(cfg['c01_reference_membership']))!=cfg['c01_reference_membership_sha256']:raise ValueError('C01 reference membership changed')
+        if comparative_required or cfg.get('c01_c02_v131_enabled') is True or prov.get('independent_discovery'):
+            from c01_c02_context import validate_c03_independent_discovery
+            from c03_evidence import ResultStore
             independent=prov.get('independent_discovery') or {}
             rec=independent.get('record')
-            audit=validate_c03_independent_discovery(rec,evidence=ev,store=ResultStore(out/'results'))
+            audit=validate_c03_independent_discovery(rec,evidence=ev,store=ResultStore(out/'results'),comparative_required=comparative_required)
             if not audit['valid'] or audit!=independent.get('audit'):raise ValueError('invalid or mismatched independent discovery receipt')
             if rec.get('status')=='exception' and not (partial or degraded):raise ValueError('independent discovery exception requires partial/degraded publication')
-            if not set(rec.get('evidence_handles') or [])<=set(prov['evidence_handles']):raise ValueError('independent discovery handles not bound to report')
+            cited=set(rec.get('evidence_handles') or [])
+            cited.update(h for item in audit.get('comparative_decisions',[]) for h in item['evidence_handles'])
+            if not cited<=set(prov['evidence_handles']):raise ValueError('independent discovery handles not bound to report')
         for name,doc in cfg.get('external_documents',{}).items():
             if digest(Path(doc['file']))!=doc['sha256']:raise ValueError('external source changed: '+name)
         for h,v in prov['evidence_handles'].items():

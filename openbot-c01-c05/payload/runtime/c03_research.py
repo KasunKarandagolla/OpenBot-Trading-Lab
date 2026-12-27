@@ -16,7 +16,7 @@ from c03_sandbox import IsolatedRunner
 import c03_retained as retained
 import collector_evidence as collector
 
-VERSION='1.4.0-rc7-dev2'
+VERSION='1.4.0-rc7-dev3'
 OPERATIONS={n:getattr(core,n) for n in ('returns_at','efficiency_at','block_table','episode_metrics','range_at','rolling_range_percentile','atr_pct','vwap','vol_split')}
 OPERATIONS.update({n:getattr(cm,n) for n in ('wilder_atr','signed_efficiency','strict_swings_causal','frozen_range_chronology','lag_trained_residual_split','reference_distance')})
 OPERATIONS.update(range_at=cm.range_with_time,episode_metrics=cm.episode_with_time,pearson_corr_beta=cm.pearson_aligned,anchored_vwap=cm.anchored_vwap)
@@ -264,6 +264,7 @@ class Research:
         return dict(mode=self.evidence.mode,run_id=self.run_id,receipt_verified=self.evidence.receipt_verified,cutoff_ms=self.cutoff,authorized_symbols=len(self.evidence.symbols),
                     scope_kind=archive.get('scope_kind','explicit'),eligible_count=archive.get('eligible_count'),cohort_count=len(archive.get('cohort_symbols',[])) if archive else None,
                     histories=histories,positioning=self.positioning_inventory(),snapshots=self.snapshot_inventory(),
+                    comparative_discovery_policy=self.config.get('comparative_discovery_policy'),
                     retained_documents=list(self.document_entries),native_enabled=bool(self.native),novel_python_enabled=self.runner.available,basis_enabled=False,basis_retired=True,collector_binding=self.config.get('collector_binding',{'status':'disabled'}),note='histories validated at anchor; auxiliary entries indexed, verify membership/timing on read; reconstruction is not strict as-of')
     def capabilities(self):
         key=(self.run_id,self.cutoff,self.evidence.manifest_sha,bool(self.native),bool(self.runner.available),
@@ -536,6 +537,11 @@ class Research:
         if type(preview_per_group) is not int or not 0 <= preview_per_group <= 5:
             raise ValueError("preview_per_group must be between 0 and 5")
         symbols = discovery_scope(self.evidence)
+        def window_facts(card, decision_ms=None):
+            return collector_window_facts(
+                card, mode=self.evidence.mode, observation_cutoff_ms=self.cutoff,
+                decision_ms=decision_ms if self.evidence.mode=="live_closed" else None,
+            )
         cache = getattr(self, "_opportunity_scan", None)
         if cache is None:
             rows = []
@@ -544,7 +550,8 @@ class Research:
             if self.collector_db and symbols and end >= core.IV_MS["15m"]:
                 flow = self.collector_market(end - core.IV_MS["15m"], end, symbols)
                 handles.append(flow["handle"])
-                flow_by_symbol = {r["symbol"]: collector_window_facts(r) for r in self.store.load(flow["handle"])["rows"]}
+                decision_ms = int(time.time() * 1000)
+                flow_by_symbol = {r["symbol"]: window_facts(r, decision_ms) for r in self.store.load(flow["handle"])["rows"]}
             for lane in discovery_lanes:
                 benchmark = {}
                 if "BTCUSDT" in self.evidence.symbols:
@@ -594,6 +601,8 @@ class Research:
                 for symbol in symbols for lane in discovery_lanes
             )
             trace["qualified_price_rows"] = sum(r["status"]=="evaluated" for r in population["rows"])
+            from collections import Counter
+            trace["flow_exclusions"] = dict(Counter(f["reason"] for f in flow_by_symbol.values() if f["status"]!="evaluated"))
             trace["liquidity_status"] = "unverified: request targeted displayed depth and economics before promotion"
             trace["model_evidence_status"] = "family preview delivered through this tool; model inspection and influence are not observed"
             obj = self.store.put(population["rows"], self.provenance(
@@ -615,7 +624,8 @@ class Research:
                 _, handle, trace, population = cached_profile
             else:
                 from opportunity_discovery import number
-                profiles = {card['symbol']:collector_window_facts(card) for card in artifact['rows']}
+                decision_ms = int(time.time() * 1000)
+                profiles = {card['symbol']:window_facts(card, decision_ms) for card in artifact['rows']}
                 enriched = []
                 for base in population['rows']:
                     facts = profiles.get(base['symbol'],{})
@@ -631,6 +641,8 @@ class Research:
                     enriched.append(row)
                 population=rank_population(enriched,eligible_symbols=symbols,lanes=discovery_lanes,cutoff_ms=self.cutoff)
                 trace=dict(trace,lane_coverage=population['lane_coverage'],family_coverage=population['family_coverage'])
+                from collections import Counter
+                trace['profile_exclusions'] = dict(Counter(f['reason'] for f in profiles.values() if f['status']!='evaluated'))
                 handle=self.store.put(population['rows'],self.provenance(
                     'opportunity_discovery',market='futures',handles=[handle,profile_handle],discovery=trace,
                 ))['handle']
@@ -2018,26 +2030,21 @@ class Research:
         discovery_receipt=None
         if self.config.get('c01_c02_v131_enabled') is True and not self.config.get('c02_anticipation'):
             raise ValueError('seal C01/C02 via attach before rendering C03')
-        if independent_discovery is not None or self.config.get('c01_c02_v131_enabled') is True:
-            from c01_c02_context import discovery_scope, validate_c03_independent_discovery
-            audit=validate_c03_independent_discovery(independent_discovery,evidence=self.evidence,store=self.store)
+        comparative_required=self.config.get('comparative_discovery_required') is True
+        if independent_discovery is not None or self.config.get('c01_c02_v131_enabled') is True or comparative_required:
+            from c01_c02_context import validate_c03_independent_discovery
+            audit=validate_c03_independent_discovery(
+                independent_discovery,evidence=self.evidence,store=self.store,comparative_required=comparative_required,
+            )
             if not audit['valid']:raise ValueError('independent discovery: '+'; '.join(audit['errors']))
-            if self.config.get('comparative_discovery_required') is True and audit['status']=='completed' and audit['comparative_population'] is None:
-                raise ValueError('completed discovery requires the current opportunity_discovery handle')
-            decisions=independent_discovery.get('comparative_decisions')
-            if decisions is not None or audit.get('comparative_population') is not None:
-                from opportunity_discovery import validate_comparison
-                checked=validate_comparison(
-                    decisions,symbols=set(discovery_scope(self.evidence)),load=self.store.load,
-                    run_id=self.run_id,cutoff_ms=self.cutoff,manifest_sha256=self.evidence.manifest_sha,
-                )
-                if not checked and not str(independent_discovery.get('no_investigation_reason') or '').strip():
-                    raise ValueError('empty comparison requires no_investigation_reason')
-                audit['comparative_decisions']=checked
+            if 'comparative_decisions' in audit:
+                checked=audit['comparative_decisions']
                 evidence_handles=list(dict.fromkeys((evidence_handles or [])+[h for item in checked for h in item['evidence_handles']]))
             discovery_receipt={'record':independent_discovery,'audit':audit}
             evidence_handles=list(dict.fromkeys((evidence_handles or [])+(independent_discovery.get('evidence_handles') or [])))
             footer={k:v for k,v in audit.items() if k!='comparative_decisions'}
+            if self.config.get('comparative_discovery_policy'):
+                footer['policy']=self.config['comparative_discovery_policy']
             if 'comparative_decisions' in audit:
                 from collections import Counter
                 footer['comparison_outcomes']=dict(Counter(d['disposition'] for d in audit['comparative_decisions']))

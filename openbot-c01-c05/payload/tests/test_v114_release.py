@@ -110,6 +110,7 @@ class Lifecycle(unittest.TestCase):
     def fake_routine(self,ev,run_id,ledger,**kw):
         shutil.copytree(self.f.ev,ev);rep=session.read(ev/'acquisition_report.json');rep.update(run_id=run_id,cutoff_utc='1970-01-01T05:59:59.999Z',klines_status='ok',file_sha256={p.relative_to(ev).as_posix():digest(p) for p in ev.rglob('*') if p.is_file() and p.name!='acquisition_report.json'});write_json(ev/'acquisition_report.json',rep);acq.SharedLedger(ledger,run_id=run_id,max_attempts=kw['run_max_attempts'],caps={'basis_mcp':15});return rep
     def test_authorization_and_full_reusable_lifecycle(self):
+        self.s.update(comparative_discovery_required=False,comparative_discovery_bypass_reason='offline legacy lifecycle fixture; comparative policy covered separately')
         with self.assertRaises(PermissionError):session.start(self.s,False)
         with patch.object(session.c01_routine,'run_c01_routine',self.fake_routine):start=session.start(self.s,True)
         run=Path(start['run_dir']);cfg=session.read(start['config']);manifest_sha=digest(Path(cfg['manifest']));receipt_sha=digest(Path(cfg['acquisition_receipt']))

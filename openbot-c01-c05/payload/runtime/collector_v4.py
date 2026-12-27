@@ -1198,6 +1198,8 @@ class CollectorV4Reader:
             first_recv_vals = [r["first_recv_ms"] for r in rows if r["first_recv_ms"] is not None]
             last_recv_vals = [r["last_recv_ms"] for r in rows if r["last_recv_ms"] is not None]
             retrieved_after = any(r["retrieved_after_cutoff"] for r in rows)
+            ingest_times = [r["ingest_ms"] for r in rows]
+            publish_times = [r["publish_ms"] for r in rows]
             sh0 = shards_seen[0]
             m0 = manifest_by_shard.get(sh0)
 
@@ -1239,6 +1241,9 @@ class CollectorV4Reader:
                 "gaps_in_window": len(sh_gaps),
                 "first_recv_ms": min(first_recv_vals) if first_recv_vals else None,
                 "last_recv_ms": max(last_recv_vals) if last_recv_vals else None,
+                "receipt_ms": max(ingest_times) if lane != "daily" and all(type(t) is int for t in ingest_times) else None,
+                "source_publication_ms": max(publish_times) if all(type(t) is int for t in publish_times) else None,
+                "retrieved_ms": int(time.time() * 1000),
                 "available_ms_max": avail_max if avail_known_all else None,
                 "retrieved_after_cutoff": retrieved_after,
                 "freshness_ms": freshness_min,

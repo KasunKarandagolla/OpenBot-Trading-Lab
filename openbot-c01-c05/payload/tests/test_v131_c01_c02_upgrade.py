@@ -210,6 +210,10 @@ class HostLifecycle(unittest.TestCase):
         rec=dict(status='completed',method_or_query='independent structural contrast',evidence_handles=[ref],material_findings=[],requires_docker_or_basis=False)
         with self.assertRaisesRegex(ValueError,'incomplete authorized population'):r.render_report('Narrow scan',independent_discovery=rec)
         rec['evidence_handles']=[r.batch_measure(l,[{'op':'signed_efficiency','args':{'n':8}}],symbols='ALL_AUTHORIZED')['handle'] for l in ctx.LANES]
+        with self.assertRaisesRegex(ValueError,'requires the current opportunity_discovery'):
+            r.render_report('Legacy batch handles alone',independent_discovery=rec)
+        rec['evidence_handles'].append(r.opportunity_discovery()['handle'])
+        rec.update(comparative_decisions=[],no_investigation_reason='Fixture verifies the retained population and publication receipt.')
         r.render_report('Native independent exploration',independent_discovery=rec)
         audit=session.read(Path(cfg['output_dir'])/'report_evidence.json')['independent_discovery']['audit']
         self.assertTrue(audit['coverage_verified']); self.assertEqual(audit['coverage']['15m']['evaluated'],2)

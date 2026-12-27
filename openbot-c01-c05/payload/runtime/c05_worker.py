@@ -1362,10 +1362,13 @@ class C05WorkerLoop:
 
     def close(self) -> None:
         self._stop_event.set()
-        if self._discovery_pool is not None:
-            self._discovery_pool.shutdown(wait=True, cancel_futures=True)
+        discovery_pool, self._discovery_pool = self._discovery_pool, None
         if self._ws_client is not None:
             self._ws_client.stop()
+        if discovery_pool is not None:
+            # Cooperative checkpoints discard late reads. Joining prevents an
+            # old worker from publishing after close, even if a read blocks.
+            discovery_pool.shutdown(wait=True, cancel_futures=True)
         self._executor.shutdown(wait=True, cancel_futures=False)
         self.runtime.hub.flush_bandwidth()
         if self.logger is not None:
@@ -1382,7 +1385,7 @@ class C05WorkerLoop:
         self._discovery_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix='c05-discovery')
 
     def _schedule_local_discovery(self, now_ms: int) -> Optional[Dict[str, Any]]:
-        if self._discovery_pool is None:
+        if self._discovery_pool is None or self._stop_event.is_set():
             return None
         if self._discovery_future is not None:
             if not self._discovery_future.done():
@@ -1397,7 +1400,8 @@ class C05WorkerLoop:
             from collector_v4 import CollectorV4Reader
             self._discovery_last_ms = now_ms
             reader = CollectorV4Reader(self.runtime.hub.collector_v4_path)
-            self._discovery_future = self._discovery_pool.submit(poll, self._discovery_state_dir, reader, now_ms=now_ms)
+            self._discovery_future = self._discovery_pool.submit(
+                poll, self._discovery_state_dir, reader, now_ms=now_ms, stop_event=self._stop_event)
         return self._discovery_summary
 
     def current_monitoring_tier(self) -> str:

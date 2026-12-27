@@ -3,7 +3,7 @@ name: openbot-integrated-market-research
 description: Perform fresh or follow-up evidence-grounded C01–C03 Binance USD-M USDT perpetual market research; acquire, understand, anticipate, discover and investigate with installed analytical resources. Research only.
 ---
 
-# Integrated Market Researcher — 1.4.0-rc7-dev2
+# Integrated Market Researcher — 1.4.0-rc7-dev3
 
 Use this skill when the owner requests fresh market research. Research only—no orders, account access, credentials, provider workarounds, or C04/C05 work. One active run at a time; coordinate acquisition through shared run tools. Use local read-only **Collector V4** (`COLLECTOR_GUIDE.md`, `0 MB` network) and native Binance feeds. **Basis is permanently retired** from active runtime dependencies.
 
@@ -28,7 +28,7 @@ For separately authorized dynamic focus, inspect `dynamic-status` and start one 
 
 3. **C02 and seal:** Stage `research/C02_ANTICIPATION.json` using `runtime/C02_GUIDANCE.md`. Give each lens a discriminating observation, competing explanation and falsifier. Call `attach --run-id <run_id>` to validate C02 and seal the context and external records. The host renders `C02_OUTPUT.md`.
 
-4. **C03 discovery and handover:** Call `opportunity_discovery` once. Compare distinct closed-evidence families across the authorized 15m, 1h and 4h population, then inspect consequential leads, omissions and controls. Use `C03_RESEARCH_GUIDANCE.md` for selective comparisons, `batch_candidate_bundle` for liquidity and positioning, and `v4_primitives` or charts for specific auction and flow questions. Report data gaps, tests of rival explanations and sourced dispositions via `render_report`. Bind the population handle and material `comparative_decisions`, emit `research/c03_out/c03_handover.json` (v1.1), and stage the v2 intelligence-state candidate.
+4. **C03 discovery and handover:** Follow the effective comparative policy in the capability header. For full-universe research call `opportunity_discovery` once. For targeted runs keep the receipt within the focused scope. Compare distinct closed-evidence families across the authorized 15m, 1h and 4h population, then inspect consequential leads, omissions and controls. Use `C03_RESEARCH_GUIDANCE.md` for selective comparisons, `batch_candidate_bundle` for liquidity and positioning, and `v4_primitives` or charts for specific auction and flow questions. Report data gaps, tests of rival explanations and sourced dispositions via `render_report`. Bind the population handle and material `comparative_decisions`, emit `research/c03_out/c03_handover.json` (v1.1), and stage the v2 intelligence-state candidate.
 
 5. **Optional Revalidation & Publication:** Use `revalidate --run-id <id> --symbols ... --authorize-public-network` only if a time-sensitive claim needs a separate post-cutoff observation. Call `finish --run-id <id> --keep-lease-for-c04` for the combined C01–C05 workflow (or `--release-lease` for C03-only terminal work; add `--partial`/`--degraded` if applicable) to validate `c03_handover.json`, audit hypothesis lineage, export immutable `evidence_snapshot.sqlite`, promote referenced evidence handles, and publish revision-checked `state/intelligence_state.json`.
 
