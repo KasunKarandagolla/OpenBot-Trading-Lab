@@ -420,8 +420,11 @@ class DailyBandwidthLedger:
                     dedup_key TEXT
                 );
                 CREATE INDEX IF NOT EXISTS idx_llm_ts_stage ON llm_telemetry(ts_ms, stage);
-                CREATE UNIQUE INDEX IF NOT EXISTS idx_llm_dedup ON llm_telemetry(dedup_key) WHERE dedup_key IS NOT NULL;
                 """
+                # NOTE: idx_llm_dedup is intentionally NOT created here: on a
+                # pre-existing RC6 ledger dedup_key does not exist until the
+                # additive migrations below add it. It is created after those
+                # migrations (see CREATE UNIQUE INDEX after the ALTER loop).
             )
             # Safe additive migrations for pre-RC7 SQLite bandwidth ledgers.
             existing_cols = {r[1] for r in conn.execute("PRAGMA table_info(bandwidth_events)")}
