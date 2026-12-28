@@ -635,6 +635,76 @@ def flow_oi_co_movement(flow_rows, oi_rows, *, bucket_ms=None, price_rows=None):
 
 # --- V4-specific primitives on CollectorV4Reader cards / exact 15m ladders ---
 
+# --- Collector V4 evidence qualification (FND-01) ---
+# Cards carrying V4 provenance fields are judged in full by the existing
+# opportunity_discovery.collector_window_facts (source/proof/minutes/
+# partial/gaps/temporal). Bare measurement inputs without provenance have
+# nothing to judge, so only positive contrary signals actually present on
+# the card disqualify them -- the same treatment v4_flow_persistence
+# already applies to legacy fixtures.
+_CARD_DISQUALIFYING_QUALITIES = frozenset({
+    'partial', 'missing', 'unavailable', 'unknown', 'stale', 'evicted', 'quarantined',
+})
+_CARD_PROVENANCE_FIELDS = ('source_class', 'proof_sha256', 'expected_minutes', 'observed_minutes')
+
+
+def _card_evidence_disqualification(card, *, mode=None, observation_cutoff_ms=None, decision_ms=None):
+    """None if the card qualifies as measurement evidence, else a short reason."""
+    if not isinstance(card, dict):
+        return 'evidence is not a card'
+    if any(k in card for k in _CARD_PROVENANCE_FIELDS):
+        from opportunity_discovery import collector_window_facts
+        facts = collector_window_facts(
+            card, mode=mode, observation_cutoff_ms=observation_cutoff_ms, decision_ms=decision_ms)
+        return None if facts.get('status') == 'evaluated' else (
+            facts.get('reason') or 'window is incomplete or unqualified')
+    quality = card.get('quality')
+    if quality in _CARD_DISQUALIFYING_QUALITIES:
+        return f"quality '{quality}' is not qualified evidence"
+    status = card.get('status')
+    if status is not None and status not in ('evaluated', 'ok'):
+        return f"status '{status}' is not qualified evidence"
+    if card.get('partial_reasons'):
+        return 'window has partial reasons'
+    if card.get('cross_boot_overlap'):
+        return 'cross-boot overlap is unresolved'
+    if card.get('gaps_in_window'):
+        return 'window contains gaps'
+    if card.get('multipart_complete') is False:
+        return 'multipart window is incomplete'
+    if card.get('availability_known') is False:
+        return 'window availability is unknown'
+    end = next((card[k] for k in ('end_ms', 'ts_ms', 'to_close_ms', 'checked_ms')
+                if type(card.get(k)) is int), None)
+    if observation_cutoff_ms is not None and type(end) is int and end > observation_cutoff_ms + 1:
+        return 'window contains observations after cutoff'
+    if mode == 'strict_asof':
+        boundary = observation_cutoff_ms if decision_ms is None else decision_ms
+        if type(boundary) is int:
+            for k in ('receipt_ms', 'availability_ms', 'source_publication_ms'):
+                v = card.get(k)
+                if type(v) is int and v > boundary:
+                    return 'evidence became available after historical decision'
+    elif mode != 'archive_reconstruction' and decision_ms is not None:
+        for k in ('availability_ms', 'source_publication_ms', 'receipt_ms', 'retrieved_ms'):
+            v = card.get(k)
+            if type(v) is int and v > decision_ms:
+                return 'evidence became available after live decision'
+    return None
+
+
+def _excluded_card_detail(card, reason):
+    return {
+        'symbol': card.get('symbol'),
+        'reason': reason,
+        'quality': card.get('quality'),
+        'status': card.get('status'),
+        'observed_minutes': card.get('observed_minutes'),
+        'expected_minutes': card.get('expected_minutes'),
+        'partial_reasons': card.get('partial_reasons') or None,
+    }
+
+
 def _v4_quote_figures(card):
     """(estimated_delta_quote_usd, exact_quote_usd) from a V4 card's integer grid, or Nones.
 
@@ -650,39 +720,93 @@ def _v4_quote_figures(card):
         if total_u <= 0:
             return None, None
         vwap_price = float(card.get('vwap_price_display') or (quote_u / total_u / (10 ** ps)))
-        return delta_u / (10 ** qs) * vwap_price, quote_u / (10 ** (ps + qs))
-    except (KeyError, TypeError, ValueError, IndexError, ZeroDivisionError):
+        delta_quote = delta_u / (10 ** qs) * vwap_price
+        quote = quote_u / (10 ** (ps + qs))
+        if math.isfinite(delta_quote) and math.isfinite(quote) and quote > 0:
+            return delta_quote, quote
+        return None, None
+    except (KeyError, TypeError, ValueError, IndexError, ZeroDivisionError, OverflowError):
         return None, None
 
 
-def v4_flow_breadth(cards, cohorts=None):
-    """Executed-flow breadth/dispersion across V4 cards (exact delta fractions).
+def _v4_breadth_quote_totals(rows):
+    paired = [row for row in rows if row['delta_quote_usd'] is not None and row['quote_usd'] is not None]
+    return sum(row['delta_quote_usd'] for row in paired), sum(row['quote_usd'] for row in paired), len(paired)
 
-    Cards with no retained records or zero total are unevaluated, never
-    zero flow. Cohort quote weighting uses each card's own exact grid.
+
+def v4_flow_breadth(cards, cohorts=None, *, mode=None, observation_cutoff_ms=None, decision_ms=None):
+    """Executed-flow breadth/dispersion across qualified V4 cards (exact delta fractions).
+
+    Only qualified evidence is evaluated: partial, unavailable or otherwise
+    ineligible cards are excluded and listed -- never treated as zero flow.
+    A card with a genuine zero net delta (zero numerator, nonzero total)
+    counts as flat; a missing fraction or zero total is excluded, not zero.
+    Breadth denominators cover evaluated symbols only, with supplied /
+    excluded coverage reported alongside. Cohort quote weighting uses each
+    card's own exact grid.
     """
-    evaluated, unevaluated = [], []
+    evaluated, excluded_details = [], []
+    supplied = 0
+    seen_symbols = set()
+    windows = set()
     for card in cards or []:
         if not isinstance(card, dict):
             continue
+        supplied += 1
+        symbol = card.get('symbol')
+        reason = _card_evidence_disqualification(
+            card, mode=mode, observation_cutoff_ms=observation_cutoff_ms, decision_ms=decision_ms)
         frac = card.get('delta_fraction')
-        if card.get('quality') == 'unavailable' or not frac or not frac[1]:
-            unevaluated.append(card.get('symbol'))
+        num = den = None
+        if reason is None:
+            if not isinstance(frac, (list, tuple)) or len(frac) != 2:
+                reason = 'missing delta_fraction (no retained executed flow)'
+            else:
+                try:
+                    num, den = float(frac[0]), float(frac[1])
+                except (TypeError, ValueError, OverflowError):
+                    reason = 'invalid delta_fraction'
+                else:
+                    if not (math.isfinite(num) and math.isfinite(den)):
+                        reason = 'invalid delta_fraction'
+                    elif den == 0:
+                        reason = 'zero total executed volume; nothing to evaluate (not zero delta)'
+                    elif den < 0 or abs(num) > den:
+                        reason = 'invalid delta_fraction'
+        if reason is None and not isinstance(symbol, str):
+            reason = 'missing symbol identity'
+        if reason is None and symbol is not None and symbol in seen_symbols:
+            reason = 'duplicate symbol card; only the first qualified card per symbol is evaluated'
+        if reason is not None:
+            excluded_details.append(_excluded_card_detail(card, reason))
             continue
-        pct = 100.0 * float(frac[0]) / float(frac[1])
+        seen_symbols.add(symbol)
+        window = (card.get('start_ms'), card.get('end_ms'), card.get('lane'))
+        if type(window[0]) is int and type(window[1]) is int:
+            windows.add(window)
+        pct = 100.0 * (num / den)
         dq, q = _v4_quote_figures(card)
-        evaluated.append({'symbol': card.get('symbol'), 'net_delta_pct': round(pct, 6),
+        evaluated.append({'symbol': symbol, 'net_delta_pct': round(pct, 6),
                           'delta_quote_usd': dq, 'quote_usd': q})
+    if len(windows) > 1:
+        reason = 'qualified cards cover different windows or lanes'
+        excluded_details.extend({'symbol': e['symbol'], 'reason': reason} for e in evaluated)
+        evaluated.clear()
+    unevaluated = [d['symbol'] for d in excluded_details]
     if not evaluated:
         return {'status': 'insufficient', 'construct_type': 'v4_flow_breadth',
-                'evaluated_symbols': 0, 'unevaluated_symbols': unevaluated,
-                'limitations': ['No V4 card had retained executed flow with nonzero total.']}
+                'evaluated_symbols': 0, 'supplied_symbols': supplied,
+                'unevaluated_symbols': unevaluated, 'excluded_details': excluded_details,
+                'coverage_fraction': 0.0,
+                'limitations': ['No qualified V4 card had retained executed flow with nonzero total. '
+                                'Excluded cards are listed in excluded_details, never treated as zero flow.']}
     pcts = [e['net_delta_pct'] for e in evaluated]
-    dq_sum = sum(e['delta_quote_usd'] for e in evaluated if e['delta_quote_usd'] is not None)
-    q_sum = sum(e['quote_usd'] for e in evaluated if e['quote_usd'] is not None)
+    dq_sum, q_sum, quote_count = _v4_breadth_quote_totals(evaluated)
     out = {
         'status': 'ok', 'construct_type': 'v4_flow_breadth',
-        'evaluated_symbols': len(evaluated), 'unevaluated_symbols': unevaluated,
+        'evaluated_symbols': len(evaluated), 'supplied_symbols': supplied,
+        'coverage_fraction': round(len(evaluated) / supplied, 6) if supplied else 0.0,
+        'unevaluated_symbols': unevaluated, 'excluded_details': excluded_details,
         'positive_delta_symbols': sum(1 for p in pcts if p > 0),
         'negative_delta_symbols': sum(1 for p in pcts if p < 0),
         'flat_delta_symbols': sum(1 for p in pcts if p == 0),
@@ -693,55 +817,116 @@ def v4_flow_breadth(cards, cohorts=None):
         'quote_weighted_net_delta_pct': round(100.0 * dq_sum / q_sum, 4) if q_sum else None,
         'delta_quote_usd_basis': 'estimated_base_delta_times_vwap',
         'quote_usd_basis': 'exact_v4_quote_units',
+        'quote_weighted_symbols': quote_count,
         'per_symbol_net_delta_pct': {e['symbol']: e['net_delta_pct'] for e in evaluated},
         'limitations': [
-            'Exact V4 executed base-unit delta fractions per symbol; unavailable cards are unevaluated, not zero flow.',
+            'Exact V4 executed base-unit delta fractions per qualified symbol only; partial, unavailable or otherwise ineligible cards are excluded and listed in excluded_details, never treated as zero flow. Breadth denominators cover evaluated symbols; coverage_fraction states the evaluated share of supplied cards, so a qualified subset is not presented as the full supplied population.',
             'Quote-weighted delta_quote_usd is estimated via delta_base * window_vwap_price (not exact executed quote-side delta); total quote_usd is exact.',
         ],
     }
     if cohorts:
         by_sym = {e['symbol']: e for e in evaluated}
+        excluded_by_sym = {d['symbol']: d for d in excluded_details if d['symbol'] is not None}
+        supplied_syms = {d['symbol'] for d in excluded_details if d['symbol'] is not None} | set(by_sym)
         cohort_out = {}
         for name, syms in cohorts.items():
+            syms = tuple(dict.fromkeys(syms))
             members = [by_sym[s] for s in syms if s in by_sym]
+            cohort_supplied = [s for s in syms if s in supplied_syms]
+            cohort_excluded = [
+                {'symbol': s, 'reason': (excluded_by_sym[s]['reason'] if s in excluded_by_sym else 'not_supplied')}
+                for s in syms if s not in by_sym
+            ]
+            base = {
+                'evaluated_symbols': len(members),
+                'supplied_symbols': len(cohort_supplied),
+                'requested_symbols': len(syms),
+                'coverage_fraction': round(len(members) / len(syms), 6) if syms else 0.0,
+                'excluded_symbols': [d['symbol'] for d in cohort_excluded],
+                'excluded_details': cohort_excluded,
+            }
             if not members:
-                cohort_out[name] = {'evaluated_symbols': 0}
+                cohort_out[name] = base
                 continue
             cp = [m['net_delta_pct'] for m in members]
-            cdq = sum(m['delta_quote_usd'] for m in members if m['delta_quote_usd'] is not None)
-            cq = sum(m['quote_usd'] for m in members if m['quote_usd'] is not None)
-            cohort_out[name] = {
-                'evaluated_symbols': len(members),
-                'breadth_positive_share': round(sum(1 for p in cp if p > 0) / len(cp), 6),
-                'mean_net_delta_pct': round(st.mean(cp), 4),
-                'quote_weighted_net_delta_pct': round(100.0 * cdq / cq, 4) if cq else None,
-            }
+            cdq, cq, quote_count = _v4_breadth_quote_totals(members)
+            cohort_out[name] = dict(base,
+                quote_weighted_symbols=quote_count,
+                breadth_positive_share=round(sum(1 for p in cp if p > 0) / len(cp), 6),
+                mean_net_delta_pct=round(st.mean(cp), 4),
+                quote_weighted_net_delta_pct=round(100.0 * cdq / cq, 4) if cq else None,
+            )
         out['cohorts'] = cohort_out
     return out
 
 
-def v4_delta_displacement(card, first_open, last_close):
-    """Net executed delta (USD) per unit of price displacement for one V4 card."""
+def v4_delta_displacement(card, first_open, last_close, *, mode=None, observation_cutoff_ms=None, decision_ms=None):
+    """Net executed delta (USD) per unit of price displacement for one qualified V4 card.
+
+    The card must be qualified evidence with retained executed-flow figures;
+    missing or partial delta never becomes a successful measurement. When
+    the card carries its own window display prices, the supplied
+    first_open/last_close must correspond to that window. A genuine zero
+    displacement is a valid measurement (ratio None); a genuine zero net
+    delta (zero numerator over nonzero total) is likewise valid.
+    """
+    card = card if isinstance(card, dict) else {}
     try:
         fo, lc = float(first_open), float(last_close)
     except (TypeError, ValueError):
         return {'status': 'invalid', 'construct_type': 'v4_delta_displacement',
                 'limitations': ['Invalid first/last prices.']}
-    if fo <= 0 or not math.isfinite(fo + lc):
+    if fo <= 0 or lc <= 0 or not (math.isfinite(fo) and math.isfinite(lc)):
         return {'status': 'invalid', 'construct_type': 'v4_delta_displacement',
                 'limitations': ['Invalid first/last prices.']}
-    displacement_pct = round(100.0 * (lc / fo - 1.0), 6)
-    dq, q = _v4_quote_figures(card or {})
+    reason = _card_evidence_disqualification(
+        card, mode=mode, observation_cutoff_ms=observation_cutoff_ms, decision_ms=decision_ms)
+    if reason is not None:
+        return {'status': 'insufficient', 'construct_type': 'v4_delta_displacement',
+                'symbol': card.get('symbol'), 'reason': reason,
+                'displacement_pct': None, 'delta_quote_usd': None,
+                'delta_quote_per_pct_displacement': None,
+                'limitations': ['Card evidence is incomplete or ineligible for a delta-displacement '
+                                'measurement; missing delta is not zero and is not substituted.']}
+    dq, q = _v4_quote_figures(card)
+    if dq is None or q is None:
+        return {'status': 'insufficient', 'construct_type': 'v4_delta_displacement',
+                'symbol': card.get('symbol'),
+                'reason': 'card lacks retained executed-flow figures (grid/vwap fractions with nonzero total)',
+                'displacement_pct': None, 'delta_quote_usd': None,
+                'delta_quote_per_pct_displacement': None,
+                'limitations': ['Missing executed-flow evidence is not zero delta and produces no measurement.']}
+    price_basis = 'caller_supplied'
+    disp_fo, disp_lc = card.get('first_open_display'), card.get('last_close_display')
+    has_card_prices = all(isinstance(p, (int, float)) and math.isfinite(p) and p > 0
+                         for p in (disp_fo, disp_lc))
+    if not has_card_prices and card.get('source_class') == 'collector_v4_binance_usdm_aggtrade':
+        return {'status': 'insufficient', 'construct_type': 'v4_delta_displacement',
+                'symbol': card.get('symbol'), 'reason': 'card lacks verified window open/close prices'}
+    if has_card_prices:
+        if (fo, lc) != (disp_fo, disp_lc):
+            return {'status': 'insufficient', 'construct_type': 'v4_delta_displacement',
+                    'symbol': card.get('symbol'),
+                    'reason': 'supplied first_open/last_close do not correspond to the card window',
+                    'card_first_open_display': float(disp_fo),
+                    'card_last_close_display': float(disp_lc),
+                    'displacement_pct': None, 'delta_quote_usd': None,
+                    'delta_quote_per_pct_displacement': None,
+                    'limitations': ['Whole-window executed delta may only be paired with displacement '
+                                    'over the same window; use the card window display prices.']}
+        price_basis = 'card_window_displays'
+    displacement_pct = 100.0 * ((lc - fo) / fo)
     return {
         'status': 'ok', 'construct_type': 'v4_delta_displacement',
-        'symbol': (card or {}).get('symbol'),
+        'symbol': card.get('symbol'),
+        'first_open': fo, 'last_close': lc, 'price_basis': price_basis,
         'displacement_pct': displacement_pct,
-        'delta_quote_usd': round(dq, 4) if dq is not None else None,
+        'delta_quote_usd': round(dq, 4),
         'delta_quote_usd_basis': 'estimated_base_delta_times_vwap',
-        'quote_usd': round(q, 4) if q is not None else None,
+        'quote_usd': round(q, 4),
         'quote_usd_basis': 'exact_v4_quote_units',
         'delta_quote_per_pct_displacement': (
-            round(dq / displacement_pct, 4) if dq is not None and displacement_pct != 0 else None),
+            round(dq / displacement_pct, 4) if displacement_pct != 0 else None),
         'limitations': [
             'Executed delta per displacement is a measurement ratio; it does not identify intent or absorption.',
             'delta_quote_usd is estimated via delta_base * window_vwap_price (not exact executed quote-side delta); total quote_usd is exact.',
@@ -749,12 +934,25 @@ def v4_delta_displacement(card, first_open, last_close):
     }
 
 
-def poc_migration_velocity(profiles):
-    """POC migration in bps/hour between consecutive timestamped profiles."""
-    pts = []
+def poc_migration_velocity(profiles, *, mode=None, observation_cutoff_ms=None, decision_ms=None):
+    """POC migration between consecutive qualified timestamped profiles.
+
+    Only qualified profiles contribute POC observations; unqualified ones
+    are excluded and listed. All contributing profiles must share one
+    symbol (when symbols are carried). Duplicate timestamps collapse only
+    when they agree; conflicting duplicates are insufficient. Intervals
+    whose windows are contiguous are continuous migration; intervals
+    spanning gaps/overlaps, or profiles without window bounds, are
+    reported as endpoint comparisons -- never silently as continuous
+    migration. Rates over an endpoint interval are endpoint rates.
+    """
+    raw_pts = []  # (ts, poc, window_start_or_None, window_end_or_None, symbol)
+    excluded = []
     for p in profiles or []:
         if not isinstance(p, dict):
             continue
+        reason = _card_evidence_disqualification(
+            p, mode=mode, observation_cutoff_ms=observation_cutoff_ms, decision_ms=decision_ms)
         ts = next((p[k] for k in ('end_ms', 'ts_ms', 'to_close_ms', 'checked_ms') if type(p.get(k)) is int), None)
         poc = p.get('poc')
         disp = p.get('profile_prices_display') or {}
@@ -763,41 +961,106 @@ def poc_migration_velocity(profiles):
         try:
             poc_f = float(poc)
         except (TypeError, ValueError):
+            poc_f = None
+        if reason is None and (ts is None or poc_f is None or poc_f <= 0 or not math.isfinite(poc_f)):
+            reason = 'profile lacks a timestamped positive POC'
+        start = p.get('start_ms') if type(p.get('start_ms')) is int else None
+        w_end = p.get('end_ms') if type(p.get('end_ms')) is int else ts
+        if reason is None and start is not None and w_end is not None and w_end <= start:
+            reason = 'profile window is invalid (end_ms <= start_ms)'
+        if reason is not None:
+            excluded.append({'symbol': p.get('symbol'), 'reason': reason,
+                             'end_ms': p.get('end_ms'), 'quality': p.get('quality')})
             continue
-        if ts is not None and poc_f > 0 and math.isfinite(poc_f):
-            pts.append((ts, poc_f))
-    pts.sort()
+        raw_pts.append((ts, poc_f, start, w_end, p.get('symbol')))
+    symbols = sorted({s for *_, s in raw_pts if s is not None})
+    if len(symbols) > 1:
+        return {'status': 'insufficient', 'construct_type': 'poc_migration_velocity',
+                'points': len(raw_pts), 'symbols': symbols,
+                'excluded_profiles': excluded,
+                'limitations': ['POC migration requires profiles for one compatible symbol; '
+                                'mixed-symbol profiles are not a migration sequence.']}
+    raw_pts.sort(key=lambda x: x[0])
+    pts = []
+    for pt in raw_pts:
+        if pts and pts[-1][0] == pt[0]:
+            if pts[-1][1:] != pt[1:]:
+                return {'status': 'insufficient', 'construct_type': 'poc_migration_velocity',
+                        'points': len(raw_pts), 'symbols': symbols,
+                        'excluded_profiles': excluded,
+                        'limitations': ['Conflicting POC values or window bounds at duplicate timestamps; '
+                                        'observation ordering is ambiguous.']}
+            continue  # agreeing duplicate timestamp collapses to one point
+        pts.append(pt)
     if len(pts) < 2:
         return {'status': 'insufficient', 'construct_type': 'poc_migration_velocity',
-                'points': len(pts),
-                'limitations': ['At least 2 timestamped positive-POC profiles required.']}
+                'points': len(pts), 'symbols': symbols,
+                'excluded_profiles': excluded,
+                'limitations': ['At least 2 qualified timestamped positive-POC profiles required.']}
     rates = []
-    for (t1, p1), (t2, p2) in zip(pts, pts[1:]):
+    gaps = overlaps = 0
+    for (t1, p1, _s1, e1, _), (t2, p2, s2, _e2, _) in zip(pts, pts[1:]):
         hours = (t2 - t1) / 3_600_000.0
+        gap_ms = (s2 - e1) if (s2 is not None and e1 is not None) else None
+        if gap_ms is None:
+            contiguous, basis = None, 'timestamped_endpoints'
+        elif gap_ms == 0:
+            contiguous, basis = True, 'contiguous_windows'
+        elif gap_ms > 0:
+            contiguous, basis = False, 'endpoint_comparison'
+            gaps += 1
+        else:
+            contiguous, basis = False, 'endpoint_comparison'
+            overlaps += 1
         rates.append({
             'from_ms': t1, 'to_ms': t2,
             'shift_bps': round((p2 - p1) / p1 * 10000.0, 4),
             'bps_per_hour': round(((p2 - p1) / p1 * 10000.0) / hours, 4) if hours > 0 else None,
+            'contiguous': contiguous, 'basis': basis, 'gap_ms': gap_ms,
         })
+    if gaps or overlaps:
+        continuity = 'discontinuous_endpoint_comparison'
+    elif any(r['contiguous'] is None for r in rates):
+        continuity = 'endpoint_comparison'
+    else:
+        continuity = 'contiguous'
     total_hours = (pts[-1][0] - pts[0][0]) / 3_600_000.0
+    limitations = ['POC migration velocity is a measurement; direction of travel is factual, intent is not inferred.']
+    if continuity != 'contiguous':
+        limitations.append('Intervals spanning missing, partial, overlapping or unbounded windows are '
+                           'endpoint comparisons between separated observations, not continuous value migration.')
+    if excluded:
+        limitations.append(f'{len(excluded)} profile(s) excluded as unqualified or unusable; see excluded_profiles.')
     return {
         'status': 'ok', 'construct_type': 'poc_migration_velocity',
-        'points': len(pts),
+        'points': len(pts), 'symbols': symbols, 'symbol': symbols[0] if len(symbols) == 1 else None,
         'overall_shift_bps': round((pts[-1][1] - pts[0][1]) / pts[0][1] * 10000.0, 4),
         'overall_bps_per_hour': round(((pts[-1][1] - pts[0][1]) / pts[0][1] * 10000.0) / total_hours, 4) if total_hours > 0 else None,
+        'continuity': continuity, 'window_gaps': gaps, 'overlapping_windows': overlaps,
+        'excluded_profiles': excluded,
         'intervals': rates,
-        'limitations': ['POC migration velocity is a measurement; direction of travel is factual, intent is not inferred.'],
+        'limitations': limitations,
     }
 
 
-def lvn_zones(levels, *, low_volume_fraction=0.4):
+def lvn_zones(levels, *, low_volume_fraction=0.4, card=None, mode=None, observation_cutoff_ms=None, decision_ms=None):
     """Low-volume-density zones from exact V4 profile ladder levels.
 
     Levels: dicts {price, buy_u, sell_u} (V4 detail cards) or
     {price, volume}, or (price, buy, sell[, count]) tuples. A level is
     low-volume when 0 < volume <= low_volume_fraction * mean(nonzero
     level volumes) — the same stated definition as the bar profile.
+    When the source card is supplied it must qualify as evidence;
+    levels from a partial/unqualified window produce no zones.
     """
+    if card is not None:
+        reason = _card_evidence_disqualification(
+            card, mode=mode, observation_cutoff_ms=observation_cutoff_ms, decision_ms=decision_ms)
+        if reason is not None:
+            return {'status': 'insufficient', 'construct_type': 'lvn_zones', 'reason': reason,
+                    'symbol': card.get('symbol') if isinstance(card, dict) else None,
+                    'limitations': ['Source profile window is incomplete or unqualified; '
+                                    'its ladder cannot masquerade as a complete-window profile.']}
     parsed = []
     for lv in levels or []:
         try:
@@ -928,12 +1191,29 @@ def _parse_v4_levels(levels):
     return parsed
 
 
-def v4_footprint_imbalance(levels, *, imbalance_ratio: float = 3.0, min_level_volume_share: float = 0.005) -> dict:
+def v4_footprint_imbalance(levels, *, imbalance_ratio: float = 3.0, min_level_volume_share: float = 0.005,
+                           card=None, mode=None, observation_cutoff_ms=None, decision_ms=None) -> dict:
     """Objective horizontal price-level buy/sell imbalance metrics from retained V4 `levels_blob` (WP3 3.01/3.05 / RC6-V10).
 
     Strictly computes horizontal same-price-level buy-vs-sell ratios across an aggregated window profile
     (NOT diagonal bid/ask imbalance, NOT tick-by-tick chronological footprint, and NOT resting limit-order absorption).
+    When the source card is supplied it must qualify as evidence; levels
+    from a partial/unqualified window produce no imbalance measurement.
     """
+    if card is not None:
+        reason = _card_evidence_disqualification(
+            card, mode=mode, observation_cutoff_ms=observation_cutoff_ms, decision_ms=decision_ms)
+        if reason is not None:
+            return {
+                'status': 'insufficient',
+                'construct_type': 'v4_price_level_imbalance',
+                'epistemic_basis': 'aggregate_window_price_level_profile_not_tick_footprint',
+                'comparison_geometry': 'horizontal_same_price_level',
+                'reason': reason,
+                'symbol': card.get('symbol') if isinstance(card, dict) else None,
+                'limitations': ['Source profile window is incomplete or unqualified; '
+                                'its ladder cannot masquerade as a complete-window footprint.'],
+            }
     ratio_thresh = max(1.05, float(imbalance_ratio))
     parsed = _parse_v4_levels(levels)
     total_vol = sum(b + s for _, b, s, _ in parsed)
@@ -1017,12 +1297,28 @@ def v4_extreme_price_aggression(
     extreme_band_pct: float = 0.15,
     open_price: float | None = None,
     close_price: float | None = None,
+    card=None, mode=None, observation_cutoff_ms=None, decision_ms=None,
 ) -> dict:
     """Measure executed buy/sell concentration at the top & bottom price extremes of a V4 window (WP3 3.06).
 
     Reports objective volume/delta concentration and price-close location without claiming
-    definitive absorption or exhaustion.
+    definitive absorption or exhaustion. When the source card is supplied
+    it must qualify as evidence; levels from a partial/unqualified window
+    produce no aggression measurement.
     """
+    if card is not None:
+        reason = _card_evidence_disqualification(
+            card, mode=mode, observation_cutoff_ms=observation_cutoff_ms, decision_ms=decision_ms)
+        if reason is not None:
+            return {
+                'status': 'insufficient',
+                'construct_type': 'v4_extreme_price_aggression',
+                'epistemic_basis': 'aggregate_window_price_level_profile_not_tick_footprint',
+                'reason': reason,
+                'symbol': card.get('symbol') if isinstance(card, dict) else None,
+                'limitations': ['Source profile window is incomplete or unqualified; '
+                                'its ladder cannot masquerade as a complete-window profile.'],
+            }
     band = min(0.45, max(0.05, float(extreme_band_pct)))
     parsed = _parse_v4_levels(levels)
     total_vol = sum(b + s for _, b, s, _ in parsed)
@@ -1105,14 +1401,32 @@ def v4_extreme_price_aggression(
     }
 
 
-def v4_composite_auction(profiles, *, value_area_pct: float = 0.70) -> dict:
-    """Build multi-window composite auction structure, VA migration, and objective acceptance/rejection (WP3 3.02-3.04)."""
-    valid_cards = [p for p in (profiles or ()) if isinstance(p, dict)]
+def v4_composite_auction(profiles, *, value_area_pct: float = 0.70, mode=None,
+                          observation_cutoff_ms=None, decision_ms=None) -> dict:
+    """Build multi-window composite auction structure, VA migration, and objective acceptance/rejection (WP3 3.02-3.04).
+
+    Only qualified profile cards contribute; unqualified windows are
+    excluded and listed so a composite cannot silently merge ladders
+    from incomplete windows.
+    """
+    valid_cards = []
+    excluded_profiles = []
+    for p in profiles or ():
+        if not isinstance(p, dict):
+            continue
+        reason = _card_evidence_disqualification(
+            p, mode=mode, observation_cutoff_ms=observation_cutoff_ms, decision_ms=decision_ms)
+        if reason is not None:
+            excluded_profiles.append({'symbol': p.get('symbol'), 'reason': reason,
+                                      'end_ms': p.get('end_ms'), 'quality': p.get('quality')})
+            continue
+        valid_cards.append(p)
     if not valid_cards:
         return {
             'status': 'insufficient',
             'construct_type': 'v4_composite_auction',
-            'limitations': ['No profile cards provided.'],
+            'excluded_profiles': excluded_profiles,
+            'limitations': ['No qualified profile cards provided.'],
         }
     valid_cards.sort(key=lambda c: int(c.get('start_ms') or c.get('end_ms') or 0))
     # Merge price levels across cards if present
@@ -1205,20 +1519,26 @@ def v4_composite_auction(profiles, *, value_area_pct: float = 0.70) -> dict:
             'auction_state': acc_state,
         })
 
-    mig = poc_migration_velocity(valid_cards)
+    mig = poc_migration_velocity(valid_cards, mode=mode, observation_cutoff_ms=observation_cutoff_ms,
+                                 decision_ms=decision_ms)
+    limitations = [
+        'Composite auction metrics summarize retained V4 period profiles objectively; acceptance/rejection labels reflect closed-period price vs prior VA only.',
+    ]
+    if excluded_profiles:
+        limitations.append(f'{len(excluded_profiles)} profile(s) excluded as unqualified; see excluded_profiles. '
+                           'Transitions spanning excluded windows are endpoint comparisons, not continuous periods.')
     return {
         'status': 'ok',
         'construct_type': 'v4_composite_auction',
         'periods': len(valid_cards),
+        'excluded_profiles': excluded_profiles,
         'composite_profile': comp_profile,
         'composite_lvn_zones': (comp_lvns.get('zones')[:8] if isinstance(comp_lvns, dict) and comp_lvns.get('status') == 'ok' else []),
         'poc_migration': mig,
         'transitions': transitions[-12:],
         'consecutive_closes_above_prior_vah': consec_above_prior_vah,
         'consecutive_closes_below_prior_val': consec_below_prior_val,
-        'limitations': [
-            'Composite auction metrics summarize retained V4 period profiles objectively; acceptance/rejection labels reflect closed-period price vs prior VA only.',
-        ],
+        'limitations': limitations,
     }
 
 

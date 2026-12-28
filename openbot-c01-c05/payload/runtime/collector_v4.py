@@ -1293,11 +1293,12 @@ class CollectorV4Reader:
                             prof_disp["lvns"] = [round(p, 10) for p, b, s, _ in scaled_lvls if 0 < (b + s) <= 0.4 * mean_lv][:8]
                         try:
                             import analytical_microstructure as _am
-                            fp_imb = _am.v4_footprint_imbalance(scaled_lvls)
+                            fp_imb = _am.v4_footprint_imbalance(scaled_lvls, card=card)
                             ext_agg = _am.v4_extreme_price_aggression(
                                 scaled_lvls,
                                 open_price=card["first_open_display"],
                                 close_price=card["last_close_display"],
+                                card=card,
                             )
                             if fp_imb.get("status") == "ok":
                                 card["footprint_imbalance_summary"] = {

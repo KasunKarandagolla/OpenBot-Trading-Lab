@@ -279,6 +279,8 @@ def collector_window_facts(card, *, mode=None, observation_cutoff_ms=None, decis
             card.get("source_class") != "collector_v4_binance_usdm_aggtrade" or
             not card.get("proof_sha256") or type(card.get("expected_minutes")) is not int or
             card["expected_minutes"] <= 0 or card.get("observed_minutes") != card["expected_minutes"] or
+            card.get("quality") in ("partial", "missing", "unavailable", "unknown", "stale", "evicted", "quarantined") or
+            card.get("multipart_complete") is False or
             card.get("partial_reasons") or card.get("cross_boot_overlap") or card.get("gaps_in_window")):
         return {"status": "unavailable", **timing, "reason": card.get("reason") or "window is incomplete or unqualified"}
     if mode not in (None, "archive_reconstruction", "strict_asof", "live_closed"):
@@ -289,7 +291,9 @@ def collector_window_facts(card, *, mode=None, observation_cutoff_ms=None, decis
     timing["decision_ms"] = decision_ms
     timing["observation_cutoff_ms"] = observation_cutoff_ms
     reason = None
-    if mode is not None and (type(start) is not int or type(end) is not int or not 0 <= start < end):
+    if (mode is not None or decision_ms is not None or observation_cutoff_ms is not None) and (
+        type(start) is not int or type(end) is not int or not 0 <= start < end
+    ):
         reason = "missing or invalid observation window"
     # Native candle cutoffs are inclusive, and Collector window ends are exclusive.
     elif observation_cutoff_ms is not None and end > observation_cutoff_ms + 1:

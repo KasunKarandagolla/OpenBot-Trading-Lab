@@ -680,7 +680,7 @@ class C04Workspace:
                 return out
             if op=='flow_breadth':
                 if not h:raise ValueError('flow_breadth requires handle_id')
-                return _lineage_finish(am.v4_flow_breadth(_load(h).get('rows') or [],cohorts=a.get('cohorts')))
+                return _lineage_finish(am.v4_flow_breadth(_load(h).get('rows') or [],cohorts=a.get('cohorts'),decision_ms=self.decision_ms))
             if op=='window_facts':
                 if not h or not sym:raise ValueError('window_facts requires handle_id and symbol')
                 from opportunity_discovery import collector_window_facts
@@ -695,11 +695,11 @@ class C04Workspace:
                 rows=_load(h).get('rows') or []
                 card=next((r for r in rows if not sym or r.get('symbol')==sym),None)
                 if card is None:raise ValueError('no matching card in handle')
-                return _lineage_finish(am.v4_delta_displacement(card,a['first_open'],a['last_close']))
+                return _lineage_finish(am.v4_delta_displacement(card,a['first_open'],a['last_close'],decision_ms=self.decision_ms))
             if op=='poc_migration':
                 if not a.get('handles'):raise ValueError('poc_migration requires handles list')
                 profs=[r for hid in a['handles'] for r in (_load(hid).get('rows') or []) if not sym or r.get('symbol')==sym]
-                return _lineage_finish(am.poc_migration_velocity(profs))
+                return _lineage_finish(am.poc_migration_velocity(profs,decision_ms=self.decision_ms))
             if op in ('lvn_zones', 'footprint_imbalance', 'extreme_price_aggression'):
                 if not h:raise ValueError(f'{op} requires handle_id')
                 rows=_load(h).get('rows') or []
@@ -712,14 +712,15 @@ class C04Workspace:
                 if facts['status'] != 'evaluated' or not facts.get('value') or not levels:
                     return _lineage_finish({'status':'insufficient','reason':'qualified detailed profile ladder required'})
                 if op=='footprint_imbalance':
-                    return _lineage_finish(am.v4_footprint_imbalance(levels, imbalance_ratio=a.get('imbalance_ratio', 3.0)))
+                    return _lineage_finish(am.v4_footprint_imbalance(levels, imbalance_ratio=a.get('imbalance_ratio', 3.0), card=card, decision_ms=self.decision_ms))
                 if op=='extreme_price_aggression':
                     return _lineage_finish(am.v4_extreme_price_aggression(
                         levels, extreme_band_pct=a.get('extreme_band_pct', 0.15),
                         open_price=a.get('first_open', card.get('first_open_display')),
                         close_price=a.get('last_close', card.get('last_close_display')),
+                        card=card, decision_ms=self.decision_ms,
                     ))
-                return _lineage_finish(am.lvn_zones(levels, low_volume_fraction=a.get('low_volume_fraction',0.4)))
+                return _lineage_finish(am.lvn_zones(levels, low_volume_fraction=a.get('low_volume_fraction',0.4), card=card, decision_ms=self.decision_ms))
             if op=='flow_persistence':
                 from opportunity_discovery import collector_window_facts
                 handles=a.get('handles') or ([h] if h else [])

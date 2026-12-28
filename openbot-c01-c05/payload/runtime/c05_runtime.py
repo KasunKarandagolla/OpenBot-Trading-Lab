@@ -3466,7 +3466,58 @@ def _readiness_plan_digest(plan):
     return hashlib.sha256(encoded.encode('utf-8')).hexdigest()
 
 
-def _active_readiness_ids(store, prec, now):
+def _readiness_record_current(hub, plan, ref, rec, now):
+    """Whether a cited dispatch observation is still the eligible current evidence.
+
+    Discrete observations (closed bars, bar-derived math, V4 windows, snapshot
+    series) are bound to exact identity: a newer observation supersedes the
+    cited one even when its value happens to match, because temporal context
+    is part of that evidence and no equivalence mechanism exists. Continuously
+    updating `live.*` quotes (and synthetic `plan.*` values, whose event time
+    is the query time) remain the cited evidence only while the current value
+    and source still match inside the cited validity window. Ordered
+    entry-sequence witnesses must match exactly. Anything missing, corrected,
+    superseded or expired fails safe.
+    """
+    try:
+        if not isinstance(rec, dict) or type(rec.get('valid_until_ms')) is not int or now > rec['valid_until_ms']:
+            return False
+        if ref == 'entry_sequence':
+            current = hub.entry_sequence_status(plan, now)
+            return bool(current and current['satisfied'] and current['witnesses'] == rec.get('witnesses'))
+        metric = next(
+            (m for m in (plan.get('metrics') or ())
+             if isinstance(m, dict) and f"metric:{m.get('id')}" == ref),
+            None,
+        )
+        if metric is None:
+            return False
+        current = V2MetricView(hub).metric(metric, now)
+        if (not current or type(current.get('event_ms')) is not int
+                or current['value'] != rec['value']
+                or (current.get('source') or current.get('source_lineage')) != rec.get('source')):
+            return False
+        if metric['capability'].startswith(('live.', 'plan.')):
+            return current['event_ms'] >= rec['observed_ms']
+        return (current['event_ms'] == rec['observed_ms']
+                and current.get('available_ms') == rec.get('available_ms'))
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
+
+
+def _readiness_receipt_evidence_current(hub, plan, receipt, now):
+    """Revalidate every cited record of a stored/generated readiness receipt."""
+    try:
+        return all(
+            _readiness_record_current(hub, plan, ref, rec, now)
+            for condition in (receipt.get('conditions') or {}).values()
+            for ref, rec in ((condition or {}).get('evidence') or {}).items()
+        )
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
+def _active_readiness_ids(store, prec, now, hub=None):
     receipt = store.get_meta(f"readiness_adjudication:{prec['plan_id']}")
     if (
         not receipt or not receipt['confirmed_ms'] <= now <= receipt['valid_until_ms']
@@ -3474,6 +3525,11 @@ def _active_readiness_ids(store, prec, now):
         or receipt['regime_revision'] != store.current_regime_revision()
         or receipt['cluster_revision'] != store.current_cluster_revision(prec['cluster_id'])
     ):
+        return ()
+    # Downstream eligibility must not reuse a confirmation whose cited
+    # observations have since been superseded or corrected. Fail safe when
+    # continued validity cannot be established against the live evidence hub.
+    if hub is None or not _readiness_receipt_evidence_current(hub, prec['plan'], receipt, now):
         return ()
     return tuple(receipt['conditions'])
 
@@ -3892,7 +3948,6 @@ class Tier3ConsultationManager:
             raise ValueError('readiness evidence belongs to a different plan or decision time')
         evidence = snapshot.get('readiness_evidence') or {}
         metrics = {f"metric:{metric['id']}": metric for metric in prec['plan'].get('metrics') or ()}
-        view = V2MetricView(self.hub)
         conditions = {}
         expiry = int(snapshot['deadline_ms'])
         for item in supplied:
@@ -3911,15 +3966,14 @@ class Tier3ConsultationManager:
                 if not rec or now > rec['valid_until_ms']:
                     raise ValueError('cited readiness evidence was absent at dispatch or has expired')
                 if ref == 'entry_sequence':
-                    current = self.hub.entry_sequence_status(prec['plan'], now)
-                    if not current or not current['satisfied'] or current['witnesses'] != rec['witnesses']:
+                    if not _readiness_record_current(self.hub, prec['plan'], ref, rec, now):
                         raise ValueError('cited entry sequence is no longer the active closed sequence')
                 else:
-                    metric = metrics.get(ref)
-                    current = view.metric(metric, now) if metric is not None else None
-                    if not current or current['event_ms'] < rec['observed_ms'] or (
-                        current['event_ms'] == rec['observed_ms'] and current['value'] != rec['value']
-                    ):
+                    # A superseded observation (newer timestamp) must not pass
+                    # merely because the spot price stayed inside its band:
+                    # discrete evidence requires exact identity, and live
+                    # evidence requires the cited value to still be current.
+                    if ref not in metrics or not _readiness_record_current(self.hub, prec['plan'], ref, rec, now):
                         raise ValueError('cited readiness observation is no longer eligible or has been corrected')
                 expiry = min(expiry, rec['valid_until_ms'])
                 records[ref] = rec
@@ -4074,6 +4128,18 @@ class Tier3ConsultationManager:
                 current = self.store.get_plan(plan_id)
                 if current['plan_revision'] != snapshot['plan_revision']:
                     return {'applied': False, 'validation': {'status': 'plan_revision_changed'}, 'execution_authorized': False}
+                # Re-bind at commit: an observation superseded between receipt
+                # generation and this transaction must not be stored as active.
+                if receipt and (
+                    receipt['regime_revision'] != self.store.current_regime_revision()
+                    or receipt['cluster_revision'] != self.store.current_cluster_revision(current['cluster_id'])
+                ):
+                    return {'applied': False, 'validation': {'status': 'confirmation_evidence_context_changed'},
+                            'execution_authorized': False}
+                if receipt and not _readiness_receipt_evidence_current(self.hub, current['plan'], receipt, now):
+                    return {'applied': False, 'validation': {'status': 'invalid_readiness_adjudication',
+                            'reason': 'cited readiness observation superseded before confirmation commit'},
+                            'execution_authorized': False}
                 if receipt and current['state'] in ('ARMED', 'CONDITION_SATISFIED', 'ENTRY_ELIGIBLE', 'SIM_ORDER_SUBMITTED'):
                     self.store.set_meta(f'readiness_adjudication:{plan_id}', receipt, ts_ms=now)
                 self.store.record_event_idempotent(
@@ -4101,7 +4167,7 @@ class Tier3ConsultationManager:
             val_res = compiler.validate_plan_v2(
                 merged_plan, bundle_id=prec['bundle_id'], decision_ms=now, now_ms=now,
                 has_open_position=has_open, direction=prec.get('direction'),
-                confirmed_source_ids=_active_readiness_ids(self.store, prec, now),
+                confirmed_source_ids=_active_readiness_ids(self.store, prec, now, hub=self.hub),
             )
             if not val_res['valid']:
                 return {
@@ -4270,6 +4336,12 @@ class Tier3ConsultationManager:
                     or receipt['cluster_revision'] != self.store.current_cluster_revision(prec['cluster_id'])
                 ):
                     return {'applied': False, 'validation': {'status': 'promotion_evidence_context_changed'},
+                            'execution_authorized': False}
+                # Re-bind at commit: superseded evidence must not promote the
+                # monitor-only plan into an executable child.
+                if receipt is not None and not _readiness_receipt_evidence_current(self.hub, merged_plan, receipt, now):
+                    return {'applied': False, 'validation': {'status': 'invalid_readiness_adjudication',
+                            'reason': 'cited readiness observation superseded before promotion commit'},
                             'execution_authorized': False}
                 dup_child = conn.execute('SELECT plan_id FROM plans WHERE plan_id=?', (new_pid,)).fetchone()
                 if dup_child is not None:
@@ -6061,7 +6133,7 @@ class Tier1Worker:
             confirmation_ok = conf_val is True or conf_mode == 'advisory'
             source_readiness_ok = compiler.readiness_preserved(plan, metrics_map)
             if not source_readiness_ok and compiler.readiness_qualitative_ids(plan):
-                active_ids = _active_readiness_ids(self.store, prec, now)
+                active_ids = _active_readiness_ids(self.store, prec, now, hub=self.hub)
                 source_readiness_ok = compiler.readiness_preserved(plan, metrics_map, active_ids)
                 if not source_readiness_ok and price is not None and sequence_ok and invalidation_available and confirmation_ok:
                     wake_candidates.append({
@@ -6528,7 +6600,7 @@ class Tier1Worker:
                             continue
                         if compiler.readiness_qualitative_ids(plan):
                             metrics = {metric['id']: metric for metric in plan.get('metrics') or ()}
-                            active_ids = _active_readiness_ids(self.store, current, now)
+                            active_ids = _active_readiness_ids(self.store, current, now, hub=self.hub)
                             if not compiler.readiness_preserved(plan, metrics, active_ids):
                                 actions.append({'plan_id': prec['plan_id'], 'action': 'FILL_BLOCKED_READINESS_EVIDENCE'})
                                 continue

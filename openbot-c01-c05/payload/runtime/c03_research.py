@@ -16,7 +16,7 @@ from c03_sandbox import IsolatedRunner
 import c03_retained as retained
 import collector_evidence as collector
 
-VERSION='1.4.0-rc7-dev7'
+VERSION='1.4.0-rc7-dev8'
 OPERATIONS={n:getattr(core,n) for n in ('returns_at','efficiency_at','block_table','episode_metrics','range_at','rolling_range_percentile','atr_pct','vwap','vol_split')}
 OPERATIONS.update({n:getattr(cm,n) for n in ('wilder_atr','signed_efficiency','strict_swings_causal','frozen_range_chronology','lag_trained_residual_split','reference_distance')})
 OPERATIONS.update(range_at=cm.range_with_time,episode_metrics=cm.episode_with_time,pearson_corr_beta=cm.pearson_aligned,anchored_vwap=cm.anchored_vwap)
@@ -342,11 +342,17 @@ class Research:
         Returns measurements only — never participant-intent labels.
         """
         import analytical_microstructure as am
+        # FND-01: C03 Collector V4 windows are qualified with the same
+        # collector_window_facts temporal context as composite_auction;
+        # the shared functions additionally enforce card-level evidence
+        # qualification, so partial windows cannot produce 'ok' outputs.
+        _decision_ms = int(time.time() * 1000) if self.evidence.mode == 'live_closed' else None
+        _window_kw = dict(mode=self.evidence.mode, observation_cutoff_ms=self.cutoff, decision_ms=_decision_ms)
         if op == 'flow_breadth':
             if not handle:
                 raise ValueError('flow_breadth requires handle')
             obj = self.store.load(handle)
-            return am.v4_flow_breadth(obj.get('rows') or [], cohorts=cohorts)
+            return am.v4_flow_breadth(obj.get('rows') or [], cohorts=cohorts, **_window_kw)
         if op == 'delta_displacement':
             if not handle or first_open is None or last_close is None:
                 raise ValueError('delta_displacement requires handle, first_open, last_close')
@@ -355,7 +361,7 @@ class Research:
             card = next((r for r in rows if not symbol or r.get('symbol') == symbol), None)
             if card is None:
                 raise ValueError('no matching card in handle')
-            return am.v4_delta_displacement(card, first_open, last_close)
+            return am.v4_delta_displacement(card, first_open, last_close, **_window_kw)
         if op == 'poc_migration':
             if not handles:
                 raise ValueError('poc_migration requires handles list')
@@ -365,39 +371,34 @@ class Research:
                 for r in obj.get('rows') or []:
                     if not symbol or r.get('symbol') == symbol:
                         profs.append(r)
-            return am.poc_migration_velocity(profs)
-        if op == 'lvn_zones':
+            return am.poc_migration_velocity(profs, **_window_kw)
+        if op in ('lvn_zones', 'footprint_imbalance', 'extreme_price_aggression'):
             if not handle:
-                raise ValueError('lvn_zones requires handle')
+                raise ValueError(f'{op} requires handle')
+            from opportunity_discovery import collector_window_facts
             obj = self.store.load(handle)
             rows = obj.get('rows') or []
-            card = next((r for r in rows if not symbol or r.get('symbol') == symbol), None)
-            if card is None:
-                raise ValueError('no matching card in handle')
-            return am.lvn_zones(card.get('levels') or [], low_volume_fraction=low_volume_fraction)
-        if op == 'footprint_imbalance':
-            if not handle:
-                raise ValueError('footprint_imbalance requires handle')
-            obj = self.store.load(handle)
-            rows = obj.get('rows') or []
-            card = next((r for r in rows if not symbol or r.get('symbol') == symbol), None)
-            if card is None:
-                raise ValueError('no matching card in handle')
-            return am.v4_footprint_imbalance(card.get('levels') or [], imbalance_ratio=imbalance_ratio)
-        if op == 'extreme_price_aggression':
-            if not handle:
-                raise ValueError('extreme_price_aggression requires handle')
-            obj = self.store.load(handle)
-            rows = obj.get('rows') or []
-            card = next((r for r in rows if not symbol or r.get('symbol') == symbol), None)
-            if card is None:
-                raise ValueError('no matching card in handle')
-            return am.v4_extreme_price_aggression(
-                card.get('levels') or [],
-                extreme_band_pct=extreme_band_pct,
-                open_price=first_open if first_open is not None else card.get('first_open_display'),
-                close_price=last_close if last_close is not None else card.get('last_close_display'),
-            )
+            selected = [r for r in rows if not symbol or r.get('symbol') == symbol]
+            if len(selected) != 1:
+                raise ValueError(f'{op} requires one matching profile card')
+            card = selected[0]
+            facts = collector_window_facts(card, **_window_kw)
+            levels = card.get('levels')
+            if facts['status'] != 'evaluated' or not facts.get('value') or not levels:
+                return {'status': 'insufficient', 'construct_type': op,
+                        'reason': 'qualified detailed profile ladder required',
+                        'evidence_reason': facts.get('reason')}
+            if op == 'footprint_imbalance':
+                return am.v4_footprint_imbalance(levels, imbalance_ratio=imbalance_ratio, card=card, **_window_kw)
+            if op == 'extreme_price_aggression':
+                return am.v4_extreme_price_aggression(
+                    levels,
+                    extreme_band_pct=extreme_band_pct,
+                    open_price=first_open if first_open is not None else card.get('first_open_display'),
+                    close_price=last_close if last_close is not None else card.get('last_close_display'),
+                    card=card, **_window_kw,
+                )
+            return am.lvn_zones(levels, low_volume_fraction=low_volume_fraction, card=card, **_window_kw)
         if op == 'composite_auction':
             from opportunity_discovery import collector_window_facts
 
@@ -429,7 +430,9 @@ class Research:
             # A mix of summary and detailed cards can compare values but cannot merge an incomplete ladder.
             grids = {tuple(row.get('grid') or ()) for row in profs}
             merge_levels = len(grids) == 1 and () not in grids and all(row.get('levels') for row in profs)
-            result = am.v4_composite_auction(profs if merge_levels else [dict(row, levels=None) for row in profs])
+            result = am.v4_composite_auction(profs if merge_levels else [dict(row, levels=None) for row in profs],
+                                             mode=self.evidence.mode, observation_cutoff_ms=self.cutoff,
+                                             decision_ms=decision_ms)
             if profs:
                 result['handles'] = handles
                 result['composite_levels_complete'] = bool(merge_levels)
