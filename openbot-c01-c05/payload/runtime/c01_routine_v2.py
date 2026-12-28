@@ -186,6 +186,26 @@ def run_c01_routine_v2(
             snaps = acquire.fetch_binance_snapshots(client, root / 'raw')
         cutoff_ms = snaps['cutoff_ms']
         snap_avail_ms = int(time.time() * 1000)
+        # Bind the successful native snapshot to the shared cache consumed by
+        # C04 positioning and C05 recovery. Omitted symbols stay unknown.
+        funding_rows = snaps.get('funding_info')
+        if isinstance(funding_rows, list):
+            funding_info = {
+                row['symbol']: float(row['fundingIntervalHours']) for row in funding_rows
+                if isinstance(row, dict) and isinstance(row.get('symbol'), str)
+                and type(row.get('fundingIntervalHours')) in (int, float)
+                and 0 < row['fundingIntervalHours'] <= 24
+            }
+            if funding_info:
+                try:
+                    mc.write_cached_json(
+                        Path(cache_path).resolve().parent / 'funding_info_cache.json',
+                        {'funding_info': funding_info}, fetched_ms=snap_avail_ms, ttl_s=3600,
+                        source='binance_fapi_fundingInfo', cache_key='funding_info',
+                    )
+                except OSError:
+                    # The retained raw snapshot remains authoritative for this run.
+                    pass
         for tag in ('server_time', 'exchange_info', 'ticker24h', 'premium_all', 'funding_info'):
             _record(file_avail, sha_map, root, root / 'raw' / f'{tag}.json', snap_avail_ms)
 

@@ -14,7 +14,7 @@ import sys
 import time
 import uuid
 
-ORCHESTRATOR_VERSION = '1.4.0-rc7-dev6'
+ORCHESTRATOR_VERSION = '1.4.0-rc7-dev7'
 DEFAULT_RELEASE_DIR = Path(__file__).resolve().parents[1]
 DEFAULT_C04_SKILL_NAME = 'openbot-opportunity-research'
 DEFAULT_C04_SKILL_ID = 'resolve-enabled-skill-by-name-on-current-agent'
@@ -85,17 +85,20 @@ def _write_json_atomic(path, obj):
 
 def advance_live_decision_clock(c04_config_path, *, new_decision_ms=None):
     """Monotonically advance decision_ms on a live C04 session (refuses historical_fixed runs)."""
+    from c03_acquisition import _file_lock
     cfg_p = Path(c04_config_path).resolve()
-    cfg = _read_json_nosym(cfg_p)
-    if cfg.get('clock_mode') == 'historical_fixed':
-        raise ValueError('cannot advance decision_ms on a historical_fixed replay run')
-    cur = int(cfg['decision_ms'])
-    nxt = int(time.time() * 1000) if new_decision_ms is None else int(new_decision_ms)
-    if nxt < cur:
-        raise ValueError(f'new_decision_ms ({nxt}) precedes current decision_ms ({cur})')
-    cfg['decision_ms'] = nxt
-    cfg['clock_mode'] = 'live_advancing'
-    _write_json_atomic(cfg_p, cfg)
+    with _file_lock(cfg_p.with_suffix('.clock.lock')):
+        cfg = _read_json_nosym(cfg_p)
+        if cfg.get('clock_mode') == 'historical_fixed':
+            raise ValueError('cannot advance decision_ms on a historical_fixed replay run')
+        cur = int(cfg['decision_ms'])
+        nxt = int(time.time() * 1000) if new_decision_ms is None else int(new_decision_ms)
+        if nxt < cur:
+            raise ValueError(f'new_decision_ms ({nxt}) precedes current decision_ms ({cur})')
+        cfg.setdefault('initial_decision_ms', cur)
+        cfg['decision_ms'] = cfg['effective_decision_ms'] = nxt
+        cfg['clock_mode'] = 'live_advancing'
+        _write_json_atomic(cfg_p, cfg)
     return {'c04_config_path': str(cfg_p), 'previous_decision_ms': cur, 'decision_ms': nxt, 'clock_mode': 'live_advancing'}
 
 

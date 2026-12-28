@@ -125,6 +125,7 @@ def evaluate_entry_sequence(sequence, bars_by_lane, *, start_ms, now_ms):
                 prefix = paths[previous[predecessor]]
             matches[close] = (*prefix, {
                 'stage_id': stage['id'], 'lane': lane, 'close_ms': close, 'available_ms': available,
+                'close_price': price,
             })
         if not matches:
             return {'satisfied': False, 'awaiting_stage': stage['id']}

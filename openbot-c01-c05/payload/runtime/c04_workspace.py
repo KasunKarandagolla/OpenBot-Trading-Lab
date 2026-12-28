@@ -316,25 +316,29 @@ class C04Workspace:
         self.decision_ms = target_ms
         if self.reader is not None:
             self.reader.decision_ms = target_ms
+            self.reader.cache.clear()
         if self._config_path is not None and self._config_path.is_file():
             try:
                 import comp01_core as _core
-                cfg_obj = json.loads(self._config_path.read_text(encoding='utf-8-sig'))
-                if isinstance(cfg_obj, dict) and cfg_obj.get('clock_mode') == 'live_advancing':
-                    cfg_obj.setdefault('initial_decision_ms', prev)
-                    cfg_obj.setdefault('anchor_cutoff_ms', self.anchor_cutoff_ms)
-                    cfg_obj['decision_ms'] = max(int(cfg_obj.get('decision_ms', prev)), target_ms)
-                    cfg_obj['effective_decision_ms'] = cfg_obj['decision_ms']
-                    tmp = self._config_path.with_name(f'.{uuid.uuid4().hex[:12]}.tmp')
-                    try:
-                        with tmp.open('x', encoding='utf-8', newline='\n') as fh:
-                            fh.write(json.dumps(cfg_obj, indent=2, ensure_ascii=False, allow_nan=False) + '\n')
-                            fh.flush()
-                            import os as _os
-                            _os.fsync(fh.fileno())
-                        _core.atomic_replace_with_retry(tmp, self._config_path)
-                    finally:
-                        tmp.unlink(missing_ok=True)
+                from c03_acquisition import _file_lock
+                lock_path = self._config_path.with_suffix('.clock.lock')
+                with _file_lock(lock_path):
+                    cfg_obj = json.loads(self._config_path.read_text(encoding='utf-8-sig'))
+                    if isinstance(cfg_obj, dict) and cfg_obj.get('clock_mode') == 'live_advancing':
+                        cfg_obj.setdefault('initial_decision_ms', prev)
+                        cfg_obj.setdefault('anchor_cutoff_ms', self.anchor_cutoff_ms)
+                        cfg_obj['decision_ms'] = max(int(cfg_obj.get('decision_ms', prev)), target_ms)
+                        cfg_obj['effective_decision_ms'] = cfg_obj['decision_ms']
+                        tmp = self._config_path.with_name(f'.{uuid.uuid4().hex[:12]}.tmp')
+                        try:
+                            with tmp.open('x', encoding='utf-8', newline='\n') as fh:
+                                fh.write(json.dumps(cfg_obj, indent=2, ensure_ascii=False, allow_nan=False) + '\n')
+                                fh.flush()
+                                import os as _os
+                                _os.fsync(fh.fileno())
+                            _core.atomic_replace_with_retry(tmp, self._config_path)
+                        finally:
+                            tmp.unlink(missing_ok=True)
             except (OSError, ValueError, TypeError):
                 pass
         return self.effective_decision_ms
@@ -632,6 +636,10 @@ class C04Workspace:
             avails=[c.get('availability_ms') for c in cards if type(c.get('availability_ms')) is int]
             all_avail_known=bool(cards) and all(c.get('availability_known') is True and type(c.get('availability_ms')) is int for c in cards)
             avail_ms=max(avails) if all_avail_known else self._now_ms()
+            # Receipt time and query time serve different purposes. The live
+            # decision must cover the actual local materialization of every card.
+            retrieved = max((c['retrieved_ms'] for c in cards if type(c.get('retrieved_ms')) is int), default=avail_ms)
+            avail_ms = max(avail_ms, retrieved)
             all_ok=bool(cards) and all(c.get('status')=='evaluated' and c.get('quality') not in ('partial','missing','unknown','stale','evicted','unavailable') for c in cards)
             is_auth=(lane in ('profile','daily') and all_ok and all_avail_known)
             obj,entry,tinfo=self._register_live_artifact(cards,'collector_cards',lane=lane,observed_ms=obs_ms,available_ms=avail_ms,authoritative=is_auth,extra_prov={'start_ms':int(a['start_ms']),'end_ms':int(a['end_ms']),'as_of_ms':eff_as_of,'source_class':'collector_v4_wal','availability_known':all_avail_known},allow_clock_advance=(not explicit_as_of))
@@ -678,7 +686,7 @@ class C04Workspace:
                 from opportunity_discovery import collector_window_facts
                 cards=[r for r in (_load(h).get('rows') or []) if r.get('symbol')==sym]
                 if len(cards)!=1:raise ValueError('window_facts requires one matching Collector V4 card')
-                facts=collector_window_facts(cards[0])
+                facts=collector_window_facts(cards[0], decision_ms=self.decision_ms)
                 if facts['status']=='evaluated':
                     facts['status']='ok'
                 return _lineage_finish(facts)
@@ -692,12 +700,39 @@ class C04Workspace:
                 if not a.get('handles'):raise ValueError('poc_migration requires handles list')
                 profs=[r for hid in a['handles'] for r in (_load(hid).get('rows') or []) if not sym or r.get('symbol')==sym]
                 return _lineage_finish(am.poc_migration_velocity(profs))
-            if op=='lvn_zones':
-                if not h:raise ValueError('lvn_zones requires handle_id')
+            if op in ('lvn_zones', 'footprint_imbalance', 'extreme_price_aggression'):
+                if not h:raise ValueError(f'{op} requires handle_id')
                 rows=_load(h).get('rows') or []
-                card=next((r for r in rows if not sym or r.get('symbol')==sym),None)
-                if card is None:raise ValueError('no matching card in handle')
-                return _lineage_finish(am.lvn_zones(card.get('levels') or [],low_volume_fraction=a.get('low_volume_fraction',0.4)))
+                selected=[r for r in rows if not sym or r.get('symbol')==sym]
+                if len(selected) != 1:raise ValueError(f'{op} requires one matching profile card')
+                card=selected[0]
+                from opportunity_discovery import collector_window_facts
+                facts=collector_window_facts(card, decision_ms=self.decision_ms)
+                levels=card.get('levels')
+                if facts['status'] != 'evaluated' or not facts.get('value') or not levels:
+                    return _lineage_finish({'status':'insufficient','reason':'qualified detailed profile ladder required'})
+                if op=='footprint_imbalance':
+                    return _lineage_finish(am.v4_footprint_imbalance(levels, imbalance_ratio=a.get('imbalance_ratio', 3.0)))
+                if op=='extreme_price_aggression':
+                    return _lineage_finish(am.v4_extreme_price_aggression(
+                        levels, extreme_band_pct=a.get('extreme_band_pct', 0.15),
+                        open_price=a.get('first_open', card.get('first_open_display')),
+                        close_price=a.get('last_close', card.get('last_close_display')),
+                    ))
+                return _lineage_finish(am.lvn_zones(levels, low_volume_fraction=a.get('low_volume_fraction',0.4)))
+            if op=='flow_persistence':
+                from opportunity_discovery import collector_window_facts
+                handles=a.get('handles') or ([h] if h else [])
+                if not sym or not 1 <= len(handles) <= 16 or len(set(handles)) != len(handles):
+                    raise ValueError('flow_persistence requires symbol and one to 16 distinct flow-card handles')
+                rows=[r for hid in handles for r in (_load(hid).get('rows') or []) if r.get('symbol')==sym]
+                facts=[collector_window_facts(r, decision_ms=self.decision_ms) for r in rows]
+                if len(rows) != len(handles) or any(f['status'] != 'evaluated' for f in facts) or any(r.get('lane') != 'flow' for r in rows):
+                    return _lineage_finish({'status':'insufficient','reason':'one qualified flow card per handle required'})
+                rows.sort(key=lambda r:r['start_ms'])
+                if any(x['end_ms'] != y['start_ms'] for x,y in zip(rows, rows[1:])) or len({tuple(r.get('grid') or ()) for r in rows}) != 1:
+                    return _lineage_finish({'status':'insufficient','reason':'consecutive comparable flow windows required'})
+                return _lineage_finish(am.v4_flow_persistence(rows))
             if op=='developing_structure':
                 if not sym:raise ValueError('developing_structure requires symbol')
                 loaded=_load(h) if h else None

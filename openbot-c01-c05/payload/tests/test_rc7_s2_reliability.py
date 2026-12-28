@@ -158,6 +158,41 @@ def test_short_funding_boundary_uses_persisted_symbol_schedule_and_observed_cost
         assert updated['incurred_funding_usd'] == 0
 
 
+def test_reconstructed_exit_retires_gap_without_erasing_uncertainty(tmp_path):
+    db = tmp_path / 'runtime.sqlite'
+    app = rt.C05Runtime(db)
+    start = 1_798_200_120_000
+    opened = start + 20_000
+    plan = _make_wld_short_plan(created_ms=start - 60_000)
+    pos = _seed_open_position(app, plan, 0.264, 10_000.0, opened)
+    sym = pos['symbol']
+    app.store.set_meta('last_seen_ms', start)
+    app.store.set_meta(f'funding_schedule:{sym}', {
+        'observation_end_ms': start + 5_000, 'available_ms': start + 10_000,
+        'next_funding_time_ms': start + 3_600_000, 'cadence_hours': 1,
+        'cadence_source': 'verified_from_fundingInfo',
+    })
+    app.store.set_meta('position_protection_health', {pos['position_id']: {'status': 'unobservable'}})
+    close_at = start + 120_000
+    recovered = app.recover_from_offline(now_ms=close_at, bars_by_symbol={
+        sym: [_bar_1m(start + 60_000, 0.264, 0.35, 0.263, 0.34)],
+    })
+    assert recovered['epistemic_class'] == 'retrospective_offline_reconstruction'
+    assert recovered['funding_coverage'][pos['position_id']]['basis'] == 'verified_from_fundingInfo'
+    assert recovered['retired_unresolved_intervals'] == {sym: [[start, start + 60_000]]}
+    assert app.store.get_open_position(plan['plan_id']) is None
+    assert app.store.get_meta('unresolved_recovery_intervals') == {}
+    saved = app.store.get_meta('historical_recovery_gaps')
+    assert saved[f'gap:{start}']['status'] == 'closed_unverified'
+    before = _list_events(app.store, plan['plan_id'])
+    restored = rt.C05Runtime(db)
+    restored.recover_from_offline(now_ms=close_at, bars_by_symbol={})
+    restored.step_tick(now_ms=close_at)
+    assert restored.store.get_meta('historical_recovery_gaps') == saved
+    assert restored.store.get_meta('position_protection_health') == {}
+    assert _list_events(restored.store, plan['plan_id']) == before
+
+
 @pytest.mark.parametrize('direction,reference,plan_factory', [
     ('short', 0.264, _make_wld_short_plan),
     ('long', 0.003935, _make_pepe_long_plan),

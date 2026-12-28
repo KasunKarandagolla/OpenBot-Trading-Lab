@@ -55,6 +55,15 @@ def test_cross_symbol_close_requires_eligible_evidence_and_no_lookahead(tmp_path
     assert app.store.get_plan(pid)['state'] == 'INVALIDATED'
 
 
+def test_compiler_returns_validation_errors_for_malformed_entry_policy(tmp_path):
+    handover, proposal = _typed_strategy()
+    proposal['entry_policy'] = 'invalid'
+    app = c05_runtime.C05Runtime(tmp_path / 'shadow.sqlite3')
+    result = accept(app, handover=handover, proposal=proposal)
+    assert result['status'] == 'failed'
+    assert any(error['path'] == 'entry_policy' for error in result['rejected_plans'][0]['errors'])
+
+
 @pytest.mark.parametrize('changed_field', ['branch', 'freshness', 'strictness', 'readiness', 'advisory'])
 def test_compiler_rejects_missing_or_weaker_exact_source_conditions(tmp_path, changed_field):
     handover, proposal = _typed_strategy()
@@ -98,6 +107,114 @@ def test_required_professional_condition_stays_in_monitor(tmp_path, condition_id
                                                 now_ms=DECISION + 1)
     assert response['validation']['status'] == 'invalid_promotion_contract'
     assert monitor_app.store.get_plan(pid)['state'] == 'MONITOR_ONLY'
+
+
+@pytest.mark.parametrize('cited_id', ['missing', 'metric:review_tick'])
+def test_promotion_rejects_undispatched_or_expired_adjudication(tmp_path, cited_id):
+    app, parent, now = _monitor_with_professional_review(tmp_path)
+    snapshot = app.tier3.snapshot_6_fields(app.store.get_plan(parent), price=102, now_ms=now)
+    response = {'action': 'promote_monitor_only', 'readiness_adjudications': [
+        {'condition_id': 'professional_review', 'evidence_ids': [cited_id], 'finding': 'The required observation supports the scenario.'},
+    ]}
+    result = app.tier3.apply_response(parent, snapshot=snapshot, response=response, current_price=102, now_ms=now + 2_000)
+    assert result['validation']['status'] == 'invalid_readiness_adjudication'
+    assert app.store.get_plan(parent)['state'] == 'MONITOR_ONLY'
+    assert len(app.store.list_plans()) == 1
+
+
+def _monitor_with_professional_review(tmp_path):
+    handover, proposal = _typed_strategy()
+    scenario = handover['opportunities'][0]['scenarios'][0]
+    readiness = scenario['conditions']['readiness']
+    scenario['conditions']['readiness'] = {'kind': 'all', 'conditions': [readiness, {
+        'kind': 'qualitative', 'id': 'professional_review', 'description': 'Review the retained closes for structural acceptance.',
+    }]}
+    proposal['disposition'] = 'monitor_only'
+    proposal['sizing_and_costs']['order_type'] = 'market'
+    proposal['metrics'].append({
+        'id': 'review_tick', 'symbol': SYMBOL, 'lane': None, 'capability': 'live.last', 'params': {},
+        'max_age_ms': 1_000, 'required': False,
+    })
+    app = c05_runtime.C05Runtime(tmp_path / 'monitor.sqlite3')
+    compiled = accept(app, handover=handover, proposal=proposal)
+    assert compiled['status'] == 'consumed', compiled
+    parent = compiled['plan_ids'][0]
+    now = DECISION + HOUR
+    ingest_bar(app, '1h', close_bar('1h', 60, 102))
+    app.hub.ingest_bar('BTCUSDT', '1h', open_time_ms=DECISION, close_time_ms=now - 1, closed=True,
+                       o=49_500, c=49_500, h=49_520, l=49_480, v=10, qv=495_000,
+                       observation_ms=now - 1, available_ms=now)
+    app.hub.ingest_tick(SYMBOL, last=102, bid=101.99, ask=102.01, ts_ms=now)
+    return app, parent, now
+
+
+def test_valid_promotion_is_audited_restart_safe_and_rechecks_at_entry(tmp_path):
+    app, parent, now = _monitor_with_professional_review(tmp_path)
+    prepared = app.tier3.prepare_async_consultation(parent, reason='monitor_only_promotion_review',
+                                                     episode_key='source-review', now_ms=now, allow_refresh=False)
+    assert prepared['ready']
+    evidence_id = 'metric:invalidation_close'
+    adjudications = [
+        {'condition_id': 'professional_review', 'evidence_ids': [evidence_id], 'finding': 'The eligible local close confirms structural acceptance.'},
+    ]
+    result = app.tier3.apply_response(
+        parent, snapshot=prepared['snapshot'],
+        response={'action': 'promote_monitor_only', 'readiness_adjudications': adjudications},
+        current_price=102, now_ms=now + 1,
+    )
+    assert result['applied'], result
+    child = result['plan_id']
+    assert app.store.get_plan(parent)['state'] == 'SUPERSEDED'
+    assert app.store.get_plan(child)['plan']['strategy_source'] == app.store.get_plan(parent)['plan']['strategy_source']
+    receipt = app.store.get_meta(f'readiness_adjudication:{child}')
+    assert receipt['conditions']['professional_review']['evidence'][evidence_id]['observed_ms'] == now - 1
+    assert receipt['source_plan_id'] == parent
+
+    app = c05_runtime.C05Runtime(tmp_path / 'monitor.sqlite3')
+    later = now + 6 * MIN
+    ingest_bar(app, '1h', close_bar('1h', 60, 102))
+    app.hub.ingest_bar('BTCUSDT', '1h', open_time_ms=DECISION, close_time_ms=now - 1, closed=True,
+                       o=49_500, c=49_500, h=49_520, l=49_480, v=10, qv=495_000,
+                       observation_ms=now - 1, available_ms=now)
+    app.hub.ingest_tick(SYMBOL, last=102, bid=101.99, ask=102.01, ts_ms=later)
+    result = app.step_tick(now_ms=later)
+    assert app.store.get_plan(child)['state'] == 'ARMED'
+    assert [wake for wake in result['wake_candidates'] if wake['reason'] == 'readiness_evidence_renewal']
+    assert app.store.get_open_position(child) is None
+    new_snapshot = app.tier3.snapshot_6_fields(app.store.get_plan(child), price=102, now_ms=later)
+    result = app.tier3.apply_response(child, snapshot=new_snapshot, current_price=102, now_ms=later,
+                                     response={'action': 'confirm_qualitative', 'verdict': 'confirm',
+                                               'readiness_adjudications': adjudications})
+    assert result['applied'], result
+    actions = app.step_tick(now_ms=later)['actions']
+    assert app.store.get_open_position(child) is not None, actions
+    # Expired readiness is an entry guard. The simulated stop remains active.
+    after_expiry = later + 6 * MIN
+    app.hub.ingest_tick(SYMBOL, last=93, bid=92.99, ask=93.01, ts_ms=after_expiry)
+    app.step_tick(now_ms=after_expiry)
+    assert app.store.get_plan(child)['state'] == 'SIM_CLOSED'
+
+
+def test_ordered_rejection_wakes_separately_from_earlier_rebound_trigger(tmp_path):
+    handover = strategy()
+    scenario = handover['opportunities'][0]['scenarios'][0]
+    scenario['entry_sequence']['stages'] = [
+        {'id': 'rebound', 'when': price('15m', 'gte', 105), 'max_wait_ms': HOUR},
+        {'id': 'rejection', 'when': price('15m', 'lt', 105), 'max_wait_ms': HOUR},
+    ]
+    proposal = plan()
+    proposal['disposition'] = 'monitor_only'
+    proposal['metrics'].append({**proposal['metrics'][0], 'id': 'quarter_close', 'lane': '15m'})
+    proposal['wake_triggers']['trigger_expr'] = {'kind': 'cmp', 'metric': 'quarter_close', 'op': 'gte', 'value': '105'}
+    proposal['confirmation_expr'] = {'kind': 'cmp', 'metric': 'quarter_close', 'op': 'lt', 'value': '105'}
+    app = c05_runtime.C05Runtime(tmp_path / 'ordered.sqlite3')
+    parent = accept(app, handover=handover, proposal=proposal)['plan_ids'][0]
+    ingest_bar(app, '15m', close_bar('15m', 15, 106))
+    assert not tick(app, 15)['wake_candidates']
+    ingest_bar(app, '15m', close_bar('15m', 30, 103))
+    second = tick(app, 30)
+    assert any(wake['plan_id'] == parent and wake['reason'] == 'monitor_only_entry_sequence_completed'
+               for wake in second['wake_candidates'])
 
 
 def test_weighted_path_carry_and_stop_role_use_same_risk_denominator():

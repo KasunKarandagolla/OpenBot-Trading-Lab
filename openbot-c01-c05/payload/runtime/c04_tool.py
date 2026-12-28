@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 
 from c03_mcp import sanitize_error_message
-from c04_context import EvidenceReader, read_json, parse_json
+from c04_context import EvidenceReader, read_json, parse_json, _case_path
 from c04_frozen import FrozenSnapshot
 from c04_offline import write_bundle, dump
 from c04_workspace import C04Workspace
@@ -49,7 +49,7 @@ TOOL_SPECS = [
     ('live_positioning', 'Fetch fresh OI/oi_live/funding/LS positioning evaluated relative to as_of_ms/decision_ms (plus optional fundingInfo/premiumIndex cadence snapshot).'),
     ('live_l2_depth', 'Fetch live public Binance Futures L2 depth slippage curve with live_observed_ms provenance through shared bounded client.'),
     ('live_v4_cards', 'Read current Collector V4 WAL cards (profile/flow/benchmark/daily) with coverage, gaps, shard health and provenance.'),
-    ('live_v4_primitives', 'Run objective V4/native analytical primitives over permitted or live handles (zero network, no intent labels).'),
+    ('live_v4_primitives', 'Reduce permitted V4/native handles without network access. Use detailed profile cards for horizontal imbalance or extreme-price aggression, and consecutive flow cards for persistence.'),
 ]
 
 
@@ -261,7 +261,10 @@ _CACHEABLE_READ_TOOLS = frozenset((
     'report',
     'frozen_measures',
     'frozen_measures_batch',
+    'frozen_bars',
 ))
+_FROZEN_READ_TOOLS = frozenset(('frozen_measures', 'frozen_measures_batch', 'frozen_bars'))
+_INHERITED_READ_TOOLS = frozenset(('candidate', 'report'))
 
 
 def classify_tool_stage(tool):
@@ -295,6 +298,8 @@ def _live_registry_fingerprint(cfg):
 
 def _read_cache_scope_key(cfg, *, live_reg_sha=None):
     return {
+        'cache_contract': 2,
+        'release_version': cfg.get('release_version'),
         'run_id': cfg.get('run_id'),
         'c04_run_id': cfg.get('c04_run_id'),
         'cutoff_ms': cfg.get('cutoff_ms'),
@@ -326,19 +331,60 @@ def _read_cache_lookup(cfg, tool, args):
     # Require pinned registry digest for any tool embedding mutable registry, dossier, or evidence state.
     if tool in _REGISTRY_DEPENDENT_TOOLS and not cfg.get('pinned_registry_sha256'):
         return None, None
+    if cfg.get('pinned_registry_path'):
+        pin_status, pin_sha = _file_sha256_safe(cfg['pinned_registry_path'])
+        if pin_status != 'ok' or pin_sha != cfg.get('pinned_registry_sha256'):
+            return None, None
+        if tool in ('artifact', 'evidence_status', 'context'):
+            # These responses can assert current authoritative eligibility.
+            # Resolve and verify the artifact and its dependency closure live.
+            return None, None
     if tool in ('candidate', 'context') and not cfg.get('handover_sha256'):
         return None, None
-    if tool in ('frozen_measures', 'frozen_measures_batch') and not cfg.get('snapshot_sha256'):
-        return None, None
-    live_st, live_sha = _live_registry_fingerprint(cfg)
-    if live_st in ('error', 'oversized'):
-        return None, None
     dep_digests = {}
+    if tool in _FROZEN_READ_TOOLS:
+        if not cfg.get('snapshot_sha256'):
+            return None, None
+        # Only the sealed snapshot, not the live decision clock or registry,
+        # determines these rows. A changed/replaced snapshot forces full validation.
+        scope = {key: cfg.get(key) for key in ('release_version', 'run_id', 'c04_run_id', 'cutoff_ms', 'snapshot_sha256')}
+        scope['cache_contract'] = 2
+        if cfg.get('snapshot_dir'):
+            snapshot = Path(cfg['snapshot_dir']).resolve() / 'evidence_snapshot.sqlite'
+            try:
+                if any(Path(str(snapshot) + suffix).exists() for suffix in ('-wal', '-shm', '-journal')):
+                    return None, None
+                stat = snapshot.stat()
+                manifest_status, manifest_sha = _file_sha256_safe(snapshot.parent / 'run_manifest.json')
+                if manifest_status != 'ok':
+                    return None, None
+            except OSError:
+                return None, None
+            dep_digests['snapshot_file'] = (str(snapshot), stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+            dep_digests['snapshot_manifest'] = manifest_sha
+    elif tool in _INHERITED_READ_TOOLS:
+        scope = {key: cfg.get(key) for key in ('release_version', 'run_id', 'c04_run_id', 'cutoff_ms', 'handover_sha256', 'pinned_registry_sha256')}
+        scope['cache_contract'] = 2
+    else:
+        live_st, live_sha = _live_registry_fingerprint(cfg)
+        if live_st in ('error', 'oversized'):
+            return None, None
+        scope = _read_cache_scope_key(cfg, live_reg_sha=live_sha)
     case_root = cfg.get('case_root')
     if case_root and tool in ('candidate', 'context', 'report'):
         cr_path = Path(case_root).resolve()
+        dep_digests['case_root'] = str(cr_path)
+        if not (cr_path / 'c03_handover.json').is_file():
+            for relative in ('owner/state.json', 'run_manifest.json'):
+                dep_status, dep_hash = _file_sha256_safe(cr_path / relative)
+                if dep_status in ('error', 'oversized'):
+                    return None, None
+                dep_digests[relative] = dep_hash
         if tool in ('candidate', 'context'):
-            hst, hsha = _file_sha256_safe(cr_path / 'c03_handover.json')
+            hpath = cr_path / 'c03_handover.json'
+            if not hpath.is_file():
+                hpath = cr_path / 'research' / 'c03_out' / 'c03_handover.json'
+            hst, hsha = _file_sha256_safe(hpath)
             if hst in ('error', 'oversized'):
                 return None, None
             dep_digests['handover_live_sha256'] = hsha if hst == 'ok' else None
@@ -346,8 +392,14 @@ def _read_cache_lookup(cfg, tool, args):
             rname = args['name']
             if not rname or '/' in rname or '\\' in rname or '..' in rname:
                 return None, None
-            rp = (cr_path / rname).resolve()
-            if rp.parent != cr_path:
+            try:
+                rp = _case_path(cr_path, rname)
+            except (OSError, KeyError, ValueError):
+                if cfg.get('pinned_registry_path'):
+                    return None, None
+                # Portable fixture layout can be used before handover exists.
+                rp = (cr_path / rname).resolve()
+            if cr_path not in rp.parents:
                 return None, None
             rst, rsha = _file_sha256_safe(rp)
             if rst in ('error', 'oversized'):
@@ -355,7 +407,7 @@ def _read_cache_lookup(cfg, tool, args):
             dep_digests['report_live_sha256'] = rsha if rst == 'ok' else None
     norm = _safe_args(tool, args)
     key_obj = {
-        'scope': _read_cache_scope_key(cfg, live_reg_sha=live_sha),
+        'scope': scope,
         'deps': dep_digests,
         'tool': tool,
         'arg_sha256': norm['argument_sha256'],
@@ -415,7 +467,7 @@ def _find_duplicate_ts(trace_path, tool, arg_sha256):
     return None
 
 
-def _append_trace(cfg, tool, is_err, err_msg, elapsed_ms, out_bytes, args, *, cache_hit=False):
+def _append_trace(cfg, tool, is_err, err_msg, elapsed_ms, out_bytes, args, *, cache_hit=False, workspace_setup_ms=None):
     out_dir = Path(cfg['output_dir']).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     trace_path = out_dir / 'c04_tool_trace.jsonl'
@@ -428,6 +480,7 @@ def _append_trace(cfg, tool, is_err, err_msg, elapsed_ms, out_bytes, args, *, ca
             'stage': classify_tool_stage(tool),
             'is_error': is_err,
             'error_msg': err_msg,
+            'workspace_setup_ms': workspace_setup_ms,
             'elapsed_ms': elapsed_ms,
             'output_bytes': out_bytes,
             'cache_hit': bool(cache_hit),
@@ -551,8 +604,12 @@ def main(argv=None):
             _append_trace(cfg, tool_label, False, None, elapsed_ms, len(cached_text.encode('utf-8')), args, cache_hit=True)
             print(cached_text, end='' if cached_text.endswith('\n') else '\n')
             return
-    ws, snap = _build_workspace(cfg)
+    ws = snap = None
+    setup_started = time.monotonic()
+    setup_ms = None
     try:
+        ws, snap = _build_workspace(cfg)
+        setup_ms = round((time.monotonic() - setup_started) * 1000, 2)
         if a.cmd == 'call':
             res = ws.dispatch(a.tool, args)
             out_text = res if isinstance(res, str) else dump(res)
@@ -579,7 +636,7 @@ def main(argv=None):
             manifest = write_bundle(dest, draft, receipt)
             out_text = dump({'bundle_dir': str(dest), 'manifest': manifest, 'validation': compact_receipt(receipt), 'auto_bumped_revisions': auto_bumped})
         elapsed_ms = round((time.monotonic() - t0) * 1000, 2)
-        _append_trace(cfg, tool_label, False, None, elapsed_ms, len(out_text.encode('utf-8')), args, cache_hit=False)
+        _append_trace(cfg, tool_label, False, None, elapsed_ms, len(out_text.encode('utf-8')), args, workspace_setup_ms=setup_ms)
         try:
             if cfg.get('output_dir'):
                 import diagnostic_spans as _ds
@@ -594,7 +651,8 @@ def main(argv=None):
     except Exception as exc:
         elapsed_ms = round((time.monotonic() - t0) * 1000, 2)
         msg = sanitize_error_message(f'{type(exc).__name__}: {exc}', max_len=240)
-        _append_trace(cfg, tool_label, True, msg, elapsed_ms, len(msg.encode('utf-8')), args)
+        _append_trace(cfg, tool_label, True, msg, elapsed_ms, len(msg.encode('utf-8')), args,
+                      workspace_setup_ms=setup_ms if setup_ms is not None else round((time.monotonic() - setup_started) * 1000, 2))
         try:
             if cfg.get('output_dir'):
                 import diagnostic_spans as _ds

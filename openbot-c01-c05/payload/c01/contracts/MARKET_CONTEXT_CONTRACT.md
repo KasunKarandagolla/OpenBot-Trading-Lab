@@ -10,7 +10,7 @@
 
 1. **Explicit Provenance, Cutoffs & Universe Denominators**
    - Exact server cutoff (`YYYY-MM-DD HH:MM:SS.mmm UTC`), prior update watermark, and per-scope watermarks (never advance a watermark for unverified scope).
-   - Strict separation between **closed-bar measurements** (`close_time_ms <= cutoff_ms`) and **live/post-anchor snapshots** (`ticker/24hr`, `premiumIndex`, live Basis, external feeds).
+   - Strict separation between **closed-bar measurements** (`close_time_ms <= cutoff_ms`) and **live/post-anchor snapshots** (`ticker/24hr`, `premiumIndex`, external feeds).
    - Exact denominators separating eligible `COIN` (crypto-pure vs `COIN_RWA` gold/non-gold) from excluded `INDEX` contracts (`ALLUSDT`, `BTCDOMUSDT`) and `top_50` turnover cohorts (flagging turnover-vs-breadth skew and delisting/listing anomalies).
 
 2. **Strategic Daily/Weekly Location + Independent 4H / 1H / 15M Perspectives**

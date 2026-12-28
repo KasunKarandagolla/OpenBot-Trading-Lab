@@ -262,6 +262,9 @@ def _normalize_filters(filters):
                 raise ValueError('filter column name must be a non-empty string')
             if isinstance(cond,dict):
                 if not cond:raise ValueError(f"empty filter condition for '{col}'")
+                if 'op' in cond and 'column' not in cond:
+                    out.extend(_normalize_filters([{'column': col, **cond}]))
+                    continue
                 for raw_op,val in cond.items():
                     op=FILTER_OP_ALIASES.get(raw_op,raw_op)
                     if op not in VALID_FILTER_OPS:
@@ -336,7 +339,14 @@ def inspect_table(obj,columns=None,filters=None,sort=None,descending=False,offse
         if not core._finite(a) or not core._finite(v):return False
         return {'gt':a>v,'gte':a>=v,'lt':a<v,'lte':a<=v}[op]
     selected=[r for r in rows if all(match(r,f) for f in norm_filters)]
-    for col,desc in reversed(_normalize_sort_specs(sort,descending,names)):
+    order = _normalize_sort_specs(sort, descending, names)
+    if len(order) == 1 and obj.get('provenance', {}).get('tool') == 'opportunity_discovery':
+        column = order[0][0]
+        if column.startswith('nominations.') and column.endswith('.rank'):
+            comparison = column.removesuffix('.rank') + '.comparison_order'
+            if comparison in names:
+                order.append((comparison, False))
+    for col,desc in reversed(order):
         present=[r for r in selected if r.get(col) is not None];missing=[r for r in selected if r.get(col) is None]
         if not all(core._finite(r[col]) for r in present) and not all(isinstance(r[col],str) for r in present):raise ValueError(f"sort column '{col}' requires scalar homogeneous values")
         selected=sorted(present,key=lambda r:r[col],reverse=desc)+missing

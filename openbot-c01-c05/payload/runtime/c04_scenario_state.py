@@ -22,10 +22,6 @@ def contract_blockers(s, *, symbol=None):
     blockers=[]
     for k in ('readiness','invalidation','expiry'):
         if conditions[k] is None:blockers.append(f'scenario {k} unspecified')
-    # A price predicate is a measured condition, not a professional conclusion.
-    # Explicit qualitative confirmation must be independently evidenced before promotion.
-    if conditions['readiness'] is not None and not _requires_qualitative(conditions['readiness']):
-        blockers.append('scenario readiness must require evidence-backed professional confirmation on every alternative path; price/event alone is only a wake or supporting condition')
     inv=s.get('invalidation') or {}
     if symbol is None and isinstance(inv.get('binding'),dict): symbol=inv['binding'].get('symbol')
     if inv.get('level') is not None and inv.get('observation_type') in ('closed_bar','live_snapshot') and conditions['invalidation'] is not None:
@@ -42,13 +38,6 @@ def contract_blockers(s, *, symbol=None):
         if not effective(conditions['invalidation']):
             blockers.append('fixed analytical invalidation not represented by unconditional matching instrument, direction, level, observation type and lane; reconcile before promotion')
     return blockers
-
-
-def _requires_qualitative(n):
-    if n['kind']=='qualitative':return True
-    if n['kind']=='all':return any(_requires_qualitative(c) for c in n['conditions'])
-    if n['kind']=='any':return all(_requires_qualitative(c) for c in n['conditions'])
-    return False
 
 
 def scenario_status(s,observations,now_ms,*,confirmed=None,since_ms=None,prior_invalidated=False,historical_coverage_complete=False,symbol=None,cutoff_ms=None,publication_ms=None,prior_wake_state=None):

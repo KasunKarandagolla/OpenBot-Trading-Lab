@@ -285,6 +285,10 @@ def compute_preflight_attention(
     # 6. Non-binding attention signals & professionally reasoned scope suggestion
     signals = []
     escalation_reasons = []
+    change = universe_delta.get('material_change_vs_prior') or {}
+    breadth_delta, prior_cutoff = change.get('advancing_pct_delta_pp'), change.get('prior_cutoff_ms')
+    if breadth_delta and type(prior_cutoff) is int and prior_cutoff < cutoff_ms:
+        signals.append('observed_advancing_share_change')
     if not state_valid:
         signals.append('state_cold_or_invalid')
         escalation_reasons.append('Prior intelligence state is missing or invalid.')

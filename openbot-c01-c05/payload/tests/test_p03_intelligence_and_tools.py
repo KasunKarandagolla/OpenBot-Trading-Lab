@@ -41,6 +41,28 @@ class P03PrimitivesTests(unittest.TestCase):
             'vwap_price_display': vwap_disp,
         }
 
+    def test_flow_persistence_uses_real_aggregate_card_units_and_rejects_gaps(self):
+        cards = [
+            {'symbol': 'BTCUSDT', 'start_ms': i * 300_000, 'end_ms': (i+1) * 300_000,
+             'status': 'evaluated', 'quality': 'observed_contiguous_not_reconciled',
+             'availability_known': True, 'observed_minutes': 5, 'expected_minutes': 5,
+             'buy_units': buy, 'sell_units': sell, 'delta_units': buy-sell,
+             'grid': [2, 3, 1], 'vwap_fraction': [quote, buy+sell]}
+            for i, (buy, sell, quote) in enumerate(((100, 200, 1000), (120, 180, 2000),
+                                                  (300, 100, 3000), (200, 200, 6000)))
+        ]
+        result = am.v4_flow_persistence(cards)
+        self.assertEqual(result['status'], 'ok')
+        self.assertEqual(result['early_delta_fraction'], -0.266667)
+        self.assertEqual(result['recent_delta_fraction'], 0.25)
+        self.assertEqual(result['participation_acceleration_ratio'], 3.0)
+        for fields in ({'quality': 'stale'}, {'availability_known': False}, {'observed_minutes': 4}):
+            self.assertEqual(am.v4_flow_persistence([*cards[:3], dict(cards[3], **fields)])['status'], 'insufficient')
+        self.assertEqual(am.v4_flow_persistence([*cards[:3], dict(cards[3], start_ms=1200000, end_ms=1500000)])['status'], 'insufficient')
+        missing_quote = am.v4_flow_persistence([*cards[:3], dict(cards[3], vwap_fraction=None)])
+        self.assertEqual(missing_quote['status'], 'ok')
+        self.assertIsNone(missing_quote['participation_acceleration_ratio'])
+
     def test_v4_flow_breadth_and_cohorts_exclude_unavailable(self):
         cards = [
             self._v4_card('BTCUSDT', 200, 1000, 5_000_000, 50.0),

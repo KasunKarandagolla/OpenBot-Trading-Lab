@@ -1132,6 +1132,33 @@ def _qualified_funding_events(rows, start_ms, end_ms):
     return {ts: row for ts, row in events.items() if ts not in conflicted}
 
 
+def record_retired_recovery_intervals(store, intervals, *, gap_start_ms, now_ms):
+    """Record unresolved evidence when exposure no longer requires active recovery."""
+    if not intervals:
+        return
+    archive = dict(store.get_meta('historical_recovery_gaps') or {})
+    key = f'gap:{gap_start_ms}'
+    prior = archive.get(key) or {}
+    by_symbol = dict(prior.get('unresolved_by_symbol') or {})
+    for symbol, ranges in intervals.items():
+        bounds = sorted({tuple(iv) for iv in (*by_symbol.get(symbol, []), *ranges)})
+        merged = []
+        for start, end in bounds:
+            if merged and start <= merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], end)
+            else:
+                merged.append([start, end])
+        by_symbol[symbol] = merged
+    archive[key] = {
+        'status': 'closed_unverified',
+        'gap_start_ms': gap_start_ms,
+        'recorded_ms': prior.get('recorded_ms', now_ms),
+        'unresolved_by_symbol': by_symbol,
+        'epistemic_class': 'retrospective_offline_reconstruction',
+    }
+    store.set_meta('historical_recovery_gaps', archive, ts_ms=now_ms)
+
+
 def recover_offline_gap(
     store: C05StateStore,
     *,
@@ -1147,6 +1174,7 @@ def recover_offline_gap(
     bars_by_symbol_lane: Optional[Dict[Tuple[str, str], List[Dict[str, Any]]]] = None,
     funding_events_by_symbol: Optional[Dict[str, List[Dict[str, Any]]]] = None,
     funding_schedule_by_symbol: Optional[Dict[str, Dict[str, Any]]] = None,
+    funding_schedule_by_position: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Laptop shutdown & disconnect recovery with strategy-faithful replay & watermark integrity.
 
@@ -1610,7 +1638,9 @@ def recover_offline_gap(
                 tier3_wake_plan_ids.append(pid)
                 missed_discretionary.append({'plan_id': pid, 'reason': 'incomplete_offline_history_reassess_open_position'})
 
-        schedule = (funding_schedule_by_symbol or {}).get(sym)
+        schedule = (funding_schedule_by_position or {}).get(pos_init['position_id'])
+        if schedule is None:
+            schedule = (funding_schedule_by_symbol or {}).get(sym)
         boundaries, funding_basis, boundary_count = _funding_boundaries(schedule, funding_seen, funding_end)
         observed_boundaries = {ts for ts in fund_events if ts <= funding_end}
         missing_funding = sorted((set(boundaries) | observed_boundaries) - accrued_funding)
@@ -1780,10 +1810,23 @@ def recover_offline_gap(
     )
     tier2_needed = tier2_reason is not None
 
-    store.set_meta('live_observation_cursor_ms', now_ms, ts_ms=now_ms)
-    store.set_meta('recovery_watermark_ms', recovery_wm, ts_ms=now_ms)
-    store.set_meta('unresolved_recovery_intervals', unresolved_by_symbol, ts_ms=now_ms)
-    store.set_meta('last_seen_ms', recovery_wm, ts_ms=now_ms)
+    with store.atomic():
+        previous_unresolved = store.get_meta('unresolved_recovery_intervals') or {}
+        retired_unresolved = {
+            symbol: intervals for symbol, intervals in previous_unresolved.items()
+            if symbol not in coverage_by_symbol and symbol not in still_active_syms
+        }
+        retired_unresolved.update({
+            symbol: intervals for symbol, intervals in unresolved_by_symbol.items()
+            if symbol not in still_active_syms
+        })
+        record_retired_recovery_intervals(
+            store, retired_unresolved, gap_start_ms=last_seen_ms, now_ms=now_ms,
+        )
+        store.set_meta('live_observation_cursor_ms', now_ms, ts_ms=now_ms)
+        store.set_meta('recovery_watermark_ms', recovery_wm, ts_ms=now_ms)
+        store.set_meta('unresolved_recovery_intervals', active_unresolved, ts_ms=now_ms)
+        store.set_meta('last_seen_ms', recovery_wm, ts_ms=now_ms)
 
     return {
         'schema': 'openbot-c05-offline-recovery-v2',
@@ -1796,6 +1839,8 @@ def recover_offline_gap(
         'coverage_completeness': completeness,
         'verified_intervals': {s: coverage_by_symbol[s]['verified_intervals'] for s in affected_syms},
         'unresolved_intervals': unresolved_by_symbol,
+        'active_unresolved_intervals': active_unresolved,
+        'retired_unresolved_intervals': retired_unresolved,
         'coverage_by_symbol': coverage_by_symbol,
         'benchmark_coverage': benchmark_coverage or {},
         'evidence_uncertainty': evidence_uncertainty,

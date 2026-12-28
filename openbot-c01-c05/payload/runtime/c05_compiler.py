@@ -342,6 +342,7 @@ def validate_plan_v2(
     has_open_position: bool = False,
     now_ms: Optional[int] = None,
     direction: Optional[str] = None,
+    confirmed_source_ids: Iterable[str] = (),
 ) -> Dict[str, Any]:
     """Validate an individualized Architecture D (`openbot-c05-plan-v2`) strategy plan.
 
@@ -506,7 +507,7 @@ def validate_plan_v2(
             if closed is not None and (not isinstance(closed, dict) or set(closed) != {'symbol', 'lane', 'level', 'direction'}):
                 err('strategy_source.closed_invalidation', 'invalid inherited closed-bar boundary')
             else:
-                errors.extend(_source_condition_errors(plan, metrics_map, source))
+                errors.extend(_source_condition_errors(plan, metrics_map, source, confirmed_source_ids=confirmed_source_ids))
     if isinstance(wakes, dict) and wakes.get('trigger_expr') is not None:
         try:
             ws1.expression(wakes['trigger_expr'], metrics_map, 'wake_triggers.trigger_expr', count)
@@ -809,7 +810,7 @@ def _source_invalidation(opportunity, scenario):
     }
 
 
-def _condition_signature(node, metrics=None):
+def _condition_signature(node, metrics=None, *, allow_stronger=False):
     """Compare C04 typed conditions to C05 predicates, independent of metric IDs."""
     if not isinstance(node, dict):
         return None
@@ -821,7 +822,11 @@ def _condition_signature(node, metrics=None):
                                    'op': 'lte' if node.get('inclusive_high') is True else 'lt'}, metrics)
         return ('all', frozenset((lo, hi))) if lo is not None and hi is not None else None
     if kind in ('all', 'any'):
-        children = [_condition_signature(child, metrics) for child in node.get('conditions' if metrics is None else 'children') or ()]
+        children = [_condition_signature(child, metrics, allow_stronger=allow_stronger)
+                    for child in node.get('conditions' if metrics is None else 'children') or ()]
+        if allow_stronger and kind == 'all':
+            # Extra conjuncts can further restrict a source-qualified path.
+            children = [child for child in children if child is not None]
         if not children or None in children:
             return None
         members = frozenset(member for child in children for member in (child[1] if child[0] == kind else (child,)))
@@ -862,7 +867,75 @@ def _signature_includes_closed_boundary(signature, closed):
             and op in expected_ops and (closed.get('level') is None or level == Decimal(str(closed['level']))))
 
 
-def _source_condition_errors(plan, metrics, source):
+def readiness_qualitative_ids(plan):
+    """Names issued by the immutable selected source, never by a C05 response."""
+    source = plan.get('strategy_source') or {}
+
+    def ids(node):
+        if not isinstance(node, dict):
+            return
+        if node.get('kind') == 'qualitative':
+            if isinstance(node.get('id'), str):
+                yield node['id']
+        for child in node.get('conditions') or ():
+            yield from ids(child)
+
+    return frozenset(ids((source.get('typed_conditions') or {}).get('readiness')))
+
+
+def _readiness_signature(node, confirmed_source_ids):
+    """Project only paths whose required review predicates can currently be satisfied.
+
+    None is an unavailable path, True a host-confirmed path with no remaining price
+    terms. This simplification never treats an unresolved predicate as satisfied.
+    """
+    if not isinstance(node, dict):
+        return None
+    kind = node.get('kind')
+    if kind == 'qualitative':
+        return True if node.get('id') in confirmed_source_ids else None
+    if kind not in ('all', 'any'):
+        return _condition_signature(node)
+    children = [_readiness_signature(child, confirmed_source_ids) for child in node.get('conditions') or ()]
+    if not children or (kind == 'all' and None in children):
+        return None
+    if kind == 'any' and True in children:
+        return True
+    terms = [term for term in children if term is not None and term is not True]
+    if not terms:
+        return True if kind == 'all' else None
+    members = frozenset(member for term in terms for member in (term[1] if term[0] == kind else (term,)))
+    return next(iter(members)) if len(members) == 1 else (kind, members)
+
+
+def _signature_implies(actual, required):
+    if required is True:
+        return True
+    if actual is None or required is None:
+        return False
+    if actual == required:
+        return True
+    if actual[0] == 'any':
+        return all(_signature_implies(term, required) for term in actual[1])
+    if required[0] == 'all':
+        return all(_signature_implies(actual, term) for term in required[1])
+    if required[0] == 'any':
+        return any(_signature_implies(actual, term) for term in required[1])
+    return actual[0] == 'all' and any(_signature_implies(term, required) for term in actual[1])
+
+
+def readiness_preserved(plan, metrics, confirmed_source_ids=()):
+    source = plan.get('strategy_source') or {}
+    readiness = (source.get('typed_conditions') or {}).get('readiness')
+    if readiness is None:
+        return True
+    expected = _readiness_signature(readiness, frozenset(confirmed_source_ids))
+    actual = _condition_signature(plan.get('confirmation_expr'), metrics, allow_stronger=True)
+    policy = plan.get('entry_policy')
+    return isinstance(policy, dict) and policy.get('confirmation_mode') != 'advisory' and _signature_implies(actual, expected)
+
+
+def _source_condition_errors(plan, metrics, source, *, confirmed_source_ids=()):
     typed = source.get('typed_conditions') or {}
     closed = source.get('closed_invalidation')
     if not isinstance(typed, dict):
@@ -895,22 +968,8 @@ def _source_condition_errors(plan, metrics, source):
 
     readiness = typed.get('readiness')
     if preparing and readiness is not None:
-        expected = _condition_signature(readiness)
-        expr = plan.get('confirmation_expr')
-        actual = _condition_signature(expr, metrics)
-        same = expected is not None and expected == actual
-        # Additional confirmation conjuncts may be stronger, but may not replace
-        # a required term or allow an alternative path around the authored gate.
-        if expected is not None and not same and isinstance(expr, dict) and expr.get('kind') == 'all':
-            terms = set()
-            for child in expr.get('children') or ():
-                term = _condition_signature(child, metrics)
-                if term is not None:
-                    terms.update(term[1] if term[0] == 'all' else (term,))
-            same = set(expected[1] if expected[0] == 'all' else (expected,)) <= terms
-        policy = plan.get('entry_policy')
-        advisory = isinstance(policy, dict) and policy.get('confirmation_mode') == 'advisory'
-        if not same or advisory:
+        expected = _readiness_signature(readiness, frozenset(confirmed_source_ids))
+        if not readiness_preserved(plan, metrics, confirmed_source_ids):
             errors.append({
                 'path': 'confirmation_expr' if expected is not None else 'disposition',
                 'message': ('[c04_readiness_unmapped] preserve the authored mandatory C04 readiness branch or use monitor_only'
@@ -977,7 +1036,8 @@ def _inherit_strategy_source(proposal, opportunity, context):
     if not isinstance(proposal, dict):
         return proposal
     proposal.pop('strategy_source', None)
-    if opportunity is None or proposal.get('disposition') in ('reject', 'suspend'):
+    proposal.pop('readiness_adjudication', None)
+    if opportunity is None or proposal.get('disposition') == 'reject':
         return proposal
     scenario = _selected_scenario(proposal, opportunity)
     thesis = opportunity.get('thesis')
@@ -1007,6 +1067,9 @@ def _inherit_strategy_source(proposal, opportunity, context):
         entry = (scenario or {}).get('entry_region') or {}
         if isinstance(entry.get('condition'), str):
             proposal['strategy_source']['entry_condition'] = entry['condition']
+        references = (scenario or {}).get('references')
+        if references:
+            proposal['strategy_source']['references'] = copy.deepcopy(references)
         if opportunity.get('c05_obligations'):
             proposal['strategy_source']['c05_obligations'] = copy.deepcopy(opportunity['c05_obligations'])
     return proposal

@@ -6,7 +6,7 @@ import sys
 import time
 
 from c03_evidence import write_json
-from c03_mcp import HIDDEN_COMPAT_TOOLS, RETIRED_TOOLS, TOOLS, dispatch, sanitize_error_message
+from c03_mcp import advertised_tools, dispatch, sanitize_error_message
 from c03_research import Research
 
 
@@ -25,7 +25,14 @@ def main():
     if hasattr(sys.stdout,'reconfigure'):sys.stdout.reconfigure(encoding='utf-8')
 
     if a.cmd == 'list-tools':
-        print(json.dumps([{'name': n, 'description': d, 'inputSchema': s, 'input_schema': s} for n, (d, s) in TOOLS.items() if n not in RETIRED_TOOLS and n not in HIDDEN_COMPAT_TOOLS], indent=2))
+        from c03_sandbox import IsolatedRunner
+
+        try:
+            cfg = json.loads(Path(a.config).read_text(encoding='utf-8-sig'))
+        except FileNotFoundError:
+            cfg = {}  # Static catalogue queries have no bound optional worker.
+        enabled = IsolatedRunner(cfg.get('isolated_image_id'), cfg.get('isolated_worker_qualified', False)).available
+        print(json.dumps(advertised_tools(novel_python_enabled=enabled), indent=2))
         return
 
     if a.args_stdin:

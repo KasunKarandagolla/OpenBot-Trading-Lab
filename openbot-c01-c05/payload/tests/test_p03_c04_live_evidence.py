@@ -197,6 +197,9 @@ class C04LiveEvidenceTests(unittest.TestCase):
                 'symbol': 'BTCUSDT', 'status': 'evaluated', 'quality': 'complete', 'lane': 'profile',
                 'observation_end_ms': DECISION - 900_000, 'availability_ms': DECISION - 600_000,
                 'availability_known': True, 'availability_basis': 'receipt_timestamps',
+                'source_class': 'collector_v4_binance_usdm_aggtrade', 'proof_sha256': 'a' * 64,
+                'start_ms': DECISION - 1800_000, 'end_ms': DECISION - 900_000,
+                'expected_minutes': 15, 'observed_minutes': 15, 'profile_prices_display': {'poc': 100.0},
                 'poc': 100.0, 'levels': [{'price': 100.0, 'buy_u': 50, 'sell_u': 50},
                                           {'price': 101.0, 'buy_u': 5, 'sell_u': 5},
                                           {'price': 102.0, 'buy_u': 60, 'sell_u': 60}],
@@ -215,6 +218,16 @@ class C04LiveEvidenceTests(unittest.TestCase):
             lvn = ws.dispatch('live_v4_primitives', {'op': 'lvn_zones', 'handle_id': p['handle'], 'symbol': 'BTCUSDT'})
             self.assertEqual(lvn['status'], 'ok')
             self.assertEqual(len(lvn['zones']), 1)
+            imbalance = ws.dispatch('live_v4_primitives', {'op': 'footprint_imbalance', 'handle_id': p['handle'], 'symbol': 'BTCUSDT'})
+            self.assertEqual(imbalance['status'], 'ok')
+
+            partial = dict(prof_card[0], observed_minutes=14, quality='partial')
+            with mock.patch('collector_v4.CollectorV4Reader.summarize_window', return_value=[partial]):
+                part = ws.dispatch('live_v4_cards', {'symbols': ['BTCUSDT'], 'lane': 'profile',
+                                                     'start_ms': DECISION - 1800_000, 'end_ms': DECISION - 900_000, 'detail': True})
+            result = ws.dispatch('live_v4_primitives', {'op': 'footprint_imbalance', 'handle_id': part['handle'], 'symbol': 'BTCUSDT'})
+            self.assertEqual(result['status'], 'insufficient')
+            self.assertFalse(result['derived_lineage']['eligible_at_decision'])
 
             with mock.patch('collector_v4.CollectorV4Reader.summarize_window', return_value=flow_card):
                 f = ws.dispatch('live_v4_cards', {'symbols': ['BTCUSDT'], 'lane': 'flow',
@@ -224,6 +237,38 @@ class C04LiveEvidenceTests(unittest.TestCase):
             br = ws.dispatch('live_v4_primitives', {'op': 'flow_breadth', 'handle_id': f['handle']})
             self.assertEqual(br['status'], 'ok')
             self.assertEqual(br['evaluated_symbols'], 1)
+
+    def test_v4_materialization_advances_only_live_decision(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            case, _ho, ho_sha = _make_case(root)
+            db = root / 'collector_v4.sqlite3'
+            db.touch()
+            card = {
+                'symbol': 'BTCUSDT', 'status': 'evaluated', 'quality': 'complete', 'lane': 'profile',
+                'start_ms': DECISION - 900_000, 'end_ms': DECISION - 1_000,
+                'observation_end_ms': DECISION - 1_000, 'availability_ms': DECISION - 400,
+                'retrieved_ms': DECISION + 11, 'availability_known': True,
+                'expected_minutes': 15, 'observed_minutes': 15,
+                'source_class': 'collector_v4_binance_usdm_aggtrade', 'proof_sha256': 'a' * 64,
+            }
+            for mode in ('live_advancing', 'historical_fixed'):
+                ws = c04_workspace.C04Workspace(
+                    case, run_id='research-p03-live', cutoff_ms=CUTOFF,
+                    handover_sha256=ho_sha, decision_ms=DECISION, clock_mode=mode,
+                    collector_v4_path=db, live_output_dir=root / mode, live_clock=lambda: DECISION + 12,
+                )
+                with mock.patch('collector_v4.CollectorV4Reader.summarize_window', return_value=[card]):
+                    result = ws.dispatch('live_v4_cards', {'symbols': ['BTCUSDT'], 'lane': 'profile',
+                        'start_ms': card['start_ms'], 'end_ms': card['end_ms']})
+                if mode == 'live_advancing':
+                    self.assertEqual(ws.decision_ms, card['retrieved_ms'])
+                    facts = ws.dispatch('live_v4_primitives', {'op': 'window_facts', 'handle_id': result['handle'], 'symbol': 'BTCUSDT'})
+                    self.assertEqual(facts['status'], 'ok')
+                    self.assertTrue(facts['derived_lineage']['eligible_at_decision'])
+                else:
+                    self.assertEqual(ws.decision_ms, DECISION)
+                    self.assertEqual(result['eligibility'], 'post_decision_unavailable')
 
     def test_c03_positioning_freshness_evaluates_relative_to_as_of_ms(self):
         with tempfile.TemporaryDirectory() as td:

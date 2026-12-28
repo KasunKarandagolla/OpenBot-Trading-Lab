@@ -1,0 +1,17 @@
+# Jackal RC7 foundation correction
+
+Baseline `1.4.0-rc7-dev6` at `f65b4ec8e202670393492a0ae631dfa86bc6eba1`. The release review branch is `review/rc7-dev7-foundation-closure`. Development and verification use frozen run evidence, isolated databases, and scripted model and network fixtures. Live qualification has a separate authorization gate.
+
+| Finding | Correction and verification |
+| --- | --- |
+| F01 discovery visibility | Exact ranks stay tied. Observed family evidence sets a stable display order within ties. Paginated slices and preview cross-references expose overlapping lanes and families, available directions, and tested coverage. The 515-symbol frozen replay preserved every nomination and all 89 first-rank trend-short ties. BAN, PARTI and NEWT were visible in both versions. The retained record cannot explain model selection. |
+| F02 capability alignment | Bound C03 presents enabled tools and the actual Collector operations and arguments. Formula Lab and Basis are retired. C04 offers qualified profile, horizontal imbalance and flow persistence reducers over bound evidence. C05 execution uses its existing validated capability catalogue. Partial or stale inputs carry a limitation. |
+| F03 readiness and progression | The current C04 contract accepts deterministic readiness when professionally sufficient. Ordered conditions use staged, distinct closed bars. Essential unsupported conditions remain restricted. Active C05 plans use `openbot-c05-plan-v2`. The WP1 `c05_schema.py` contract remains available for historical `v1` plans. |
+| F04 protection and recovery | Closed positions leave the active protection-health map. Recovery uses funding evidence available when exposure began, archives unresolved retired intervals, and preserves replay provenance and idempotent accounting. The frozen AAVE replay matched recorded closure accounting and retained its leading evidence gap. |
+| F05 accounting and latency | `c05_worker.py resource-guard` reports combined measured payload, pre-run usage, a rolling window and bounded projections. Whole-interface traffic is advisory unless attributed. A verified exhausted link or measured payload reserve still stops discretionary observation. Static C04 reads survive unrelated live changes, sensitive reads reverify evidence, and diagnostics record workspace setup separately. Historical external wait remains unattributed wherever the host has no inference telemetry. |
+
+The Collector synchronization service and Rust plugin are independent of this release. The 150 MB limit covers the combined user-link traffic attributed to Jackal and local Collector synchronization. Hosted-only transfers, whole-host Wi-Fi measurements, and unknown model and protocol costs retain separate measurement labels. The qualification guard recommends a checkpoint action. It cannot activate or stop a worker.
+
+Keep the scheduled task disabled, the webhook paused, and `execution_authorized=false` throughout installation verification. Use the exact baseline settings during upgrade. Operational database migration and worker startup are outside this offline release gate. The installed receipt and rollback checkpoint record the worker binding and preserved data.
+
+Separate future qualification should test sustained traffic with open simulated protection, fresh evidence from all relevant lanes, actual native model behavior and eligibility, and reliable C05 supervision and webhook draining. The reviewed candidate skill rewrites belong to the later intelligence session.

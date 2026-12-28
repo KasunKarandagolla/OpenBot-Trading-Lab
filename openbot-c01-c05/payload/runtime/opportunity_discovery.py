@@ -1,5 +1,6 @@
 """Point-in-time features and independent, non-executable discovery ranks."""
 from collections import Counter
+from hashlib import sha256
 from math import isfinite
 from statistics import median
 
@@ -19,6 +20,10 @@ FAMILY_INPUTS = {
     "flow_price_divergence": ("flow_delta_fraction", "flow_return_pct"),
     "value_interaction": ("price", "profile_vah", "profile_val", "previous_price"),
     "positioning_change": ("oi_change_pct", "return_pct"),
+}
+FAMILY_DIRECTIONS = {
+    family: ("undetermined",) if family in ("flow_price_divergence", "positioning_change") else ("long", "short")
+    for family in FAMILY_INPUTS
 }
 
 
@@ -125,6 +130,40 @@ def _nomination(family, f):
     return None
 
 
+def _comparison_evidence(family, direction, features):
+    """Order equally ranked observations for presentation, without adding rank precision."""
+    if family == "breakout_acceptance":
+        side, boundary = (1, "reference_high") if direction == "long" else (-1, "reference_low")
+        displacement = ratio(side * (features["price"] - features[boundary]), features["atr"])
+        fields = (displacement, features.get("volume_ratio"))
+    elif family == "flow_price_divergence":
+        fields = (abs(features["flow_return_pct"]),)
+    elif family in ("trend_continuation", "relative_strength", "positioning_change"):
+        fields = (abs(features["return_pct"]),)
+    else:
+        fields = (features.get("volume_ratio"),)
+    return tuple(-value if number(value) else float("inf") for value in fields)
+
+
+def _mark_lower_lane_drift(by_symbol):
+    for rows in by_symbol.values():
+        reference = rows.get("4h")
+        if reference is None:
+            continue
+        newer = max((r for lane, r in rows.items() if lane != "4h"
+                     and r["last_close_ms"] > reference["last_close_ms"]),
+                    key=lambda r: (r["last_close_ms"], -IV_MS[r["lane"]]), default=None)
+        if newer is None:
+            continue
+        multiple = ratio(newer["features"].get("price"), reference["features"].get("price"))
+        if multiple is not None:
+            reference["lower_lane_drift"] = {
+                "lane": newer["lane"], "last_close_ms": newer["last_close_ms"],
+                "evidence_sha256": newer.get("evidence_sha256"),
+                "return_since_4h_close_pct": 100 * (multiple - 1),
+            }
+
+
 def rank_population(rows, *, eligible_symbols, lanes, cutoff_ms):
     """Preserve full denominators, rank within each family/lane/direction."""
     symbols = sorted(set(eligible_symbols))
@@ -136,7 +175,7 @@ def rank_population(rows, *, eligible_symbols, lanes, cutoff_ms):
         if key not in expected or key in by_key:
             raise ValueError("population rows must have unique in-scope symbol/lane pairs")
         by_key[key] = row
-    out, matches = [], {}
+    out, matches, evaluated_by_symbol = [], {}, {}
     coverage = {lane: Counter() for lane in lanes}
     families = {lane: {f: Counter(eligible=0, nominated=0, unavailable=0) for f in FAMILY_INPUTS} for lane in lanes}
     for s, lane in sorted(expected):
@@ -147,6 +186,8 @@ def rank_population(rows, *, eligible_symbols, lanes, cutoff_ms):
             row.pop("features", None)
         coverage[lane][row["status"]] += 1
         features = row.get("features", {}) if row["status"] == "evaluated" else {}
+        if row["status"] == "evaluated":
+            evaluated_by_symbol.setdefault(s, {})[lane] = row
         nominations = {}
         for family, fields in FAMILY_INPUTS.items():
             counts = families[lane][family]
@@ -165,21 +206,34 @@ def rank_population(rows, *, eligible_symbols, lanes, cutoff_ms):
         row["investigation_status"] = ("defer_price_evidence" if row["status"] != "evaluated" else
                                        "compare_and_check_liquidity" if nominations else "no_family_match")
         out.append(row)
-    for peers in matches.values():
-        peers.sort(key=lambda pair: (-pair[1]["strength"], pair[0]))
+    _mark_lower_lane_drift(evaluated_by_symbol)
+    for (lane, family, direction), peers in matches.items():
+        def comparison_key(pair):
+            symbol, item = pair
+            features = evaluated_by_symbol[symbol][lane]["features"]
+            # Exact observational ties rotate deterministically with the evidence cutoff.
+            fallback = sha256(f"{cutoff_ms}|{lane}|{family}|{direction}|{symbol}".encode()).digest()
+            return (-item["strength"], _comparison_evidence(family, direction, features), fallback)
+
+        peers.sort(key=comparison_key)
         ties = Counter(item["strength"] for _, item in peers)
         previous, rank = None, 0
         for position, (_, item) in enumerate(peers, 1):
             if item["strength"] != previous:
                 previous, rank = item["strength"], position
             item["rank"] = rank
+            item["comparison_order"] = position
             item["peer_count"] = len(peers)
             item["tie_count"] = ties[item["strength"]]
     return {
         "schema": SCHEMA, "cutoff_ms": cutoff_ms, "eligible_symbols": len(symbols),
         "processed_symbols": len({r["symbol"] for r in out if r["status"] == "evaluated"}),
         "lane_coverage": {lane: {"requested": len(symbols), **counts} for lane, counts in coverage.items()},
-        "family_coverage": {lane: {f: dict(c) for f, c in counters.items()} for lane, counters in families.items()},
+        "family_coverage": {
+            lane: {family: dict(counts, status=(
+                "unavailable" if counts["eligible"] == 0 else "partial" if counts["unavailable"] else "observed"
+            )) for family, counts in counters.items()} for lane, counters in families.items()
+        },
         "rows": out,
     }
 
@@ -192,10 +246,26 @@ def investigation_preview(population, limit=3):
             groups.setdefault(key, []).append({"symbol": row["symbol"], **nomination})
     return [
         {"lane": lane, "family": family, "direction": direction,
-         "leaders": sorted(items, key=lambda item: (item["rank"], item["symbol"]))[:limit],
+         "leaders": sorted(items, key=lambda item: item["comparison_order"])[:limit],
          "omitted": max(0, len(items) - limit)}
         for (lane, family, direction), items in sorted(groups.items())
     ]
+
+
+def preview_symbol_comparisons(population, family_preview):
+    """Show overlapping nominations and lower-lane drift for the same preview symbols."""
+    symbols = {entry["symbol"] for group in family_preview for entry in group["leaders"]}
+    rows = [
+        [row["symbol"], row["lane"], family, nomination["direction"], nomination["rank"]]
+        for row in population["rows"] if row["symbol"] in symbols
+        for family, nomination in row["nominations"].items()
+    ]
+    drift = {
+        row["symbol"]: row["lower_lane_drift"]
+        for row in population["rows"] if row["symbol"] in symbols and "lower_lane_drift" in row
+    }
+    return {"columns": ["symbol", "lane", "family", "direction", "rank"],
+            "rows": rows, "drift_since_4h_close": drift}
 
 
 def collector_window_facts(card, *, mode=None, observation_cutoff_ms=None, decision_ms=None):

@@ -1225,29 +1225,68 @@ def v4_composite_auction(profiles, *, value_area_pct: float = 0.70) -> dict:
 def v4_flow_persistence(rows, *, split_ratio: float = 0.5) -> dict:
     """Measure executed flow persistence, sign streaks, and participation shift across V4 rows (WP3 3.08)."""
     pts = []
+    windows = []
+    symbols = set()
+    excluded = 0
     for r in rows or ():
         if not isinstance(r, dict):
+            excluded += 1
             continue
-        if r.get('quality') in ('missing', 'unavailable', 'quarantined'):
+        if r.get('symbol') is not None:
+            symbols.add(r['symbol'])
+        start, end = r.get('start_ms'), r.get('end_ms')
+        if type(start) is int and type(end) is int and end > start:
+            windows.append((start, end))
+        if r.get('quality') in ('missing', 'unavailable', 'quarantined', 'partial', 'stale', 'evicted', 'unknown'):
+            excluded += 1
             continue
-        buy = r.get('buy_u') if 'buy_u' in r else r.get('buy')
-        sell = r.get('sell_u') if 'sell_u' in r else r.get('sell')
-        quote = r.get('quote_u') if 'quote_u' in r else r.get('quote')
-        ts = r.get('start_ms') or r.get('end_ms') or 0
-        if buy is None or sell is None:
+        if 'buy_units' in r or 'sell_units' in r:
+            if (r.get('status') != 'evaluated' or r.get('availability_known') is not True
+                    or not r.get('grid') or r.get('expected_minutes') != r.get('observed_minutes')
+                    or r.get('partial_reasons') or r.get('gaps_in_window') or r.get('cross_boot_overlap')):
+                excluded += 1
+                continue
+            buy, sell = r.get('buy_units'), r.get('sell_units')
+            _, quote = _v4_quote_figures(r)
+            scale = r['grid'][1]
+        else:
+            # Actual raw rows expose display quote/base decimals, while older
+            # caller fixtures may supply only integer units on one grid.
+            buy, sell = r.get('buy', r.get('buy_u')), r.get('sell', r.get('sell_u'))
+            quote = r.get('quote', r.get('quote_u'))
+            scale = 0
+        ts = start if type(start) is int else end
+        try:
+            b_f, s_f = float(buy) / (10 ** scale), float(sell) / (10 ** scale)
+        except (TypeError, ValueError, OverflowError):
+            excluded += 1
             continue
-        b_f, s_f = float(buy), float(sell)
         tot = b_f + s_f
-        if tot <= 0:
+        if type(ts) is not int or not math.isfinite(tot) or min(b_f, s_f) < 0 or tot <= 0:
+            excluded += 1
             continue
-        pts.append((int(ts), (b_f - s_f) / tot, float(quote or 0.0), b_f - s_f, tot))
+        try:
+            q_f = float(quote)
+        except (TypeError, ValueError, OverflowError):
+            q_f = None
+        if q_f is not None and (not math.isfinite(q_f) or q_f < 0):
+            q_f = None
+        pts.append((ts, (b_f - s_f) / tot, q_f, b_f - s_f, tot))
     pts.sort(key=lambda x: x[0])
-    if len(pts) < 4:
+    windows.sort()
+    discontinuous = bool(windows) and (
+        len(windows) != len(pts)
+        or any(beg != end for (_, end), (beg, _) in zip(windows, windows[1:]))
+        or len({end - beg for beg, end in windows}) != 1
+    )
+    duplicate_start = any(left[0] == right[0] for left, right in zip(pts, pts[1:]))
+    if len(pts) < 4 or excluded or discontinuous or duplicate_start or len(symbols) > 1:
         return {
             'status': 'insufficient',
             'construct_type': 'v4_flow_persistence',
             'rows_evaluated': len(pts),
-            'limitations': ['At least 4 valid nonzero V4 flow rows required.'],
+            'rows_excluded': excluded,
+            'limitations': ['At least 4 consecutive valid nonzero, equal-duration V4 flow windows for one instrument required.'],
         }
     deltas = [p[1] for p in pts]
     pos_share = sum(1 for d in deltas if d > 0) / len(deltas)
@@ -1267,9 +1306,11 @@ def v4_flow_persistence(rows, *, split_ratio: float = 0.5) -> dict:
     recent_tot = sum(p[4] for p in recent)
     early_df = sum(p[3] for p in early) / early_tot if early_tot > 0 else None
     recent_df = sum(p[3] for p in recent) / recent_tot if recent_tot > 0 else None
-    early_q_avg = sum(p[2] for p in early) / len(early)
-    recent_q_avg = sum(p[2] for p in recent) / len(recent)
-    part_ratio = round(recent_q_avg / early_q_avg, 4) if early_q_avg > 0 else None
+    part_ratio = None
+    if all(p[2] is not None for p in pts):
+        early_q_avg = sum(p[2] for p in early) / len(early)
+        recent_q_avg = sum(p[2] for p in recent) / len(recent)
+        part_ratio = round(recent_q_avg / early_q_avg, 4) if early_q_avg > 0 else None
     return {
         'status': 'ok',
         'construct_type': 'v4_flow_persistence',

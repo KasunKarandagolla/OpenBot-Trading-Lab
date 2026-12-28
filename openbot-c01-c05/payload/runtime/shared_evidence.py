@@ -143,6 +143,11 @@ def _measured_bytes(value, name):
     return value
 
 
+def _sum_optional(*values):
+    present = [value for value in values if value is not None]
+    return sum(present) if present else None
+
+
 def combined_bandwidth(v4_summary=None, native_summary=None, llm_bytes=None,
                        daily_target_bytes=DEFAULT_DAILY_TARGET_BYTES,
                        native_window_ms=None, llm_window_ms=None,
@@ -164,16 +169,19 @@ def combined_bandwidth(v4_summary=None, native_summary=None, llm_bytes=None,
         raise ValueError('invalid daily_target_bytes')
     v4_rx = _measured_bytes((v4_summary or {}).get('rx_bytes'), 'v4 rx_bytes')
     v4_tx = _measured_bytes((v4_summary or {}).get('tx_bytes'), 'v4 tx_bytes')
-    v4_total = (v4_rx + v4_tx) if (v4_rx is not None and v4_tx is not None) else (v4_rx if v4_rx is not None else v4_tx)
+    v4_total = _sum_optional(v4_rx, v4_tx)
     native_rx = None
+    native_tx = None
     if native_summary:
         native_rx = _measured_bytes(
             native_summary.get('bytes_rx_total'), 'native bytes_rx_total')
         if native_rx is None and isinstance(native_summary.get('domains'), dict):
             native_rx = sum(int(v.get('bytes_rx', 0)) for v in native_summary['domains'].values())
+        native_tx = _measured_bytes(native_summary.get('bytes_tx_total'), 'native bytes_tx_total')
     llm = _measured_bytes(llm_bytes, 'llm_bytes')
     est_overhead = _measured_bytes(estimated_overhead_bytes, 'estimated_overhead_bytes')
-    parts = {'collector_v4_rx_bytes': v4_total, 'native_rx_bytes': native_rx, 'llm_bytes': llm}
+    native_total = _sum_optional(native_rx, native_tx)
+    parts = {'collector_v4_rx_bytes': v4_total, 'native_rx_bytes': native_total, 'llm_bytes': llm}
     windows = {
         'collector_v4_rx_bytes': (v4_summary or {}).get('window_ms'),
         'native_rx_bytes': native_window_ms,
@@ -185,9 +193,13 @@ def combined_bandwidth(v4_summary=None, native_summary=None, llm_bytes=None,
     headroom = (daily_target_bytes - total) if comparable else None
     return {
         **parts,
+        'collector_v4_rx_bytes': v4_rx,
         'collector_v4_rx_only_bytes': v4_rx,
         'collector_v4_tx_bytes': v4_tx,
         'collector_v4_total_bytes': v4_total,
+        'native_rx_bytes': native_rx,
+        'native_tx_bytes': native_tx,
+        'native_total_bytes': native_total,
         'bytes_basis': 'measured_only_unknown_sizes_excluded',
         'accounting_scope': 'application_payload_and_collector_http_bodies_excluding_tls_tcp_overhead',
         'wire_overhead_status': 'unmeasured_protocol_tls_tcp_overhead_excluded',
@@ -198,8 +210,12 @@ def combined_bandwidth(v4_summary=None, native_summary=None, llm_bytes=None,
         'total_measured_mb': round(total / 1_000_000, 6),
         'total_measured_mib': round(total / 1_048_576, 6),
         'sources_measured': sorted(measured),
-        'unmeasured_sources': sorted(k for k, v in parts.items() if v is None),
-        'coverage_complete': len(measured) == len(parts),
+        'unmeasured_sources': sorted(set(parts) - set(measured)),
+        'unmeasured_directions': sorted(k for k, v in {
+            'collector_v4_rx_bytes': v4_rx, 'collector_v4_tx_bytes': v4_tx,
+            'native_rx_bytes': native_rx, 'native_tx_bytes': native_tx,
+        }.items() if v is None),
+        'coverage_complete': len(measured) == len(parts) and None not in (v4_rx, v4_tx, native_rx, native_tx),
         'window_ms_by_source': windows,
         'comparable_windows': comparable,
         'daily_target_bytes': daily_target_bytes,
@@ -283,7 +299,7 @@ _TRANSPORT_SCOPES = frozenset(('rest', 'ws', 'unknown'))
 _DIRECTION_SCOPES = frozenset(('rx', 'tx', 'rx_tx', 'unknown'))
 
 
-def reconcile_native_ledgers(json_summary=None, sqlite_summary=None):
+def reconcile_native_ledgers(json_summary=None, sqlite_summary=None, *, scopes_match=True):
     """Compare JSON SharedLedger totals vs SQLite DailyBandwidthLedger native totals.
 
     Explicitly separates measured vs unavailable values and highlights unflushed
@@ -308,7 +324,7 @@ def reconcile_native_ledgers(json_summary=None, sqlite_summary=None):
         if sqlite_summary.get('native_tx_bytes') is not None:
             sqlite_tx = _measured_bytes(sqlite_summary.get('native_tx_bytes'), 'sqlite native_tx_bytes')
 
-    delta = (sqlite_rx - json_rx) if (sqlite_rx is not None and json_rx is not None) else None
+    delta = (sqlite_rx - json_rx) if (scopes_match and sqlite_rx is not None and json_rx is not None) else None
     lost_attempts = (
         (json_attempts - json_transfers)
         if (type(json_attempts) is int and type(json_transfers) is int and json_attempts >= json_transfers)
@@ -316,6 +332,8 @@ def reconcile_native_ledgers(json_summary=None, sqlite_summary=None):
     )
     if sqlite_rx is None or json_rx is None:
         status = 'incomplete_measurement'
+    elif not scopes_match:
+        status = 'not_comparable_scope'
     elif delta == 0:
         status = 'reconciled'
     else:
@@ -326,6 +344,7 @@ def reconcile_native_ledgers(json_summary=None, sqlite_summary=None):
         'sqlite_rx_bytes': sqlite_rx,
         'sqlite_tx_bytes': sqlite_tx,
         'delta_sqlite_minus_json_bytes': delta,
+        'scopes_match': scopes_match,
         'json_attempts': json_attempts,
         'json_transfers': json_transfers,
         'json_unflushed_transfers': json_unflushed,
@@ -878,12 +897,14 @@ class DailyBandwidthLedger:
         v4_obj = None
         if v4_summary is not None:
             v4_obj = dict(v4_summary)
-        elif 'collector_v4' in measured_by_src:
-            v4_obj = {'rx_bytes': measured_by_src['collector_v4'], 'window_ms': window_ms}
+        elif 'collector_v4' in measured_by_src or 'collector_v4' in measured_tx_by_src:
+            v4_obj = {'rx_bytes': measured_by_src.get('collector_v4'), 'window_ms': window_ms}
             if 'collector_v4' in measured_tx_by_src:
                 v4_obj['tx_bytes'] = measured_tx_by_src['collector_v4']
-        native_obj = {'bytes_rx_total': measured_by_src['native']} if 'native' in measured_by_src else None
-        llm_bytes = measured_by_src.get('llm')
+        native_obj = None
+        if 'native' in measured_by_src or 'native' in measured_tx_by_src:
+            native_obj = {'bytes_rx_total': measured_by_src.get('native'), 'bytes_tx_total': measured_tx_by_src.get('native')}
+        llm_bytes = _sum_optional(measured_by_src.get('llm'), measured_tx_by_src.get('llm'))
         combined = combined_bandwidth(
             v4_summary=v4_obj,
             native_summary=native_obj,
@@ -892,7 +913,6 @@ class DailyBandwidthLedger:
             native_window_ms=(window_ms if native_obj is not None else None),
             llm_window_ms=(window_ms if llm_bytes is not None else None),
         )
-        combined['native_tx_bytes'] = measured_tx_by_src.get('native')
         combined['by_source_transport'] = by_transport
         if v4_summary is not None and v4_summary.get('rx_bytes') is not None:
             basis_by_src['collector_v4'] = 'measured'
@@ -936,7 +956,7 @@ def unified_resource_summary(
     unmeasured wire/TLS/TCP overhead and unavailable host provider tokens strictly explicit.
     """
     now = int(time.time() * 1000) if now_ms is None else _ms(now_ms, 'now_ms')
-    if type(window_ms) is not int or window_ms <= 0:
+    if type(window_ms) is not int or window_ms < 0:
         raise ValueError('invalid window_ms')
     since = now - window_ms
 
@@ -949,9 +969,11 @@ def unified_resource_summary(
     native_ws_tx = 0
     native_ws_tx_measured = False
     native_unknown_rx = 0
-    v4_stored_rx = 0
-    v4_stored_tx = 0
-    v4_stored_present = False
+    native_unknown_tx = None
+    native_rx_present = False
+    native_direction_gaps = set()
+    v4_stored_rx = None
+    v4_stored_tx = None
     llm_bytes_total = None
 
     by_component = {}
@@ -990,8 +1012,8 @@ def unified_resource_summary(
             read_path = stack.enter_context(stable_snapshot(p)) if snapshot_sources else p
             conn = stack.enter_context(read_only(read_path))
             cols = {r[1] for r in conn.execute('PRAGMA table_info(bandwidth_events)').fetchall()}
-            sel_cols = ['ts_ms', 'source', 'run_id', 'dedup_key', 'bytes_rx', 'bytes_tx', 'bytes_basis', 'transport', 'note']
-            for opt in ('component', 'symbol', 'endpoint', 'attempts', 'responses'):
+            sel_cols = ['id', 'ts_ms', 'source', 'run_id', 'dedup_key', 'bytes_rx', 'bytes_tx', 'bytes_basis', 'transport', 'note']
+            for opt in ('component', 'symbol', 'endpoint', 'attempts', 'responses', 'direction_scope'):
                 if opt in cols:
                     sel_cols.append(opt)
             for row in conn.execute(
@@ -999,13 +1021,13 @@ def unified_resource_summary(
                 (since, now),
             ).fetchall():
                 d = dict(row)
+                if d.get('bytes_basis') != 'measured':
+                    continue
                 dk = d.get('dedup_key')
-                uniq = ('dk', dk) if dk else ('row', str(p), d['ts_ms'], d['source'], d.get('transport'), d.get('bytes_rx'), d.get('bytes_tx'), d.get('note'))
+                uniq = ('dk', dk) if dk else ('row', str(p.resolve()), d['id'])
                 if uniq in seen_bw_keys:
                     continue
                 seen_bw_keys.add(uniq)
-                if d.get('bytes_basis') != 'measured':
-                    continue
                 src = str(d['source'])
                 tr = str(d.get('transport') or 'unknown')
                 rx = int(d['bytes_rx']) if d.get('bytes_rx') is not None else 0
@@ -1040,6 +1062,11 @@ def unified_resource_summary(
                         e_slot['tx_bytes'] = (e_slot['tx_bytes'] or 0) + tx
 
                 if src == 'native':
+                    native_rx_present |= d.get('bytes_rx') is not None
+                    if d.get('bytes_rx') is None and d.get('direction_scope') != 'tx':
+                        native_direction_gaps.add(f'{tr}:rx')
+                    if tx is None and d.get('direction_scope') != 'rx':
+                        native_direction_gaps.add(f'{tr}:tx')
                     if tr == 'rest':
                         native_rest_rx += rx
                         if tx is not None:
@@ -1052,11 +1079,10 @@ def unified_resource_summary(
                             native_ws_tx_measured = True
                     else:
                         native_unknown_rx += rx
+                        native_unknown_tx = _sum_optional(native_unknown_tx, tx)
                 elif src == 'collector_v4':
-                    v4_stored_present = True
-                    v4_stored_rx += rx
-                    if tx is not None:
-                        v4_stored_tx += tx
+                    v4_stored_rx = _sum_optional(v4_stored_rx, d.get('bytes_rx'))
+                    v4_stored_tx = _sum_optional(v4_stored_tx, tx)
                 elif src == 'llm':
                     llm_bytes_total = (llm_bytes_total or 0) + rx + (tx or 0)
 
@@ -1115,15 +1141,19 @@ def unified_resource_summary(
                 usrc = str(d.get('usage_source') or ('measured_host' if d.get('prompt_tokens') is not None else 'unavailable_from_openbot_host'))
                 llm_usage_sources[usrc] = llm_usage_sources.get(usrc, 0) + 1
 
-    total_native_rx = native_rest_rx + native_ws_rx + native_unknown_rx
-    total_native_tx = (
-        (native_rest_tx if native_rest_tx_measured else 0) + (native_ws_tx if native_ws_tx_measured else 0)
-        if (native_rest_tx_measured or native_ws_tx_measured) else None
+    total_native_rx = native_rest_rx + native_ws_rx + native_unknown_rx if native_rx_present else None
+    total_native_tx = _sum_optional(
+        native_rest_tx if native_rest_tx_measured else None,
+        native_ws_tx if native_ws_tx_measured else None,
+        native_unknown_tx,
     )
     v4_obj = dict(v4_summary) if v4_summary is not None else (
-        {'rx_bytes': v4_stored_rx, 'tx_bytes': v4_stored_tx, 'window_ms': window_ms} if v4_stored_present else None
+        {'rx_bytes': v4_stored_rx, 'tx_bytes': v4_stored_tx, 'window_ms': window_ms}
+        if v4_stored_rx is not None or v4_stored_tx is not None else None
     )
-    native_obj = {'bytes_rx_total': total_native_rx} if (total_native_rx > 0 or total_native_tx is not None) else None
+    native_obj = {'bytes_rx_total': total_native_rx, 'bytes_tx_total': total_native_tx} if (
+        total_native_rx is not None or total_native_tx is not None
+    ) else None
     combined = combined_bandwidth(
         v4_summary=v4_obj,
         native_summary=native_obj,
@@ -1134,8 +1164,12 @@ def unified_resource_summary(
     )
     reconciliation = reconcile_native_ledgers(
         native_json_summary,
-        {'native_rx_bytes': native_rest_rx, 'native_tx_bytes': (native_rest_tx if native_rest_tx_measured else None)},
+        {'native_rx_bytes': native_rest_rx if 'native:rest' in by_source_transport else None,
+         'native_tx_bytes': native_rest_tx if native_rest_tx_measured else None},
+        scopes_match=False,
     )
+    reconciliation['json_scope'] = 'single_native_client_lifetime'
+    reconciliation['sqlite_scope'] = 'combined_rest_within_window'
     combined.update({
         'window_ms': window_ms,
         'since_ms': since,
@@ -1146,6 +1180,9 @@ def unified_resource_summary(
         'native_ws_rx_bytes': native_ws_rx,
         'native_ws_tx_bytes': (native_ws_tx if native_ws_tx_measured else None),
         'native_unknown_transport_rx_bytes': native_unknown_rx,
+        'native_unknown_transport_tx_bytes': native_unknown_tx,
+        'native_direction_gaps': sorted(native_direction_gaps),
+        'coverage_complete': combined['coverage_complete'] and not native_direction_gaps,
         'native_tx_bytes_total': total_native_tx,
         'by_source_transport': by_source_transport,
         'by_component': by_component,

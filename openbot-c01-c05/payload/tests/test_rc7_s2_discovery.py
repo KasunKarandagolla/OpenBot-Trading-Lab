@@ -11,12 +11,44 @@ from test_c03 import bars, core, dispatch, prepare_manifest, Research
 from test_rc7_s1_compound_failure import _compound_plan, rt_mod, worker_mod
 
 from c01_c02_context import compact_c02_context, validate_c03_lens_lineage
+from c03_evidence import inspect_table
 import opportunity_discovery as discovery
 import dynamic_discovery as dynamic
 from active_research_lock import acquire_lease, release_lease
 
 
 class ComparativeDiscoveryTests(unittest.TestCase):
+    def test_equal_ranks_use_comparative_evidence_on_every_page(self):
+        symbols = ['AAAUSDT', 'MIDUSDT', 'ZZZUSDT']
+        cutoff = 5 * core.IV_MS['1h'] - 1
+        rows = [dict(symbol=symbol, lane='1h', status='evaluated', last_close_ms=cutoff,
+                     features={'price': price, 'return_pct': move, 'efficiency': -1})
+                for symbol, price, move in zip(symbols, [96, 95, 92], [-4, -5, -8])]
+        rows += [dict(symbol='ZZZUSDT', lane='4h', status='evaluated', last_close_ms=core.IV_MS['4h'] - 1,
+                      features={'price': 100, 'return_pct': -2, 'efficiency': -1})]
+        population = discovery.rank_population(rows, eligible_symbols=symbols, lanes=['1h', '4h'], cutoff_ms=cutoff)
+        self.assertEqual(population, discovery.rank_population(
+            list(reversed(rows)), eligible_symbols=list(reversed(symbols)), lanes=['1h', '4h'], cutoff_ms=cutoff,
+        ))
+        preview = discovery.investigation_preview(population, limit=1)
+        one_hour = next(group for group in preview if group['lane'] == '1h')
+        self.assertEqual(one_hour['omitted'], 2)
+        self.assertEqual(one_hour['leaders'][0]['symbol'], 'ZZZUSDT')
+        self.assertEqual(one_hour['leaders'][0]['tie_count'], 3)
+        comparison = discovery.preview_symbol_comparisons(population, preview)
+        self.assertEqual({r[1] for r in comparison['rows']}, {'1h', '4h'})
+        self.assertAlmostEqual(comparison['drift_since_4h_close']['ZZZUSDT']['return_since_4h_close_pct'], -8)
+        self.assertEqual(population['family_coverage']['1h']['value_interaction']['status'], 'unavailable')
+        rank_column = 'nominations.trend_continuation.rank'
+        obj = {'handle': 'a' * 32, 'coverage': {}, 'rows': population['rows'],
+               'provenance': {'tool': 'opportunity_discovery'}}
+        for offset, symbol in enumerate(reversed(symbols)):
+            page = inspect_table(obj, columns=['symbol', rank_column],
+                                 filters={'lane': {'op': 'in', 'value': ['1h']}},
+                                 sort=rank_column, offset=offset, limit=1)
+            self.assertEqual(page['rows'], [{'symbol': symbol, rank_column: 1}])
+            self.assertEqual(page['next_offset'], offset + 1 if offset < 2 else None)
+
     def test_closed_native_window_calculations_and_unavailable_family(self):
         step = core.IV_MS["15m"]
         prices = [100] * 24 + [100, 100, 100, 100, 101, 102, 103, 104, 400]
@@ -60,6 +92,8 @@ class ComparativeDiscoveryTests(unittest.TestCase):
             snapshot = json.loads(result["content"][0]["text"])
             self.assertEqual(snapshot["eligible_symbols"], 3)
             self.assertEqual(snapshot["processed_symbols"], 2)
+            self.assertEqual(snapshot['family_directions']['flow_price_divergence'], ['undetermined'])
+            self.assertNotIn('run_local_python', {tool['name'] for tool in dispatch(research, {'method': 'tools/list'})['tools']})
             handle = snapshot["handle"]
             self.assertEqual(research.opportunity_discovery(preview_per_group=0)["handle"], handle)
             rows = research.store.load(handle)["rows"]

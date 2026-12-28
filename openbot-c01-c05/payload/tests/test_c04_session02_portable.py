@@ -73,8 +73,8 @@ class Scenario(unittest.TestCase):
         s=scenario();o=obs('closed_bar',103,100);r=scenario_status(s,[o],100,since_ms=100,historical_coverage_complete=True);self.assertFalse(r['structural_ready_supported'])
         r=scenario_status(s,[o],100,confirmed={'long-retest':True},since_ms=100,historical_coverage_complete=True);self.assertFalse(r['structural_ready_supported'])
         r=scenario_status(s,[o],100,confirmed={'long-retest':[dict(value=True,eligible=True,observed_ms=100,available_ms=100)]},since_ms=100,historical_coverage_complete=True);self.assertTrue(r['structural_ready_supported'])
-    def test_or_bypass_and_two_sided(self):
-        s=scenario();s['conditions']['readiness']['kind']='any';self.assertTrue(contract_blockers(s))
+    def test_deterministic_alternative_and_two_sided(self):
+        s=scenario();s['conditions']['readiness']['kind']='any';self.assertFalse(contract_blockers(s))
         d=draft();o=d['opportunities'][0];o['direction']='two_sided';s=scenario();s2=copy.deepcopy(s);s2.update(direction='short',scenario_id='s2');s2['invalidation']['level']=104;s2['references'][0]['level']=97;s2['references'][1]['level']=95;o['scenarios']=[s,s2]
         r=validate_draft(d,context());self.assertTrue(any('reuse qualitative' in b for b in r['opportunities'][0]['routing_contract_blockers']))
     def test_legacy_blockers_and_compact_receipt(self):

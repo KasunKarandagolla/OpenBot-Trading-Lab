@@ -213,6 +213,29 @@ class TestWP4DossiersLiquidityAndDifferentiation(unittest.TestCase):
 
 
 class TestWP4CacheAndTelemetry(unittest.TestCase):
+    def test_frozen_cli_results_survive_live_clock_and_registry_changes(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            live = root / 'live'
+            live.mkdir()
+            registry = live / 'live_evidence_registry.json'
+            registry.write_text('{}', encoding='utf-8')
+            snapshot = root / 'evidence_snapshot.sqlite'
+            snapshot.write_bytes(b'sealed fixture bytes')
+            (root / 'run_manifest.json').write_text('{}', encoding='utf-8')
+            cfg = {'output_dir': d, 'snapshot_dir': d, 'snapshot_sha256': 'a' * 64,
+                   'live_output_dir': str(live), 'run_id': 'cache_scope', 'decision_ms': 100}
+            args = {'symbol': 'BTCUSDT', 'lane': '1h', 'bars': 4}
+            key, _ = c04_tool._read_cache_lookup(cfg, 'frozen_bars', args)
+            c04_tool._read_cache_store(cfg, key, 'frozen_bars', 'frozen result')
+            cfg['decision_ms'] = 200
+            registry.write_text('{"new":1}', encoding='utf-8')
+            self.assertEqual(c04_tool._read_cache_lookup(cfg, 'frozen_bars', args), (key, 'frozen result'))
+            snapshot.write_bytes(b'replaced bytes')
+            new_key, result = c04_tool._read_cache_lookup(cfg, 'frozen_bars', args)
+            self.assertNotEqual(new_key, key)
+            self.assertIsNone(result)
+
     def test_read_cache_hits_for_pinned_immutable_reads_and_skips_live(self):
         with tempfile.TemporaryDirectory() as td:
             cfg = {

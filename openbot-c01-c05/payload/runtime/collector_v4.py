@@ -473,23 +473,25 @@ class CollectorV4Reader:
         }
 
     def bandwidth_summary(self, *, window_ms: int = DAY_MS, now_ms: int | None = None) -> dict[str, Any]:
+        if type(window_ms) is not int or window_ms < 0:
+            raise ValueError('invalid window_ms')
         now = int(time.time() * 1000) if now_ms is None else int(now_ms)
-        since_ms = now - max(60_000, int(window_ms))
+        since_ms = now - window_ms
         by_endpoint: dict[str, dict[str, int]] = {}
         with self._connect() as conn:
             row = conn.execute(
                 "SELECT COUNT(*), COALESCE(SUM(tx_bytes),0), COALESCE(SUM(rx_bytes),0), "
                 "COALESCE(SUM(CASE WHEN succeeded=1 THEN 1 ELSE 0 END),0) "
-                "FROM bandwidth_journal WHERE ts_ms>=?",
-                (since_ms,),
+                "FROM bandwidth_journal WHERE ts_ms BETWEEN ? AND ?",
+                (since_ms, now),
             ).fetchone()
             bcols = {r[1] for r in conn.execute("PRAGMA table_info(bandwidth_journal)").fetchall()}
             if "endpoint" in bcols:
                 for ep, cnt, tx_b, rx_b, ok_cnt in conn.execute(
                     "SELECT COALESCE(endpoint, 'unknown'), COUNT(*), COALESCE(SUM(tx_bytes),0), "
                     "COALESCE(SUM(rx_bytes),0), COALESCE(SUM(CASE WHEN succeeded=1 THEN 1 ELSE 0 END),0) "
-                    "FROM bandwidth_journal WHERE ts_ms>=? GROUP BY COALESCE(endpoint, 'unknown')",
-                    (since_ms,),
+                    "FROM bandwidth_journal WHERE ts_ms BETWEEN ? AND ? GROUP BY COALESCE(endpoint, 'unknown')",
+                    (since_ms, now),
                 ).fetchall():
                     by_endpoint[str(ep)] = {
                         "requests": int(cnt),

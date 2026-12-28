@@ -3136,12 +3136,22 @@ class C05WorkerLoop:
         # WP2.1: Exclude SUSPENDED and terminal plans from recovery!
         active_plans = self.runtime.store.list_plans(states=RECOVERY_ACTIVE_STATES)
         if not active_plans:
-            self.runtime.store.set_meta('last_seen_ms', now, ts_ms=now)
-            self.runtime.store.set_meta('recovery_watermark_ms', now, ts_ms=now)
-            self.runtime.store.set_meta('unresolved_recovery_intervals', {}, ts_ms=now)
-            if ep_prev and ep_prev.get('status') == 'open':
-                closed_ep = {**ep_prev, 'status': 'closed', 'closed_ms': now, 'unresolved_by_symbol': {}, 'next_retry_ms': None}
-                self.runtime.store.set_meta('offline_recovery_episode_state', closed_ep, ts_ms=now)
+            from c05_shadow import record_retired_recovery_intervals
+            with self.runtime.store.atomic():
+                record_retired_recovery_intervals(
+                    self.runtime.store, unresolved_prev,
+                    gap_start_ms=int((ep_prev or {}).get('gap_start_ms') or last_seen_i),
+                    now_ms=now,
+                )
+                self.runtime.store.set_meta('last_seen_ms', now, ts_ms=now)
+                self.runtime.store.set_meta('recovery_watermark_ms', now, ts_ms=now)
+                self.runtime.store.set_meta('unresolved_recovery_intervals', {}, ts_ms=now)
+                if ep_prev and ep_prev.get('status') == 'open':
+                    closed_ep = {
+                        **ep_prev, 'status': 'closed_unverified' if unresolved_prev else 'closed',
+                        'closed_ms': now, 'unresolved_by_symbol': unresolved_prev, 'next_retry_ms': None,
+                    }
+                    self.runtime.store.set_meta('offline_recovery_episode_state', closed_ep, ts_ms=now)
             return None
 
         # Preserve the open episode identity across partial recovery progress (when recovery_watermark_ms advances).
@@ -3273,18 +3283,20 @@ class C05WorkerLoop:
 
         # Reconcile persistent recovery episode state & backoff BEFORE any LLM escalation.
         enq_now = store_mod._now_ms() if now_ms is None else now
-        is_closed = (not rec['unresolved_intervals']) and (
-            rec['coverage_completeness'] in ('complete', 'complete_via_native_fallback')
+        active_unresolved = rec.get('active_unresolved_intervals', rec['unresolved_intervals'])
+        retired_unresolved = rec.get('retired_unresolved_intervals') or {}
+        is_closed = not active_unresolved and bool(
+            retired_unresolved or rec['coverage_completeness'] in ('complete', 'complete_via_native_fallback')
         )
-        cur_sig = self._unresolved_episode_signature(rec['unresolved_intervals'])
+        cur_sig = self._unresolved_episode_signature(active_unresolved)
         prev_wm = int(ep_prev.get('recovery_watermark_ms') or last_seen_i) if is_same_open_ep else last_seen_i
         prev_unres = (ep_prev.get('unresolved_by_symbol') or {}) if is_same_open_ep else {}
         prev_iv_count = sum(len(v) for v in prev_unres.values())
-        cur_iv_count = sum(len(v) for v in (rec['unresolved_intervals'] or {}).values())
+        cur_iv_count = sum(len(v) for v in active_unresolved.values())
         made_progress = bool(
             is_same_open_ep and (
                 int(rec['recovery_watermark_ms']) > prev_wm
-                or len(rec['unresolved_intervals']) < len(prev_unres)
+                or len(active_unresolved) < len(prev_unres)
                 or cur_iv_count < prev_iv_count
             )
         )
@@ -3308,7 +3320,7 @@ class C05WorkerLoop:
                 'budget_deferred_count': int((ep_prev or {}).get('budget_deferred_count') or 0) if is_same_open_ep else 0,
                 'recovery_watermark_ms': int(rec['recovery_watermark_ms']),
                 'unresolved_sig': cur_sig,
-                'unresolved_by_symbol': {},
+                'unresolved_by_symbol': retired_unresolved,
                 'verified_intervals': merged_verified,
                 'affected_symbols': affected_syms,
                 'last_coverage_completeness': rec['coverage_completeness'],
@@ -3320,7 +3332,7 @@ class C05WorkerLoop:
                 'last_shock_bucket': (ep_prev or {}).get('last_shock_bucket') if is_same_open_ep else None,
                 'last_max_bench_bps': (ep_prev or {}).get('last_max_bench_bps') if is_same_open_ep else None,
                 'tier3_woken_plan_ids': list((ep_prev or {}).get('tier3_woken_plan_ids') or ()) if is_same_open_ep else [],
-                'status': 'closed',
+                'status': 'closed_unverified' if retired_unresolved else 'closed',
                 'closed_ms': enq_now,
             }
         else:
@@ -3341,7 +3353,7 @@ class C05WorkerLoop:
                 'budget_deferred_count': (int(ep_prev.get('budget_deferred_count') or 0) + (1 if budget_deferred else 0)) if is_same_open_ep else (1 if budget_deferred else 0),
                 'recovery_watermark_ms': int(rec['recovery_watermark_ms']),
                 'unresolved_sig': cur_sig,
-                'unresolved_by_symbol': rec['unresolved_intervals'],
+                'unresolved_by_symbol': active_unresolved,
                 'bench_unresolved_intervals': bench_unresolved_map,
                 'verified_intervals': merged_verified,
                 'affected_symbols': affected_syms,
@@ -4672,6 +4684,11 @@ def render_host_prompt(req: Dict[str, Any]) -> str:
         "Return ONLY a single valid JSON object with one authorized `action` from: "
         "`continue`, `confirm_qualitative`, `revise_plan`, `promote_monitor_only`, `suspend`, `resume`, `cancel`, `shadow_manage_action`, `request_evidence`, `fork_new_plan`, "
         "plus a concise `reason` string (and required fields for that action, e.g. `verdict` for `confirm_qualitative`, `updates` for `revise_plan`, `manage_action` for `shadow_manage_action`).\n"
+        "For an essential named readiness condition, use `readiness_adjudications` on `promote_monitor_only`, or on "
+        "`confirm_qualitative` with `verdict: confirm` to renew an armed plan's evidence. Each entry contains the exact "
+        "`condition_id`, cited `evidence_ids` from `staleness_snapshot.readiness_evidence`, and a concise `finding`. "
+        "Cite decision-relevant records for the actual authored question, and defer when they cannot resolve it. "
+        "The host keeps deterministic readiness, invalidation, separate sequence stages and risk gates in force.\n"
         "When choosing `continue`, you may explicitly schedule the next reassessment using `next_reassessment_ts` (epoch ms), `next_reassessment_in_ms` (positive ms), "
         "or `reassess_on_material_change_only: true` (bounded by strategy expiry/horizon; omitting them applies a bounded worker fallback without altering trading rules or expiry).\n"
         "Do NOT call external tools or emit prose outside the JSON object.\n\n"
@@ -4766,6 +4783,7 @@ def _read_worker_status(args: argparse.Namespace) -> Dict[str, Any]:
     source_db = Path(args.db).resolve()
     db_parent = source_db.parent
     resource_snapshot_errors = {}
+    sample_at_ms = store_mod._now_ms()
     with ExitStack() as stack:
         state_snapshot = stack.enter_context(stable_snapshot(source_db))
 
@@ -4832,7 +4850,7 @@ def _read_worker_status(args: argparse.Namespace) -> Dict[str, Any]:
         if v4_snapshot is not None:
             from collector_v4 import CollectorV4Reader, CollectorV4Error
             try:
-                v4_sum = CollectorV4Reader(v4_snapshot).bandwidth_summary(window_ms=se.DAY_MS)
+                v4_sum = CollectorV4Reader(v4_snapshot).bandwidth_summary(window_ms=se.DAY_MS, now_ms=sample_at_ms)
             except (CollectorV4Error, sqlite3.Error) as exc:
                 resource_snapshot_errors[str(args.collector_v4)] = type(exc).__name__
         native_json_sum, _ = _native_ledger_read_only(native_ledger_p)
@@ -4841,6 +4859,7 @@ def _read_worker_status(args: argparse.Namespace) -> Dict[str, Any]:
         if ledger_by_stage or v4_sum is not None or native_json_sum is not None:
             unified_bw = se.unified_resource_summary(
                 ledger_paths=ledger_by_stage, native_json_summary=native_json_sum, v4_summary=v4_sum,
+                now_ms=sample_at_ms,
             )
             unified_bw['ledgers_read'] = [ledger_by_stage[p] for p in unified_bw['ledgers_read']]
         bandwidth = worker.runtime.hub.shared_bandwidth_summary()
@@ -4856,10 +4875,36 @@ def _read_worker_status(args: argparse.Namespace) -> Dict[str, Any]:
             'native_rest_budget': native_budget_info,
             'webhook_notification_state': worker.runtime.store.get_webhook_notification_state(),
             'worker_lifecycle_heartbeat': worker.runtime.store.get_meta('worker_lifecycle_heartbeat'),
+            'historical_recovery_gaps': worker.runtime.store.get_meta('historical_recovery_gaps') or {},
             'pending_host_requests': worker.runtime.store.list_host_requests(statuses=('pending', 'claimed', 'response_queued')),
             'queued_response_count': len(worker.runtime.store.list_queued_responses()),
             'execution_authorized': False,
         }
+        if getattr(args, 'cmd', None) == 'resource-guard':
+            from qualification_resources import assess_observation
+
+            def measure_payload(start_ms, end_ms):
+                if end_ms < start_ms:
+                    return 0
+                window = end_ms - start_ms
+                v4 = CollectorV4Reader(v4_snapshot).bandwidth_summary(window_ms=window, now_ms=end_ms)
+                return se.unified_resource_summary(
+                    ledger_paths=ledger_by_stage, v4_summary=v4, window_ms=window, now_ms=end_ms,
+                )['measured_payload_bytes']
+
+            required_ledgers = (primary_ledger, db_parent.parent / 'state' / 'bandwidth_ledger.sqlite3')
+            unavailable_inputs = [str(path) for path in required_ledgers if staged_ledgers.get(path) is None]
+            if v4_sum is None:
+                unavailable_inputs.append(str(args.collector_v4))
+            out['qualification_resource_guard'] = assess_observation(
+                now_ms=sample_at_ms, start_ms=args.observation_start_ms, end_ms=args.observation_end_ms,
+                rolling_summary=unified_bw, measure_payload=measure_payload, accounting_usable=not unavailable_inputs,
+                open_positions=out['runtime']['open_positions'],
+                work_in_flight=bool(out['pending_host_requests'] or out['queued_response_count']),
+                interface_run_bytes=args.interface_run_bytes,
+                metered_rolling_24h_bytes=args.metered_rolling_24h_bytes,
+            )
+            out['qualification_resource_guard']['unavailable_inputs'] = unavailable_inputs
         return out
 
 
@@ -4902,6 +4947,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     sp_st.add_argument('--db', required=True)
     sp_st.add_argument('--collector-v4')
     sp_st.add_argument('--bandwidth-ledger')
+
+    sp_guard = sub.add_parser('resource-guard', help='Read-only mobile-data assessment for an authorized C05 observation')
+    sp_guard.add_argument('--db', required=True)
+    sp_guard.add_argument('--collector-v4', required=True)
+    sp_guard.add_argument('--bandwidth-ledger')
+    sp_guard.add_argument('--observation-start-ms', type=int, required=True)
+    sp_guard.add_argument('--observation-end-ms', type=int, required=True)
+    sp_guard.add_argument('--interface-run-bytes', type=int, help='Optional advisory whole-host interface delta')
+    sp_guard.add_argument('--metered-rolling-24h-bytes', type=int, help='Optional verified 24-hour mobile-link total from an independent meter')
 
     sp_enq = sub.add_parser('enqueue-handover', help='Enqueue a C04->C05 handover for host compilation')
     sp_enq.add_argument('--db', required=True)
@@ -5047,13 +5101,21 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(json.dumps(out, indent=2, ensure_ascii=False))
         return 0 if stopped else 1
 
-    if a.cmd == 'status':
+    if a.cmd in ('status', 'resource-guard'):
         try:
             out = _read_worker_status(a)
         except (OSError, sqlite3.Error) as exc:
             out = {'status': 'snapshot_unavailable', 'reason': type(exc).__name__, 'execution_authorized': False}
+            if a.cmd == 'resource-guard':
+                out['qualification_resource_guard'] = {
+                    'action': 'preserve_protection_and_in_flight', 'reason': 'accounting_unavailable',
+                }
             print(json.dumps(out, indent=2, ensure_ascii=False))
             return 1
+        except ValueError as exc:
+            if a.cmd != 'resource-guard':
+                raise
+            p.error(str(exc))
         print(json.dumps(out, indent=2, ensure_ascii=False))
         return 0
 
