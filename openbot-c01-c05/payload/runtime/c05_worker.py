@@ -1512,8 +1512,23 @@ class C05WorkerLoop:
         self._last_settlement_check_ms: Optional[int] = None
         self._application_sample_ms: Optional[int] = None
         self._application_checkpoint = 'unknown'
-        if self.enable_public_network and self.runtime.hub.bandwidth_ledger is not None:
+        self._application_known_bytes = None
+        if self.enable_public_network:
+            prior = self.runtime.store.get_meta('application_restrictive_checkpoint')
+            if isinstance(prior, dict) and prior.get('state') in ('soft_exceeded', 'hard_exceeded'):
+                self._application_checkpoint = prior['state']
+                self._application_known_bytes = prior.get('known_bytes')
             self.runtime.hub.application_budget_gate = self._application_budget_admission
+            client = self.runtime.hub.native_client
+            transport = getattr(client, 'transport', None)
+            ledger = self.runtime.hub.bandwidth_ledger
+            if isinstance(transport, acq.PooledPublicTransport) and ledger is not None:
+                transport.application_transfer_budget = se.ApplicationTransferBudget(
+                    Path(ledger.path).with_name('application_rest_budget.sqlite3'),
+                    soft_bytes=15_000_000, hard_bytes=20_000_000)
+                transport.transfer_priority = lambda: getattr(client._req_priority, 'value', 'normal')
+                transport.application_headroom = self._application_normal_headroom
+
         self._last_premium_index_ms: int = 0
         self._last_premium_index_attempt_ms: int = 0
         self._last_rest_fallback_ms: Dict[str, int] = {}
@@ -3586,9 +3601,16 @@ class C05WorkerLoop:
         self._acq_backoff[key] = cur
         return cur
 
-    def _application_budget_admission(self, path, priority):
+    def _application_normal_headroom(self):
+        if self._application_checkpoint != 'below_soft_checkpoint' or self._application_known_bytes is None:
+            return 0, self._application_sample_ms
+        return max(0, 120_000_000 - self._application_known_bytes), self._application_sample_ms
+
+    def _application_budget_admission(self, path, priority, *, now_ms=None):
         """Apply the latest common measured checkpoint while preserving protective REST capacity."""
-        if self._application_checkpoint == 'below_soft_checkpoint' or self._application_checkpoint == 'unknown':
+        fresh = now_ms is None or (self._application_sample_ms is not None
+                                  and 0 <= now_ms - self._application_sample_ms < 30_000)
+        if self._application_checkpoint == 'below_soft_checkpoint' and fresh:
             return
         protective = priority in ('critical', 'emergency') and path in (
             '/fapi/v1/ticker/bookTicker', '/fapi/v1/premiumIndex', '/fapi/v1/depth',
@@ -3599,23 +3621,36 @@ class C05WorkerLoop:
     def _refresh_application_checkpoint(self, now):
         hub = self.runtime.hub
         ledger = hub.bandwidth_ledger
-        if ledger is None or (self._application_sample_ms is not None and 0 <= now - self._application_sample_ms < 30_000):
+        if self._application_sample_ms is not None and 0 <= now - self._application_sample_ms < 30_000:
             return
         self._application_sample_ms = now
-        try:
-            hub.flush_bandwidth(ts_ms=now)
-            collector_summary = None
-            if hub.collector_v4_path is not None and hub.collector_v4_path.is_file():
-                from collector_v4 import CollectorV4Reader
-                collector_summary = CollectorV4Reader(hub.collector_v4_path).bandwidth_summary(now_ms=now)
-            paths = (ledger.path, Path(ledger.path).parent.parent / 'state' / 'bandwidth_ledger.sqlite3')
-            observed = se.unified_resource_summary(ledger_paths=paths, v4_summary=collector_summary, now_ms=now)
-            state = observed['application_checkpoint_state']
-            if state != 'unknown':
-                self._application_checkpoint = state
-        except (OSError, sqlite3.Error, ValueError, RuntimeError):
-            # Keep a prior restriction across transient measurement failures.
+        previous = self._application_checkpoint
+        state, known_bytes = 'unknown', None
+        if ledger is not None:
+            try:
+                hub.flush_bandwidth(ts_ms=now)
+                collector_summary = None
+                if hub.collector_v4_path is not None and hub.collector_v4_path.is_file():
+                    from collector_v4 import CollectorV4Reader
+                    collector_summary = CollectorV4Reader(hub.collector_v4_path).bandwidth_summary(now_ms=now)
+                paths = (ledger.path, Path(ledger.path).parent.parent / 'state' / 'bandwidth_ledger.sqlite3')
+                observed = se.unified_resource_summary(ledger_paths=paths, v4_summary=collector_summary, now_ms=now)
+                state = observed['application_checkpoint_state']
+                known_bytes = observed['measured_payload_bytes']
+            except (OSError, sqlite3.Error, ValueError, RuntimeError):
+                pass
+        restricted = ('soft_exceeded', 'hard_exceeded')
+        if state == 'unknown' and previous in restricted:
             return
+        if previous == 'hard_exceeded' and state == 'soft_exceeded' and observed['application_coverage_issues']:
+            return
+        self._application_checkpoint = state
+        if known_bytes is not None and (state != 'unknown' or self._application_known_bytes is None):
+            self._application_known_bytes = known_bytes
+        if state in restricted and state != previous:
+            self.runtime.store.set_meta('application_restrictive_checkpoint', {'state': state, 'known_bytes': known_bytes})
+        if state == 'below_soft_checkpoint' and previous in restricted:
+            self.runtime.store.set_meta('application_restrictive_checkpoint', None)
 
     def _poll_with_priority(self, fn, symbols: List[str], *, open_pos_syms: set, **kwargs) -> Dict[str, Any]:
         """Execute a native hub poll separating open-position critical protection from normal polling (RC6-V02).
@@ -3810,7 +3845,7 @@ class C05WorkerLoop:
             normal_budget_low = bool(
                 b_stat_pre.get('normal_exhausted') is True
                 or b_stat_pre.get('stopped') is True
-                or self._application_checkpoint in ('soft_exceeded', 'hard_exceeded')
+                or self._application_checkpoint != 'below_soft_checkpoint'
                 or (type(norm_rem_pre) is int and norm_rem_pre <= 45)
             )
             # WP03: Strictly prioritize open-position protection & working orders; use endpoint-minimal

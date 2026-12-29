@@ -184,7 +184,7 @@ class SharedEvidenceHub:
             raise RuntimeError('native_client_not_configured')
         gate = getattr(self, 'application_budget_gate', None)
         if gate is not None:
-            gate(path, priority)
+            gate(path, priority, now_ms=ts_ms if ts_ms is not None else int(time.time() * 1000))
         prev_ts = getattr(self._transfer_ctx, 'ts_ms', None)
         if ts_ms is not None:
             self._transfer_ctx.ts_ms = int(ts_ms)
@@ -3152,7 +3152,7 @@ class V2MetricView:
                 value_area_pct=float(params.get('value_area_fraction', '0.7')),
                 cutoff_ms=obs, use_quote_volume=True,
             )
-            if r.get('status') == 'bar_approximated':
+            if r.get('status') == 'bar_approximated' and r.get('coverage_status') == 'complete':
                 return r.get(cap.rsplit('_', 1)[1])
         if cap == 'math.vwap':
             if params.get('anchor') == 'rolling' and n_len and len(bars) >= n_len:
@@ -4494,6 +4494,7 @@ class Tier3ConsultationManager:
                 fill = shadow_mod.compute_market_fill_price(
                     direction=pos['direction'], is_entry=False, reference_price=ref_px,
                     notional_usd=pos['qty_remaining'] * req_frac * ref_px,
+                    requested_base_qty=pos['qty_remaining'] * req_frac,
                     l2_book=l2_m, symbol=prec['symbol'],
                     synthetic_slippage_bps=fees['synthetic_slippage_bps'],
                     best_bid=(float(tk_m['bid']) if use_bbo else None),
@@ -4515,6 +4516,7 @@ class Tier3ConsultationManager:
                     liquidity_measured=fill.get('liquidity_measured'),
                     fully_covered=fill.get('fully_covered'),
                     filled_fraction=fill.get('filled_fraction'),
+                    filled_quantity=fill.get('filled_quantity'),
                     requested_fraction=req_frac,
                     residual_unfilled_notional_usd=fill.get('residual_notional_usd'),
                     reference_price_basis=fill.get('reference_price_basis'),
@@ -4936,6 +4938,7 @@ class Tier3ConsultationManager:
                 fill = shadow_mod.compute_market_fill_price(
                     direction=pos['direction'], is_entry=False, reference_price=float(price),
                     notional_usd=pos['qty_remaining'] * req_frac * float(price),
+                    requested_base_qty=pos['qty_remaining'] * req_frac,
                     l2_book=self.hub.latest_l2(prec['symbol'], now_ms=now_ms, max_age_ms=15_000),
                     symbol=prec['symbol'],
                     synthetic_slippage_bps=fees['synthetic_slippage_bps'],
@@ -4957,6 +4960,7 @@ class Tier3ConsultationManager:
                     liquidity_measured=fill.get('liquidity_measured'),
                     fully_covered=fill.get('fully_covered'),
                     filled_fraction=fill.get('filled_fraction'),
+                    filled_quantity=fill.get('filled_quantity'),
                     requested_fraction=req_frac,
                     residual_unfilled_notional_usd=fill.get('residual_notional_usd'),
                     reference_price_basis=fill.get('reference_price_basis'),
@@ -5177,6 +5181,7 @@ class Tier1Worker:
             is_entry=False,
             reference_price=float(price),
             notional_usd=target_notional,
+            requested_base_qty=float(pos['qty_remaining']) * float(requested_fraction),
             l2_book=l2_book,
             symbol=prec['symbol'],
             synthetic_slippage_bps=fees['synthetic_slippage_bps'],
@@ -5204,6 +5209,7 @@ class Tier1Worker:
             liquidity_measured=fill.get('liquidity_measured'),
             fully_covered=fill.get('fully_covered'),
             filled_fraction=fill.get('filled_fraction'),
+            filled_quantity=fill.get('filled_quantity'),
             requested_fraction=requested_fraction,
             residual_unfilled_notional_usd=fill.get('residual_notional_usd'),
             reference_price_basis=reference_price_basis_override or fill.get('reference_price_basis'),

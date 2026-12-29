@@ -1149,6 +1149,9 @@ class PooledPublicTransport:
             'binance_spot_weight': MinutePacer(caps['binance_spot_weight'], wait_limit, ledger=ledger, domain='binance_spot_weight'),
         }
         self.timeout = timeout
+        self.application_transfer_budget = None
+        self.application_headroom = None
+        self.transfer_priority = None
         self.sessions = []
         self.lock = threading.Lock()
 
@@ -1190,6 +1193,8 @@ class PooledPublicTransport:
         retry_after_s = None
         hard_stop = None
         fapi_reserved = False
+        reservation = None
+        charged = None
         try:
             if domain == 'binance_fapi_funding_5m':
                 fapi_rid = self.pacers['binance_fapi_weight'].reserve(1, path, track_attempt=False)
@@ -1200,15 +1205,33 @@ class PooledPublicTransport:
                 self.local.session = s
                 with self.lock:
                     self.sessions.append(s)
-            with self.local.session.get(base + path, params=params, timeout=(5, self.timeout), allow_redirects=False, stream=True) as r:
+            session = self.local.session
+            response_cap = 12 * 1024 * 1024
+            chunk_size = 65536
+            if self.application_transfer_budget is None:
+                response = session.get(base + path, params=params, timeout=(5, self.timeout), allow_redirects=False, stream=True)
+            else:
+                priority = self.transfer_priority()
+                request = session.prepare_request(self.requests.Request(
+                    'GET', base + path, params=params, headers={'Accept-Encoding': 'identity'}))
+                tx = self._request_wire_proxy(request, path)
+                # C05 responses are small selective quote, depth or history calls. Reserve the
+                # full body cap plus TX before dispatch, including connection/error paths.
+                response_cap = 512 * 1024 if priority == 'normal' else 128 * 1024
+                remaining_normal, sampled_ms = self.application_headroom() if self.application_headroom else (None, None)
+                reservation = self.application_transfer_budget.reserve(
+                    tx + response_cap, priority=priority, remaining_normal=remaining_normal, sampled_ms=sampled_ms)
+                response = session.send(request, timeout=(5, self.timeout), allow_redirects=False, stream=True)
+                chunk_size = 4096
+            with response as r:
+                bounded = reservation is not None
+                if bounded and r.headers.get('Content-Encoding', 'identity').lower() != 'identity':
+                    raise ValueError('bounded response requires identity encoding')
                 # Measure application-layer HTTP request TX size (request line + headers; TLS/TCP wire overhead remains unmeasured).
                 try:
                     preq = r.request
                     if preq is not None:
-                        req_line = f"{preq.method or 'GET'} {preq.path_url or path} HTTP/1.1\r\n"
-                        hdr_txt = ''.join(f"{hk}: {hv}\r\n" for hk, hv in (preq.headers or {}).items())
-                        body_b = len(preq.body) if isinstance(preq.body, (bytes, bytearray)) else (len(preq.body.encode('utf-8')) if isinstance(preq.body, str) else 0)
-                        self.local.meta['bytes_tx'] = len((req_line + hdr_txt + '\r\n').encode('utf-8')) + body_b
+                        self.local.meta['bytes_tx'] = self._request_wire_proxy(preq, path)
                 except Exception:
                     pass
                 header = r.headers.get('X-MBX-USED-WEIGHT-1M', '')
@@ -1228,6 +1251,9 @@ class PooledPublicTransport:
                     if err_bytes is not None:
                         self.local.meta['bytes'] = err_bytes
                         self.local.meta['error_response'] = True
+                        # Stopping at the error-body cap may leave additional bytes unread.
+                        if bounded and err_bytes < 65536:
+                            charged = tx + err_bytes
                     self.local.meta['error_kind'] = f'http_{r.status_code}'
                     if r.status_code == 429:
                         denied = True
@@ -1249,11 +1275,25 @@ class PooledPublicTransport:
                     stop_reason = 'weight metadata unavailable on /fapi/v1/klines'
                     raise core.ProviderDenied('weight metadata unavailable; stop and qualify transport')
                 raw = bytearray()
-                for chunk in r.iter_content(65536):
+                def body_chunks():
+                    if not bounded:
+                        yield from r.iter_content(chunk_size)
+                        return
+                    remaining = response_cap
+                    while remaining:
+                        chunk = r.raw.read(min(chunk_size, remaining), decode_content=False)
+                        if not chunk:
+                            break
+                        remaining -= len(chunk)
+                        yield chunk
+                for chunk in body_chunks():
                     raw.extend(chunk)
-                    if len(raw) > 12 * 1024 * 1024:
+                    if len(raw) > response_cap or (bounded and len(raw) == response_cap):
+                        self.local.meta['bytes'] = len(raw)
                         raise ValueError('response size limit')
                 self.local.meta['bytes'] = len(raw)
+                if bounded:
+                    charged = tx + len(raw)
                 return json.loads(raw)
         except self.requests.exceptions.RequestException as e:
             if getattr(self.local, 'meta', None) is not None:
@@ -1266,6 +1306,16 @@ class PooledPublicTransport:
             pacer.finish(unit, obs, rid=rid, denied=denied, stop_reason=stop_reason, retry_after_s=retry_after_s, hard_stop=hard_stop)
             if fapi_reserved:
                 self.pacers['binance_fapi_weight'].finish(1, self.local.weight, rid=fapi_rid, denied=denied, stop_reason=stop_reason, retry_after_s=retry_after_s, hard_stop=hard_stop)
+            if reservation is not None and charged is not None:
+                self.application_transfer_budget.finish(reservation, charged)
+
+    @staticmethod
+    def _request_wire_proxy(request, path):
+        line = f"{request.method or 'GET'} {request.path_url or path} HTTP/1.1\r\n"
+        headers = ''.join(f"{name}: {value}\r\n" for name, value in (request.headers or {}).items())
+        body = request.body
+        body_size = len(body) if isinstance(body, (bytes, bytearray)) else len(body.encode('utf-8')) if isinstance(body, str) else 0
+        return len((line + headers + '\r\n').encode('utf-8')) + body_size
 
     def close(self):
         for s in self.sessions:

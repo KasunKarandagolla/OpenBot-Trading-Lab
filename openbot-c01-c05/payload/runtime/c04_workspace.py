@@ -733,7 +733,13 @@ class C04Workspace:
                     [group[0] for group in groups], symbol=sym, decision_ms=self.decision_ms))
             if op=='developing_structure':
                 if not sym:raise ValueError('developing_structure requires symbol')
-                loaded=_load(h) if h else None
+                loaded = None
+                if h:
+                    try:
+                        loaded = _load(h)
+                    except ValueError:
+                        if h not in self.permitted_handles or self.snapshot is None:
+                            raise
                 bars=None
                 if loaded and (loaded.get('provenance') or {}).get('tool')=='live_price_and_bars':
                     row0=next((r for r in (loaded.get('rows') or []) if r.get('symbol')==sym),None)
@@ -746,8 +752,17 @@ class C04Workspace:
                     cut=self.snapshot.cutoff
                 else:
                     cut=self.decision_ms
-                prof=next((r for r in (loaded.get('rows') or []) if r.get('symbol')==sym),None) if (loaded and (loaded.get('provenance') or {}).get('tool')!='live_price_and_bars') else None
-                return _lineage_finish(am.developing_structure(bars,profile=prof,cutoff_ms=cut,recent_bars=a.get('recent_bars')))
+                prof = None
+                if h and (not loaded or (loaded.get('provenance') or {}).get('tool') != 'live_price_and_bars'):
+                    cards = [r for r in (loaded or {}).get('rows', []) if r.get('symbol') == sym]
+                    meta = self.reader.inspect(h) if self.reader else {}
+                    available = meta.get('available_ms')
+                    prof = (cards[0] if len(cards) == 1 and type(available) is int
+                            and available <= self.decision_ms else {})
+                mode = 'live_closed' if self.clock_mode == 'live_advancing' else 'strict_asof'
+                return _lineage_finish(am.developing_structure(
+                    bars, profile=prof, cutoff_ms=cut, recent_bars=a.get('recent_bars'),
+                    mode=mode, decision_ms=self.decision_ms))
             if op=='flow_oi_co_movement':
                 flow_handles=a.get('handles') or ([h] if h else [])
                 if not a.get('oi_handle') or not sym or not 1 <= len(flow_handles) <= 16:

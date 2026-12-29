@@ -24,6 +24,8 @@ Key correctness guarantees:
 """
 from __future__ import annotations
 
+from decimal import Decimal
+
 import json
 import math
 import uuid
@@ -169,6 +171,41 @@ def evaluate_passive_limit_fill(
     }
 
 
+def _measured_exit_depth(book, symbol, requested_qty, is_buy):
+    """Walk the executable side in base units, preserving the actual quantity cap."""
+    if not isinstance(book, dict) or book.get('symbol') not in (None, symbol):
+        return None
+    bids, _ = econ._validate_book_side(book.get('bids'), 'bids', descending=True)
+    asks, _ = econ._validate_book_side(book.get('asks'), 'asks', descending=False)
+    if not bids or not asks or bids[0][0] >= asks[0][0]:
+        return None
+    requested = Decimal(str(requested_qty))
+    remaining = requested
+    quote = Decimal(0)
+    for price, quantity in asks if is_buy else bids:
+        take = min(remaining, Decimal(str(quantity)))
+        quote += take * Decimal(str(price))
+        remaining -= take
+        if not remaining:
+            break
+    filled = requested - remaining
+    if filled <= 0:
+        return None
+    fill_price = float(quote / filled)
+    mid = (bids[0][0] + asks[0][0]) / 2
+    adverse = (fill_price - mid) if is_buy else (mid - fill_price)
+    full = remaining == 0
+    return {
+        'fill_price': fill_price, 'slippage_bps': round(max(0.0, adverse / mid * 10_000), 4),
+        'slippage_model': 'l2_depth_vwap' if full else 'l2_depth_partial',
+        'fully_covered': full, 'filled_fraction': float(filled) / requested_qty, 'liquidity_measured': True,
+        'filled_quantity': float(filled), 'achieved_notional_usd': round(float(quote), 6),
+        'residual_notional_usd': round(float(remaining) * mid, 6),
+        'reference_price_basis': 'l2_vwap' if full else 'l2_vwap_partial',
+        'fill_confidence': 'l2_measured' if full else 'l2_partial',
+    }
+
+
 def compute_market_fill_price(
     *,
     direction: str,
@@ -181,6 +218,7 @@ def compute_market_fill_price(
     best_bid: Optional[float] = None,
     best_ask: Optional[float] = None,
     plan_assumed_slippage_bps: Optional[float] = None,
+    requested_base_qty: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Compute realistic market/stop fill price via L2 depth VWAP or explicit synthetic fallback.
 
@@ -189,7 +227,13 @@ def compute_market_fill_price(
     adverse synthetic execution on the executable side (`ask` for buy, `bid` for sell).
     """
     is_buy = (direction == 'long') if is_entry else (direction == 'short')
-    if l2_book is not None:
+    if requested_base_qty is not None:
+        if is_entry or not math.isfinite(requested_base_qty) or requested_base_qty <= 0:
+            raise C05StateError('base quantity must be positive for a measured exit')
+        measured = _measured_exit_depth(l2_book, symbol, requested_base_qty, is_buy)
+        if measured is not None:
+            return measured
+    elif l2_book is not None:
         sl = econ.compute_native_l2_slippage(
             l2_book, symbol, notionals_usd=(notional_usd,), operating_size_usd=notional_usd
         )
@@ -580,6 +624,7 @@ class ShadowExecutionEngine:
         fully_covered: Optional[bool] = None,
         filled_fraction: Optional[float] = None,
         requested_fraction: Optional[float] = None,
+        filled_quantity: Optional[float] = None,
         residual_unfilled_notional_usd: Optional[float] = None,
         reference_price_basis: Optional[str] = None,
         ohlc_inferred_only: bool = False,
@@ -596,11 +641,30 @@ class ShadowExecutionEngine:
         if not (0.0 < fraction <= 1.0):
             raise C05StateError('exit fraction must be in (0, 1]')
         now = store_mod._now_ms() if ts_ms is None else int(ts_ms)
-        eff_liq_measured = (
-            bool(liquidity_measured)
-            if liquidity_measured is not None
-            else (slippage_model in ('l2_depth_vwap', 'l2_depth_partial'))
-        )
+        depth_model = slippage_model in ('l2_depth_vwap', 'l2_depth_partial')
+        eff_liq_measured = depth_model if liquidity_measured is None else liquidity_measured is True
+        requested = requested_fraction if requested_fraction is not None else fraction
+        if not 0 < requested <= 1 or type(fraction) is bool or type(requested) is bool:
+            raise C05StateError('invalid requested exit fraction')
+        if (liquidity_measured is not None and type(liquidity_measured) is not bool
+                or fully_covered is not None and type(fully_covered) is not bool
+                or eff_liq_measured != depth_model or depth_model and ohlc_inferred_only):
+            raise C05StateError('inconsistent exit liquidity provenance')
+        is_partial_depth = slippage_model == 'l2_depth_partial'
+        if depth_model:
+            if is_partial_depth:
+                if (fully_covered is not False or requested_fraction is None or filled_fraction is None
+                        or not 0 < filled_fraction < 1 or not fraction < requested
+                        or fraction != requested * filled_fraction):
+                    raise C05StateError('partial depth requires a supported positive quantity below the request')
+            elif fully_covered is not True or fraction != requested or filled_fraction not in (None, 1.0):
+                raise C05StateError('full depth requires consistent coverage of the requested quantity')
+        elif (fully_covered is True or filled_quantity is not None or fraction != requested
+              or fully_covered is False and slippage_model != 'synthetic_fallback'
+              or filled_fraction not in (None, 1.0)):
+            raise C05StateError('unresolved or contradictory simulated exit provenance')
+        execution_coverage = ('measured_partial' if is_partial_depth else 'measured_full' if depth_model
+                              else 'estimated_unverified_liquidity')
         check_ids = [str(event_id)] + [str(eid) for eid in (legacy_event_ids or ()) if eid]
         with self.store._tx() as conn:
             for cid in check_ids:
@@ -611,17 +675,18 @@ class ShadowExecutionEngine:
             if pos is None:
                 raise C05StateError(f'open position not found: {position_id}')
             q_rem_before = float(pos['qty_remaining'])
-            if eff_liq_measured and fully_covered is False:
-                # Retain all unfilled quantity when observed depth is partial,
-                # including residuals smaller than the normal close tolerance.
-                exit_qty = min(q_rem_before * fraction, math.nextafter(q_rem_before, 0.0))
-                rem_qty = q_rem_before - exit_qty
-            elif fraction == 1.0:
-                exit_qty = q_rem_before
-                rem_qty = 0.0
+            requested_qty = q_rem_before * requested
+            if filled_quantity is not None:
+                if (type(filled_quantity) is bool or not 0 < filled_quantity <= requested_qty
+                        or is_partial_depth != (filled_quantity < requested_qty)
+                        or filled_fraction != filled_quantity / requested_qty):
+                    raise C05StateError('depth quantity conflicts with exit coverage')
+                exit_qty = filled_quantity
             else:
-                exit_qty = min(q_rem_before * fraction, math.nextafter(q_rem_before, 0.0))
-                rem_qty = q_rem_before - exit_qty
+                exit_qty = q_rem_before * fraction
+            if fraction < 1.0 and exit_qty >= q_rem_before:
+                raise C05StateError('partial exit residual cannot be represented without rounding')
+            rem_qty = q_rem_before - exit_qty
             if exit_qty <= 0.0:
                 raise C05StateError(f'computed exit_qty must be positive (qty_remaining={q_rem_before}, fraction={fraction})')
             gross_pnl = _signed_pnl(pos['direction'], pos['entry_avg_price'], exit_price, exit_qty)
@@ -661,6 +726,7 @@ class ShadowExecutionEngine:
                      'exit_fee_usd': exit_fee, 'applied_fee_bps': fee_bps, 'net_pnl_usd': net_pnl, 'economic_outcome_status': 'incomplete_funding_or_cost_coverage', 'reason': reason,
                      'slippage_model': slippage_model, 'slippage_bps': slippage_bps,
                      'liquidity_measured': eff_liq_measured,
+                     'execution_coverage': execution_coverage,
                      'fully_covered': fully_covered,
                      'filled_fraction': filled_fraction,
                      'requested_exit_fraction_of_position': requested_fraction,
@@ -686,6 +752,7 @@ class ShadowExecutionEngine:
                 'sequencing_status': sequencing_status,
                 'dual_bounds': dual_bounds,
                 'liquidity_measured': eff_liq_measured,
+                'execution_coverage': execution_coverage,
                 'filled_fraction': filled_fraction,
                 'fully_covered': fully_covered,
                 'requested_exit_fraction_of_position': requested_fraction,

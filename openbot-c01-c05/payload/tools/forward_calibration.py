@@ -11,8 +11,10 @@ Five canonical outcome states:
   5. indeterminable_or_censored (includes intrabar ambiguity and active/censored windows)
 """
 import argparse
+import hashlib
 import json
 import math
+from collections import Counter
 from statistics import median
 from pathlib import Path
 
@@ -33,6 +35,70 @@ def _finite_pos(val):
         return None
 
 
+def _scenario_identity(scenario):
+    identity = dict(scenario)
+    identity.pop('eligibility_evidence', None)
+    encoded = json.dumps(identity, sort_keys=True, separators=(',', ':'), allow_nan=False).encode('utf-8')
+    return hashlib.sha256(encoded).hexdigest()
+
+
+class SealedConfirmationReceipts:
+    """Receipts from an owner-reviewed evidence export, pinned outside the scenario archive."""
+
+    def __init__(self, raw, expected_sha256):
+        if hashlib.sha256(raw).hexdigest() != expected_sha256:
+            raise ValueError('confirmation receipt export hash mismatch')
+        def unique_object(pairs):
+            result = dict(pairs)
+            if len(result) != len(pairs):
+                raise ValueError('duplicate keys in confirmation receipt export')
+            return result
+        export = json.loads(raw, object_pairs_hook=unique_object)
+        if not isinstance(export, dict) or export.get('schema') != 'jackal-calibration-confirmations-v1':
+            raise ValueError('incorrect confirmation receipt export schema')
+        self._proofs = export.get('receipts')
+        if not isinstance(self._proofs, dict):
+            raise ValueError('expected a confirmation receipt registry')
+
+    def resolve(self, scenario, ref, decision_ms, horizon_end_ms):
+        proof = self._proofs.get(ref) if isinstance(ref, str) and ref else None
+        if not isinstance(proof, dict) or proof.get('proof_ref') != ref or proof.get('confirmed') is not True:
+            return None
+        if not isinstance(scenario.get('scenario_id'), str) or not isinstance(scenario.get('symbol'), str):
+            return None
+        if any(proof.get(key) != scenario.get(key) for key in ('scenario_id', 'symbol', 'timeframe')):
+            return None
+        try:
+            if proof.get('scenario_sha256') != _scenario_identity(scenario):
+                return None
+        except (TypeError, ValueError):
+            return None
+        observed = proof.get('observed_ms')
+        available = proof.get('available_ms')
+        expires = proof.get('valid_until_ms')
+        superseded = proof.get('superseded_ms')
+        if any(type(clock) is not int for clock in (observed, available, expires)):
+            return None
+        if not decision_ms <= observed <= available <= min(expires, horizon_end_ms):
+            return None
+        if superseded is not None and (type(superseded) is not int or superseded <= available):
+            return None
+        return available, expires, superseded
+
+
+def _confirmation_required(scenario):
+    # Historical geometry-only scenario records omit confirmation entirely.
+    # A supplied receipt, condition, or readiness claim cannot use that legacy path.
+    flag = scenario.get('confirmation_required')
+    assertive_context = ('eligibility_evidence' in scenario or bool(scenario.get('readiness'))
+                        or bool(scenario.get('entry_sequence')) or bool(scenario.get('confirmation_expr')))
+    if assertive_context:
+        return True
+    if 'confirmation' not in scenario:
+        return 'confirmation_required' in scenario and flag is not False
+    return not (flag is False and scenario['confirmation'] is None)
+
+
 def evaluate_scenario_forward(
     scenario,
     bars,
@@ -43,6 +109,7 @@ def evaluate_scenario_forward(
     fee_rt_bps=None,
     funding_rt_bps=None,
     favorable_r_threshold=1.0,
+    confirmation_receipts=None,
 ):
     """Measure a conditional midpoint illustration from availability-qualified closed bars."""
     direction = scenario.get('direction')
@@ -60,12 +127,19 @@ def evaluate_scenario_forward(
         'triggered': False, 'trigger_ms': None, 'entry_contact_ms': None,
         'confirmed_eligibility_ms': None, 'simulated_fill_ms': None,
         'activation_basis': None, 'mfe_r': None, 'mae_r': None, 'realized_pnl': None,
-        'net_mfe_r_illustration': None, 'bars_evaluated': 0, 'post_activation_bars': 0,
+        'net_mfe_r_illustration': None, 'verified_simulated_net_r': None,
+        'bars_evaluated': 0, 'post_activation_bars': 0,
         'gross_basis': 'conditional_midpoint_illustration', 'economic_outcome_status': 'incomplete',
     }
 
+    admitted = []
+
     def finish(reason, outcome='indeterminable_or_censored', excursions=False):
-        result.update(reason=reason, outcome=outcome)
+        path_status = 'resolved' if outcome != 'indeterminable_or_censored' else 'censored'
+        if reason.startswith(('intrabar_ambiguity', 'bar_overlaps_')):
+            path_status = 'ambiguous'
+        result.update(reason=reason, outcome=outcome, path_status=path_status,
+                      path_coverage=(result['bars_evaluated'] / len(admitted)) if admitted else 0.0)
         if not excursions or not result['post_activation_bars']:
             return result
         result['mfe_r'] = round(favorable / risk, 4)
@@ -100,7 +174,6 @@ def evaluate_scenario_forward(
     if expiry is not None and type(expiry) is not int:
         return finish('invalid_expiry_clock')
 
-    admitted = []
     for row in bars or ():
         if not isinstance(row, dict):
             return finish('malformed_post_decision_bar')
@@ -127,17 +200,13 @@ def evaluate_scenario_forward(
                                            for left, right in zip(admitted, admitted[1:])):
         return finish('missing_or_overlapping_bar_coverage')
 
-    confirmation = scenario.get('confirmation')
+    confirmation = _confirmation_required(scenario)
     receipt = scenario.get('eligibility_evidence')
-    eligible = None
-    if confirmation and isinstance(receipt, dict):
-        observed, available = receipt.get('observed_ms'), receipt.get('available_ms')
-        if (receipt.get('confirmed') is True and receipt.get('proof_ref')
-                and type(observed) is int and type(available) is int
-                and decision_ms <= observed <= available <= horizon_end_ms
-                and (expiry is None or available <= expiry)):
-            eligible = available
-    result['confirmed_eligibility_ms'] = eligible
+    window = None
+    if confirmation and isinstance(receipt, dict) and isinstance(confirmation_receipts, SealedConfirmationReceipts):
+        if receipt.get('confirmed') is True and isinstance(scenario.get('confirmation'), dict) and scenario['confirmation']:
+            window = confirmation_receipts.resolve(scenario, receipt.get('proof_ref'), decision_ms, horizon_end_ms)
+    result['confirmed_eligibility_ms'] = window[0] if window else None
     activation = None
     favorable = adverse = 0.0
     for start, end, available, high, low in admitted:
@@ -158,7 +227,9 @@ def evaluate_scenario_forward(
                 if touched:
                     return finish('intrabar_ambiguity_entry_and_invalidation_same_bar')
                 return finish('invalidated_before_entry_contact', 'never_triggered')
-            if touched and (not confirmation or (eligible is not None and eligible <= start)):
+            qualified = bool(window and window[0] <= start and end <= window[1]
+                             and (window[2] is None or end < window[2]))
+            if touched and (not confirmation or qualified):
                 activation = available
                 result.update(triggered=True, trigger_ms=available, activation_basis='illustrative_entry_contact')
             continue
@@ -192,12 +263,14 @@ def evaluate_scenario_forward(
         return finish('entry_region_not_reached_within_horizon', 'never_triggered')
     if not result['post_activation_bars']:
         return finish('no_qualified_post_activation_bars')
+    if admitted[-1][1] < horizon_end_ms - 1:
+        return finish('terminal_bar_coverage_incomplete', excursions=True)
     if favorable / risk >= favorable_r_threshold:
         return finish('favorable_development_observed', 'triggered_and_developed_favorable', excursions=True)
     return finish('horizon_censored_still_active', excursions=True)
 
 
-def calibrate_archive(records):
+def calibrate_archive(records, *, confirmation_receipts=None):
     """Aggregate read-only forward calibration summary across sealed archive records."""
     counts = {k: 0 for k in OUTCOME_STATES}
     evaluated = []
@@ -211,18 +284,32 @@ def calibrate_archive(records):
             slippage_rt_bps=rec.get('slippage_rt_bps'),
             fee_rt_bps=rec.get('fee_rt_bps'),
             funding_rt_bps=rec.get('funding_rt_bps'),
+            confirmation_receipts=confirmation_receipts,
         )
         counts[res['outcome']] += 1
-        if res.get('mfe_r') is not None:
+        if res['path_status'] == 'resolved' and res.get('mfe_r') is not None:
             mfe_vals.append(res['mfe_r'])
-        if res.get('mae_r') is not None:
+        if res['path_status'] == 'resolved' and res.get('mae_r') is not None:
             mae_vals.append(res['mae_r'])
         evaluated.append(res)
+    populations = {}
+    for path_status in ('resolved', 'ambiguous', 'censored'):
+        rows = [res for res in evaluated if res['path_status'] == path_status]
+        assumed = [res['net_mfe_r_illustration'] for res in rows if res['net_mfe_r_illustration'] is not None]
+        populations[path_status] = {
+            'count': len(rows), 'share': len(rows) / len(evaluated) if evaluated else None,
+            'reasons': dict(Counter(res['reason'] for res in rows)),
+            'gross_excursion_samples': sum(res['mfe_r'] is not None for res in rows),
+            'assumed_net_excursion_samples': len(assumed),
+            'median_assumed_net_mfe_r': round(median(assumed), 4) if assumed and path_status == 'resolved' else None,
+            'verified_simulated_net_samples': 0,
+        }
     return {
         'schema': 'openbot-forward-calibration-v1',
         'read_only': True,
         'total_scenarios': len(evaluated),
         'outcome_counts': counts,
+        'path_populations': populations,
         'mfe_sample_count': len(mfe_vals),
         'mae_sample_count': len(mae_vals),
         'median_mfe_r': round(median(mfe_vals), 4) if mfe_vals else None,
@@ -236,9 +323,15 @@ def main(argv=None):
     p = argparse.ArgumentParser(description='Read-only OpenBot offline forward calibration report')
     p.add_argument('--input', required=True, help='JSON file containing list of archived scenario calibration records')
     p.add_argument('--output', help='Optional JSON output path')
+    p.add_argument('--confirmation-receipts', type=Path, help='Independent sealed confirmation receipt export')
+    p.add_argument('--confirmation-receipts-sha256', help='Trusted pin supplied independently of scenario inputs')
     args = p.parse_args(argv)
+    if bool(args.confirmation_receipts) != bool(args.confirmation_receipts_sha256):
+        p.error('confirmation receipts require both an export and its independently trusted SHA-256')
+    receipts = (SealedConfirmationReceipts(args.confirmation_receipts.read_bytes(), args.confirmation_receipts_sha256)
+                if args.confirmation_receipts else None)
     records = json.loads(Path(args.input).read_text(encoding='utf-8-sig'))
-    report = calibrate_archive(records)
+    report = calibrate_archive(records, confirmation_receipts=receipts)
     text = json.dumps(report, indent=2, ensure_ascii=False)
     if args.output:
         Path(args.output).write_text(text + '\n', encoding='utf-8')

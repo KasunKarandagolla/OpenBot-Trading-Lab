@@ -1163,15 +1163,11 @@ impl PluginDb {
             let (chosen_lane, rows) = if matches!(symbol.as_str(), "BTCUSDT" | "ETHUSDT")
                 && prof_rows.iter().map(|r| r.observed_minutes).sum::<u32>() < 1440
             {
-                let Some((bl, bench_rows)) = self.load_qualified_day_rows(
-                    "benchmark", shard, &boot_bytes, &symbol, day_ms, day_end, now_ms,
-                )? else { continue; };
-                let p_mins: u32 = prof_rows.iter().map(|r| r.observed_minutes).sum();
-                let b_mins: u32 = bench_rows.iter().map(|r| r.observed_minutes).sum();
-                if b_mins > p_mins && bench_rows.iter().all(|r| r.profile_available || r.verified_zero_activity) {
-                    (bl, bench_rows)
-                } else {
-                    (source_lane, prof_rows)
+                match self.load_qualified_day_rows("benchmark", shard, &boot_bytes, &symbol, day_ms, day_end, now_ms)? {
+                    Some((bl, bench_rows)) if bench_rows.iter().map(|r| r.observed_minutes).sum::<u32>()
+                        > prof_rows.iter().map(|r| r.observed_minutes).sum::<u32>()
+                        && bench_rows.iter().all(|r| r.profile_available || r.verified_zero_activity) => (bl, bench_rows),
+                    _ => (source_lane, prof_rows),
                 }
             } else {
                 (source_lane, prof_rows)
@@ -1355,12 +1351,14 @@ impl PluginDb {
                     params![now_ms as i64, shard as i64, lane, &identity, error.to_string()],
                 )?;
                 tx.execute(
-                    "UPDATE profile_rows SET quality_code=?1 WHERE lane='daily' AND shard=?2 AND boot_id=?3 AND symbol=?4 AND start_ms=?5",
-                    params![QualityStatus::Quarantined.to_code() as i64, shard as i64, boot, symbol, start_ms as i64],
+                    "UPDATE profile_rows SET quality_code=?1 WHERE lane='daily' AND shard=?2 AND boot_id=?3 AND symbol=?4 AND start_ms=?5
+                       AND EXISTS (SELECT 1 FROM daily_lineage WHERE shard=?2 AND boot_id=?3
+                                   AND symbol=?4 AND day_ms=?5 AND source_lane=?6)",
+                    params![QualityStatus::Quarantined.to_code() as i64, shard as i64, boot, symbol, start_ms as i64, lane],
                 )?;
                 tx.execute(
-                    "DELETE FROM daily_lineage WHERE shard=?1 AND boot_id=?2 AND symbol=?3 AND day_ms=?4",
-                    params![shard as i64, boot, symbol, start_ms as i64],
+                    "DELETE FROM daily_lineage WHERE shard=?1 AND boot_id=?2 AND symbol=?3 AND day_ms=?4 AND source_lane=?5",
+                    params![shard as i64, boot, symbol, start_ms as i64, lane],
                 )?;
                 tx.commit()?;
                 Ok(None)
@@ -1384,7 +1382,10 @@ impl PluginDb {
                     start_ms, part, revision, verified_zero
              FROM profile_rows
              WHERE lane=?1 AND shard=?2 AND boot_id=?3 AND symbol=?4 AND start_ms>=?5 AND start_ms<?6
-             ORDER BY start_ms, part, revision",
+             AND revision = (SELECT MAX(revision) FROM profile_rows newer WHERE newer.lane=profile_rows.lane
+                 AND newer.shard=profile_rows.shard AND newer.boot_id=profile_rows.boot_id
+                 AND newer.symbol=profile_rows.symbol AND newer.start_ms=profile_rows.start_ms AND newer.part=profile_rows.part)
+             ORDER BY start_ms, part",
         )?;
         let rows = stmt.query_map(
             params![lane, shard as i64, boot_bytes, symbol, start_ms as i64, end_ms as i64],
@@ -1440,19 +1441,12 @@ impl PluginDb {
                 })
             },
         )?;
-        // Deduplicate immutable correction revisions: keep only highest revision per (start_ms, part).
-        let mut dedup: BTreeMap<(u64, u16), StoredRow> = BTreeMap::new();
+        // The query selects the highest immutable revision before decoding.
+        let mut dedup = Vec::new();
         for item in rows {
-            let row = item?;
-            let key = (row.start_ms, row.part);
-            match dedup.get(&key) {
-                Some(prev) if prev.revision >= row.revision => {}
-                _ => {
-                    dedup.insert(key, row);
-                }
-            }
+            dedup.push(item?);
         }
-        Ok((lane, dedup.into_values().collect()))
+        Ok((lane, dedup))
     }
 }
 
@@ -1699,4 +1693,53 @@ fn init_schema(conn: &Connection) -> Result<()> {
 #[allow(dead_code)]
 fn _proto_refs(_: WireRecord) -> u64 {
     MINUTE_MS
+}
+
+#[cfg(test)]
+mod daily_quarantine_tests {
+    use super::*;
+
+    fn insert_source(db: &PluginDb, lane: &str, symbol: &str, malformed: bool) -> Result<()> {
+        let ladder = if malformed { vec![255; 3] } else { encode_levels_compact(&[(100, 2, 3, 5)])? };
+        db.conn.execute(
+            "INSERT INTO profile_rows(
+                lane, shard, boot_id, symbol, start_ms, part, revision,
+                interval_ms, observed_minutes, price_scale, qty_scale, tick_units,
+                open_u, high_u, low_u, close_u, open_ms, close_ms, buy_u, sell_u, quote_u,
+                agg_count, first_id, last_id, off_tick_count, metadata_epoch, quality_code,
+                verified_zero, profile_available, levels_blob
+            ) VALUES(?1,0,?2,?3,?4,0,0,?5,15,0,0,?6,?7,?7,?7,?7,?4,?4,?8,?9,?10,?11,?12,?11,0,0,?13,0,1,?14)",
+            params![lane, &[1u8; 16][..], symbol, DAY_MS as i64, 15 * MINUTE_MS as i64,
+                    encode_u64(1), encode_u64(100), encode_u128(2), encode_u128(3), encode_u128(500),
+                    encode_u64(5), encode_u64(1), QualityStatus::ObservedContiguous.to_code() as i64, ladder],
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_benchmark_preserves_independent_profile_across_restart() -> Result<()> {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
+        let path = std::env::temp_dir().join(format!("jackal-daily-{}-{nonce}.sqlite", std::process::id()));
+        let now = DAY_MS * 2 + 1000;
+        let mut db = PluginDb::open_writer(&path)?;
+        insert_source(&db, "profile", "BTCUSDT", false)?;
+        insert_source(&db, "profile", "ETHUSDT", false)?;
+        assert_eq!(db.build_dirty_daily_rollups(now)?, 2);
+        insert_source(&db, "benchmark", "BTCUSDT", true)?;
+        drop(db);
+        let mut db = PluginDb::open_writer(&path)?;
+        assert_eq!(db.build_dirty_daily_rollups(now + 1000)?, 0);
+        let row: (String, i64, i64, rusqlite::types::Value) = db.conn.query_row(
+            "SELECT d.source_lane, p.quality_code, p.observed_minutes, p.buy_u
+             FROM daily_lineage d JOIN profile_rows p ON p.lane='daily' AND p.shard=d.shard
+             AND p.boot_id=d.boot_id AND p.symbol=d.symbol AND p.start_ms=d.day_ms WHERE d.symbol='BTCUSDT'",
+            [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+        assert_eq!(row, ("profile".into(), QualityStatus::Partial.to_code() as i64, 15, encode_u128(2)));
+        assert_eq!(db.conn.query_row("SELECT COUNT(*) FROM daily_lineage", [], |r| r.get::<_, i64>(0))?, 2);
+        assert_eq!(db.conn.query_row("SELECT COUNT(*) FROM quarantine_events WHERE lane='benchmark'", [], |r| r.get::<_, i64>(0))?, 1);
+        drop(db);
+        std::fs::remove_file(path)?;
+        Ok(())
+    }
 }

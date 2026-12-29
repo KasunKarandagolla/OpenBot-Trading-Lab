@@ -179,7 +179,7 @@ class View:
             if cap.startswith("math.bar_vp_"):
                 if any(r["values"]["q"] is None for r in rs):return None
                 res=am.approximate_volume_profile(rr,bins=p["bins"],value_area_pct=float(p["value_area_fraction"]),cutoff_ms=t,use_quote_volume=True)
-                return metric_value(res.get(cap.rsplit("_",1)[1]) if res.get("status")=="bar_approximated" and res.get("tick_reconciled") is False else None,rs)
+                return metric_value(res.get(cap.rsplit("_",1)[1]) if res.get("status")=="bar_approximated" and res.get("coverage_status")=="complete" and res.get("tick_reconciled") is False else None,rs)
             if cap=="math.vwap":
                 if any(r["values"]["q"] is None or r["values"]["v"] is None for r in rs):return None
                 if p["anchor"]=="rolling":

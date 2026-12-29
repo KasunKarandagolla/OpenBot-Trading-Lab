@@ -101,8 +101,18 @@ def test_worker_checkpoint_shares_research_usage_and_keeps_protective_capacity(t
         worker._application_budget_admission('/fapi/v1/ticker/bookTicker', 'critical')
         with pytest.raises(RuntimeError, match='application_budget_restricted'):
             worker._application_budget_admission('/fapi/v1/fundingRate', 'critical')
-        research.record_bytes('native', 1, bytes_tx=1, ts_ms=now + 86_400_001)
-        worker._refresh_application_checkpoint(now + 86_400_001)
+        recovery = now + 86_400_001
+        research.record_bytes('native', 1, bytes_tx=1, ts_ms=recovery)
+        worker._refresh_application_checkpoint(recovery)
+        assert worker._application_checkpoint == 'soft_exceeded'  # Collector coverage still unknown.
+        collector = tmp_path / 'collector.sqlite'
+        collector.touch()
+        app.hub.collector_v4_path = collector
+        recovery += 30_000
+        with patch.object(CollectorV4Reader, 'bandwidth_summary', return_value={
+            'window_ms': 86_400_000, 'checked_ms': recovery, 'rx_bytes': 0, 'tx_bytes': 0,
+        }):
+            worker._refresh_application_checkpoint(recovery)
         assert worker._application_checkpoint == 'below_soft_checkpoint'
     finally:
         worker.close()

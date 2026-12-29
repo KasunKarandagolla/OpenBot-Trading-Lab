@@ -129,6 +129,40 @@ def anchored_session_vwap(
     return out
 
 
+def _nonnegative_number(value):
+    if isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) and number >= 0 else None
+
+
+def _bar_price_range(row):
+    low, high = (_nonnegative_number(row.get(key)) for key in ('l', 'h'))
+    if low is None or high is None or not 0 < low <= high:
+        return None
+    for key in ('o', 'c'):
+        if key in row:
+            value = _nonnegative_number(row[key])
+            if value is None or not low <= value <= high:
+                return None
+    return low, high
+
+
+def _overlapping_bars(rows):
+    return any(right['t'] <= left['ct'] for left, right in zip(rows, rows[1:]))
+
+
+def _quantity_units_fit(base, quote, low, high):
+    if base == 0 or quote == 0:
+        return base == quote
+    unit_price = quote / base
+    # Allow one price ULP at the bounds for binary representation of decimal inputs.
+    return math.nextafter(low, -math.inf) <= unit_price <= math.nextafter(high, math.inf)
+
+
 def approximate_volume_profile(
     rows: list[dict],
     *,
@@ -144,50 +178,47 @@ def approximate_volume_profile(
     if not (0.5 <= float(value_area_pct) <= 0.95):
         raise ValueError('value_area_pct must be in [0.5, 0.95]')
 
-    seg = core.closed_bars(rows, cutoff_ms)
-    if len(seg) < 2:
-        return {
-            'status': 'insufficient',
-            'construct_type': 'bar_approximated_volume_profile',
-            'tick_reconciled': False,
-            'poc': None,
-            'vah': None,
-            'val': None,
-            'limitations': ['At least 2 closed bars required for bar-approximated volume profile.'],
-        }
-
-    lo = min(float(r['l']) for r in seg)
-    hi = max(float(r['h']) for r in seg)
-    if not (math.isfinite(lo) and math.isfinite(hi)) or lo <= 0 or hi < lo:
-        return {
-            'status': 'invalid',
-            'construct_type': 'bar_approximated_volume_profile',
-            'tick_reconciled': False,
-            'poc': None,
-            'vah': None,
-            'val': None,
-            'limitations': ['Non-finite or invalid price bounds in closed bars.'],
-        }
-
+    closed = core.closed_bars(rows, cutoff_ms)
     vol_key = 'qv' if use_quote_volume else 'v'
-    total_vol = sum(max(0.0, float(r.get(vol_key) or 0.0)) for r in seg)
-    if total_vol <= 0:
-        return {
-            'status': 'unavailable',
-            'construct_type': 'bar_approximated_volume_profile',
-            'tick_reconciled': False,
-            'poc': None,
-            'vah': None,
-            'val': None,
-            'limitations': ['Zero total volume across closed window.'],
-        }
+    seg = []
+    for row in closed:
+        price_range = _bar_price_range(row)
+        volume = _nonnegative_number(row.get(vol_key))
+        other_key = 'v' if use_quote_volume else 'qv'
+        other = _nonnegative_number(row.get(other_key))
+        if price_range is None or volume is None:
+            continue
+        if row.get(other_key) is not None and (other is None or (other == 0) != (volume == 0)):
+            continue
+        seg.append(dict(row, l=price_range[0], h=price_range[1], **{vol_key: volume}))
+    excluded = len(closed) - len(seg)
+    coverage = {
+        'closed_bar_count': len(closed), 'bar_count': len(seg), 'excluded_bars': excluded,
+        'coverage_ratio': len(seg) / len(closed) if closed else 0.0,
+        'coverage_status': 'partial' if excluded and seg else ('complete' if seg else 'unavailable'),
+    }
+    empty = dict(coverage, construct_type='bar_approximated_volume_profile',
+                 tick_reconciled=False, poc=None, vah=None, val=None)
+    if _overlapping_bars(closed):
+        return dict(empty, status='invalid', coverage_status='unavailable',
+                    limitations=['Duplicate, overlapping or out-of-order bars.'])
+    if len(seg) < 2:
+        return dict(empty, status='invalid' if excluded else 'insufficient',
+                    limitations=['At least 2 valid closed bars required for a bar-derived profile.'])
+
+    lo = min(r['l'] for r in seg)
+    hi = max(r['h'] for r in seg)
+    total_vol = sum(r[vol_key] for r in seg)
+    if not math.isfinite(total_vol) or total_vol <= 0:
+        return dict(empty, status='unavailable', limitations=['No finite positive volume in valid closed bars.'])
+    partial_note = ['Invalid or missing bars were excluded from the profile.'] if excluded else []
 
     if hi == lo:
         return {
             'status': 'bar_approximated',
             'construct_type': 'bar_approximated_volume_profile',
             'tick_reconciled': False,
-            'bar_count': len(seg),
+            **coverage,
             'from_open_ms': seg[0]['t'],
             'to_close_ms': seg[-1]['ct'],
             'price_low': lo,
@@ -203,16 +234,18 @@ def approximate_volume_profile(
             'value_area_pct_actual': 1.0,
             'hvns': [lo],
             'lvns': [],
-            'limitations': [
+            'limitations': partial_note + [
                 'Bar-derived OHLCV uniform-range approximation; not a tick-reconciled volume profile or footprint.',
                 'All bars shared an identical price level.',
             ],
         }
 
     width = (hi - lo) / bins
+    if width <= 0:
+        return dict(empty, status='unavailable', limitations=['Price range cannot support the requested bins.'])
     bin_vols = [0.0] * bins
     for r in seg:
-        v = max(0.0, float(r.get(vol_key) or 0.0))
+        v = r[vol_key]
         if v <= 0:
             continue
         bl = float(r['l'])
@@ -259,7 +292,7 @@ def approximate_volume_profile(
         'status': 'bar_approximated',
         'construct_type': 'bar_approximated_volume_profile',
         'tick_reconciled': False,
-        'bar_count': len(seg),
+        **coverage,
         'from_open_ms': seg[0]['t'],
         'to_close_ms': seg[-1]['ct'],
         'price_low': lo,
@@ -275,7 +308,7 @@ def approximate_volume_profile(
         'value_area_pct_actual': round(va_vol / total_vol, 6),
         'hvns': hvns[:6],
         'lvns': lvns[:6],
-        'limitations': [
+        'limitations': partial_note + [
             'Bar-derived OHLCV uniform-range approximation; not a tick-reconciled volume profile or footprint.',
             'Assumes uniform volume distribution across each candle high-low range.',
         ],
@@ -304,65 +337,71 @@ def candle_taker_delta_proxy(
         }
 
     sub = seg[-window_bars:]
-    measured_q = 0.0
-    unknown_q = 0.0
-    taker_buy_q = 0.0
-    measured_b = 0.0
-    taker_buy_b = 0.0
-    measured_base_bars = 0
-    missing_base_bars = 0
-    measured_bars = 0
-    missing_bars = 0
-    pos_bars = 0
-    neg_bars = 0
-    cum_delta_q = 0.0
-
-    for r in sub:
-        qv = max(0.0, float(r.get('qv') or 0.0))
-        v = max(0.0, float(r.get('v') or 0.0))
-        tq_raw = r.get('tq')
-        tb_raw = r.get('tb')
-        if tq_raw is None and tb_raw is None:
-            missing_bars += 1
-            missing_base_bars += 1
-            unknown_q += qv
-            continue
-        measured_bars += 1
-        if tb_raw is not None:
-            tb = max(0.0, min(v, float(tb_raw)))
+    if _overlapping_bars(sub):
+        return {'status': 'unavailable', 'construct_type': 'candle_taker_buy_delta_proxy',
+                'tick_reconciled': False, 'coverage_status': 'unavailable',
+                'limitations': ['Duplicate, overlapping or out-of-order bars.']}
+    measured_q = measured_b = taker_buy_q = taker_buy_b = unknown_q = 0.0
+    estimated_q = estimated_taker_q = 0.0
+    measured_bars = measured_base_bars = estimated_bars = unknown_total_bars = 0
+    pos_bars = neg_bars = 0
+    for row in sub:
+        qv, v, tq, tb = (_nonnegative_number(row.get(key)) for key in ('qv', 'v', 'tq', 'tb'))
+        quote_ok = qv is not None and tq is not None and tq <= qv
+        base_ok = v is not None and tb is not None and tb <= v
+        price_range = _bar_price_range(row)
+        if price_range and quote_ok and base_ok and not (
+            _quantity_units_fit(tb, tq, *price_range)
+            and _quantity_units_fit(v - tb, qv - tq, *price_range)
+        ):
+            quote_ok = base_ok = False
+        if base_ok:
             measured_base_bars += 1
             measured_b += v
             taker_buy_b += tb
-        else:
-            tb = None
-            missing_base_bars += 1
-        tq = max(0.0, min(qv, float(tq_raw))) if tq_raw is not None else max(0.0, min(qv, tb * float(r.get('c') or 0.0)))
-        dq = 2.0 * tq - qv
-        measured_q += qv
-        taker_buy_q += tq
-        cum_delta_q += dq
-        if dq > 0:
-            pos_bars += 1
-        elif dq < 0:
-            neg_bars += 1
+        if quote_ok:
+            measured_bars += 1
+            measured_q += qv
+            taker_buy_q += tq
+            pos_bars += tq > qv - tq
+            neg_bars += tq < qv - tq
+            continue
+        if qv is None:
+            unknown_total_bars += 1
+            continue
+        unknown_q += qv
+        close = _nonnegative_number(row.get('c'))
+        if row.get('tq') is None and base_ok and price_range and close and _quantity_units_fit(v, qv, *price_range):
+            estimate = tb * close
+            if estimate <= qv:
+                estimated_bars += 1
+                estimated_q += qv
+                estimated_taker_q += estimate
 
-    if measured_bars == 0 or measured_q <= 0:
-        return {
-            'status': 'unavailable',
-            'construct_type': 'candle_taker_buy_delta_proxy',
-            'tick_reconciled': False,
-            'bar_count': len(sub),
-            'measured_bars': measured_bars,
-            'missing_bars': missing_bars,
-            'coverage_ratio': 0.0,
-            'coverage_status': 'unavailable',
-            'unknown_volume_quote': unknown_q,
-            'limitations': ['Kline taker-buy fields (tq/tb) are absent or zero volume in closed window.'],
-        }
-
+    missing_bars = len(sub) - measured_bars
+    missing_base_bars = len(sub) - measured_base_bars
     total_q_all = measured_q + unknown_q
     coverage_ratio = round(measured_bars / len(sub), 6)
-    volume_coverage_ratio = round(measured_q / total_q_all, 6) if total_q_all > 0 else 0.0
+    coverage = {
+        'bar_count': len(sub), 'measured_bars': measured_bars, 'missing_bars': missing_bars,
+        'measured_base_bars': measured_base_bars, 'missing_base_bars': missing_base_bars,
+        'coverage_ratio': coverage_ratio, 'unknown_volume_quote': unknown_q,
+        'unknown_total_quote_bars': unknown_total_bars, 'estimated_quote_bars': estimated_bars,
+        'estimated_quote_basis': 'base_taker_times_close' if estimated_bars else None,
+        'estimated_quote_volume': estimated_q if estimated_bars else None,
+        'estimated_taker_buy_quote_volume': estimated_taker_q if estimated_bars else None,
+        'estimated_delta_quote': estimated_taker_q - (estimated_q - estimated_taker_q) if estimated_bars else None,
+    }
+    base_cov_status = 'complete' if missing_base_bars == 0 else ('partial' if measured_base_bars else 'unavailable')
+    cum_delta_b = taker_buy_b - (measured_b - taker_buy_b) if measured_base_bars and math.isfinite(measured_b) else None
+    if measured_q <= 0 or not math.isfinite(total_q_all):
+        return dict(coverage, status='unavailable', construct_type='candle_taker_buy_delta_proxy',
+                    tick_reconciled=False, coverage_status='unavailable', base_coverage_status=base_cov_status,
+                    cumulative_delta_base=cum_delta_b,
+                    limitations=['No positive measured quote volume with valid taker-buy fields.'])
+
+    cum_delta_q = taker_buy_q - (measured_q - taker_buy_q)
+    volume_coverage_ratio = round(measured_q / total_q_all, 6) if not unknown_total_bars else None
     coverage_status = 'complete' if missing_bars == 0 else 'partial'
     buy_ratio_q = taker_buy_q / measured_q
     net_delta_pct = (cum_delta_q / measured_q) * 100.0
@@ -376,20 +415,13 @@ def candle_taker_delta_proxy(
             f'Partial taker-buy coverage ({measured_bars}/{len(sub)} bars); {unknown_q:.2f} quote volume has unknown buy/sell breakdown and is excluded from delta (not treated as selling).',
         )
 
-    base_cov_status = 'complete' if missing_base_bars == 0 else ('partial' if measured_base_bars > 0 else 'unavailable')
-    cum_delta_b = (2.0 * taker_buy_b - measured_b) if measured_base_bars > 0 else None
     if missing_base_bars > 0 and missing_bars == 0:
         lims.insert(0, f'Quote-only taker-buy coverage ({measured_base_bars}/{len(sub)} base bars); missing base taker-buy volume excluded from base delta.')
     return {
         'status': 'bar_approximated',
         'construct_type': 'candle_taker_buy_delta_proxy',
         'tick_reconciled': False,
-        'bar_count': len(sub),
-        'measured_bars': measured_bars,
-        'missing_bars': missing_bars,
-        'measured_base_bars': measured_base_bars,
-        'missing_base_bars': missing_base_bars,
-        'coverage_ratio': coverage_ratio,
+        **coverage,
         'volume_coverage_ratio': volume_coverage_ratio,
         'coverage_status': coverage_status,
         'base_coverage_status': base_cov_status,
@@ -1157,7 +1189,8 @@ def lvn_zones(levels, *, low_volume_fraction=0.4, card=None, mode=None, observat
     }
 
 
-def developing_structure(rows, profile=None, *, cutoff_ms=None, recent_bars=None):
+def developing_structure(rows, profile=None, *, cutoff_ms=None, recent_bars=None,
+                         mode=None, decision_ms=None):
     """Compression + executed-delta change near value edges (measurements).
 
     Compares the most recent quarter of closed bars with the prior bars:
@@ -1208,14 +1241,36 @@ def developing_structure(rows, profile=None, *, cutoff_ms=None, recent_bars=None
         'inside_prior_range': prior_low <= last_close <= prior_high,
         'limitations': ['Window-relative compression/delta measurements only; no intent, absorption or breakout verdict is asserted.'],
     }
-    if profile:
-        if isinstance(profile, dict) and 'profile_prices_display' in profile:
-            levels = profile.get('profile_prices_display') if _card_evidence_disqualification(
-                profile, observation_cutoff_ms=cutoff_ms) is None else None
-        else:
-            levels = profile
-        out['profile_position'] = profile_position(last_close, levels)
+    if profile is not None:
+        reason = _developing_profile_disqualification(profile, cutoff_ms, mode, decision_ms)
+        levels = profile.get('profile_prices_display', profile) if reason is None else None
+        out['profile_position'] = profile_position(last_close, levels if isinstance(levels, dict) else None)
+        if reason:
+            out['profile_position']['reason'] = reason
     return out
+
+
+def _developing_profile_disqualification(profile, cutoff_ms, mode, decision_ms):
+    if not isinstance(profile, dict):
+        return 'expected a qualified profile card'
+    proof = profile.get('proof_sha256')
+    if (not isinstance(proof, str) or len(proof) != 64
+            or any(ch not in '0123456789abcdef' for ch in proof)):
+        return 'missing or invalid Collector lineage identity'
+    end = profile.get('end_ms')
+    if type(end) is not int:
+        return 'missing profile observation end'
+    for key in ('receipt_ms', 'availability_ms', 'source_publication_ms', 'retrieved_ms'):
+        value = profile.get(key)
+        if value is not None and (type(value) is not int or value < end):
+            return f'invalid profile {key}'
+    if mode != 'archive_reconstruction':
+        if type(profile.get('receipt_ms')) is not int or type(profile.get('availability_ms')) is not int:
+            return 'decision-time receipt and availability are required'
+        if decision_ms is None and mode is None:
+            return 'decision clock and evidence mode are unqualified'
+    return _card_evidence_disqualification(
+        profile, mode=mode, observation_cutoff_ms=cutoff_ms, decision_ms=decision_ms)
 
 
 # --- WP3 Derived Collector V4 Footprint, Extreme-Aggression, Composite Auction & Flow Persistence ---

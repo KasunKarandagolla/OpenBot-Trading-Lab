@@ -28,7 +28,7 @@ import sqlite3
 import threading
 import time
 import uuid
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager, contextmanager
 from pathlib import Path
 
 import comp01_core as core
@@ -190,7 +190,8 @@ def combined_bandwidth(v4_summary=None, native_summary=None, llm_bytes=None,
     measured = {k: v for k, v in parts.items() if v is not None}
     comparable = bool(measured) and all(windows[k] == DAY_MS for k in measured)
     total = sum(measured.values())
-    headroom = (daily_target_bytes - total) if comparable else None
+    local_complete = comparable and None not in (v4_rx, v4_tx, native_rx, native_tx)
+    headroom = (daily_target_bytes - total) if local_complete else None
     return {
         **parts,
         'collector_v4_rx_bytes': v4_rx,
@@ -223,15 +224,15 @@ def combined_bandwidth(v4_summary=None, native_summary=None, llm_bytes=None,
         'application_soft_checkpoint_bytes': 120_000_000,
         'application_hard_checkpoint_bytes': 135_000_000,
         'application_checkpoint_state': (
-            'unknown' if not comparable else
-            'hard_exceeded' if total >= 135_000_000 else
-            'soft_exceeded' if total >= 120_000_000 else 'below_soft_checkpoint'
+            'hard_exceeded' if comparable and total >= 135_000_000 else
+            'soft_exceeded' if comparable and total >= 120_000_000 else
+            'below_soft_checkpoint' if local_complete else 'unknown'
         ),
         'comparable_windows': comparable,
         'daily_target_bytes': daily_target_bytes,
         'daily_target_mb': round(daily_target_bytes / 1_000_000, 6),
         'daily_target_mib': round(daily_target_bytes / 1_048_576, 6),
-        'fraction_of_target': round(total / daily_target_bytes, 6) if comparable else None,
+        'fraction_of_target': round(total / daily_target_bytes, 6) if local_complete else None,
         'remaining_headroom_bytes': headroom,
         'remaining_headroom_mb': round(headroom / 1_000_000, 6) if headroom is not None else None,
         'remaining_headroom_mib': round(headroom / 1_048_576, 6) if headroom is not None else None,
@@ -948,6 +949,67 @@ class DailyBandwidthLedger:
         return combined
 
 
+class ApplicationTransferBudget:
+    """Persist capped application transfers before dispatch across local processes.
+
+    Every reservation charges its upper bound until a measured completion. A
+    process crash leaves the upper bound charged for the rolling window plus a
+    conservative in-flight margin. This ledger is a partition, never a wire meter.
+    """
+
+    def __init__(self, path, *, soft_bytes, hard_bytes):
+        if not 0 < soft_bytes < hard_bytes:
+            raise ValueError('invalid application transfer partition')
+        self.path = Path(path)
+        self.soft_bytes = soft_bytes
+        self.hard_bytes = hard_bytes
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self._connect() as conn:
+            conn.execute('CREATE TABLE IF NOT EXISTS app_transfers ('
+                         'id INTEGER PRIMARY KEY, charged_ms INTEGER NOT NULL, '
+                         'bytes INTEGER NOT NULL CHECK(bytes >= 0), complete INTEGER NOT NULL)')
+            conn.execute('CREATE INDEX IF NOT EXISTS app_transfers_clock ON app_transfers(charged_ms)')
+
+    @contextmanager
+    def _connect(self):
+        with closing(sqlite3.connect(self.path, timeout=5)) as conn, conn:
+            yield conn
+
+    def reserve(self, amount, *, priority='normal', now_ms=None, remaining_normal=None, sampled_ms=None):
+        now = int(time.time() * 1000) if now_ms is None else _ms(now_ms, 'now_ms')
+        amount = _measured_bytes(amount, 'request reservation')
+        if not amount:
+            raise ValueError('request reservation must be positive')
+        protective = priority in ('critical', 'emergency')
+        limit = self.hard_bytes if protective else self.soft_bytes
+        with self._connect() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            conn.execute('DELETE FROM app_transfers WHERE charged_ms < ?', (now - DAY_MS - 3_600_000,))
+            used, since_sample = conn.execute(
+                'SELECT COALESCE(SUM(bytes),0), COALESCE(SUM(CASE WHEN complete=0 OR charged_ms >= ? THEN bytes END),0) '
+                'FROM app_transfers WHERE charged_ms >= ? OR (complete=0 AND charged_ms >= ?)',
+                (sampled_ms if sampled_ms is not None else now, now - DAY_MS, now - DAY_MS - 3_600_000),
+            ).fetchone()
+            if used + amount > limit or (not protective and remaining_normal is not None
+                                         and since_sample + amount > remaining_normal):
+                raise RuntimeError('application_budget_restricted:transfer_reservation')
+            return conn.execute('INSERT INTO app_transfers(charged_ms,bytes,complete) VALUES(?,?,0)',
+                                (now, amount)).lastrowid
+
+    def finish(self, reservation, charged, *, now_ms=None):
+        now = int(time.time() * 1000) if now_ms is None else _ms(now_ms, 'now_ms')
+        charged = _measured_bytes(charged, 'completed transfer size')
+        if charged is None:
+            return
+        with self._connect() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            row = conn.execute('SELECT bytes, complete FROM app_transfers WHERE id=?', (reservation,)).fetchone()
+            if row is None or row[1] or charged > row[0]:
+                raise ValueError('invalid transfer completion')
+            conn.execute('UPDATE app_transfers SET charged_ms=max(charged_ms,?),bytes=?,complete=1 WHERE id=?',
+                         (now, charged, reservation))
+
+
 def unified_resource_summary(
     *,
     ledger_paths,
@@ -1183,7 +1245,23 @@ def unified_resource_summary(
     )
     reconciliation['json_scope'] = 'single_native_client_lifetime'
     reconciliation['sqlite_scope'] = 'combined_rest_within_window'
+    v4_checked = (v4_summary or {}).get('checked_ms')
+    local_issues = []
+    if type(v4_checked) is not int or not 0 <= now - v4_checked < 30_000:
+        local_issues.append('collector_rolling_sample_missing_or_stale')
+    if any(not Path(path).is_file() for path in (ledger_paths or ()) if path):
+        local_issues.append('expected_local_ledger_missing')
+    if native_direction_gaps:
+        local_issues.append('native_transfer_directions_incomplete')
+    if combined['unmeasured_directions']:
+        local_issues.append('source_direction_unknown')
+    if local_issues and combined['application_checkpoint_state'] == 'below_soft_checkpoint':
+        combined['application_checkpoint_state'] = 'unknown'
+    if local_issues:
+        for key in ('fraction_of_target', 'remaining_headroom_bytes', 'remaining_headroom_mb', 'remaining_headroom_mib'):
+            combined[key] = None
     combined.update({
+        'application_coverage_issues': local_issues,
         'window_ms': window_ms,
         'since_ms': since,
         'now_ms': now,
@@ -1195,7 +1273,7 @@ def unified_resource_summary(
         'native_unknown_transport_rx_bytes': native_unknown_rx,
         'native_unknown_transport_tx_bytes': native_unknown_tx,
         'native_direction_gaps': sorted(native_direction_gaps),
-        'coverage_complete': combined['coverage_complete'] and not native_direction_gaps,
+        'coverage_complete': combined['coverage_complete'] and not local_issues,
         'native_tx_bytes_total': total_native_tx,
         'by_source_transport': by_source_transport,
         'by_component': by_component,
