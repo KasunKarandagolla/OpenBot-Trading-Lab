@@ -106,3 +106,21 @@ class EligibilityTests(unittest.TestCase):
         self.fixtures['Recovery']['case_ms'] = self.clock + 1
         with self.assertRaisesRegex(ValueError, 'wrong clock or identity'):
             self.score()
+
+    def test_real_registry_requires_external_clock_pin(self):
+        harness.write_json(self.private / 'fixtures.json', self.fixtures)
+        with self.assertRaisesRegex(ValueError, 'independently supplied SHA-256 pin'):
+            harness.validate_fixtures(self.cases, self.private, False)
+
+    def test_pinned_clock_source_cannot_be_replaced_by_claim(self):
+        case = 'Example0'
+        source = self.artifact(self.private, 'source-clock.json', {'receipt_ms': self.clock + 200})
+        proof = self.artifact(self.private, 'clock-proof.json', {
+            'case': case, 'stage': 'case', 'clock_ms': self.clock,
+            'basis': 'original_receipt', 'reviewer': 'synthetic test', 'source': source, 'clock_field': 'receipt_ms',
+        })
+        with self.assertRaisesRegex(ValueError, 'source does not support the clock'):
+            harness._clock_proof(self.private, proof, case, 'case', self.clock)
+        approved = dict(self.fixtures[case], split='wrong')
+        with self.assertRaisesRegex(ValueError, 'wrong split or episode'):
+            harness._real_case_pin(self.private, case, self.cases[case], approved, {'fixture': approved})

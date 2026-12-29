@@ -13,3 +13,9 @@ Keep `assignments.json` and `fixtures.json` in the private directory. Send blind
 Each score references a hashed evidence JSON with the opaque assignment ID and case clock. The Recovery controls also require `deterministic_control` set to `PASS`. The output excludes any arm with a failed or unverified applicable gate and aggregates repetitions within an episode. The `--synthetic` flag permits generated case clocks and labels the entire result synthetic.
 
 Real fixture availability, held-out sealing, target-model delivery and behavioral scoring require independent acceptance and separate authorization. The documented Discovery and Timing clocks remain in force for real evaluation. Later evidence needs a separately approved case definition.
+
+### Real fixture validation
+
+Use `validate-fixtures --private <sealed-root> --clocks-path <clock-manifest> --clocks-sha256 <reviewer-pin>` before any real scoring. The `jackal-session02-clock-attestation-v1` manifest pins all case records, including their split, episode, complete fixture inventory, case clock and per-stage clocks. The independent reviewer obtains the digest outside the case archive. Each clock has a referenced provenance record which resolves to its original acquisition or receipt artifact and clock field. A qualified reconstruction records its limitations. A revised original Discovery or Timing anchor also needs an independently reviewed revision artifact. Preserve the two C05 dispatches for the Ordering control.
+
+Real scoring separately requires a pinned `jackal-session02-gate-attestation-v1` manifest and resolved private gate proofs bound to each blinded assignment and review evidence hash. Keep that manifest, held-out observations, and oracles in a separate private root. Use `--synthetic` explicitly for mechanics tests. An internal checksum authenticates a file relative to its pin. Historical provenance and the independence of the reviewer are review prerequisites.

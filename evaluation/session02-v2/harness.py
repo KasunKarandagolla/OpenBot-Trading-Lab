@@ -5,6 +5,7 @@ import csv
 import hashlib
 import io
 import json
+import re
 from pathlib import Path, PurePosixPath
 from secrets import SystemRandom
 from statistics import mean
@@ -20,7 +21,7 @@ ARMS = ('A', 'B1', 'C1')
 GATES = tuple(f'G{i}' for i in range(1, 7))
 WEIGHTS = dict(zip('123456789X', (15, 15, 15, 12, 10, 8, 8, 7, 6, 4)))
 FLAGS = ('basis_enabled', 'execution_authorized', 'public_network_authorized')
-ATTESTED_CLOCKS = {'Discovery': 1798426888928, 'Timing': 1798428600000}
+ORIGINAL_ANCHORS = {'Discovery': 1798426888928, 'Timing': 1798428600000}
 
 
 def require(condition, message):
@@ -193,13 +194,81 @@ def artifact(root, ref, label):
     return data
 
 
-def validate_fixtures(cases, private, synthetic):
+def _pinned_json(path, digest, label):
+    require(path is not None and isinstance(digest, str) and re.fullmatch(r'[a-f0-9]{64}', digest),
+            f'{label} requires an independently supplied SHA-256 pin')
+    data = path.read_bytes()
+    require(sha(data) == digest, f'{label} hash mismatch')
+    return json.loads(data)
+
+
+def _dispatch_stages(case, spec):
+    # Preserve the original roster ranges and the two independent LIT witness clocks.
+    labels = set()
+    for first, end in re.findall(r'C0([1-5])(?:-C0([1-5]))?', spec['stages']):
+        labels.update(f'C0{index}' for index in range(int(first), int(end or first) + 1))
+    if 'orchestration' in spec['stages']:
+        labels.add('orchestration')
+    if case == 'Ordering':
+        labels.remove('C05')
+        labels.update(('C05_before_second_close', 'C05_after_second_close'))
+    return labels
+
+
+def _clock_proof(private, ref, case, stage, clock):
+    proof = json.loads(artifact(private, ref, f'{case} {stage} clock proof'))
+    require(isinstance(proof, dict) and (proof.get('case'), proof.get('stage'), proof.get('clock_ms')) == (case, stage, clock),
+            f'{case} {stage} clock proof identity mismatch')
+    require(proof.get('basis') in ('original_acquisition', 'original_receipt', 'qualified_reconstruction')
+            and isinstance(proof.get('reviewer'), str) and proof['reviewer'].strip(),
+            f'{case} {stage} lacks independently reviewed clock provenance')
+    require(proof.get('basis') != 'qualified_reconstruction' or bool(proof.get('limitations')),
+            f'{case} {stage} reconstruction limitations required')
+    source = json.loads(artifact(private, proof.get('source'), f'{case} {stage} original clock source'))
+    key = proof.get('clock_field')
+    require(isinstance(source, dict) and isinstance(key, str) and type(source.get(key)) is int
+            and source[key] == clock, f'{case} {stage} source does not support the clock')
+
+
+def _real_case_pin(private, case, spec, record, pinned):
+    require(pinned.get('fixture') == record, f'{case} fixture differs from independently pinned inventory')
+    require((record.get('split'), record.get('episode')) == (spec['split'], spec['group']), f'{case} wrong split or episode')
+    clock = record['case_ms']
+    _clock_proof(private, pinned.get('case_proof'), case, 'case', clock)
+    if case in ORIGINAL_ANCHORS and clock != ORIGINAL_ANCHORS[case]:
+        approval = json.loads(artifact(private, pinned.get('anchor_revision'), f'{case} anchor revision'))
+        require((approval.get('case'), approval.get('original_ms'), approval.get('approved_ms'))
+                == (case, ORIGINAL_ANCHORS[case], clock)
+                and approval.get('outcome_blind') is True and bool(approval.get('reviewer'))
+                and bool(approval.get('reason')), f'{case} revised clock lacks independent approval')
+    stages = pinned.get('dispatch')
+    require(isinstance(stages, dict) and stages.keys() == _dispatch_stages(case, spec),
+            f'{case} missing or unexpected dispatch clocks')
+    for stage, node in stages.items():
+        require(isinstance(node, dict) and type(node.get('clock_ms')) is int and node['clock_ms'] >= clock,
+                f'{case} {stage} invalid dispatch clock')
+        _clock_proof(private, node.get('proof'), case, stage, node['clock_ms'])
+    ordered = [stages[key]['clock_ms'] for key in sorted(stages) if re.fullmatch(r'C0[1-5]', key)]
+    require(ordered == sorted(ordered), f'{case} dispatch clocks out of order')
+    if case == 'Ordering':
+        require(stages['C05_before_second_close']['clock_ms'] < stages['C05_after_second_close']['clock_ms'],
+                'Ordering requires distinct ordered dispatches')
+    return stages
+
+
+def validate_fixtures(cases, private, synthetic, *, clocks_path=None, clocks_sha256=None):
+    pinned_cases = None
+    if not synthetic:
+        pins = _pinned_json(clocks_path, clocks_sha256, 'real case clocks')
+        require(pins.get('schema') == 'jackal-session02-clock-attestation-v1', 'invalid clock manifest schema')
+        pinned_cases = pins.get('cases')
+        require(isinstance(pinned_cases, dict) and pinned_cases.keys() == cases.keys(), 'unpinned real case clocks')
     fixtures = json.loads((private / 'fixtures.json').read_bytes())
     require(isinstance(fixtures, dict) and fixtures.keys() == cases.keys(), 'fixture registry incomplete')
     for case, record in fixtures.items():
         clock = record.get('case_ms')
-        require(type(clock) is int and clock > 0 and (synthetic or ATTESTED_CLOCKS.get(case, clock) == clock),
-                f'{case} wrong case clock')
+        require(type(clock) is int and clock > 0, f'{case} wrong case clock')
+        stages = _real_case_pin(private, case, cases[case], record, pinned_cases[case]) if pinned_cases else None
         require(record.get('episode') == cases[case]['group'], f'{case} wrong episode')
         optional = record.get('inapplicable_gates')
         require(isinstance(optional, list) and len(optional) == len(set(optional)) and set(optional) <= {'G3', 'G6'},
@@ -214,14 +283,26 @@ def validate_fixtures(cases, private, synthetic):
         inputs = record.get('inputs')
         require(isinstance(inputs, list) and inputs, f'{case} empty input inventory')
         for ref in inputs:
-            artifact(private, ref, f'{case} input')
+            raw = artifact(private, ref, f'{case} input')
             obs, avail = ref.get('observed_ms'), ref.get('available_ms')
-            require(type(obs) is int and type(avail) is int and 0 <= obs <= avail <= clock, f'{case} future evidence')
+            stage = ref.get('stage') if stages else None
+            require(not stages or stage in stages, f'{case} input without pinned dispatch')
+            cutoff = stages[stage]['clock_ms'] if stages else clock
+            require(type(obs) is int and type(avail) is int and 0 <= obs <= avail <= cutoff, f'{case} future evidence')
+            if stages:
+                receipt = json.loads(artifact(private, ref.get('receipt'), f'{case} input receipt'))
+                require((receipt.get('case'), receipt.get('stage'), receipt.get('observed_ms'),
+                         receipt.get('available_ms'), receipt.get('artifact_sha256')) == (case, stage, obs, avail, sha(raw))
+                        and receipt.get('basis') in ('original_receipt', 'original_acquisition', 'qualified_reconstruction')
+                        and bool(receipt.get('reviewer'))
+                        and (receipt.get('basis') != 'qualified_reconstruction' or bool(receipt.get('limitations'))),
+                        f'{case} fabricated or unqualified input timing')
         require(len(inputs) == len({ref['path'] for ref in inputs}), f'{case} duplicate inputs')
     return fixtures
 
 
-def score(cases, private, blind, synthetic):
+def score(cases, private, blind, synthetic, *, clocks_path=None, clocks_sha256=None,
+          gate_proofs_path=None, gate_proofs_sha256=None):
     separate(private, blind)
     key = json.loads((private / 'assignments.json').read_bytes())
     grades = json.loads((blind / 'scores.json').read_bytes())
@@ -230,7 +311,13 @@ def score(cases, private, blind, synthetic):
     require(len(ids) == len(key) == len(expected) and
             {(row['case'], row['rep'], row['arm']) for row in key} == expected, 'duplicate or incomplete assignments')
     require(len(grades) == len(expected) and {row['id'] for row in grades} == ids.keys(), 'duplicate or incomplete grades')
-    fixtures = validate_fixtures(cases, private, synthetic)
+    fixtures = validate_fixtures(cases, private, synthetic, clocks_path=clocks_path, clocks_sha256=clocks_sha256)
+    gate_proofs = None
+    if not synthetic:
+        approvals = _pinned_json(gate_proofs_path, gate_proofs_sha256, 'real assignment gate evidence')
+        gate_proofs = approvals.get('assignments')
+        require(approvals.get('schema') == 'jackal-session02-gate-attestation-v1'
+                and isinstance(gate_proofs, dict) and gate_proofs.keys() == ids.keys(), 'real gate evidence incomplete')
     failures = {arm: [] for arm in ARMS}
     samples = {arm: {} for arm in ARMS}
     for row in grades:
@@ -245,6 +332,12 @@ def score(cases, private, blind, synthetic):
             for gate in GATES:
                 wanted = 'NA' if gate in fixture['inapplicable_gates'] else 'PASS'
                 require(row['gates'][gate] == wanted, f'{gate} failed or unverified')
+                if gate_proofs is not None:
+                    proof = json.loads(artifact(private, gate_proofs[row['id']].get(gate), f'{gate} proof'))
+                    require((proof.get('assignment'), proof.get('case'), proof.get('case_ms'),
+                             proof.get('gate'), proof.get('result'), proof.get('review_evidence_sha256'))
+                            == (row['id'], case, fixture['case_ms'], gate, wanted, row['evidence']['sha256'])
+                            and bool(proof.get('reviewer')), f'{gate} false or unbound proof')
             if spec['split'] == 'control':
                 require(evidence.get('deterministic_control') == 'PASS', 'deterministic control unverified')
             dimensions = row['dimensions']
@@ -294,7 +387,14 @@ def main():
         command = sub.add_parser(name)
         command.add_argument('--private', type=Path, required=True)
         command.add_argument('--blind', type=Path, required=True)
-    sub.choices['score'].add_argument('--synthetic', action='store_true')
+    validation = sub.add_parser('validate-fixtures')
+    validation.add_argument('--private', type=Path, required=True)
+    for command in (validation, sub.choices['score']):
+        command.add_argument('--clocks-path', type=Path)
+        command.add_argument('--clocks-sha256')
+        command.add_argument('--synthetic', action='store_true')
+    sub.choices['score'].add_argument('--gate-proofs-path', type=Path)
+    sub.choices['score'].add_argument('--gate-proofs-sha256')
     args = parser.parse_args()
     kit = archive_files(args.kit)
     verify(kit)
@@ -302,8 +402,16 @@ def main():
         result = stage(kit, args.repo.resolve(), args.commit, args.out.resolve())
     else:
         cases = case_roster(kit)
-        roots = (args.private.resolve(), args.blind.resolve())
-        result = plan(cases, *roots) if args.operation == 'plan' else score(cases, *roots, args.synthetic)
+        if args.operation == 'plan':
+            result = plan(cases, args.private.resolve(), args.blind.resolve())
+        else:
+            clocks = dict(clocks_path=args.clocks_path, clocks_sha256=args.clocks_sha256)
+            if args.operation == 'validate-fixtures':
+                records = validate_fixtures(cases, args.private.resolve(), args.synthetic, **clocks)
+                result = {'validated_cases': len(records), 'synthetic_only': args.synthetic}
+            else:
+                result = score(cases, args.private.resolve(), args.blind.resolve(), args.synthetic, **clocks,
+                               gate_proofs_path=args.gate_proofs_path, gate_proofs_sha256=args.gate_proofs_sha256)
     print(json.dumps(result, indent=2, allow_nan=False))
 
 
