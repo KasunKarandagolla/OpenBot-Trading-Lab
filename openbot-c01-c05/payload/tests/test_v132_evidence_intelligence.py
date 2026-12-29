@@ -299,26 +299,32 @@ class TestV132EvidenceIntelligence(unittest.TestCase):
         p2 = c012.assemble_static_prefix_prompt(['SKILL A', 'SCHEMA B'], {'run_id': 'r2'})
         self.assertEqual(p1['static_prefix_sha256'], p2['static_prefix_sha256'])
 
-        # Offline forward calibration across all 5 outcome states + intrabar ambiguity
+        # Close-only legacy OHLC cannot certify a path after the decision.
         scen = {'scenario_id': 's1', 'direction': 'long', 'entry_region': {'low': 100.0, 'high': 101.0}, 'invalidation': {'level': 98.0}, 'references': [{'level': 105.0}]}
-        # Never triggered
-        r_nt = fcal.evaluate_scenario_forward(scen, [{'close_ms': 2000, 'h': 104, 'l': 102, 'c': 103}], decision_ms=1000, horizon_end_ms=5000)
-        self.assertEqual(r_nt['outcome'], 'never_triggered')
-        # Triggered & developed favorably
-        r_fav = fcal.evaluate_scenario_forward(scen, [{'close_ms': 2000, 'h': 101.5, 'l': 100.2, 'c': 101.2}, {'close_ms': 3000, 'h': 106.0, 'l': 101.0, 'c': 105.5}], decision_ms=1000, horizon_end_ms=5000, slippage_rt_bps=15.0)
-        self.assertEqual(r_fav['outcome'], 'triggered_and_developed_favorable')
-        self.assertIsNone(r_fav['realized_pnl'])
-        # Triggered & invalidated
-        r_inv = fcal.evaluate_scenario_forward(scen, [{'close_ms': 2000, 'h': 101.0, 'l': 100.5, 'c': 100.8}, {'close_ms': 3000, 'h': 101.0, 'l': 97.5, 'c': 97.8}], decision_ms=1000, horizon_end_ms=5000)
-        self.assertEqual(r_inv['outcome'], 'triggered_and_invalidated')
-        # Intrabar ambiguity (entry and invalidation touched on same bar)
-        r_amb = fcal.evaluate_scenario_forward(scen, [{'close_ms': 2000, 'h': 101.0, 'l': 97.0, 'c': 99.0}], decision_ms=1000, horizon_end_ms=5000)
-        self.assertEqual(r_amb['outcome'], 'indeterminable_or_censored')
-        self.assertIn('intrabar_ambiguity', r_amb['reason'])
-        # Expired
-        scen_exp = {**scen, 'expiry_ms': 2500}
-        r_exp = fcal.evaluate_scenario_forward(scen_exp, [{'close_ms': 3000, 'h': 104, 'l': 102, 'c': 103}], decision_ms=1000, horizon_end_ms=5000)
-        self.assertEqual(r_exp['outcome'], 'expired')
+        old_row = {'close_ms': 2000, 'h': 104, 'l': 102, 'c': 103}
+        legacy = fcal.evaluate_scenario_forward(scen, [old_row], decision_ms=1000, horizon_end_ms=5000)
+        self.assertEqual(legacy['outcome'], 'indeterminable_or_censored')
+        self.assertIsNone(legacy['mfe_r'])
+
+        def evaluate(bars, scenario=scen, **friction):
+            return fcal.evaluate_scenario_forward(scenario, bars, decision_ms=1000, horizon_end_ms=3000, **friction)
+
+        def qualified(start, end, high, low, close):
+            return {'open_ms': start, 'close_ms': end, 'available_ms': end, 'o': close, 'h': high, 'l': low, 'c': close}
+
+        untouched = qualified(1000, 2000, 104, 102, 103)
+        trigger = qualified(1000, 2000, 101.5, 100.2, 101.2)
+        clear = qualified(2000, 3000, 106, 102, 105.5)
+        self.assertEqual(evaluate([untouched, clear])['outcome'], 'never_triggered')
+        favorable = evaluate([trigger, clear], slippage_rt_bps=15.0)
+        self.assertEqual(favorable['outcome'], 'triggered_and_developed_favorable')
+        self.assertIsNone(favorable['realized_pnl'])
+        self.assertIsNone(favorable['net_mfe_r_illustration'])
+        self.assertEqual(evaluate([trigger, qualified(2000, 3000, 101, 97.5, 97.8)])['outcome'], 'triggered_and_invalidated')
+        ambiguous = evaluate([qualified(1000, 2000, 101, 97, 99)])
+        self.assertEqual(ambiguous['outcome'], 'indeterminable_or_censored')
+        self.assertIn('intrabar_ambiguity', ambiguous['reason'])
+        self.assertEqual(evaluate([untouched, clear], {**scen, 'expiry_ms': 2000})['outcome'], 'expired')
 
     # ------------------------------------------------------------------
     # Row 15: Paired native-only vs specialist-available adjudication + counterexample

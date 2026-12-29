@@ -768,11 +768,18 @@ class TestWP4AndWP5IntelligenceAndReconciliation(unittest.TestCase):
             app.hub.ingest_funding_snapshot(
                 'ETHUSDT', last_funding_rate=0.0001, mark_price=1565.0, index_price=1565.0,
                 next_funding_time_ms=dec + 200_000, cadence_hours=8.0, cadence_source='fundingInfo',
-                observation_ms=dec + 200_000, available_ms=dec + 200_500,
+                observation_ms=dec + 199_000, available_ms=dec + 199_500,
             )
             app.hub.ingest_tick('ETHUSDT', last=1565.0, bid=1564.9, ask=1565.1, ts_ms=dec + 201_000)
             s_fund = app.step_tick(now_ms=dec + 201_000)
-            self.assertTrue(any(a['action'] == 'funding_accrued' for a in s_fund['actions']))
+            self.assertFalse(any(a['action'] == 'funding_accrued' for a in s_fund['actions']))
+            self.assertEqual(app.store.pending_funding_boundaries(dec + 201_000), {'ETHUSDT': [dec + 200_000]})
+            settled = app.reconcile_funding_settlements({'ETHUSDT': [{
+                'settlement_ts_ms': dec + 200_000, 'available_ms': dec + 200_500,
+                'rate_pct': 0.01, 'mark_price': 1565.0,
+            }]}, now_ms=dec + 201_000)
+            self.assertEqual(settled[0]['settlement_status'], 'verified_booked')
+            self.assertLess(settled[0]['funding_cost_usd'], 0)
 
             # 5. Price hits TP1 (1549.0 <= 1550.0) -> 50% PARTIAL_EXIT + MOVE_PROTECTION to breakeven_plus_fees!
             app.hub.ingest_tick('ETHUSDT', last=1549.0, bid=1548.9, ask=1549.1, ts_ms=dec + 300_000)
@@ -962,11 +969,11 @@ class TestRC6PreInstallCorrectivePatch(unittest.TestCase):
                 if fail_flag[0]:
                     raise OSError('simulated_binance_outage')
                 if path == '/fapi/v1/premiumIndex':
-                    return {'markPrice': '49000.0', 'indexPrice': '49001.0', 'lastFundingRate': '0.0001', 'nextFundingTime': dec + 3_600_000, 'time': dec + 60_000}
+                    return {'markPrice': '49000.0', 'indexPrice': '49001.0', 'lastFundingRate': '0.0001', 'nextFundingTime': dec + 3_600_000, 'time': dec + 35_000}
                 if path == '/fapi/v1/fundingInfo':
                     return [{'symbol': 'BTCUSDT', 'fundingIntervalHours': 8}]
                 if path == '/fapi/v1/ticker/bookTicker':
-                    return {'symbol': params['symbol'], 'bidPrice': '49000.0', 'askPrice': '49001.0', 'time': dec + 60_000}
+                    return {'symbol': params['symbol'], 'bidPrice': '49000.0', 'askPrice': '49001.0', 'time': dec + 35_000}
                 return []
 
             mock_cli = mock.MagicMock()

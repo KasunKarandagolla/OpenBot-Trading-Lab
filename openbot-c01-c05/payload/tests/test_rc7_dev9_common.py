@@ -8,6 +8,7 @@ import pytest
 
 from test_rc7_s1_wp1_simulation import _list_events, _make_wld_short_plan, _seed_open_position
 from c05_runtime import C05Runtime, SharedEvidenceHub, store_mod
+from c05_worker import C05WorkerLoop
 from collector_v4 import CollectorV4Reader
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
@@ -65,6 +66,46 @@ def test_funding_refresh_replaces_snapshot_and_malformed_does_not_renew(tmp_path
     restored = SharedEvidenceHub(funding_info_cache_path=cache)
     assert restored.funding_cadence('TESTUSDT')[1] == 'unverified_omitted_from_fundingInfo'
     assert restored.funding_cadence('TESTUSDT', now_ms=now + 13 * 3_600_000)[1] == 'unverified_stale_fundingInfo'
+
+
+def test_settlement_endpoint_requires_venue_symbol_boundary_rate_and_mark():
+    hub = SharedEvidenceHub(native_client=object())
+    boundary = 1_800_000_000_000
+    rows = [
+        {'symbol': 'TESTUSDT', 'fundingTime': boundary, 'fundingRate': '0', 'markPrice': '100'},
+        {'symbol': 'OTHERUSDT', 'fundingTime': boundary, 'fundingRate': '0.01', 'markPrice': '50'},
+        {'symbol': 'TESTUSDT', 'fundingTime': boundary + 1, 'fundingRate': '0.01'},
+    ]
+    with patch.object(hub, '_native_get', return_value=rows) as fetch:
+        result = hub.fetch_settled_funding('TESTUSDT', [boundary, boundary + 1], now_ms=boundary + 100)
+    assert fetch.call_args.args[0] == '/fapi/v1/fundingRate'
+    assert result == [{'settlement_ts_ms': boundary, 'rate_pct': 0.0, 'mark_price': 100.0,
+                       'available_ms': boundary + 100, 'source': 'binance_fapi_fundingRate'}]
+
+
+def test_worker_checkpoint_shares_research_usage_and_keeps_protective_capacity(tmp_path):
+    from shared_evidence import DailyBandwidthLedger
+
+    now = 1_800_000_000_000
+    research = DailyBandwidthLedger(tmp_path / 'state' / 'bandwidth_ledger.sqlite3')
+    research.record_bytes('native', 100_000_000, bytes_tx=1, ts_ms=now)
+    app = C05Runtime(tmp_path / 'c05' / 'runtime.sqlite', native_client=object(),
+                     bandwidth_ledger_path=tmp_path / 'c05' / 'bandwidth_ledger.sqlite3')
+    app.hub.bandwidth_ledger.record_bytes('native', 21_000_000, bytes_tx=1, ts_ms=now)
+    worker = C05WorkerLoop(app, enable_public_network=True, enable_ws=False)
+    try:
+        worker._refresh_application_checkpoint(now)
+        assert worker._application_checkpoint == 'soft_exceeded'
+        with pytest.raises(RuntimeError, match='application_budget_restricted'):
+            worker._application_budget_admission('/fapi/v1/ticker/bookTicker', 'normal')
+        worker._application_budget_admission('/fapi/v1/ticker/bookTicker', 'critical')
+        with pytest.raises(RuntimeError, match='application_budget_restricted'):
+            worker._application_budget_admission('/fapi/v1/fundingRate', 'critical')
+        research.record_bytes('native', 1, bytes_tx=1, ts_ms=now + 86_400_001)
+        worker._refresh_application_checkpoint(now + 86_400_001)
+        assert worker._application_checkpoint == 'below_soft_checkpoint'
+    finally:
+        worker.close()
 
 
 @pytest.mark.parametrize('rate', [0.1, 0.0, -0.1])

@@ -582,7 +582,7 @@ class C04Workspace:
             )
             period=a.get('period')
             lim=int(a.get('limit',48))
-            rec=_acq.positioning(self.native_client,sym,kind,eff_as_of,limit=lim,period=period,start_ms=a.get('start_ms'))
+            rec=_acq.positioning(self.native_client,sym,kind,eff_as_of,limit=lim,period=period,start_ms=a.get('start_ms'),clock_ms=self._now_ms)
             obs_ms=(rec.get('timing') or {}).get('observation_end_ms') or rec.get('retrieved_ms') or self._now_ms()
             # Optionally pair indicative premiumIndex + fundingInfo cadence so _reconcile_funding succeeds directly.
             snap=None;settled=None
@@ -617,7 +617,7 @@ class C04Workspace:
             import c03_acquisition as _acq
             sym=a['symbol']
             tiers=tuple(float(x) for x in (a.get('notionals_usd') if a.get('notionals_usd') is not None else (10000.0,100000.0)))
-            res=_acq.native_l2_depth_snapshot(self.native_client,sym,limit=int(a.get('limit',100)),notionals_usd=tiers,operating_size_usd=float(a['operating_size_usd']) if a.get('operating_size_usd') is not None else None,cutoff_ms=self.context['source_cutoff_ms'])
+            res=_acq.native_l2_depth_snapshot(self.native_client,sym,limit=int(a.get('limit',100)),notionals_usd=tiers,operating_size_usd=float(a['operating_size_usd']) if a.get('operating_size_usd') is not None else None,cutoff_ms=self.context['source_cutoff_ms'],clock=lambda:self._now_ms()/1000)
             obs_ms=res.get('observed_ms') or self._now_ms()
             row=dict(res,depth_status=res.get('status'),status='evaluated' if res.get('status')=='measured' else ('invalid' if res.get('status')=='invalid' else 'unavailable'))
             obj,entry,tinfo=self._register_live_artifact([row],'native_l2_depth',symbol=sym,observed_ms=obs_ms,available_ms=obs_ms,extra_prov={'limit':int(a.get('limit',100))},allow_clock_advance=True)

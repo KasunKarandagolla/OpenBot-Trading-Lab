@@ -247,6 +247,7 @@ CREATE TABLE IF NOT EXISTS events (
     payload_json TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_events_plan ON events(plan_id, ts_ms);
+CREATE INDEX IF NOT EXISTS idx_events_position_type ON events(position_id, event_type, ts_ms);
 
 CREATE TABLE IF NOT EXISTS portfolio_reservations (
     reservation_id TEXT PRIMARY KEY,
@@ -2117,6 +2118,22 @@ class C05StateStore:
         }
 
     # --- Positions & idempotent shadow event application ---
+    def pending_funding_boundaries(self, now_ms: int) -> Dict[str, List[int]]:
+        """Find the oldest retained due boundaries without a booked settlement."""
+        with self._ro() as conn:
+            rows = conn.execute(
+                "SELECT DISTINCT p.symbol,e.ts_ms FROM positions p JOIN events e ON e.position_id=p.position_id "
+                "WHERE e.event_type='SIM_FUNDING_EXPECTED' AND e.ts_ms>? AND e.ts_ms<=? "
+                "AND NOT EXISTS (SELECT 1 FROM events booked "
+                "WHERE booked.event_id='fund:'||p.position_id||':'||e.ts_ms) "
+                'ORDER BY e.ts_ms,p.symbol LIMIT 256',
+                (max(0, now_ms - 30 * 86_400_000), now_ms),
+            ).fetchall()
+        pending: Dict[str, List[int]] = {}
+        for row in rows:
+            pending.setdefault(row['symbol'], []).append(row['ts_ms'])
+        return pending
+
     def read_plan_lifecycle(self, plan_id: str, *, max_events: int = 256) -> Dict[str, Any]:
         """Project existing lifecycle records with provenance and explicit gaps."""
         if type(max_events) is not int or not 1 <= max_events <= 1024:

@@ -759,6 +759,7 @@ class CollectorV4Reader:
         for slot_key in sorted(by_slot.keys()):
             group = by_slot[slot_key]
             distinct_boots = {g["boot_id"] for g in group}
+            repeated_partitions = len({(g["shard"], g["boot_id"], g["part"]) for g in group}) > len(distinct_boots)
             if len(distinct_boots) > 1:
                 has_overlap = True
                 overlap_boots.update(distinct_boots)
@@ -788,11 +789,19 @@ class CollectorV4Reader:
                     for g in group:
                         g["cross_boot_overlap"] = True
                         g["overlapping_boot_ids"] = sorted(distinct_boots)
+                        g["physical_partition_conflict"] = repeated_partitions
                         out.append(g)
             else:
-                for g in group:
+                retained = group
+                if repeated_partitions and deduplicate_boots:
+                    winner = max(group, key=lambda row: (not row["retrieved_after_cutoff"],
+                                                         row["availability_known"], row["revision"],
+                                                         -row["shard"], -row["part"]))
+                    retained = [winner]
+                    dropped += len(group) - 1
+                for g in retained:
                     g["cross_boot_overlap"] = False
-                    g["physical_partition_conflict"] = len(group) > 1
+                    g["physical_partition_conflict"] = repeated_partitions
                     out.append(g)
         return out, has_overlap, sorted(overlap_boots), dropped
 
@@ -965,9 +974,25 @@ class CollectorV4Reader:
             item["profile_available"] = prof_avail
             item["levels_blob_bytes"] = len(blob) if blob is not None else 0
             if decode_levels and prof_avail and blob is not None:
+                item["_levels_blob"] = blob
+            decoded.append(item)
+
+        selected, superseded_dropped = self._select_highest_revisions(decoded)
+        final_rows, cross_boot_overlap, overlap_boots, overlap_dropped = self._handle_cross_boot_overlap(
+            selected, active_boot_by_shard=active_boot_by_shard, deduplicate_boots=deduplicate_boots
+        )
+        truncated = scan_truncated or len(final_rows) > cap
+        final_rows = final_rows[:cap]
+        for item in final_rows:
+            blob = item.pop("_levels_blob", None)
+            if blob is not None:
                 ps = item["price_scale"]
                 qs = item["qty_scale"]
-                raw_levels = decode_levels_compact(blob, max_levels=self.max_levels_per_row)
+                try:
+                    raw_levels = decode_levels_compact(blob, max_levels=self.max_levels_per_row)
+                except CollectorV4Error:
+                    item.update(quality="quarantined", profile_available=False, decode_status="invalid_levels")
+                    continue
                 item["levels_raw"] = raw_levels
                 item["levels"] = [
                     {
@@ -982,14 +1007,6 @@ class CollectorV4Reader:
                     }
                     for p_u, b_u, s_u, cnt in raw_levels
                 ]
-            decoded.append(item)
-
-        selected, superseded_dropped = self._select_highest_revisions(decoded)
-        final_rows, cross_boot_overlap, overlap_boots, overlap_dropped = self._handle_cross_boot_overlap(
-            selected, active_boot_by_shard=active_boot_by_shard, deduplicate_boots=deduplicate_boots
-        )
-        truncated = scan_truncated or len(final_rows) > cap
-        final_rows = final_rows[:cap]
         return {
             "lane": lane,
             "symbol": symbol,

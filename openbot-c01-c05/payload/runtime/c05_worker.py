@@ -1509,6 +1509,11 @@ class C05WorkerLoop:
         self._last_recovery_retry_ms: int = 0
         self._last_funding_refresh_ms: int = 0
         self._last_funding_attempt_ms: int = 0
+        self._last_settlement_check_ms: Optional[int] = None
+        self._application_sample_ms: Optional[int] = None
+        self._application_checkpoint = 'unknown'
+        if self.enable_public_network and self.runtime.hub.bandwidth_ledger is not None:
+            self.runtime.hub.application_budget_gate = self._application_budget_admission
         self._last_premium_index_ms: int = 0
         self._last_premium_index_attempt_ms: int = 0
         self._last_rest_fallback_ms: Dict[str, int] = {}
@@ -3581,6 +3586,37 @@ class C05WorkerLoop:
         self._acq_backoff[key] = cur
         return cur
 
+    def _application_budget_admission(self, path, priority):
+        """Apply the latest common measured checkpoint while preserving protective REST capacity."""
+        if self._application_checkpoint == 'below_soft_checkpoint' or self._application_checkpoint == 'unknown':
+            return
+        protective = priority in ('critical', 'emergency') and path in (
+            '/fapi/v1/ticker/bookTicker', '/fapi/v1/premiumIndex', '/fapi/v1/depth',
+        )
+        if not protective:
+            raise RuntimeError(f'application_budget_restricted:{self._application_checkpoint}')
+
+    def _refresh_application_checkpoint(self, now):
+        hub = self.runtime.hub
+        ledger = hub.bandwidth_ledger
+        if ledger is None or (self._application_sample_ms is not None and 0 <= now - self._application_sample_ms < 30_000):
+            return
+        self._application_sample_ms = now
+        try:
+            hub.flush_bandwidth(ts_ms=now)
+            collector_summary = None
+            if hub.collector_v4_path is not None and hub.collector_v4_path.is_file():
+                from collector_v4 import CollectorV4Reader
+                collector_summary = CollectorV4Reader(hub.collector_v4_path).bandwidth_summary(now_ms=now)
+            paths = (ledger.path, Path(ledger.path).parent.parent / 'state' / 'bandwidth_ledger.sqlite3')
+            observed = se.unified_resource_summary(ledger_paths=paths, v4_summary=collector_summary, now_ms=now)
+            state = observed['application_checkpoint_state']
+            if state != 'unknown':
+                self._application_checkpoint = state
+        except (OSError, sqlite3.Error, ValueError, RuntimeError):
+            # Keep a prior restriction across transient measurement failures.
+            return
+
     def _poll_with_priority(self, fn, symbols: List[str], *, open_pos_syms: set, **kwargs) -> Dict[str, Any]:
         """Execute a native hub poll separating open-position critical protection from normal polling (RC6-V02).
 
@@ -3758,6 +3794,8 @@ class C05WorkerLoop:
                         acq_info['cache_warmup']['symbols'].append(f'{bsym}:{blane}:{cw_res.get("status")}:{ing}')
 
         if self.enable_public_network and self.runtime.hub.native_client is not None:
+            self._refresh_application_checkpoint(now)
+            acq_info['application_checkpoint_state'] = self._application_checkpoint
             open_positions = self.runtime.store.list_positions(status='OPEN')
             open_pos_syms = {p['symbol'] for p in open_positions}
             working_order_syms = {
@@ -3772,6 +3810,7 @@ class C05WorkerLoop:
             normal_budget_low = bool(
                 b_stat_pre.get('normal_exhausted') is True
                 or b_stat_pre.get('stopped') is True
+                or self._application_checkpoint in ('soft_exceeded', 'hard_exceeded')
                 or (type(norm_rem_pre) is int and norm_rem_pre <= 45)
             )
             # WP03: Strictly prioritize open-position protection & working orders; use endpoint-minimal
@@ -4226,6 +4265,25 @@ class C05WorkerLoop:
         now_eval = store_mod._now_ms() if fixed_now is None else fixed_now
         self._last_tick_now_ms = now_eval
         t1 = self.runtime.step_tick(now_ms=now_eval, auto_consult_wakes=False)
+        if (self.enable_public_network and self.runtime.hub.native_client is not None
+                and (self._last_settlement_check_ms is None or now_eval - self._last_settlement_check_ms >= 60_000)):
+            self._last_settlement_check_ms = now_eval
+            pending = self.runtime.store.pending_funding_boundaries(now_eval)
+            eligible = [symbol for symbol in pending if self._acq_can_attempt(f'settlement:{symbol}', now_eval)]
+            for symbol in eligible[:4]:
+                try:
+                    rows = self.runtime.hub.fetch_settled_funding(symbol, pending[symbol], now_ms=fixed_now)
+                    settled_now = store_mod._now_ms() if fixed_now is None else fixed_now
+                    outcomes = self.runtime.reconcile_funding_settlements({symbol: rows}, now_ms=settled_now)
+                    settled = [item for item in outcomes if item['status'] == 'accrued']
+                    if settled:
+                        acq_info.setdefault('funding_settlements', []).extend(settled)
+                except Exception as exc:
+                    acq_info.setdefault('funding_settlement_errors', []).append(
+                        {'symbol': symbol, 'category': type(exc).__name__})
+                    settled = []
+                self._acq_record_attempt(f'settlement:{symbol}', now_eval, ok=bool(settled),
+                                         base_backoff_ms=60_000, max_backoff_ms=600_000)
         t1_actions = t1.get('actions') or []
 
         # §38 / §39 / WP6: log and persist compact material decision evidence (suppressing unchanged tick spam)
@@ -4929,7 +4987,7 @@ def _read_worker_status(args: argparse.Namespace) -> Dict[str, Any]:
                 metered_rolling_24h_bytes=args.metered_rolling_24h_bytes,
             )
             out['qualification_resource_guard']['unavailable_inputs'] = unavailable_inputs
-        if args.plan_id is not None:
+        if getattr(args, 'plan_id', None) is not None:
             out['plan_lifecycle'] = worker.runtime.store.read_plan_lifecycle(args.plan_id)
         return out
 

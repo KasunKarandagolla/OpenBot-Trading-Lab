@@ -182,6 +182,9 @@ class SharedEvidenceHub:
         """Invoke native_client.get forwarding priority when supported (RC6-V02), compatible with legacy/mock clients."""
         if self.native_client is None:
             raise RuntimeError('native_client_not_configured')
+        gate = getattr(self, 'application_budget_gate', None)
+        if gate is not None:
+            gate(path, priority)
         prev_ts = getattr(self._transfer_ctx, 'ts_ms', None)
         if ts_ms is not None:
             self._transfer_ctx.ts_ms = int(ts_ms)
@@ -1677,6 +1680,35 @@ class SharedEvidenceHub:
         with self._lock:
             f = self._funding_state.get(symbol)
             return copy.deepcopy(f) if f else None
+
+    def fetch_settled_funding(self, symbol, boundaries, *, now_ms=None):
+        """Use the settled funding endpoint for known due boundaries only."""
+        wanted = set(sorted(boundaries)[:100])
+        if not wanted:
+            return []
+        start = store_mod._now_ms() if now_ms is None else now_ms
+        path = '/fapi/v1/fundingRate'
+        try:
+            rows = self._native_get(path, {'symbol': symbol, 'startTime': min(wanted),
+                                          'endTime': max(wanted), 'limit': 100},
+                                    tag='c05_settled_funding', ts_ms=start)
+            completed = store_mod._now_ms() if now_ms is None else now_ms
+            if not isinstance(rows, list):
+                raise ValueError('invalid_settled_funding_payload')
+            results = []
+            for row in rows:
+                if not isinstance(row, dict) or row.get('symbol') != symbol:
+                    continue
+                boundary = row.get('fundingTime')
+                rate = self._rest_field_number(row.get('fundingRate'))
+                mark = self._rest_field_number(row.get('markPrice'), positive=True)
+                if type(boundary) is int and boundary in wanted and rate is not None and mark is not None:
+                    results.append({'settlement_ts_ms': boundary, 'rate_pct': rate * 100.0,
+                                    'mark_price': mark, 'available_ms': completed,
+                                    'source': 'binance_fapi_fundingRate'})
+            return results
+        finally:
+            self._sync_native_bandwidth(ts_ms=now_ms, note='c05_settled_funding')
 
     def ingest_v4_metrics(
         self,
@@ -6794,6 +6826,7 @@ class C05Runtime:
                     rate_pct=event['rate_pct'], mark_price=event['mark_price'],
                     cadence_hours=event.get('cadence_hours'), cadence_source=event.get('cadence_source'),
                     available_ms=event.get('available_ms', boundary),
+                    source=event.get('source'),
                 ))
         return outcomes
 

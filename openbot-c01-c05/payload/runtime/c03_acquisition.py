@@ -1576,8 +1576,10 @@ def positioning_watermark(rows, kind):
     return max(stamps) if stamps else None
 
 
-def positioning(client, symbol, kind, cutoff_ms, limit=100, period=None, start_ms=None):
+def positioning(client, symbol, kind, cutoff_ms, limit=100, period=None, start_ms=None, *, clock_ms=None):
     """Explicit read-only positioning histories or live OI snapshot at cutoff."""
+    if clock_ms is None:
+        clock_ms = lambda: int(time.time() * 1000)
     if not valid_symbol(symbol):
         raise ValueError('invalid symbol')
     core._integer(cutoff_ms, 'cutoff_ms', 0)
@@ -1591,7 +1593,7 @@ def positioning(client, symbol, kind, cutoff_ms, limit=100, period=None, start_m
         from shared_evidence import timing as _timing
         if callable(getattr(client, 'pop_cache_meta', None)):
             client.pop_cache_meta()  # oi_live is never deduped; drain for hygiene
-        _retrieved = int(time.time() * 1000)
+        _retrieved = clock_ms()
         return {
             'kind': kind, 'symbol': symbol, 'source': 'Binance USD-M public REST', 'path': path,
             'params': {'symbol': symbol}, 'retrieved_ms': _retrieved, 'retrieved_from_cache': False, 'cutoff_ms': cutoff_ms,
@@ -1621,7 +1623,7 @@ def positioning(client, symbol, kind, cutoff_ms, limit=100, period=None, start_m
     if len({int(r[key]) for r in rows}) != len(rows):
         raise ValueError('duplicate observation times')
     from shared_evidence import timing as _timing
-    _now = int(time.time() * 1000)
+    _now = clock_ms()
     # A dedup hit must carry the ORIGINAL fetch time as availability, not
     # the hit time; eligibility is judged at the original availability.
     _cache_meta = client.pop_cache_meta() if callable(getattr(client, 'pop_cache_meta', None)) else None

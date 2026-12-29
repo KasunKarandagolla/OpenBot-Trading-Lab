@@ -483,6 +483,7 @@ class ShadowExecutionEngine:
         cadence_hours: Optional[float] = None,
         cadence_source: Optional[str] = None,
         available_ms: Optional[int] = None,
+        source: Optional[str] = None,
         epistemic_class: str = 'hypothetical_simulated_execution',
     ) -> Dict[str, Any]:
         """Book a supplied, qualified settlement once using boundary-time quantity."""
@@ -522,6 +523,7 @@ class ShadowExecutionEngine:
                 'mark_price': mark_price, 'funding_cost_usd': funding_cost_usd, 'boundary_qty': qty,
                 'settlement_status': 'verified_zero_booked' if rate_pct == 0 else 'verified_booked',
                 'available_ms': available_ms,
+                'settlement_source': source or 'caller_qualified_settlement',
             }
             conn.execute(
                 'INSERT INTO events(event_id,plan_id,position_id,ts_ms,event_type,epistemic_class,payload_json) '

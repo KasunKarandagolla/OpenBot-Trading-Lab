@@ -161,10 +161,10 @@ class FinalReleaseCorrectionsTests(unittest.TestCase):
                                             next_funding_time_ms=dec + 3600_000, observation_ms=dec, available_ms=dec + 500)
             app.hub.ingest_funding_snapshot('ETHUSDT', last_funding_rate=0.0001, mark_price=2000.0,
                                             next_funding_time_ms=dec + 3600_000, observation_ms=dec, available_ms=dec + 500)
-            self.assertEqual(app.hub.funding_cadence('SOLUSDT'), (4.0, 'verified_from_fundingInfo'))
-            self.assertEqual(app.hub.funding_cadence('ETHUSDT'), (None, 'unverified_omitted_from_fundingInfo'))
+            self.assertEqual(app.hub.funding_cadence('SOLUSDT', now_ms=dec), (4.0, 'verified_from_fundingInfo'))
+            self.assertEqual(app.hub.funding_cadence('ETHUSDT', now_ms=dec), (None, 'unverified_omitted_from_fundingInfo'))
             self.assertEqual(
-                app.hub.funding_cadence('ETHUSDT', allow_documented_exchange_default=True),
+                app.hub.funding_cadence('ETHUSDT', allow_documented_exchange_default=True, now_ms=dec),
                 (8.0, 'documented_exchange_default_unverified'),
             )
 

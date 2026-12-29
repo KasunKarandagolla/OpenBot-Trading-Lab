@@ -251,10 +251,18 @@ class P06AOperationalIntegrationTests(unittest.TestCase):
                 app.hub.ingest_funding_snapshot(
                     'SOLUSDT', last_funding_rate=0.0001, mark_price=102.0,
                     next_funding_time_ms=dec + 4000, cadence_hours=8.0,
+                    observation_ms=dec + 3500, available_ms=dec + 3500,
                 )
                 app.hub.ingest_tick('SOLUSDT', last=102.0, observation_ms=dec + 4000, available_ms=dec + 4000)
                 r_fund = worker.run_once(now_ms=dec + 4000)
-                self.assertTrue(any(a['action'] == 'funding_accrued' for a in r_fund['tier1_actions']))
+                self.assertFalse(any(a['action'] == 'funding_accrued' for a in r_fund['tier1_actions']))
+                self.assertEqual(app.store.pending_funding_boundaries(dec + 4000), {'SOLUSDT': [dec + 4000]})
+                settled = app.reconcile_funding_settlements({'SOLUSDT': [{
+                    'settlement_ts_ms': dec + 4000, 'available_ms': dec + 4100,
+                    'rate_pct': 0.01, 'mark_price': 102.0,
+                }]}, now_ms=dec + 4100)
+                self.assertEqual(settled[0]['settlement_status'], 'verified_booked')
+                self.assertGreater(settled[0]['funding_cost_usd'], 0)
                 app.hub.ingest_tick('SOLUSDT', last=108.5, observation_ms=dec + 5000, available_ms=dec + 5000)
                 r_tgt = worker.run_once(now_ms=dec + 5000)
                 self.assertTrue(any(a['action'] == 'target_exit' for a in r_tgt['tier1_actions']))

@@ -30,6 +30,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 RUNTIME = Path(__file__).resolve().parents[1] / 'runtime'
@@ -293,11 +294,12 @@ class TestRC7Session01Reliability(unittest.TestCase):
             fetched_ms=t0 - 60_000, ttl_s=12 * 3600,
             source='binance_fapi_fundingInfo', cache_key='funding_info',
         )
-        hub_fi = rt_mod.SharedEvidenceHub(
-            funding_info_cache_path=self.td / 'c05' / 'funding_info_cache.json',
-            market_cache_path=mc_p,
-        )
-        cad_h, cad_src = hub_fi.funding_cadence('HOMEUSDT')
+        with patch.object(mc_mod, '_now_ms', return_value=t0):
+            hub_fi = rt_mod.SharedEvidenceHub(
+                funding_info_cache_path=self.td / 'c05' / 'funding_info_cache.json',
+                market_cache_path=mc_p,
+            )
+            cad_h, cad_src = hub_fi.funding_cadence('HOMEUSDT', now_ms=t0)
         self.assertEqual(cad_h, 4.0)
         self.assertEqual(cad_src, 'verified_from_fundingInfo')
 

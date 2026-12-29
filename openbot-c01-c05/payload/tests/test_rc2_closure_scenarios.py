@@ -818,10 +818,10 @@ class ScenarioGCrossWorkstreamIntegrationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             app = rt.C05Runtime(Path(td) / 'c05.sqlite3')
             app.hub.ingest_funding_info([{'symbol': 'SOLUSDT', 'fundingIntervalHours': 4}], fetched_ms=1_800_000_000_000)
-            self.assertEqual(app.hub.funding_cadence('SOLUSDT'), (4.0, 'verified_from_fundingInfo'))
-            self.assertEqual(app.hub.funding_cadence('ETHUSDT'), (None, 'unverified_omitted_from_fundingInfo'))
+            self.assertEqual(app.hub.funding_cadence('SOLUSDT', now_ms=1_800_000_000_000), (4.0, 'verified_from_fundingInfo'))
+            self.assertEqual(app.hub.funding_cadence('ETHUSDT', now_ms=1_800_000_000_000), (None, 'unverified_omitted_from_fundingInfo'))
             self.assertEqual(
-                app.hub.funding_cadence('ETHUSDT', allow_documented_exchange_default=True),
+                app.hub.funding_cadence('ETHUSDT', allow_documented_exchange_default=True, now_ms=1_800_000_000_000),
                 (8.0, 'documented_exchange_default_unverified'),
             )
 
