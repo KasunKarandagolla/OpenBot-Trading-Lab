@@ -30,6 +30,17 @@ use std::{
     path::{Path, PathBuf},
 };
 
+fn decode_day_field<T>(
+    row: &rusqlite::Row<'_>,
+    column: usize,
+    decode: impl FnOnce(rusqlite::types::ValueRef<'_>) -> Result<T>,
+) -> rusqlite::Result<T> {
+    let value = row.get_ref(column)?;
+    decode(value).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(column, value.data_type(), error.into())
+    })
+}
+
 pub const SCHEMA_VERSION: &str = "4";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1154,7 +1165,7 @@ impl PluginDb {
                     self.load_day_rows("benchmark", shard, &boot_bytes, &symbol, day_ms, day_end)?;
                 let p_mins: u32 = prof_rows.iter().map(|r| r.observed_minutes).sum();
                 let b_mins: u32 = bench_rows.iter().map(|r| r.observed_minutes).sum();
-                if b_mins > p_mins && bench_rows.iter().all(|r| r.profile_available) {
+                if b_mins > p_mins && bench_rows.iter().all(|r| r.profile_available || r.verified_zero_activity) {
                     (bl, bench_rows)
                 } else {
                     (source_lane, prof_rows)
@@ -1185,27 +1196,36 @@ impl PluginDb {
                 (0u128, 0u128, 0u128, 0u64, 0u32, 0u64);
             let mut avail = true;
             let mut contiguous = true;
-            let first = &rows[0];
+            let grid = &rows[0];
             let last = &rows[rows.len() - 1];
+            let first_trade = rows.iter().find(|r| !r.verified_zero_activity);
+            let first = first_trade.unwrap_or(grid);
+            let last_trade = rows.iter().rev().find(|r| !r.verified_zero_activity).unwrap_or(last);
             let (mut high, mut low) = (first.high, first.low);
             let mut prev_end = day_ms;
             let mut prev_id: Option<u64> = None;
             let mut mixed_grid = false;
             for r in &rows {
-                if r.price_scale != first.price_scale
-                    || r.qty_scale != first.qty_scale
-                    || r.tick_units != first.tick_units
+                if r.price_scale != grid.price_scale
+                    || r.qty_scale != grid.qty_scale
+                    || r.tick_units != grid.tick_units
                 {
                     mixed_grid = true;
                     break;
                 }
-                if r.start_ms != prev_end
-                    || r.quality != QualityStatus::ObservedContiguous
+                if r.start_ms != prev_end || r.observed_minutes as u64 * MINUTE_MS != r.interval_ms {
+                    contiguous = false;
+                }
+                prev_end = r.start_ms + r.interval_ms;
+                obs_mins = obs_mins.checked_add(r.observed_minutes).context("daily minutes overflow")?;
+                if r.verified_zero_activity && r.quality == QualityStatus::VerifiedZeroTrade {
+                    continue;
+                }
+                if r.quality != QualityStatus::ObservedContiguous
                     || prev_id.is_some_and(|p| p.checked_add(1) != Some(r.first_id))
                 {
                     contiguous = false;
                 }
-                prev_end = r.start_ms + r.interval_ms;
                 prev_id = Some(r.last_id);
                 high = high.max(r.high);
                 low = low.min(r.low);
@@ -1213,7 +1233,6 @@ impl PluginDb {
                 sell = sell.checked_add(r.sell).context("daily sell overflow")?;
                 quote = quote.checked_add(r.quote).context("daily quote overflow")?;
                 count = count.checked_add(r.count).context("daily count overflow")?;
-                obs_mins = obs_mins.checked_add(r.observed_minutes).context("daily minutes overflow")?;
                 off_tick = off_tick.checked_add(r.off_order_tick_count).context("daily off_tick overflow")?;
                 avail &= r.profile_available;
                 if avail {
@@ -1235,7 +1254,9 @@ impl PluginDb {
             } else {
                 None
             };
-            let q = if contiguous {
+            let q = if contiguous && first_trade.is_none() {
+                QualityStatus::VerifiedZeroTrade
+            } else if contiguous {
                 QualityStatus::ObservedContiguous
             } else {
                 QualityStatus::Partial
@@ -1249,7 +1270,7 @@ impl PluginDb {
                     open_ms, close_ms, buy_u, sell_u, quote_u, agg_count,
                     first_id, last_id, off_tick_count, metadata_epoch, quality_code,
                     verified_zero, first_recv_ms, last_recv_ms, profile_available, levels_blob
-                ) VALUES('daily',?1,?2,?3,?4,0,0,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,0,NULL,NULL,?26,?27)",
+                ) VALUES('daily',?1,?2,?3,?4,0,0,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,NULL,NULL,?27,?28)",
                 params![
                     shard as i64,
                     &boot_bytes,
@@ -1264,18 +1285,19 @@ impl PluginDb {
                     encode_u64(first.open),
                     encode_u64(high),
                     encode_u64(low),
-                    encode_u64(last.close),
+                    encode_u64(last_trade.close),
                     first.open_ms as i64,
-                    last.close_ms as i64,
+                    last_trade.close_ms as i64,
                     encode_u128(buy),
                     encode_u128(sell),
                     encode_u128(quote),
                     encode_u64(count),
                     encode_u64(first.first_id),
-                    encode_u64(last.last_id),
+                    encode_u64(last_trade.last_id),
                     off_tick as i64,
                     last.metadata_epoch as i64,
                     q.to_code() as i64,
+                    i64::from(first_trade.is_none() && contiguous),
                     if avail && levels_blob.is_some() { 1i64 } else { 0i64 },
                     levels_blob,
                 ],
@@ -1313,7 +1335,7 @@ impl PluginDb {
             "SELECT interval_ms, observed_minutes, price_scale, qty_scale, tick_units, order_tick_units,
                     open_u, high_u, low_u, close_u, open_ms, close_ms, buy_u, sell_u, quote_u, agg_count,
                     first_id, last_id, off_tick_count, metadata_epoch, quality_code, profile_available, levels_blob,
-                    start_ms, part, revision
+                    start_ms, part, revision, verified_zero
              FROM profile_rows
              WHERE lane=?1 AND shard=?2 AND boot_id=?3 AND symbol=?4 AND start_ms>=?5 AND start_ms<?6
              ORDER BY start_ms, part, revision",
@@ -1324,7 +1346,14 @@ impl PluginDb {
                 let avail = r.get::<_, i64>(21)? != 0;
                 let blob: Option<Vec<u8>> = r.get(22)?;
                 let levels = match (avail, blob) {
-                    (true, Some(b)) => decode_levels_compact(&b).unwrap_or_default(),
+                    (true, Some(b)) => decode_levels_compact(&b).map_err(|error| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            22, rusqlite::types::Type::Blob, error.into(),
+                        )
+                    })?,
+                    (true, None) => return Err(rusqlite::Error::InvalidColumnType(
+                        22, "levels_blob".into(), rusqlite::types::Type::Null,
+                    )),
                     _ => Vec::new(),
                 };
                 Ok(StoredRow {
@@ -1339,25 +1368,25 @@ impl PluginDb {
                     observed_minutes: r.get::<_, i64>(1)? as u32,
                     price_scale: r.get::<_, i64>(2)? as u32,
                     qty_scale: r.get::<_, i64>(3)? as u32,
-                    tick_units: decode_u64(r.get_ref(4)?).unwrap_or(1),
-                    order_tick_units: decode_opt_u64(r.get_ref(5)?).unwrap_or(None),
-                    open: decode_u64(r.get_ref(6)?).unwrap_or(0),
-                    high: decode_u64(r.get_ref(7)?).unwrap_or(0),
-                    low: decode_u64(r.get_ref(8)?).unwrap_or(0),
-                    close: decode_u64(r.get_ref(9)?).unwrap_or(0),
+                    tick_units: decode_day_field(r, 4, decode_u64)?,
+                    order_tick_units: decode_day_field(r, 5, decode_opt_u64)?,
+                    open: decode_day_field(r, 6, decode_u64)?,
+                    high: decode_day_field(r, 7, decode_u64)?,
+                    low: decode_day_field(r, 8, decode_u64)?,
+                    close: decode_day_field(r, 9, decode_u64)?,
                     open_ms: r.get::<_, i64>(10)? as u64,
                     close_ms: r.get::<_, i64>(11)? as u64,
-                    buy: decode_u128(r.get_ref(12)?).unwrap_or(0),
-                    sell: decode_u128(r.get_ref(13)?).unwrap_or(0),
-                    quote: decode_u128(r.get_ref(14)?).unwrap_or(0),
-                    count: decode_u64(r.get_ref(15)?).unwrap_or(0),
-                    first_id: decode_u64(r.get_ref(16)?).unwrap_or(0),
-                    last_id: decode_u64(r.get_ref(17)?).unwrap_or(0),
+                    buy: decode_day_field(r, 12, decode_u128)?,
+                    sell: decode_day_field(r, 13, decode_u128)?,
+                    quote: decode_day_field(r, 14, decode_u128)?,
+                    count: decode_day_field(r, 15, decode_u64)?,
+                    first_id: decode_day_field(r, 16, decode_u64)?,
+                    last_id: decode_day_field(r, 17, decode_u64)?,
                     off_order_tick_count: r.get::<_, i64>(18)? as u64,
                     metadata_epoch: r.get::<_, i64>(19)? as u32,
                     quality: QualityStatus::from_code(r.get::<_, i64>(20)? as u8)
                         .unwrap_or(QualityStatus::Unknown),
-                    verified_zero_activity: false,
+                    verified_zero_activity: r.get::<_, i64>(26)? != 0,
                     first_recv_ms: None,
                     last_recv_ms: None,
                     profile_available: avail,

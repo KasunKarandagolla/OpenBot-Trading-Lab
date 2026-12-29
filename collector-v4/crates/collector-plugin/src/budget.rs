@@ -53,8 +53,8 @@ pub fn snapshot(conn: &Connection, policy: &BandwidthPolicy, now_ms: u64) -> Res
     let (tx, rx, failed): (i64, i64, i64) = conn.query_row(
         "SELECT COALESCE(SUM(tx_bytes),0), COALESCE(SUM(rx_bytes),0),
                 COALESCE(SUM(CASE WHEN succeeded=0 THEN tx_bytes+rx_bytes ELSE 0 END),0)
-         FROM bandwidth_journal WHERE ts_ms >= ?1",
-        params![since as i64],
+         FROM bandwidth_journal WHERE ts_ms BETWEEN ?1 AND ?2",
+        params![since as i64, now_ms as i64],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
     let tx_u = tx.max(0) as u64;

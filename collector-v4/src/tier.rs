@@ -111,7 +111,10 @@ impl Agg {
             "window order"
         );
         if row.verified_zero_activity {
-            if self.r.observed_minutes > 0 && self.last_minute + MINUTE != row.minute_ms {
+            if (self.r.observed_minutes == 0 && r.minute_ms != row.minute_ms)
+                || (self.r.observed_minutes > 0 && self.last_minute + MINUTE != row.minute_ms)
+                || row.quality != QualityStatus::VerifiedZeroTrade.as_str()
+            {
                 r.quality = "partial".into();
             }
             self.last_minute = row.minute_ms;
@@ -198,7 +201,9 @@ impl Agg {
     fn finish(mut self, bins: &mut usize) -> Record {
         if !self.has_trade {
             self.r.row.verified_zero_activity = true;
-            self.r.row.quality = if self.r.observed_minutes as u64 == self.r.interval_ms / MINUTE {
+            self.r.row.quality = if self.r.observed_minutes as u64 == self.r.interval_ms / MINUTE
+                && self.r.row.quality != QualityStatus::Partial.as_str()
+            {
                 QualityStatus::VerifiedZeroTrade.as_str().into()
             } else {
                 "partial".into()
@@ -512,8 +517,7 @@ impl TierStore {
             );
             let rows = std::mem::take(&mut self.profile)
                 .into_values()
-                .filter(|a| a.has_trade)
-                .map(|mut a| {
+                    .map(|mut a| {
                     a.r.interval_ms = end - start;
                     let bins = if is_benchmark(&a.r.row.symbol) {
                         &mut self.benchmark_bins
@@ -595,22 +599,20 @@ impl TierStore {
                 .entry(r.symbol.clone())
                 .or_insert_with(|| Agg::new(r, flow, 5 * MINUTE, false))
                 .add(r, &mut self.bins, false)?;
-            if !r.verified_zero_activity {
-                let bins = if is_benchmark(&r.symbol) {
-                    &mut self.benchmark_bins
-                } else {
-                    &mut self.bins
-                };
-                if !self
-                    .profile
-                    .entry(r.symbol.clone())
-                    .or_insert_with(|| {
-                        Agg::new(r, fragment_start, profile + 15 * MINUTE - fragment_start, true)
-                    })
-                    .add(r, bins, true)?
-                {
-                    self.profile_drops += 1;
-                }
+            let bins = if is_benchmark(&r.symbol) {
+                &mut self.benchmark_bins
+            } else {
+                &mut self.bins
+            };
+            if !self
+                .profile
+                .entry(r.symbol.clone())
+                .or_insert_with(|| {
+                    Agg::new(r, fragment_start, profile + 15 * MINUTE - fragment_start, true)
+                })
+                .add(r, bins, true)?
+            {
+                self.profile_drops += 1;
             }
         }
         self.peak_bins = self.peak_bins.max(self.bins + self.benchmark_bins);
