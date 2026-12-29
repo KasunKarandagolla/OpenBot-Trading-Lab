@@ -783,6 +783,42 @@ mod tests {
     }
 
     #[test]
+    fn silent_minutes_prove_coverage_without_adding_price_levels() {
+        let root = std::env::temp_dir().join(format!("jackal-silent-profile-{}", std::process::id()));
+        let focus: Focus = Arc::new(Mutex::new(HashMap::new()));
+        let mut store = TierStore::new(root.clone(), "f".repeat(32), focus).unwrap();
+        let mut expected = 0u128;
+        for k in 0..15 {
+            let m = START + k * MINUTE;
+            let mut silent = fixture("SILENTUSDT", m, 1, 1);
+            silent.verified_zero_activity = true;
+            silent.quality = "verified_zero_trade".into();
+            silent.levels.clear();
+            silent.buy = 0;
+            silent.sell = 0;
+            silent.quote = 0;
+            silent.count = 0;
+            let mut mixed = Row { symbol: "MIXEDUSDT".into(), ..silent.clone() };
+            if k == 7 {
+                mixed = fixture("MIXEDUSDT", m, 1, 2);
+                expected = mixed.buy;
+            }
+            store.write(m, &[silent, mixed], m + 65_000).unwrap();
+        }
+        let profiles = files(&root, "profile");
+        let silent = profiles.iter().find(|r| r["row"]["symbol"] == "SILENTUSDT").unwrap();
+        let mixed = profiles.iter().find(|r| r["row"]["symbol"] == "MIXEDUSDT").unwrap();
+        assert_eq!(silent["observed_minutes"], 15);
+        assert_eq!(silent["row"]["quality"], "verified_zero_trade");
+        assert_eq!(silent["profile_available"], false);
+        assert_eq!(mixed["observed_minutes"], 15);
+        assert_eq!(mixed["row"]["quality"], "observed_contiguous");
+        assert_eq!(mixed["row"]["buy"].as_u64().unwrap() as u128, expected);
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn profile_capacity_is_explicit_and_flow_survives() {
         let r = fixture("ALTUSDT", START, 1, SYMBOL_BINS + 1);
         let mut a = Agg::new(&r, START, 15 * MINUTE, true);

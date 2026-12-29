@@ -1157,12 +1157,15 @@ impl PluginDb {
         let mut built = 0u64;
         for (shard, boot_bytes, symbol, day_ms) in candidates {
             let day_end = day_ms + DAY_MS;
-            let (source_lane, prof_rows) = self.load_day_rows("profile", shard, &boot_bytes, &symbol, day_ms, day_end)?;
+            let Some((source_lane, prof_rows)) = self.load_qualified_day_rows(
+                "profile", shard, &boot_bytes, &symbol, day_ms, day_end, now_ms,
+            )? else { continue; };
             let (chosen_lane, rows) = if matches!(symbol.as_str(), "BTCUSDT" | "ETHUSDT")
                 && prof_rows.iter().map(|r| r.observed_minutes).sum::<u32>() < 1440
             {
-                let (bl, bench_rows) =
-                    self.load_day_rows("benchmark", shard, &boot_bytes, &symbol, day_ms, day_end)?;
+                let Some((bl, bench_rows)) = self.load_qualified_day_rows(
+                    "benchmark", shard, &boot_bytes, &symbol, day_ms, day_end, now_ms,
+                )? else { continue; };
                 let p_mins: u32 = prof_rows.iter().map(|r| r.observed_minutes).sum();
                 let b_mins: u32 = bench_rows.iter().map(|r| r.observed_minutes).sum();
                 if b_mins > p_mins && bench_rows.iter().all(|r| r.profile_available || r.verified_zero_activity) {
@@ -1320,6 +1323,49 @@ impl PluginDb {
             built += 1;
         }
         Ok(built)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn load_qualified_day_rows<'a>(
+        &mut self,
+        lane: &'a str,
+        shard: u8,
+        boot: &[u8],
+        symbol: &str,
+        start_ms: u64,
+        end_ms: u64,
+        now_ms: u64,
+    ) -> Result<Option<(&'a str, Vec<StoredRow>)>> {
+        match self.load_day_rows(lane, shard, boot, symbol, start_ms, end_ms) {
+            Ok(rows) => Ok(Some(rows)),
+            Err(error) => {
+                let malformed = matches!(error.downcast_ref::<rusqlite::Error>(), Some(
+                    rusqlite::Error::FromSqlConversionFailure(..) | rusqlite::Error::InvalidColumnType(..)
+                ));
+                if !malformed {
+                    return Err(error);
+                }
+                let identity = format!("daily:{shard}:{}:{symbol}:{start_ms}", bytes_to_hex(boot));
+                let tx = self.conn.transaction()?;
+                tx.execute(
+                    "INSERT INTO quarantine_events(ts_ms,shard,lane,segment_id,reason,detail)
+                     SELECT ?1,?2,?3,?4,'daily_source_decode',?5 WHERE NOT EXISTS (
+                         SELECT 1 FROM quarantine_events WHERE segment_id=?4 AND lane=?3 AND reason='daily_source_decode'
+                     )",
+                    params![now_ms as i64, shard as i64, lane, &identity, error.to_string()],
+                )?;
+                tx.execute(
+                    "UPDATE profile_rows SET quality_code=?1 WHERE lane='daily' AND shard=?2 AND boot_id=?3 AND symbol=?4 AND start_ms=?5",
+                    params![QualityStatus::Quarantined.to_code() as i64, shard as i64, boot, symbol, start_ms as i64],
+                )?;
+                tx.execute(
+                    "DELETE FROM daily_lineage WHERE shard=?1 AND boot_id=?2 AND symbol=?3 AND day_ms=?4",
+                    params![shard as i64, boot, symbol, start_ms as i64],
+                )?;
+                tx.commit()?;
+                Ok(None)
+            }
+        }
     }
 
     fn load_day_rows<'a>(
