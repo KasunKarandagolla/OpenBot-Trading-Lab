@@ -1767,4 +1767,161 @@ mod daily_quarantine_tests {
         std::fs::remove_file(path)?;
         Ok(())
     }
+
+    fn make_flow_segment_gz(
+        shard: u8,
+        boot_id: &str,
+        start_ms: u64,
+        revision: u16,
+        buy: u128,
+        sell: u128,
+    ) -> Result<(V4SegmentHeader, Vec<u8>)> {
+        use collector_proto::{format_v4_segment_id, WireRow};
+        use flate2::{write::GzEncoder, Compression};
+        use std::io::Write;
+        let rec = WireRecord {
+            interval_ms: 5 * MINUTE_MS,
+            observed_minutes: 5,
+            profile_available: false,
+            row: WireRow {
+                symbol: "BTCUSDT".into(),
+                minute_ms: start_ms,
+                price_scale: 2,
+                qty_scale: 3,
+                tick_units: 10,
+                open: 10000,
+                high: 10100,
+                low: 9900,
+                close: 10050,
+                open_ms: start_ms,
+                close_ms: start_ms + 5 * MINUTE_MS - 1,
+                buy,
+                sell,
+                quote: (buy + sell) * 10000,
+                count: 10,
+                first_id: 1,
+                last_id: 10,
+                quality: "observed_contiguous".into(),
+                levels: Vec::new(),
+                order_tick_units: Some(10),
+                off_order_tick_count: 0,
+                metadata_epoch: 1,
+                first_recv_ms: Some(start_ms + 100),
+                last_recv_ms: Some(start_ms + 5 * MINUTE_MS - 10),
+                verified_zero_activity: false,
+            },
+            part: 0,
+            expected_parts: 1,
+            revision,
+            seal_ms: Some(start_ms + 5 * MINUTE_MS + 100),
+        };
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        writeln!(enc, "{}", serde_json::to_string(&rec)?)?;
+        let gz = enc.finish()?;
+        let sha = collector_proto::sha256_hex(&gz);
+        let end_ms = start_ms + 5 * MINUTE_MS;
+        let hdr = V4SegmentHeader {
+            id: format_v4_segment_id(start_ms, end_ms, boot_id, 0, revision, 1, &sha),
+            shard,
+            boot_id: boot_id.to_owned(),
+            lane: "flow".into(),
+            start_ms,
+            end_ms,
+            interval_ms: 5 * MINUTE_MS,
+            symbol_partition: 0,
+            part: 0,
+            expected_parts: 1,
+            revision,
+            seq: 1,
+            schema_version: 4,
+            metadata_epoch: 1,
+            compression: "gzip".into(),
+            compressed_bytes: gz.len() as u64,
+            sha256: sha,
+            row_count: 1,
+            seal_ms: end_ms + 100,
+            publish_ms: end_ms + 200,
+            quality: QualityStatus::ObservedContiguous,
+            has_off_tick_prices: false,
+            supersedes_sha256: None,
+        };
+        Ok((hdr, gz))
+    }
+
+    #[test]
+    fn gap_revision_duplicate_disk_pressure_and_restart_recovery() -> Result<()> {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
+        let dir = std::env::temp_dir().join(format!("jackal-wp4-rec-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("collector.sqlite3");
+        let boot = "0000000001a2a128dcf600000374dd66";
+        let now = 20 * DAY_MS;
+        let win_start = now - 30 * MINUTE_MS;
+
+        // Place orphan .v4tmp file to verify startup cleanup on open_writer.
+        let orphan = dir.join("stale_crash.v4tmp");
+        std::fs::write(&orphan, b"interrupted-write")?;
+
+        let mut db = PluginDb::open_writer(&path)?;
+        assert_eq!(db.orphan_temps_removed, 1);
+        assert!(!orphan.exists());
+
+        // 1. Record an open gap, ingest valid segment -> gap resolved, duplicate ignored, revision accepted!
+        db.record_gap(0, "flow", win_start, win_start + 5 * MINUTE_MS, "not_received", Some("transient"), now)?;
+        let (hdr0, gz0) = make_flow_segment_gz(0, boot, win_start, 0, 500, 400)?;
+        assert_eq!(db.ingest_segment(&hdr0, &gz0, None, now)?, IngestOutcome::Accepted { rows: 1 });
+        assert_eq!(db.ingest_segment(&hdr0, &gz0, None, now + 100)?, IngestOutcome::Duplicate);
+        let unresolved: i64 = db.conn.query_row("SELECT COUNT(*) FROM gaps WHERE resolved=0", [], |r| r.get(0))?;
+        assert_eq!(unresolved, 0, "ingesting missing window must resolve prior gap");
+
+        // Digest conflict on same PK -> quarantined and rejected!
+        let (bad_hdr, bad_gz) = make_flow_segment_gz(0, boot, win_start, 0, 999, 111)?;
+        assert!(db.ingest_segment(&bad_hdr, &bad_gz, None, now + 200).is_err());
+        let q_cnt: i64 = db.conn.query_row("SELECT COUNT(*) FROM quarantine_events WHERE reason='digest_conflict'", [], |r| r.get(0))?;
+        assert_eq!(q_cnt, 1);
+
+        // Higher immutable revision (r1) accepted cleanly alongside r0!
+        let (hdr1, gz1) = make_flow_segment_gz(0, boot, win_start, 1, 510, 400)?;
+        assert_eq!(db.ingest_segment(&hdr1, &gz1, None, now + 300)?, IngestOutcome::Accepted { rows: 1 });
+
+        // 2. Restart recovery: reopen DB and verify generation, receipts, and PRAGMA integrity_check!
+        let gen_before = db.generation()?;
+        drop(db);
+        let mut db = PluginDb::open_writer(&path)?;
+        assert_eq!(db.generation()?, gen_before);
+        assert_eq!(db.integrity_check()?, "ok");
+
+        // 3. Age retention (<=30d) + disk pressure pruning: seed an old 10-day flow row & run retention (flow_days=7).
+        let old_start = now - 10 * DAY_MS;
+        let (old_hdr, old_gz) = make_flow_segment_gz(0, boot, old_start, 0, 100, 100)?;
+        assert_eq!(db.ingest_segment(&old_hdr, &old_gz, None, now + 400)?, IngestOutcome::Accepted { rows: 1 });
+        let mut cfg = PluginConfig {
+            db_path: path.to_string_lossy().into_owned(),
+            shards: vec![
+                crate::config::ShardEndpoint { shard: 0, url: "http://127.0.0.1:9000".into(), token_env: "T0".into() },
+                crate::config::ShardEndpoint { shard: 1, url: "http://127.0.0.1:9001".into(), token_env: "T1".into() },
+            ],
+            poll_interval_s: 60,
+            warm_start_hours: 6,
+            soft_disk_bytes: 1024 * 1024 * 1024,
+            hard_disk_bytes: 2 * 1024 * 1024 * 1024,
+            free_space_floor_bytes: 1,
+            wal_checkpoint_bytes: 64 * 1024 * 1024,
+            retention: RetentionPolicy::default(),
+            bandwidth: crate::config::BandwidthPolicy { allow_insecure_loopback: true, ..Default::default() },
+            focus_enabled: false,
+        };
+        let pruned = db.run_retention(&cfg, now + 500)?;
+        assert!(pruned >= 1, "10-day old flow row must be pruned under 7-day flow retention");
+
+        // Disk-pressure pruning with tiny soft_disk_bytes cap must prune cleanly without deadlock!
+        cfg.soft_disk_bytes = 1;
+        let pruned_dp = db.run_retention(&cfg, now + 1000)?;
+        assert!(pruned_dp >= 1, "disk pressure must prune oldest rows before write ceiling");
+        assert_eq!(db.integrity_check()?, "ok");
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
 }

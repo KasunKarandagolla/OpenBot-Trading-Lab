@@ -503,6 +503,17 @@ class BinanceBookTickerWS:
         mark_price_symbols_fn: Optional[Callable[[], List[str]]] = None,
         mark_price_3s_symbols_fn: Optional[Callable[[], List[str]]] = None,
         mini_ticker_symbols_fn: Optional[Callable[[], List[str]]] = None,
+        open_position_symbols_fn: Optional[Callable[[], Iterable[str]]] = None,
+        budget_ledger: Optional[se.DailyBandwidthLedger] = None,
+        collector_v4_path: Optional[Any] = None,
+        peer_ledger_paths: Tuple[Any, ...] = (),
+        require_collector: Optional[bool] = None,
+        collector_stale_ms: int = se.DEFAULT_COLLECTOR_STALE_MS,
+        ws_slice_bytes: int = 512 * 1024,
+        ws_reconcile_bytes_threshold: int = 64 * 1024,
+        ws_reconcile_interval_s: float = 15.0,
+        ws_budget_retry_delay_s: float = 30.0,
+        clock_ms_fn: Optional[Callable[[], int]] = None,
         reconnect_delay_s: float = 3.0,
         max_reconnect_delay_s: float = 60.0,
         book_ticker_silence_s: float = 20.0,
@@ -517,6 +528,17 @@ class BinanceBookTickerWS:
         self.mark_price_symbols_fn = mark_price_symbols_fn
         self.mark_price_3s_symbols_fn = mark_price_3s_symbols_fn
         self.mini_ticker_symbols_fn = mini_ticker_symbols_fn
+        self.open_position_symbols_fn = open_position_symbols_fn
+        self.budget_ledger = budget_ledger
+        self.collector_v4_path = collector_v4_path
+        self.peer_ledger_paths = tuple(peer_ledger_paths or ())
+        self.require_collector = require_collector
+        self.collector_stale_ms = int(collector_stale_ms)
+        self.ws_slice_bytes = max(16 * 1024, int(ws_slice_bytes))
+        self.ws_reconcile_bytes_threshold = max(4 * 1024, int(ws_reconcile_bytes_threshold))
+        self.ws_reconcile_interval_s = max(1.0, float(ws_reconcile_interval_s))
+        self.ws_budget_retry_delay_s = max(1.0, float(ws_budget_retry_delay_s))
+        self._clock_ms_fn = clock_ms_fn
         self.reconnect_delay_s = float(reconnect_delay_s)
         self.max_reconnect_delay_s = max(float(reconnect_delay_s), float(max_reconnect_delay_s))
         self.silence_timeouts_ms = {
@@ -546,6 +568,19 @@ class BinanceBookTickerWS:
         self.overload_events = 0
         self.rejected_invalid_frames = 0
         self.dynamic_sub_updates = 0
+        self.ws_budget_denials = 0
+        self.ws_reconciliations = 0
+        self.ws_budget_degraded = False
+        self.ws_budget_paused = False
+        self.ws_last_budget_reason: Optional[str] = None
+        self.ws_shed_normal_streams: Tuple[str, ...] = ()
+        self.ws_protective_streams_preserved: Tuple[str, ...] = ()
+        self._channel_reservations: Dict[str, Optional[Dict[str, Any]]] = {'public': None, 'market': None}
+        self._channel_unreconciled: Dict[str, Dict[str, int]] = {
+            'public': {'rx': 0, 'tx': 0, 'last_reconcile_ms': 0},
+            'market': {'rx': 0, 'tx': 0, 'last_reconcile_ms': 0},
+        }
+        self._channel_budget_denials: Dict[str, int] = {'public': 0, 'market': 0}
         self._sub_msg_id = 0
         self._sub_check_interval_s = 2.0
         min_sil_s = min(v / 1000.0 for v in self.silence_timeouts_ms.values())
@@ -588,12 +623,266 @@ class BinanceBookTickerWS:
             for ch in ('public', 'market')
         }
 
+    def _now_ws_ms(self) -> int:
+        return int(self._clock_ms_fn()) if callable(self._clock_ms_fn) else store_mod._now_ms()
+
     def next_reconnect_delay_s(self, channel: str, *, consecutive_failures: Optional[int] = None) -> float:
         """Bounded exponential reconnect backoff (WP2.3)."""
         with self._state_lock:
             fails = int(consecutive_failures) if consecutive_failures is not None else int(self._channels.get(channel, {}).get('consecutive_failures') or 1)
         fails = max(1, fails)
         return float(min(self.max_reconnect_delay_s, self.reconnect_delay_s * (2 ** min(fails - 1, 5))))
+
+    def next_budget_backoff_s(self, channel: str) -> float:
+        """Bounded backoff when WS admission is paused by shared budget exhaustion (no retry storms)."""
+        with self._state_lock:
+            denials = max(1, int(self._channel_budget_denials.get(channel, 1)))
+        return float(min(max(self.max_reconnect_delay_s, self.ws_budget_retry_delay_s * 4.0),
+                         self.ws_budget_retry_delay_s * (2 ** min(denials - 1, 3))))
+
+    def _open_position_symbol_set(self) -> set:
+        if not callable(self.open_position_symbols_fn):
+            return set()
+        try:
+            return {str(s).upper() for s in (self.open_position_symbols_fn() or ()) if s}
+        except Exception:
+            return set()
+
+    def admit_ws_streams(
+        self,
+        channel: str,
+        desired: Iterable[str],
+        *,
+        now_ms: Optional[int] = None,
+        v4_summary: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Bounded pre-connect/subscribe/reconnect WS admission against the shared ledger (WP3 D18).
+
+        Streaming cannot reserve infinite unknown bytes; each admission reserves one bounded
+        slice (`ws_slice_bytes`) and reconciles incrementally. When soft/unknown budget denies
+        normal subscriptions, normal streams are shed cleanly while open-position protective
+        subscriptions survive via the dedicated critical protection reserve. At hard 135 MB
+        exhaustion, streaming pauses cleanly with bounded backoff (zero retry storms).
+        """
+        des = tuple(sorted(set(str(s) for s in desired if s)))
+        now = self._now_ws_ms() if now_ms is None else int(now_ms)
+        if not des:
+            return {
+                'admitted': False, 'streams': (), 'shed_streams': (), 'protective_streams': (),
+                'priority': 'normal', 'degraded': False, 'paused': False, 'reason': 'empty_streams',
+                'reservation': None, 'backoff_s': 0.5,
+            }
+        ledger = self.budget_ledger
+        if ledger is None:
+            return {
+                'admitted': True, 'streams': des, 'shed_streams': (), 'protective_streams': (),
+                'priority': 'normal', 'degraded': False, 'paused': False, 'reason': 'unconfigured_ledger',
+                'reservation': None, 'backoff_s': 0.0,
+            }
+
+        open_syms = self._open_position_symbol_set()
+        protective = tuple(s for s in des if _ws_stream_symbol(s) in open_syms)
+        normal = tuple(s for s in des if _ws_stream_symbol(s) not in open_syms)
+
+        # If a reservation is already active for this channel and matches or exceeds needed priority, reuse it
+        with self._state_lock:
+            existing_res = self._channel_reservations.get(channel)
+            if existing_res is not None and int(existing_res.get('expires_ms') or 0) > now:
+                ex_prio = str(existing_res.get('priority') or 'normal')
+                if ex_prio == 'normal':
+                    return {
+                        'admitted': True, 'streams': des, 'shed_streams': (), 'protective_streams': protective,
+                        'priority': 'normal', 'degraded': False, 'paused': False, 'reason': 'active_slice_reused',
+                        'reservation': existing_res, 'backoff_s': 0.0,
+                    }
+
+        def _try_reserve(prio: str, slice_b: int):
+            return ledger.reserve_budget(
+                'c05_ws',
+                slice_b,
+                priority=prio,
+                now_ms=now,
+                ttl_ms=max(30_000, int(self.ws_reconcile_interval_s * 4000)),
+                endpoint=f'ws:{channel}',
+                collector_v4_path=self.collector_v4_path,
+                v4_summary=v4_summary,
+                require_collector=self.require_collector,
+                collector_stale_ms=self.collector_stale_ms,
+                peer_ledger_paths=self.peer_ledger_paths,
+            )
+
+        if normal:
+            try:
+                res = _try_reserve('normal', self.ws_slice_bytes)
+                with self._state_lock:
+                    self._channel_reservations[channel] = res
+                    self._channel_unreconciled[channel]['last_reconcile_ms'] = now
+                    self._channel_budget_denials[channel] = 0
+                    self.ws_budget_degraded = False
+                    self.ws_budget_paused = False
+                    self.ws_last_budget_reason = None
+                    self.ws_shed_normal_streams = ()
+                    self.ws_protective_streams_preserved = protective
+                return {
+                    'admitted': True, 'streams': des, 'shed_streams': (), 'protective_streams': protective,
+                    'priority': 'normal', 'degraded': False, 'paused': False, 'reason': 'admitted_normal',
+                    'reservation': res, 'backoff_s': 0.0,
+                }
+            except se.BudgetRestrictedError as exc:
+                reason = str(exc)
+                with self._state_lock:
+                    self.ws_budget_denials += 1
+                    self._channel_budget_denials[channel] = int(self._channel_budget_denials.get(channel, 0)) + 1
+                    self.ws_budget_degraded = True
+                    self.ws_last_budget_reason = reason
+                    self.ws_shed_normal_streams = normal
+                if protective:
+                    try:
+                        res_c = _try_reserve('critical', min(self.ws_slice_bytes, 256 * 1024))
+                        with self._state_lock:
+                            self._channel_reservations[channel] = res_c
+                            self._channel_unreconciled[channel]['last_reconcile_ms'] = now
+                            self.ws_budget_paused = False
+                            self.ws_protective_streams_preserved = protective
+                        return {
+                            'admitted': True, 'streams': protective, 'shed_streams': normal,
+                            'protective_streams': protective, 'priority': 'critical',
+                            'degraded': True, 'paused': False, 'reason': f'degraded_protective_only:{reason}',
+                            'reservation': res_c, 'backoff_s': 0.0,
+                        }
+                    except se.BudgetRestrictedError as exc_c:
+                        reason_c = str(exc_c)
+                        with self._state_lock:
+                            self.ws_budget_denials += 1
+                            self._channel_budget_denials[channel] = int(self._channel_budget_denials.get(channel, 0)) + 1
+                            self.ws_budget_paused = True
+                            self.ws_last_budget_reason = reason_c
+                            self.ws_protective_streams_preserved = ()
+                        return {
+                            'admitted': False, 'streams': (), 'shed_streams': des,
+                            'protective_streams': (), 'priority': 'critical',
+                            'degraded': True, 'paused': True, 'reason': reason_c,
+                            'reservation': None, 'backoff_s': self.next_budget_backoff_s(channel),
+                        }
+                with self._state_lock:
+                    self.ws_budget_paused = True
+                    self.ws_protective_streams_preserved = ()
+                return {
+                    'admitted': False, 'streams': (), 'shed_streams': normal,
+                    'protective_streams': (), 'priority': 'normal',
+                    'degraded': True, 'paused': True, 'reason': reason,
+                    'reservation': None, 'backoff_s': self.next_budget_backoff_s(channel),
+                }
+
+        # Only protective (open-position) streams requested: admit via critical protection reserve.
+        try:
+            res_c = _try_reserve('critical', min(self.ws_slice_bytes, 256 * 1024))
+            with self._state_lock:
+                self._channel_reservations[channel] = res_c
+                self._channel_unreconciled[channel]['last_reconcile_ms'] = now
+                self._channel_budget_denials[channel] = 0
+                self.ws_budget_paused = False
+                self.ws_protective_streams_preserved = protective
+            return {
+                'admitted': True, 'streams': protective, 'shed_streams': (),
+                'protective_streams': protective, 'priority': 'critical',
+                'degraded': False, 'paused': False, 'reason': 'admitted_critical_protective',
+                'reservation': res_c, 'backoff_s': 0.0,
+            }
+        except se.BudgetRestrictedError as exc_c:
+            reason_c = str(exc_c)
+            with self._state_lock:
+                self.ws_budget_denials += 1
+                self._channel_budget_denials[channel] = int(self._channel_budget_denials.get(channel, 0)) + 1
+                self.ws_budget_degraded = True
+                self.ws_budget_paused = True
+                self.ws_last_budget_reason = reason_c
+                self.ws_protective_streams_preserved = ()
+            return {
+                'admitted': False, 'streams': (), 'shed_streams': protective,
+                'protective_streams': (), 'priority': 'critical',
+                'degraded': True, 'paused': True, 'reason': reason_c,
+                'reservation': None, 'backoff_s': self.next_budget_backoff_s(channel),
+            }
+
+    def reconcile_ws_budget(
+        self,
+        channel: str,
+        *,
+        now_ms: Optional[int] = None,
+        force: bool = False,
+        release_if_idle: bool = False,
+        desired_streams: Optional[Iterable[str]] = None,
+        v4_summary: Optional[Dict[str, Any]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Periodically flush & reconcile actual WS RX+TX bytes into bandwidth_ledger.sqlite3.
+
+        Re-checks bounded admission for the next streaming slice when continuing so mid-stream
+        exhaustion triggers controlled degrade (shedding normal subscriptions) or clean disconnect.
+        """
+        ledger = self.budget_ledger
+        if ledger is None:
+            return None
+        now = self._now_ws_ms() if now_ms is None else int(now_ms)
+        with self._state_lock:
+            u = self._channel_unreconciled[channel]
+            res = self._channel_reservations.get(channel)
+            accum = int(u['rx']) + int(u['tx'])
+            elapsed_ms = now - int(u['last_reconcile_ms'] or 0)
+            needs = (
+                force
+                or release_if_idle
+                or accum >= self.ws_reconcile_bytes_threshold
+                or (res is not None and elapsed_ms >= int(self.ws_reconcile_interval_s * 1000))
+                or (res is not None and now >= int(res.get('expires_ms') or 0) - 5_000)
+            )
+            if not needs:
+                return None
+            rx_snap, tx_snap = int(u['rx']), int(u['tx'])
+            u['rx'] = 0
+            u['tx'] = 0
+            u['last_reconcile_ms'] = now
+            self._channel_reservations[channel] = None
+
+        # Flush buffered WS bytes durably before reconciling reservation (safe across restart).
+        try:
+            self.hub.flush_bandwidth(ts_ms=now)
+        except Exception:
+            pass
+        hub_has_same_ledger = (
+            self.hub.bandwidth_ledger is not None
+            and Path(self.hub.bandwidth_ledger.path).resolve() == Path(ledger.path).resolve()
+        )
+        rec_out = None
+        if res is not None:
+            try:
+                rec_out = ledger.reconcile_reservation(
+                    res['reservation_id'],
+                    bytes_rx=rx_snap if (rx_snap > 0 or tx_snap == 0) else 0,
+                    bytes_tx=tx_snap,
+                    now_ms=now,
+                    record_event=not hub_has_same_ledger,
+                    already_recorded_in_events=hub_has_same_ledger,
+                    transport='ws',
+                    component='c05_ws',
+                    endpoint=f'ws:{channel}',
+                    release_only=(release_if_idle and rx_snap == 0 and tx_snap == 0),
+                )
+                with self._state_lock:
+                    self.ws_reconciliations += 1
+            except Exception:
+                pass
+        if release_if_idle:
+            return {'action': 'released', 'reconciled': rec_out, 'rx_bytes': rx_snap, 'tx_bytes': tx_snap}
+        if desired_streams is None:
+            with self._state_lock:
+                desired_streams = self._channels[channel]['active_streams']
+        adm = self.admit_ws_streams(channel, desired_streams, now_ms=now, v4_summary=v4_summary)
+        if not adm['admitted']:
+            return {'action': 'disconnect', 'admission': adm, 'reconciled': rec_out, 'rx_bytes': rx_snap, 'tx_bytes': tx_snap}
+        if adm['degraded']:
+            return {'action': 'degrade', 'admission': adm, 'reconciled': rec_out, 'rx_bytes': rx_snap, 'tx_bytes': tx_snap}
+        return {'action': 'continue', 'admission': adm, 'reconciled': rec_out, 'rx_bytes': rx_snap, 'tx_bytes': tx_snap}
 
     def register_pending_control(self, cmd: Dict[str, Any], *, channel: str, sent_ms: Optional[int] = None) -> None:
         ts = store_mod._now_ms() if sent_ms is None else int(sent_ms)
@@ -604,6 +893,8 @@ class BinanceBookTickerWS:
             ch = self._channels.get(channel)
             if ch is not None:
                 ch['bytes_sent'] += raw_tx
+            if channel in self._channel_unreconciled:
+                self._channel_unreconciled[channel]['tx'] += raw_tx
             if isinstance(cid, int):
                 self._pending_controls[cid] = {
                     'id': cid,
@@ -782,6 +1073,13 @@ class BinanceBookTickerWS:
                 'recovery_failures': int(self.recovery_failures),
                 'overload_events': int(self.overload_events),
                 'rejected_invalid_frames': int(self.rejected_invalid_frames),
+                'budget_degraded': bool(self.ws_budget_degraded),
+                'budget_paused': bool(self.ws_budget_paused),
+                'budget_denials': int(self.ws_budget_denials),
+                'budget_reconciliations': int(self.ws_reconciliations),
+                'last_budget_reason': self.ws_last_budget_reason,
+                'shed_normal_streams': list(self.ws_shed_normal_streams),
+                'protective_streams_preserved': list(self.ws_protective_streams_preserved),
                 'recent_reconnects': list(self._recent_reconnects),
                 'symbol_streams': sym_summary,
                 'channels': channels_out,
@@ -862,6 +1160,8 @@ class BinanceBookTickerWS:
                 ch['bytes_received'] += nbytes
                 if not is_future:
                     ch['last_frame_ms'] = ts_avail
+            if channel in self._channel_unreconciled:
+                self._channel_unreconciled[channel]['rx'] += nbytes
             if is_future:
                 self.rejected_invalid_frames += 1
                 return False
@@ -1198,6 +1498,15 @@ class BinanceBookTickerWS:
         self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout=timeout_s)
+        for ch in ('public', 'market'):
+            try:
+                self.reconcile_ws_budget(ch, force=True, release_if_idle=True)
+            except Exception:
+                pass
+        try:
+            self.hub.flush_bandwidth()
+        except Exception:
+            pass
 
     def _run_thread(self) -> None:
         import asyncio
@@ -1214,8 +1523,9 @@ class BinanceBookTickerWS:
 
         first_connect = True
         while not self._stop.is_set():
-            streams = tuple(sorted(streams_fn()))
-            if not streams:
+            desired_streams = tuple(sorted(streams_fn()))
+            if not desired_streams:
+                self.reconcile_ws_budget(channel, force=True, release_if_idle=True)
                 with self._state_lock:
                     st = self._channels[channel]
                     st['connected'] = False
@@ -1225,6 +1535,24 @@ class BinanceBookTickerWS:
                     self._sync_aggregate_locked()
                 await asyncio.sleep(0.5)
                 continue
+            adm = self.admit_ws_streams(channel, desired_streams)
+            if not adm['admitted'] or not adm['streams']:
+                with self._state_lock:
+                    st = self._channels[channel]
+                    st['connected'] = False
+                    st['connected_ms'] = None
+                    st['active_streams'] = ()
+                    st['last_error'] = f"ws_budget_paused:{adm.get('reason')}"
+                    st['last_reconnect_initiator'] = 'budget_paused'
+                    self.last_error = st['last_error']
+                    self._sync_aggregate_locked()
+                wait_s = max(0.5, float(adm.get('backoff_s') or self.ws_budget_retry_delay_s))
+                for _ in range(int(max(1, wait_s * 5))):
+                    if self._stop.is_set():
+                        break
+                    await asyncio.sleep(0.2)
+                continue
+            streams = tuple(adm['streams'])
             url = base_url + '/'.join(streams)
             reconnect_initiator = 'normal_close'
             close_code = None
@@ -1279,10 +1607,23 @@ class BinanceBookTickerWS:
                         # never execute synchronous SQLite queries per frame on the shared asyncio event loop!
                         if (mono_now - last_sub_check_mono) >= self._sub_check_interval_s:
                             last_sub_check_mono = mono_now
-                            want = tuple(sorted(streams_fn()))
-                            if not want:
+                            raw_want = tuple(sorted(streams_fn()))
+                            if not raw_want:
                                 reconnect_initiator = 'stream_set_empty'
                                 break
+                            # Periodic incremental WS budget reconciliation + degrade/disconnect check!
+                            rec_step = self.reconcile_ws_budget(channel, desired_streams=raw_want)
+                            if rec_step is not None:
+                                if rec_step.get('action') == 'disconnect':
+                                    reconnect_initiator = 'budget_exhausted'
+                                    break
+                                want = tuple((rec_step.get('admission') or {}).get('streams') or raw_want)
+                            else:
+                                adm_sub = self.admit_ws_streams(channel, raw_want)
+                                if not adm_sub['admitted'] or not adm_sub['streams']:
+                                    reconnect_initiator = 'budget_exhausted'
+                                    break
+                                want = tuple(adm_sub['streams'])
                             with self._state_lock:
                                 cur = self._channels[channel]['active_streams']
                                 # Prune stale unacked control entries (>120s) to keep memory strictly bounded
@@ -1363,6 +1704,10 @@ class BinanceBookTickerWS:
                         break
                     await asyncio.sleep(0.2)
             finally:
+                try:
+                    self.reconcile_ws_budget(channel, force=True, release_if_idle=True)
+                except Exception:
+                    pass
                 with self._state_lock:
                     st = self._channels[channel]
                     if st['connected']:
@@ -1523,10 +1868,20 @@ class C05WorkerLoop:
             ledger = self.runtime.hub.bandwidth_ledger
             if ledger is not None or isinstance(transport, acq.PooledPublicTransport):
                 self.runtime.hub.application_budget_gate = self._application_budget_admission
+            if ledger is not None and self.runtime.hub.collector_v4_path is not None and ledger.collector_v4_path is None:
+                ledger.collector_v4_path = self.runtime.hub.collector_v4_path
             if isinstance(transport, acq.PooledPublicTransport) and ledger is not None:
-                transport.application_transfer_budget = se.ApplicationTransferBudget(
-                    Path(ledger.path).with_name('application_rest_budget.sqlite3'),
-                    soft_bytes=15_000_000, hard_bytes=20_000_000)
+                # Wire C05 REST into the exact same unified shared DailyBandwidthLedger reservation
+                # mechanism as Research REST, C05 WS, and Collector (WP3 D18) — zero double counting.
+                peer_state_ledger = Path(ledger.path).parent.parent / 'state' / 'bandwidth_ledger.sqlite3'
+                transport.shared_bandwidth_ledger = ledger
+                transport.shared_budget_producer = 'c05_rest'
+                transport.shared_collector_v4_path = self.runtime.hub.collector_v4_path
+                transport.shared_peer_ledger_paths = (peer_state_ledger,)
+                transport.shared_require_collector = (self.runtime.hub.collector_v4_path is not None)
+                transport.shared_record_event_on_reconcile = not bool(
+                    getattr(self.runtime.hub, '_per_transfer_hook_attached', False)
+                )
                 transport.transfer_priority = lambda: getattr(client._req_priority, 'value', 'normal')
                 transport.application_headroom = self._application_normal_headroom
 
@@ -4594,6 +4949,11 @@ class C05WorkerLoop:
             return None
 
         if self.enable_ws:
+            bw_led = self.runtime.hub.bandwidth_ledger
+            peer_ledgers = (
+                (Path(bw_led.path).parent.parent / 'state' / 'bandwidth_ledger.sqlite3',)
+                if bw_led is not None else ()
+            )
             self._ws_client = BinanceBookTickerWS(
                 self.runtime.hub,
                 lambda: self.runtime.hub.book_ticker_symbols(self.runtime.store),
@@ -4601,6 +4961,11 @@ class C05WorkerLoop:
                 mark_price_symbols_fn=lambda: self.runtime.hub.mark_price_1s_symbols(self.runtime.store),
                 mark_price_3s_symbols_fn=lambda: self.runtime.hub.mark_price_3s_symbols(self.runtime.store),
                 mini_ticker_symbols_fn=lambda: self.runtime.hub.mini_ticker_symbols(self.runtime.store),
+                open_position_symbols_fn=lambda: [p['symbol'] for p in self.runtime.store.list_positions(status='OPEN')],
+                budget_ledger=bw_led,
+                collector_v4_path=self.runtime.hub.collector_v4_path,
+                peer_ledger_paths=peer_ledgers,
+                require_collector=(self.runtime.hub.collector_v4_path is not None) if bw_led is not None else None,
             )
             self._ws_client.start()
         t0 = time.monotonic()

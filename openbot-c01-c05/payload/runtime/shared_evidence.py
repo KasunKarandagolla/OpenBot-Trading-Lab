@@ -24,11 +24,12 @@ from __future__ import annotations
 
 import datetime as _dt
 import json
+import os
 import sqlite3
 import threading
 import time
 import uuid
-from contextlib import ExitStack, closing, contextmanager, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 
 import comp01_core as core
@@ -37,6 +38,179 @@ from sqlite_readonly import read_only, stable_snapshot
 # Original mobile-data requirement is decimal 150 MB/day (150,000,000 B = 143.05 MiB/day),
 # matching Collector V4's runbook (`<= 150 MB OS-measured`, `120 MB` soft / `135 MB` hard app).
 DEFAULT_DAILY_TARGET_BYTES = 150_000_000
+DEFAULT_SOFT_BUDGET_BYTES = 120_000_000
+DEFAULT_HARD_BUDGET_BYTES = 135_000_000
+DEFAULT_CORE_RESERVE_BYTES = 15_000_000
+MAX_RETENTION_DAYS = 30
+DEFAULT_RESERVATION_TTL_MS = 120_000
+DEFAULT_COLLECTOR_STALE_MS = 180_000
+
+_BUDGET_PRODUCERS = frozenset(('research_rest', 'c05_rest', 'c05_ws', 'collector', 'other'))
+_BUDGET_PRIORITIES = frozenset(('normal', 'critical', 'emergency'))
+
+
+class BudgetRestrictedError(RuntimeError):
+    """Typed admission refusal when the shared 24h application budget denies a request."""
+
+    def __init__(self, message, *, checkpoint_state='unknown', reason='budget_restricted',
+                 producer=None, priority='normal', projected_bytes=None, limit_bytes=None):
+        super().__init__(message)
+        self.checkpoint_state = checkpoint_state
+        self.reason = reason
+        self.producer = producer
+        self.priority = priority
+        self.projected_bytes = projected_bytes
+        self.limit_bytes = limit_bytes
+
+
+def _is_loopback_iface(name):
+    n = str(name or '').strip().lower()
+    return (
+        n == 'lo'
+        or n.startswith('lo:')
+        or 'loopback' in n
+        or n.startswith('vethernet (wsl')
+    )
+
+
+def sample_os_wire_bytes(*, now_ms=None, include_virtual=False):
+    """Sample host OS network interface wire counters (RX+TX bytes) without subprocesses.
+
+    Explicitly returns `status='unavailable'` if OS counters cannot be read; never
+    infers or claims OS wire-cap compliance from application payload estimates.
+    """
+    ts = int(time.time() * 1000) if now_ms is None else _ms(now_ms, 'now_ms')
+    base = {
+        'status': 'unavailable',
+        'scope': 'os_host_interface_aggregate_non_loopback',
+        'ts_ms': ts,
+        'rx_bytes': None,
+        'tx_bytes': None,
+        'total_bytes': None,
+        'interfaces': [],
+        'source': None,
+        'reason': None,
+        'wire_compliance_established_by_app_payload': False,
+        'note': (
+            'Whole-host OS NIC counters include non-Jackal background traffic; '
+            'application payload totals never establish OS wire cap compliance.'
+        ),
+    }
+    try:
+        import psutil
+        counters = psutil.net_io_counters(pernic=True)
+        if isinstance(counters, dict) and counters:
+            rx_tot = 0
+            tx_tot = 0
+            ifaces = []
+            for name, st in sorted(counters.items()):
+                if not include_virtual and _is_loopback_iface(name):
+                    continue
+                rx_i = int(getattr(st, 'bytes_recv', 0) or 0)
+                tx_i = int(getattr(st, 'bytes_sent', 0) or 0)
+                if rx_i < 0 or tx_i < 0:
+                    continue
+                rx_tot += rx_i
+                tx_tot += tx_i
+                ifaces.append({'name': str(name), 'rx_bytes': rx_i, 'tx_bytes': tx_i})
+            if ifaces:
+                base.update({
+                    'status': 'measured',
+                    'rx_bytes': rx_tot,
+                    'tx_bytes': tx_tot,
+                    'total_bytes': rx_tot + tx_tot,
+                    'interfaces': ifaces,
+                    'source': 'psutil_net_io_counters',
+                    'reason': None,
+                })
+                return base
+    except Exception:
+        pass
+    proc_dev = Path('/proc/net/dev')
+    if proc_dev.is_file():
+        try:
+            rx_tot = 0
+            tx_tot = 0
+            ifaces = []
+            for line in proc_dev.read_text(encoding='utf-8', errors='replace').splitlines()[2:]:
+                if ':' not in line:
+                    continue
+                name, rest = line.split(':', 1)
+                name = name.strip()
+                if not include_virtual and _is_loopback_iface(name):
+                    continue
+                parts = rest.split()
+                if len(parts) < 9:
+                    continue
+                rx_i = int(parts[0])
+                tx_i = int(parts[8])
+                if rx_i < 0 or tx_i < 0:
+                    continue
+                rx_tot += rx_i
+                tx_tot += tx_i
+                ifaces.append({'name': name, 'rx_bytes': rx_i, 'tx_bytes': tx_i})
+            if ifaces:
+                base.update({
+                    'status': 'measured',
+                    'rx_bytes': rx_tot,
+                    'tx_bytes': tx_tot,
+                    'total_bytes': rx_tot + tx_tot,
+                    'interfaces': ifaces,
+                    'source': 'linux_proc_net_dev',
+                    'reason': None,
+                })
+                return base
+        except Exception as exc:
+            base['reason'] = f'proc_net_dev_error:{type(exc).__name__}'
+            return base
+    base['reason'] = 'os_interface_counters_unavailable'
+    return base
+
+
+def os_wire_delta(before, after):
+    """Compute elapsed OS interface wire-byte delta between two `sample_os_wire_bytes()` samples."""
+    if not isinstance(before, dict) or not isinstance(after, dict):
+        return {
+            'status': 'unavailable', 'rx_bytes': None, 'tx_bytes': None, 'total_bytes': None,
+            'window_ms': None, 'reason': 'missing_wire_sample',
+            'wire_compliance_established_by_app_payload': False,
+        }
+    if before.get('status') != 'measured' or after.get('status') != 'measured':
+        return {
+            'status': 'unavailable', 'rx_bytes': None, 'tx_bytes': None, 'total_bytes': None,
+            'window_ms': None, 'reason': 'input_wire_sample_unavailable',
+            'wire_compliance_established_by_app_payload': False,
+        }
+    t0, t1 = before.get('ts_ms'), after.get('ts_ms')
+    rx0, rx1 = before.get('rx_bytes'), after.get('rx_bytes')
+    tx0, tx1 = before.get('tx_bytes'), after.get('tx_bytes')
+    if any(type(v) is not int for v in (t0, t1, rx0, rx1, tx0, tx1)):
+        return {
+            'status': 'unavailable', 'rx_bytes': None, 'tx_bytes': None, 'total_bytes': None,
+            'window_ms': None, 'reason': 'invalid_wire_sample_fields',
+            'wire_compliance_established_by_app_payload': False,
+        }
+    if t1 < t0 or rx1 < rx0 or tx1 < tx0:
+        return {
+            'status': 'unavailable', 'rx_bytes': None, 'tx_bytes': None, 'total_bytes': None,
+            'window_ms': (t1 - t0 if t1 >= t0 else None),
+            'reason': 'counter_reset_or_clock_regression',
+            'wire_compliance_established_by_app_payload': False,
+        }
+    drx = rx1 - rx0
+    dtx = tx1 - tx0
+    return {
+        'status': 'measured',
+        'scope': after.get('scope', 'os_host_interface_aggregate_non_loopback'),
+        'source': after.get('source'),
+        'start_ms': t0,
+        'end_ms': t1,
+        'window_ms': t1 - t0,
+        'rx_bytes': drx,
+        'tx_bytes': dtx,
+        'total_bytes': drx + dtx,
+        'wire_compliance_established_by_app_payload': False,
+    }
 
 
 def _ms(value, name):
@@ -151,7 +325,9 @@ def _sum_optional(*values):
 def combined_bandwidth(v4_summary=None, native_summary=None, llm_bytes=None,
                        daily_target_bytes=DEFAULT_DAILY_TARGET_BYTES,
                        native_window_ms=None, llm_window_ms=None,
-                       estimated_overhead_bytes=None):
+                       estimated_overhead_bytes=None,
+                       failed_bytes=None, protocol_overhead_bytes=None,
+                       active_reserved_bytes=None, os_wire_sample=None):
     """Measured-only bandwidth across V4 plugin, native REST and LLM.
 
     Sources must be disjoint for the caller (e.g. do not pass both a ledger
@@ -180,6 +356,21 @@ def combined_bandwidth(v4_summary=None, native_summary=None, llm_bytes=None,
         native_tx = _measured_bytes(native_summary.get('bytes_tx_total'), 'native bytes_tx_total')
     llm = _measured_bytes(llm_bytes, 'llm_bytes')
     est_overhead = _measured_bytes(estimated_overhead_bytes, 'estimated_overhead_bytes')
+    failed_b = _measured_bytes(failed_bytes, 'failed_bytes')
+    proto_oh = _measured_bytes(protocol_overhead_bytes, 'protocol_overhead_bytes')
+    active_res = _measured_bytes(active_reserved_bytes, 'active_reserved_bytes')
+    wire_obj = (
+        dict(os_wire_sample)
+        if isinstance(os_wire_sample, dict) and os_wire_sample.get('status') in ('measured', 'unavailable')
+        else {
+            'status': 'unavailable',
+            'rx_bytes': None,
+            'tx_bytes': None,
+            'total_bytes': None,
+            'reason': 'no_os_wire_sample_supplied',
+            'wire_compliance_established_by_app_payload': False,
+        }
+    )
     native_total = _sum_optional(native_rx, native_tx)
     parts = {'collector_v4_rx_bytes': v4_total, 'native_rx_bytes': native_total, 'llm_bytes': llm}
     windows = {
@@ -206,6 +397,11 @@ def combined_bandwidth(v4_summary=None, native_summary=None, llm_bytes=None,
         'wire_overhead_status': 'unmeasured_protocol_tls_tcp_overhead_excluded',
         'measured_payload_bytes': total,
         'estimated_overhead_bytes': est_overhead,
+        'failed_bytes': failed_b,
+        'protocol_overhead_bytes': proto_oh,
+        'active_reserved_bytes': active_res,
+        'os_wire_bytes': wire_obj,
+        'wire_cap_compliance_proven_by_app_payload': False,
         'llm_usage_status': 'measured' if llm is not None else 'unavailable_from_host',
         'total_measured_bytes': total,
         'total_measured_mb': round(total / 1_000_000, 6),
@@ -221,11 +417,11 @@ def combined_bandwidth(v4_summary=None, native_summary=None, llm_bytes=None,
         'measured_payload_by_source': {
             'collector': v4_total, 'native': native_total, 'model_provider': llm,
         },
-        'application_soft_checkpoint_bytes': 120_000_000,
-        'application_hard_checkpoint_bytes': 135_000_000,
+        'application_soft_checkpoint_bytes': DEFAULT_SOFT_BUDGET_BYTES,
+        'application_hard_checkpoint_bytes': DEFAULT_HARD_BUDGET_BYTES,
         'application_checkpoint_state': (
-            'hard_exceeded' if comparable and total >= 135_000_000 else
-            'soft_exceeded' if comparable and total >= 120_000_000 else
+            'hard_exceeded' if comparable and total >= DEFAULT_HARD_BUDGET_BYTES else
+            'soft_exceeded' if comparable and total >= DEFAULT_SOFT_BUDGET_BYTES else
             'below_soft_checkpoint' if local_complete else 'unknown'
         ),
         'comparable_windows': comparable,
@@ -378,9 +574,29 @@ class DailyBandwidthLedger:
     caps before integrated 24h usage is measured.
     """
 
-    def __init__(self, path, *, flush_interval_s=15.0, flush_bytes_threshold=65_536, flush_events_threshold=250):
+    def __init__(self, path, *, flush_interval_s=15.0, flush_bytes_threshold=65_536, flush_events_threshold=250,
+                 soft_bytes=DEFAULT_SOFT_BUDGET_BYTES, hard_bytes=DEFAULT_HARD_BUDGET_BYTES,
+                 core_reserve_bytes=DEFAULT_CORE_RESERVE_BYTES, collector_v4_path=None,
+                 peer_ledger_paths=(), max_inflight=64, max_inflight_per_producer=32,
+                 max_failed_bytes_24h=None, retention_days=MAX_RETENTION_DAYS):
+        if type(soft_bytes) is not int or type(hard_bytes) is not int or not (0 < soft_bytes <= hard_bytes):
+            raise ValueError('invalid soft_bytes/hard_bytes bounds')
+        if type(core_reserve_bytes) is not int or not (0 <= core_reserve_bytes <= hard_bytes):
+            raise ValueError('invalid core_reserve_bytes')
+        if type(retention_days) is not int or not (1 <= retention_days <= MAX_RETENTION_DAYS):
+            raise ValueError(f'retention_days must be within 1..={MAX_RETENTION_DAYS}')
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.soft_bytes = soft_bytes
+        self.hard_bytes = hard_bytes
+        self.core_reserve_bytes = core_reserve_bytes
+        self.collector_v4_path = Path(collector_v4_path) if collector_v4_path else None
+        self.peer_ledger_paths = tuple(Path(p) for p in (peer_ledger_paths or ()) if p)
+        self.max_inflight = max(1, int(max_inflight))
+        self.max_inflight_per_producer = max(1, int(max_inflight_per_producer))
+        self.max_failed_bytes_24h = _measured_bytes(max_failed_bytes_24h, 'max_failed_bytes_24h')
+        self.retention_days = retention_days
+        self._last_retention_prune_ms = 0
         self._flush_interval_s = max(1.0, float(flush_interval_s))
         self._flush_bytes_threshold = max(1024, int(flush_bytes_threshold))
         self._flush_events_threshold = max(1, int(flush_events_threshold))
@@ -420,10 +636,34 @@ class DailyBandwidthLedger:
                     wire_bytes_tx INTEGER,
                     http_status INTEGER,
                     request_weight INTEGER,
-                    error_kind TEXT
+                    error_kind TEXT,
+                    failed_bytes INTEGER,
+                    protocol_overhead_bytes INTEGER
                 );
                 CREATE INDEX IF NOT EXISTS idx_bw_ts_source ON bandwidth_events(ts_ms, source);
                 CREATE INDEX IF NOT EXISTS idx_bw_day_source ON bandwidth_events(day_utc, source);
+                CREATE TABLE IF NOT EXISTS budget_reservations (
+                    reservation_id TEXT PRIMARY KEY,
+                    producer TEXT NOT NULL,
+                    priority TEXT NOT NULL,
+                    reserved_bytes INTEGER NOT NULL CHECK(reserved_bytes >= 0),
+                    actual_bytes INTEGER CHECK(actual_bytes IS NULL OR actual_bytes >= 0),
+                    actual_rx_bytes INTEGER CHECK(actual_rx_bytes IS NULL OR actual_rx_bytes >= 0),
+                    actual_tx_bytes INTEGER CHECK(actual_tx_bytes IS NULL OR actual_tx_bytes >= 0),
+                    failed_bytes INTEGER NOT NULL DEFAULT 0 CHECK(failed_bytes >= 0),
+                    protocol_overhead_bytes INTEGER NOT NULL DEFAULT 0 CHECK(protocol_overhead_bytes >= 0),
+                    created_ms INTEGER NOT NULL,
+                    expires_ms INTEGER NOT NULL,
+                    reconciled_ms INTEGER,
+                    status TEXT NOT NULL,
+                    recorded_in_events INTEGER NOT NULL DEFAULT 0,
+                    endpoint TEXT,
+                    pid INTEGER,
+                    note TEXT
+                );
+                CREATE INDEX IF NOT EXISTS idx_budget_res_status_exp ON budget_reservations(status, expires_ms);
+                CREATE INDEX IF NOT EXISTS idx_budget_res_created ON budget_reservations(created_ms);
+                CREATE INDEX IF NOT EXISTS idx_budget_res_producer_status ON budget_reservations(producer, status);
                 CREATE TABLE IF NOT EXISTS llm_telemetry (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     ts_ms INTEGER NOT NULL,
@@ -476,6 +716,8 @@ class DailyBandwidthLedger:
                 ('http_status', 'INTEGER'),
                 ('request_weight', 'INTEGER'),
                 ('error_kind', 'TEXT'),
+                ('failed_bytes', 'INTEGER'),
+                ('protocol_overhead_bytes', 'INTEGER'),
             ):
                 if col_name not in existing_cols:
                     conn.execute(f"ALTER TABLE bandwidth_events ADD COLUMN {col_name} {col_type}")
@@ -521,7 +763,8 @@ class DailyBandwidthLedger:
                      window_ms=None, dedup_key=None, note=None,
                      component=None, symbol=None, endpoint=None,
                      attempts=None, responses=None, wire_bytes_rx=None, wire_bytes_tx=None,
-                     http_status=None, request_weight=None, error_kind=None):
+                     http_status=None, request_weight=None, error_kind=None,
+                     failed_bytes=None, protocol_overhead_bytes=None):
         if source not in _LEDGER_SOURCES:
             raise ValueError(f'unknown bandwidth source: {source!r}')
         if bytes_basis not in _BYTES_BASIS:
@@ -538,6 +781,8 @@ class DailyBandwidthLedger:
             bytes_tx = _measured_bytes(bytes_tx, 'bytes_tx')
         wire_bytes_rx = _measured_bytes(wire_bytes_rx, 'wire_bytes_rx')
         wire_bytes_tx = _measured_bytes(wire_bytes_tx, 'wire_bytes_tx')
+        failed_b = _measured_bytes(failed_bytes, 'failed_bytes')
+        proto_oh = _measured_bytes(protocol_overhead_bytes, 'protocol_overhead_bytes')
         http_status_i = int(http_status) if (type(http_status) is int and not isinstance(http_status, bool)) else None
         req_weight_i = int(request_weight) if (type(request_weight) is int and not isinstance(request_weight, bool) and request_weight >= 0) else None
         err_kind_s = str(error_kind)[:120] if error_kind else None
@@ -560,9 +805,9 @@ class DailyBandwidthLedger:
                     ts_ms, day_utc, source, run_id, dedup_key, bytes_rx, bytes_tx,
                     bytes_basis, transport, direction_scope, window_ms, note,
                     component, symbol, endpoint, attempts, responses, wire_bytes_rx, wire_bytes_tx,
-                    http_status, request_weight, error_kind
+                    http_status, request_weight, error_kind, failed_bytes, protocol_overhead_bytes
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(dedup_key) DO UPDATE SET
                     ts_ms=excluded.ts_ms,
                     day_utc=excluded.day_utc,
@@ -587,13 +832,15 @@ class DailyBandwidthLedger:
                     wire_bytes_tx=COALESCE(excluded.wire_bytes_tx, bandwidth_events.wire_bytes_tx),
                     http_status=COALESCE(excluded.http_status, bandwidth_events.http_status),
                     request_weight=COALESCE(excluded.request_weight, bandwidth_events.request_weight),
-                    error_kind=COALESCE(excluded.error_kind, bandwidth_events.error_kind)
+                    error_kind=COALESCE(excluded.error_kind, bandwidth_events.error_kind),
+                    failed_bytes=COALESCE(excluded.failed_bytes, bandwidth_events.failed_bytes),
+                    protocol_overhead_bytes=COALESCE(excluded.protocol_overhead_bytes, bandwidth_events.protocol_overhead_bytes)
                 """,
                 (
                     ts, _utc_day(ts), source, run_id, dedup_key, bytes_rx, bytes_tx,
                     bytes_basis, transport, direction_scope, win, note,
                     component, symbol, endpoint, attempts, responses, wire_bytes_rx, wire_bytes_tx,
-                    http_status_i, req_weight_i, err_kind_s,
+                    http_status_i, req_weight_i, err_kind_s, failed_b, proto_oh,
                 ),
             )
             conn.commit()
@@ -949,6 +1196,775 @@ class DailyBandwidthLedger:
             combined['llm_tokens_total'] = int(llm_row[1] or 0) + int(llm_row[2] or 0)
         return combined
 
+    @staticmethod
+    def _read_collector_24h(collector_v4_path, *, now_ms, window_ms=DAY_MS,
+                            stale_ms=DEFAULT_COLLECTOR_STALE_MS, v4_summary=None):
+        """Read Collector V4 rolling 24h bytes & freshness without mutating Collector DB.
+
+        Returns dict: {'ok': bool, 'rx_bytes': int|None, 'tx_bytes': int|None,
+        'total_bytes': int|None, 'failed_bytes': int|None, 'reason': str|None,
+        'latest_activity_ms': int|None}.
+        """
+        if v4_summary is not None:
+            checked = v4_summary.get('checked_ms')
+            win = v4_summary.get('window_ms')
+            rx = v4_summary.get('rx_bytes')
+            tx = v4_summary.get('tx_bytes')
+            failed = v4_summary.get('failed_bytes')
+            if (
+                win == window_ms
+                and type(rx) is int and rx >= 0
+                and type(tx) is int and tx >= 0
+                and type(checked) is int
+                and 0 <= now_ms - checked < stale_ms
+            ):
+                return {
+                    'ok': True,
+                    'rx_bytes': rx,
+                    'tx_bytes': tx,
+                    'total_bytes': rx + tx,
+                    'failed_bytes': int(failed) if type(failed) is int and failed >= 0 else 0,
+                    'reason': None,
+                    'latest_activity_ms': checked,
+                }
+            return {
+                'ok': False,
+                'rx_bytes': rx if type(rx) is int and rx >= 0 else None,
+                'tx_bytes': tx if type(tx) is int and tx >= 0 else None,
+                'total_bytes': (rx + tx) if (type(rx) is int and rx >= 0 and type(tx) is int and tx >= 0) else None,
+                'failed_bytes': None,
+                'reason': 'collector_summary_missing_or_stale',
+                'latest_activity_ms': checked if type(checked) is int else None,
+            }
+        if collector_v4_path is None:
+            return {
+                'ok': False, 'rx_bytes': None, 'tx_bytes': None, 'total_bytes': None,
+                'failed_bytes': None, 'reason': 'collector_path_unconfigured', 'latest_activity_ms': None,
+            }
+        p = Path(collector_v4_path)
+        if not p.is_file() or p.is_symlink():
+            return {
+                'ok': False, 'rx_bytes': None, 'tx_bytes': None, 'total_bytes': None,
+                'failed_bytes': None, 'reason': 'collector_db_missing', 'latest_activity_ms': None,
+            }
+        since = now_ms - window_ms
+        try:
+            conn = sqlite3.connect(p.resolve().as_uri() + '?mode=ro', uri=True, timeout=5.0)
+            try:
+                conn.execute('PRAGMA query_only=ON')
+                conn.execute('PRAGMA busy_timeout=5000')
+                tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                if 'bandwidth_journal' not in tables:
+                    return {
+                        'ok': False, 'rx_bytes': None, 'tx_bytes': None, 'total_bytes': None,
+                        'failed_bytes': None, 'reason': 'collector_bandwidth_journal_missing', 'latest_activity_ms': None,
+                    }
+                row = conn.execute(
+                    'SELECT COALESCE(SUM(tx_bytes),0), COALESCE(SUM(rx_bytes),0), '
+                    'COALESCE(SUM(CASE WHEN succeeded=0 THEN tx_bytes+rx_bytes ELSE 0 END),0), '
+                    'MAX(ts_ms) '
+                    'FROM bandwidth_journal WHERE ts_ms BETWEEN ? AND ?',
+                    (since, now_ms),
+                ).fetchone()
+                tx_b = max(0, int(row[0] or 0))
+                rx_b = max(0, int(row[1] or 0))
+                fail_b = max(0, int(row[2] or 0))
+                latest_candidates = [int(row[3])] if row[3] is not None else []
+                if 'manifests' in tables:
+                    m_max = conn.execute('SELECT MAX(updated_ms) FROM manifests').fetchone()[0]
+                    if m_max is not None:
+                        latest_candidates.append(int(m_max))
+                if 'receipts' in tables:
+                    r_max = conn.execute('SELECT MAX(ingest_ms) FROM receipts').fetchone()[0]
+                    if r_max is not None:
+                        latest_candidates.append(int(r_max))
+                latest_ms = max(latest_candidates) if latest_candidates else None
+                if latest_ms is None or not (0 <= now_ms - latest_ms <= stale_ms):
+                    return {
+                        'ok': False,
+                        'rx_bytes': rx_b,
+                        'tx_bytes': tx_b,
+                        'total_bytes': rx_b + tx_b,
+                        'failed_bytes': fail_b,
+                        'reason': 'collector_db_stale_or_empty',
+                        'latest_activity_ms': latest_ms,
+                    }
+                return {
+                    'ok': True,
+                    'rx_bytes': rx_b,
+                    'tx_bytes': tx_b,
+                    'total_bytes': rx_b + tx_b,
+                    'failed_bytes': fail_b,
+                    'reason': None,
+                    'latest_activity_ms': latest_ms,
+                }
+            finally:
+                conn.close()
+        except sqlite3.Error as exc:
+            return {
+                'ok': False, 'rx_bytes': None, 'tx_bytes': None, 'total_bytes': None,
+                'failed_bytes': None, 'reason': f'collector_sqlite_error:{type(exc).__name__}',
+                'latest_activity_ms': None,
+            }
+
+    def _read_peer_ledgers_24h(self, peer_paths, *, since_ms, now_ms):
+        """Read-only sum of peer DailyBandwidthLedger native bytes + active reservations."""
+        self_resolved = self.path.resolve()
+        total_events = 0
+        total_failed = 0
+        total_overhead = 0
+        total_active_res = 0
+        total_active_prot = 0
+        seen_paths = {self_resolved}
+        seen_dkeys = set()
+        for raw_p in (peer_paths or ()):
+            if not raw_p:
+                continue
+            p = Path(raw_p)
+            try:
+                res_p = p.resolve()
+            except OSError:
+                continue
+            if res_p in seen_paths or not p.is_file():
+                continue
+            seen_paths.add(res_p)
+            try:
+                conn = sqlite3.connect(res_p.as_uri() + '?mode=ro', uri=True, timeout=5.0)
+                try:
+                    conn.execute('PRAGMA query_only=ON')
+                    conn.execute('PRAGMA busy_timeout=5000')
+                    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                    if 'bandwidth_events' in tables:
+                        cols = {r[1] for r in conn.execute('PRAGMA table_info(bandwidth_events)').fetchall()}
+                        has_fail = 'failed_bytes' in cols
+                        has_oh = 'protocol_overhead_bytes' in cols
+                        sel = 'id, dedup_key, bytes_rx, bytes_tx'
+                        sel += ', failed_bytes' if has_fail else ', 0'
+                        sel += ', protocol_overhead_bytes' if has_oh else ', 0'
+                        for rid, dk, rx, tx, fb, oh in conn.execute(
+                            f"SELECT {sel} FROM bandwidth_events "
+                            "WHERE source='native' AND bytes_basis='measured' AND ts_ms >= ? AND ts_ms <= ?",
+                            (since_ms, now_ms),
+                        ).fetchall():
+                            if dk:
+                                if dk in seen_dkeys:
+                                    continue
+                                seen_dkeys.add(dk)
+                            total_events += int(rx or 0) + int(tx or 0)
+                            total_failed += int(fb or 0)
+                            total_overhead += int(oh or 0)
+                    if 'budget_reservations' in tables:
+                        r_row = conn.execute(
+                            "SELECT COALESCE(SUM(CASE WHEN status='active' AND expires_ms > ? THEN reserved_bytes ELSE 0 END),0), "
+                            "COALESCE(SUM(CASE WHEN status='active' AND expires_ms > ? AND priority IN ('critical','emergency') THEN reserved_bytes ELSE 0 END),0), "
+                            "COALESCE(SUM(CASE WHEN status='reconciled' AND recorded_in_events=0 AND producer != 'collector' AND COALESCE(reconciled_ms, created_ms) BETWEEN ? AND ? THEN COALESCE(actual_bytes,0) ELSE 0 END),0) "
+                            "FROM budget_reservations",
+                            (now_ms, now_ms, since_ms, now_ms),
+                        ).fetchone()
+                        total_active_res += int(r_row[0] or 0)
+                        total_active_prot += int(r_row[1] or 0)
+                        total_events += int(r_row[2] or 0)
+                finally:
+                    conn.close()
+            except sqlite3.Error:
+                continue
+        return {
+            'events_bytes': total_events,
+            'failed_bytes': total_failed,
+            'protocol_overhead_bytes': total_overhead,
+            'active_reserved_bytes': total_active_res,
+            'active_protective_bytes': total_active_prot,
+            'seen_dedup_keys': seen_dkeys,
+        }
+
+    def expire_stale_reservations(self, *, now_ms=None, conn=None):
+        """Reclaim leaked/crashed reservations whose TTL has elapsed."""
+        now = int(time.time() * 1000) if now_ms is None else _ms(now_ms, 'now_ms')
+        if conn is not None:
+            cur = conn.execute(
+                "UPDATE budget_reservations SET status='expired', reconciled_ms=? "
+                "WHERE status='active' AND expires_ms <= ?",
+                (now, now),
+            )
+            return int(cur.rowcount or 0)
+        c = self._open()
+        try:
+            c.execute('BEGIN IMMEDIATE')
+            cur = c.execute(
+                "UPDATE budget_reservations SET status='expired', reconciled_ms=? "
+                "WHERE status='active' AND expires_ms <= ?",
+                (now, now),
+            )
+            reclaimed = int(cur.rowcount or 0)
+            c.commit()
+            return reclaimed
+        finally:
+            c.close()
+
+    def prune_retention(self, *, now_ms=None, retention_days=None, conn=None):
+        """Enforce <=30-day retention across bandwidth_events, budget_reservations, and llm_telemetry."""
+        now = int(time.time() * 1000) if now_ms is None else _ms(now_ms, 'now_ms')
+        days = self.retention_days if retention_days is None else int(retention_days)
+        if not (1 <= days <= MAX_RETENTION_DAYS):
+            raise ValueError(f'retention_days must be within 1..={MAX_RETENTION_DAYS}')
+        cutoff = max(0, now - days * DAY_MS)
+
+        def _do(c):
+            d_bw = int(c.execute('DELETE FROM bandwidth_events WHERE ts_ms < ?', (cutoff,)).rowcount or 0)
+            d_res = int(c.execute(
+                "DELETE FROM budget_reservations WHERE created_ms < ? AND (status != 'active' OR expires_ms <= ?)",
+                (cutoff, now),
+            ).rowcount or 0)
+            d_llm = int(c.execute('DELETE FROM llm_telemetry WHERE ts_ms < ?', (cutoff,)).rowcount or 0)
+            return {
+                'cutoff_ms': cutoff,
+                'retention_days': days,
+                'bandwidth_events_deleted': d_bw,
+                'budget_reservations_deleted': d_res,
+                'llm_telemetry_deleted': d_llm,
+            }
+
+        if conn is not None:
+            return _do(conn)
+        c = self._open()
+        try:
+            c.execute('BEGIN IMMEDIATE')
+            out = _do(c)
+            c.commit()
+            self._last_retention_prune_ms = now
+            return out
+        finally:
+            c.close()
+
+    def reserve_budget(
+        self,
+        producer,
+        bytes_est,
+        *,
+        priority='normal',
+        now_ms=None,
+        ttl_ms=DEFAULT_RESERVATION_TTL_MS,
+        endpoint=None,
+        note=None,
+        collector_v4_path=None,
+        v4_summary=None,
+        require_collector=None,
+        collector_stale_ms=DEFAULT_COLLECTOR_STALE_MS,
+        peer_ledger_paths=None,
+        max_inflight=None,
+        max_inflight_per_producer=None,
+        max_failed_bytes_24h=None,
+    ):
+        """Atomically reserve rolling 24h application budget across all local producers.
+
+        Uses SQLite `BEGIN IMMEDIATE` + WAL + `busy_timeout` on `bandwidth_ledger.sqlite3`
+        (`budget_reservations` table shared directly with Rust `collector-plugin`).
+        Enforces soft 120 MB (normal) / hard 135 MB (critical protection), reclaims
+        leaked/crashed reservations on TTL expiry, enforces <=30-day retention, and
+        fails closed for ordinary traffic when Collector accounting is missing/stale
+        while preserving the dedicated critical protection reserve.
+        """
+        prod = str(producer or 'other').lower()
+        if prod not in _BUDGET_PRODUCERS:
+            raise ValueError(f'invalid budget producer: {producer!r}')
+        prio = str(priority or 'normal').lower()
+        if prio not in _BUDGET_PRIORITIES:
+            raise ValueError(f'invalid budget priority: {priority!r}')
+        est = _measured_bytes(bytes_est, 'bytes_est')
+        if not est:
+            raise ValueError('bytes_est must be positive')
+        ttl = _measured_bytes(ttl_ms, 'ttl_ms')
+        if not ttl:
+            raise ValueError('ttl_ms must be positive')
+        now = int(time.time() * 1000) if now_ms is None else _ms(now_ms, 'now_ms')
+        since = now - DAY_MS
+        try:
+            self.flush_buffered(ts_ms=now)
+        except Exception:
+            pass
+
+        eff_v4_path = collector_v4_path if collector_v4_path is not None else self.collector_v4_path
+        eff_req_v4 = bool(require_collector) if require_collector is not None else (
+            eff_v4_path is not None or v4_summary is not None
+        )
+        v4_info = self._read_collector_24h(
+            eff_v4_path, now_ms=now, window_ms=DAY_MS, stale_ms=collector_stale_ms, v4_summary=v4_summary,
+        ) if (eff_req_v4 or eff_v4_path is not None or v4_summary is not None) else {
+            'ok': True, 'rx_bytes': 0, 'tx_bytes': 0, 'total_bytes': 0, 'failed_bytes': 0,
+            'reason': 'collector_not_required', 'latest_activity_ms': now,
+        }
+        eff_peers = peer_ledger_paths if peer_ledger_paths is not None else self.peer_ledger_paths
+        peer_info = self._read_peer_ledgers_24h(eff_peers, since_ms=since, now_ms=now) if eff_peers else {
+            'events_bytes': 0, 'failed_bytes': 0, 'protocol_overhead_bytes': 0,
+            'active_reserved_bytes': 0, 'active_protective_bytes': 0, 'seen_dedup_keys': set(),
+        }
+        eff_max_inf = self.max_inflight if max_inflight is None else max(1, int(max_inflight))
+        eff_max_inf_prod = (
+            self.max_inflight_per_producer
+            if max_inflight_per_producer is None
+            else max(1, int(max_inflight_per_producer))
+        )
+        eff_max_fail = self.max_failed_bytes_24h if max_failed_bytes_24h is None else _measured_bytes(
+            max_failed_bytes_24h, 'max_failed_bytes_24h'
+        )
+        protective = prio in ('critical', 'emergency')
+
+        conn = self._open()
+        try:
+            conn.execute('BEGIN IMMEDIATE')
+            reclaimed = self.expire_stale_reservations(now_ms=now, conn=conn)
+            if self._last_retention_prune_ms == 0 or (now - self._last_retention_prune_ms) >= 3_600_000:
+                self.prune_retention(now_ms=now, conn=conn)
+                self._last_retention_prune_ms = now
+
+            inf_row = conn.execute(
+                "SELECT COUNT(*), SUM(CASE WHEN producer=? THEN 1 ELSE 0 END), "
+                "COALESCE(SUM(reserved_bytes),0), "
+                "COALESCE(SUM(CASE WHEN priority IN ('critical','emergency') THEN reserved_bytes ELSE 0 END),0) "
+                "FROM budget_reservations WHERE status='active' AND expires_ms > ?",
+                (prod, now),
+            ).fetchone()
+            active_cnt = int(inf_row[0] or 0)
+            active_prod_cnt = int(inf_row[1] or 0)
+            active_res_b = int(inf_row[2] or 0) + peer_info['active_reserved_bytes']
+            active_prot_b = int(inf_row[3] or 0) + peer_info['active_protective_bytes']
+
+            if active_cnt >= eff_max_inf:
+                conn.rollback()
+                raise BudgetRestrictedError(
+                    f'application_budget_restricted:inflight_limit:{active_cnt}>={eff_max_inf}',
+                    checkpoint_state='inflight_limited',
+                    reason='inflight_limit',
+                    producer=prod,
+                    priority=prio,
+                )
+            if active_prod_cnt >= eff_max_inf_prod:
+                conn.rollback()
+                raise BudgetRestrictedError(
+                    f'application_budget_restricted:producer_inflight_limit:{prod}:{active_prod_cnt}>={eff_max_inf_prod}',
+                    checkpoint_state='inflight_limited',
+                    reason='producer_inflight_limit',
+                    producer=prod,
+                    priority=prio,
+                )
+
+            ev_row = conn.execute(
+                "SELECT COALESCE(SUM(COALESCE(bytes_rx,0)+COALESCE(bytes_tx,0)),0), "
+                "COALESCE(SUM(COALESCE(failed_bytes,0)),0) "
+                "FROM bandwidth_events WHERE source='native' AND bytes_basis='measured' AND ts_ms BETWEEN ? AND ?",
+                (since, now),
+            ).fetchone()
+            local_ev_b = int(ev_row[0] or 0)
+            local_ev_fail_b = int(ev_row[1] or 0)
+
+            rec_row = conn.execute(
+                "SELECT COALESCE(SUM(CASE WHEN recorded_in_events=0 AND producer!='collector' THEN COALESCE(actual_bytes,0) ELSE 0 END),0), "
+                "COALESCE(SUM(CASE WHEN recorded_in_events=0 THEN failed_bytes ELSE 0 END),0), "
+                "COALESCE(SUM(CASE WHEN priority IN ('critical','emergency') AND producer!='collector' THEN COALESCE(actual_bytes,0) ELSE 0 END),0) "
+                "FROM budget_reservations WHERE status='reconciled' AND COALESCE(reconciled_ms, created_ms) BETWEEN ? AND ?",
+                (since, now),
+            ).fetchone()
+            reconciled_unlogged_b = int(rec_row[0] or 0)
+            reconciled_fail_b = int(rec_row[1] or 0)
+            local_prot_completed_b = int(rec_row[2] or 0)
+
+            total_failed_24h = (
+                local_ev_fail_b
+                + reconciled_fail_b
+                + peer_info['failed_bytes']
+                + int(v4_info['failed_bytes'] or 0)
+            )
+            if not protective and eff_max_fail is not None and total_failed_24h >= eff_max_fail:
+                conn.rollback()
+                raise BudgetRestrictedError(
+                    f'application_budget_restricted:failure_budget_exhausted:{total_failed_24h}>={eff_max_fail}',
+                    checkpoint_state='failure_restricted',
+                    reason='failure_budget_exhausted',
+                    producer=prod,
+                    priority=prio,
+                    projected_bytes=total_failed_24h,
+                    limit_bytes=eff_max_fail,
+                )
+
+            non_collector_24h = local_ev_b + reconciled_unlogged_b + peer_info['events_bytes']
+
+            if eff_req_v4 and not v4_info['ok']:
+                # Fail closed for normal traffic when Collector accounting is missing or stale;
+                # preserve dedicated critical protection reserve for open-position protection.
+                if not protective:
+                    conn.rollback()
+                    raise BudgetRestrictedError(
+                        f"application_budget_restricted:unknown:{v4_info['reason']}",
+                        checkpoint_state='unknown',
+                        reason=str(v4_info['reason'] or 'collector_missing_or_stale'),
+                        producer=prod,
+                        priority=prio,
+                        projected_bytes=non_collector_24h + active_res_b + est,
+                        limit_bytes=self.soft_bytes,
+                    )
+                prot_projected = local_prot_completed_b + active_prot_b + est
+                prot_limit = self.core_reserve_bytes
+                local_projected = non_collector_24h + active_res_b + est
+                if prot_projected > prot_limit or local_projected > self.hard_bytes:
+                    conn.rollback()
+                    raise BudgetRestrictedError(
+                        f'application_budget_restricted:unknown_protective_reserve_exhausted:{prot_projected}>{prot_limit}',
+                        checkpoint_state='hard_exceeded',
+                        reason='protective_reserve_exhausted_under_unknown_collector',
+                        producer=prod,
+                        priority=prio,
+                        projected_bytes=prot_projected,
+                        limit_bytes=prot_limit,
+                    )
+                used_before = non_collector_24h + active_res_b
+                projected = local_projected
+                cp_state = 'unknown'
+                collector_status = str(v4_info['reason'] or 'unavailable')
+            else:
+                v4_bytes = int(v4_info['total_bytes'] or 0)
+                used_before = non_collector_24h + v4_bytes + active_res_b
+                projected = used_before + est
+                cp_state = (
+                    'hard_exceeded' if used_before >= self.hard_bytes else
+                    'soft_exceeded' if used_before >= self.soft_bytes else
+                    'below_soft_checkpoint'
+                )
+                collector_status = 'fresh' if eff_req_v4 else 'standalone'
+                if not protective:
+                    normal_limit = min(self.soft_bytes, self.hard_bytes - self.core_reserve_bytes)
+                    if used_before >= normal_limit or projected > normal_limit:
+                        conn.rollback()
+                        raise BudgetRestrictedError(
+                            f'application_budget_restricted:{cp_state if cp_state != "below_soft_checkpoint" else "soft_exceeded"}:projected={projected}>soft={normal_limit}',
+                            checkpoint_state=('hard_exceeded' if used_before >= self.hard_bytes else 'soft_exceeded'),
+                            reason='soft_budget_exceeded',
+                            producer=prod,
+                            priority=prio,
+                            projected_bytes=projected,
+                            limit_bytes=normal_limit,
+                        )
+                else:
+                    if used_before >= self.hard_bytes or projected > self.hard_bytes:
+                        conn.rollback()
+                        raise BudgetRestrictedError(
+                            f'application_budget_restricted:hard_exceeded:projected={projected}>hard={self.hard_bytes}',
+                            checkpoint_state='hard_exceeded',
+                            reason='hard_budget_exceeded',
+                            producer=prod,
+                            priority=prio,
+                            projected_bytes=projected,
+                            limit_bytes=self.hard_bytes,
+                        )
+
+            res_id = f'res-{prod}-{uuid.uuid4().hex[:16]}'
+            expires_ms = now + ttl
+            conn.execute(
+                """
+                INSERT INTO budget_reservations (
+                    reservation_id, producer, priority, reserved_bytes, actual_bytes,
+                    actual_rx_bytes, actual_tx_bytes, failed_bytes, protocol_overhead_bytes,
+                    created_ms, expires_ms, reconciled_ms, status, recorded_in_events,
+                    endpoint, pid, note
+                ) VALUES (?, ?, ?, ?, NULL, NULL, NULL, 0, 0, ?, ?, NULL, 'active', 0, ?, ?, ?)
+                """,
+                (res_id, prod, prio, est, now, expires_ms, endpoint, os.getpid(), note),
+            )
+            conn.commit()
+            return {
+                'reservation_id': res_id,
+                'producer': prod,
+                'priority': prio,
+                'reserved_bytes': est,
+                'created_ms': now,
+                'expires_ms': expires_ms,
+                'reclaimed_expired_count': reclaimed,
+                'used_before_bytes': used_before,
+                'projected_bytes': projected,
+                'soft_bytes': self.soft_bytes,
+                'hard_bytes': self.hard_bytes,
+                'core_reserve_bytes': self.core_reserve_bytes,
+                'checkpoint_state': cp_state,
+                'collector_status': collector_status,
+            }
+        finally:
+            conn.close()
+
+    def reconcile_reservation(
+        self,
+        reservation_id,
+        *,
+        bytes_rx=None,
+        bytes_tx=None,
+        actual_bytes=None,
+        failed=False,
+        protocol_overhead_bytes=0,
+        now_ms=None,
+        record_event=True,
+        already_recorded_in_events=False,
+        transport='rest',
+        component=None,
+        symbol=None,
+        endpoint=None,
+        http_status=None,
+        request_weight=None,
+        error_kind=None,
+        note=None,
+        release_only=False,
+        run_id=None,
+    ):
+        """Atomically reconcile an active (or recently expired) reservation with actual measured bytes."""
+        if not reservation_id:
+            raise ValueError('reservation_id required')
+        now = int(time.time() * 1000) if now_ms is None else _ms(now_ms, 'now_ms')
+        rx_b = _measured_bytes(bytes_rx, 'bytes_rx')
+        tx_b = _measured_bytes(bytes_tx, 'bytes_tx')
+        act_b = _measured_bytes(actual_bytes, 'actual_bytes')
+        proto_oh = _measured_bytes(protocol_overhead_bytes, 'protocol_overhead_bytes') or 0
+        if release_only:
+            eff_actual = 0
+            eff_rx = None
+            eff_tx = None
+        else:
+            if act_b is not None:
+                eff_actual = act_b
+                eff_rx = rx_b if rx_b is not None else (act_b - (tx_b or 0) if act_b >= (tx_b or 0) else act_b)
+                eff_tx = tx_b
+            else:
+                eff_rx = rx_b
+                eff_tx = tx_b
+                eff_actual = (rx_b or 0) + (tx_b or 0)
+        eff_failed = eff_actual if (failed and not release_only) else 0
+        eff_tr = transport if transport in _TRANSPORT_SCOPES else 'unknown'
+
+        conn = self._open()
+        try:
+            conn.execute('BEGIN IMMEDIATE')
+            row = conn.execute(
+                'SELECT producer, priority, reserved_bytes, status, endpoint, note '
+                'FROM budget_reservations WHERE reservation_id=?',
+                (str(reservation_id),),
+            ).fetchone()
+            if row is None:
+                conn.rollback()
+                return {'status': 'unknown_reservation', 'reservation_id': str(reservation_id)}
+            prod, prio, res_b, prev_status, orig_ep, orig_note = row
+            if prev_status in ('reconciled', 'released'):
+                conn.commit()
+                return {
+                    'status': 'already_reconciled',
+                    'reservation_id': str(reservation_id),
+                    'prior_status': prev_status,
+                }
+            new_status = 'released' if release_only else 'reconciled'
+            should_insert_event = bool(
+                not release_only
+                and record_event
+                and not already_recorded_in_events
+                and prod != 'collector'
+                and (eff_rx is not None or eff_tx is not None or eff_actual > 0)
+            )
+            recorded_flag = 1 if (should_insert_event or already_recorded_in_events or prod == 'collector') else 0
+            conn.execute(
+                """
+                UPDATE budget_reservations
+                SET status=?, actual_bytes=?, actual_rx_bytes=?, actual_tx_bytes=?,
+                    failed_bytes=?, protocol_overhead_bytes=?, reconciled_ms=?,
+                    recorded_in_events=?, note=COALESCE(?, note)
+                WHERE reservation_id=?
+                """,
+                (
+                    new_status, eff_actual, eff_rx, eff_tx, eff_failed, proto_oh,
+                    now, recorded_flag, note, str(reservation_id),
+                ),
+            )
+            if should_insert_event:
+                dkey = f'res:{reservation_id}'
+                dir_scope = (
+                    'rx_tx' if (eff_rx is not None and eff_tx is not None) else
+                    ('rx' if eff_rx is not None else ('tx' if eff_tx is not None else 'unknown'))
+                )
+                http_i = int(http_status) if (type(http_status) is int and not isinstance(http_status, bool)) else None
+                req_w = int(request_weight) if (type(request_weight) is int and not isinstance(request_weight, bool) and request_weight >= 0) else None
+                err_s = str(error_kind)[:120] if error_kind else ('failed_transfer' if failed else None)
+                conn.execute(
+                    """
+                    INSERT INTO bandwidth_events (
+                        ts_ms, day_utc, source, run_id, dedup_key, bytes_rx, bytes_tx,
+                        bytes_basis, transport, direction_scope, window_ms, note,
+                        component, symbol, endpoint, attempts, responses,
+                        http_status, request_weight, error_kind, failed_bytes, protocol_overhead_bytes
+                    ) VALUES (?, ?, 'native', ?, ?, ?, ?, 'measured', ?, ?, NULL, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(dedup_key) DO UPDATE SET
+                        bytes_rx=COALESCE(excluded.bytes_rx, bandwidth_events.bytes_rx),
+                        bytes_tx=COALESCE(excluded.bytes_tx, bandwidth_events.bytes_tx),
+                        failed_bytes=COALESCE(excluded.failed_bytes, bandwidth_events.failed_bytes),
+                        protocol_overhead_bytes=COALESCE(excluded.protocol_overhead_bytes, bandwidth_events.protocol_overhead_bytes),
+                        http_status=COALESCE(excluded.http_status, bandwidth_events.http_status),
+                        error_kind=COALESCE(excluded.error_kind, bandwidth_events.error_kind)
+                    """,
+                    (
+                        now, _utc_day(now), run_id, dkey, eff_rx, eff_tx, eff_tr, dir_scope,
+                        note or orig_note or f'{prod}_reconciled',
+                        component or prod, symbol, endpoint or orig_ep,
+                        (1 if http_i is not None else 0),
+                        http_i, req_w, err_s, eff_failed, proto_oh,
+                    ),
+                )
+            conn.commit()
+            return {
+                'status': new_status,
+                'reservation_id': str(reservation_id),
+                'producer': prod,
+                'priority': prio,
+                'reserved_bytes': int(res_b),
+                'actual_bytes': eff_actual,
+                'failed_bytes': eff_failed,
+                'protocol_overhead_bytes': proto_oh,
+                'recorded_in_events': bool(recorded_flag),
+                'reconciled_ms': now,
+            }
+        finally:
+            conn.close()
+
+    def budget_snapshot(
+        self,
+        *,
+        now_ms=None,
+        collector_v4_path=None,
+        v4_summary=None,
+        require_collector=None,
+        collector_stale_ms=DEFAULT_COLLECTOR_STALE_MS,
+        peer_ledger_paths=None,
+        os_wire_sample=None,
+    ):
+        """Return a non-mutating cross-producer rolling 24h budget & resource snapshot."""
+        now = int(time.time() * 1000) if now_ms is None else _ms(now_ms, 'now_ms')
+        since = now - DAY_MS
+        try:
+            self.flush_buffered(ts_ms=now)
+        except Exception:
+            pass
+        eff_v4_path = collector_v4_path if collector_v4_path is not None else self.collector_v4_path
+        eff_req_v4 = bool(require_collector) if require_collector is not None else (
+            eff_v4_path is not None or v4_summary is not None
+        )
+        v4_info = self._read_collector_24h(
+            eff_v4_path, now_ms=now, window_ms=DAY_MS, stale_ms=collector_stale_ms, v4_summary=v4_summary,
+        ) if (eff_req_v4 or eff_v4_path is not None or v4_summary is not None) else {
+            'ok': True, 'rx_bytes': 0, 'tx_bytes': 0, 'total_bytes': 0, 'failed_bytes': 0,
+            'reason': 'collector_not_required', 'latest_activity_ms': now,
+        }
+        eff_peers = peer_ledger_paths if peer_ledger_paths is not None else self.peer_ledger_paths
+        peer_info = self._read_peer_ledgers_24h(eff_peers, since_ms=since, now_ms=now) if eff_peers else {
+            'events_bytes': 0, 'failed_bytes': 0, 'protocol_overhead_bytes': 0,
+            'active_reserved_bytes': 0, 'active_protective_bytes': 0, 'seen_dedup_keys': set(),
+        }
+        conn = self._open()
+        try:
+            ev_row = conn.execute(
+                "SELECT COALESCE(SUM(COALESCE(bytes_rx,0)),0), COALESCE(SUM(COALESCE(bytes_tx,0)),0), "
+                "COALESCE(SUM(COALESCE(failed_bytes,0)),0), COALESCE(SUM(COALESCE(protocol_overhead_bytes,0)),0) "
+                "FROM bandwidth_events WHERE source='native' AND bytes_basis='measured' AND ts_ms BETWEEN ? AND ?",
+                (since, now),
+            ).fetchone()
+            rec_row = conn.execute(
+                "SELECT COALESCE(SUM(CASE WHEN status='active' AND expires_ms > ? THEN reserved_bytes ELSE 0 END),0), "
+                "COALESCE(SUM(CASE WHEN status='active' AND expires_ms > ? THEN 1 ELSE 0 END),0), "
+                "COALESCE(SUM(CASE WHEN status='reconciled' AND recorded_in_events=0 AND producer!='collector' AND COALESCE(reconciled_ms, created_ms) BETWEEN ? AND ? THEN COALESCE(actual_bytes,0) ELSE 0 END),0), "
+                "COALESCE(SUM(CASE WHEN status='reconciled' AND recorded_in_events=0 AND COALESCE(reconciled_ms, created_ms) BETWEEN ? AND ? THEN failed_bytes ELSE 0 END),0), "
+                "COALESCE(SUM(CASE WHEN status='reconciled' AND recorded_in_events=0 AND COALESCE(reconciled_ms, created_ms) BETWEEN ? AND ? THEN protocol_overhead_bytes ELSE 0 END),0) "
+                "FROM budget_reservations",
+                (now, now, since, now, since, now, since, now),
+            ).fetchone()
+            by_prod_active = {}
+            for p_name, cnt_p, b_p in conn.execute(
+                "SELECT producer, COUNT(*), COALESCE(SUM(reserved_bytes),0) "
+                "FROM budget_reservations WHERE status='active' AND expires_ms > ? GROUP BY producer",
+                (now,),
+            ).fetchall():
+                by_prod_active[str(p_name)] = {'count': int(cnt_p), 'reserved_bytes': int(b_p)}
+            llm_row = conn.execute(
+                "SELECT COUNT(*), SUM(COALESCE(prompt_tokens,0)), SUM(COALESCE(completion_tokens,0)), "
+                "SUM(COALESCE(estimated_usd,0.0)), SUM(CASE WHEN prompt_tokens IS NOT NULL THEN 1 ELSE 0 END), "
+                "SUM(CASE WHEN estimated_usd IS NOT NULL THEN 1 ELSE 0 END) "
+                "FROM llm_telemetry WHERE ts_ms BETWEEN ? AND ?",
+                (since, now),
+            ).fetchone()
+        finally:
+            conn.close()
+
+        native_rx = int(ev_row[0] or 0)
+        native_tx = int(ev_row[1] or 0)
+        local_ev_b = native_rx + native_tx
+        reconciled_unlogged_b = int(rec_row[2] or 0)
+        active_res_b = int(rec_row[0] or 0) + peer_info['active_reserved_bytes']
+        active_cnt = int(rec_row[1] or 0)
+        failed_24h = int(ev_row[2] or 0) + int(rec_row[3] or 0) + peer_info['failed_bytes'] + int(v4_info['failed_bytes'] or 0)
+        proto_oh_24h = int(ev_row[3] or 0) + int(rec_row[4] or 0) + peer_info['protocol_overhead_bytes']
+        v4_b = int(v4_info['total_bytes'] or 0) if v4_info['ok'] else None
+        non_collector_24h = local_ev_b + reconciled_unlogged_b + peer_info['events_bytes']
+        measured_total = non_collector_24h + (v4_b or 0)
+        projected_total = measured_total + active_res_b
+        normal_limit = min(self.soft_bytes, self.hard_bytes - self.core_reserve_bytes)
+
+        if eff_req_v4 and not v4_info['ok']:
+            cp_state = 'unknown'
+            rem_normal = 0
+            rem_critical = max(0, self.core_reserve_bytes - peer_info['active_protective_bytes'])
+        else:
+            cp_state = (
+                'hard_exceeded' if projected_total >= self.hard_bytes else
+                'soft_exceeded' if projected_total >= normal_limit else
+                'below_soft_checkpoint'
+            )
+            rem_normal = max(0, normal_limit - projected_total)
+            rem_critical = max(0, self.hard_bytes - projected_total)
+
+        wire_obj = (
+            dict(os_wire_sample)
+            if isinstance(os_wire_sample, dict) and os_wire_sample.get('status') in ('measured', 'unavailable')
+            else {
+                'status': 'unavailable', 'rx_bytes': None, 'tx_bytes': None, 'total_bytes': None,
+                'reason': 'no_os_wire_sample_supplied', 'wire_compliance_established_by_app_payload': False,
+            }
+        )
+        return {
+            'now_ms': now,
+            'window_ms': DAY_MS,
+            'application_checkpoint_state': cp_state,
+            'soft_bytes': self.soft_bytes,
+            'hard_bytes': self.hard_bytes,
+            'core_reserve_bytes': self.core_reserve_bytes,
+            'daily_target_bytes': DEFAULT_DAILY_TARGET_BYTES,
+            'collector_accounting_ok': bool(v4_info['ok']),
+            'collector_accounting_reason': v4_info['reason'],
+            'collector_bytes_24h': v4_b,
+            'native_local_bytes_24h': local_ev_b + reconciled_unlogged_b,
+            'peer_ledger_bytes_24h': peer_info['events_bytes'],
+            'measured_app_payload_bytes_24h': measured_total,
+            'active_reserved_bytes': active_res_b,
+            'projected_app_bytes_24h': projected_total,
+            'remaining_normal_bytes': rem_normal,
+            'remaining_critical_bytes': rem_critical,
+            'active_inflight_count': active_cnt,
+            'active_inflight_by_producer': by_prod_active,
+            'failed_bytes_24h': failed_24h,
+            'protocol_overhead_bytes_24h': proto_oh_24h,
+            'provider_llm_telemetry': {
+                'calls': int(llm_row[0] or 0),
+                'prompt_tokens_total': int(llm_row[1]) if llm_row[4] else None,
+                'completion_tokens_total': int(llm_row[2]) if llm_row[4] else None,
+                'measured_usd_total': round(float(llm_row[3]), 8) if llm_row[5] else None,
+                'separate_from_app_payload': True,
+            },
+            'os_wire_bytes': wire_obj,
+            'wire_cap_compliance_proven_by_app_payload': False,
+            'retention_days': self.retention_days,
+        }
+
+
+BandwidthLedger = DailyBandwidthLedger
+
 
 class ApplicationTransferBudget:
     """Persist capped application transfers before dispatch across local processes.
@@ -1020,6 +2036,7 @@ def unified_resource_summary(
     now_ms=None,
     daily_target_bytes=DEFAULT_DAILY_TARGET_BYTES,
     snapshot_sources=False,
+    os_wire_sample=None,
 ):
     """Deduplicated unified bandwidth & LLM telemetry summary across SQLite ledgers (WP4.3/WP5.2).
 
@@ -1048,6 +2065,11 @@ def unified_resource_summary(
     v4_stored_rx = None
     v4_stored_tx = None
     llm_bytes_total = None
+    failed_bytes_total = 0
+    protocol_overhead_total = 0
+    active_reserved_total = 0
+    active_reservations_count = 0
+    seen_res_ids = set()
 
     by_component = {}
     by_symbol = {}
@@ -1089,7 +2111,7 @@ def unified_resource_summary(
             conn = stack.enter_context(read_only(read_path))
             cols = {r[1] for r in conn.execute('PRAGMA table_info(bandwidth_events)').fetchall()}
             sel_cols = ['id', 'ts_ms', 'source', 'run_id', 'dedup_key', 'bytes_rx', 'bytes_tx', 'bytes_basis', 'transport', 'note']
-            for opt in ('component', 'symbol', 'endpoint', 'attempts', 'responses', 'direction_scope'):
+            for opt in ('component', 'symbol', 'endpoint', 'attempts', 'responses', 'direction_scope', 'failed_bytes', 'protocol_overhead_bytes'):
                 if opt in cols:
                     sel_cols.append(opt)
             for row in conn.execute(
@@ -1161,6 +2183,29 @@ def unified_resource_summary(
                     v4_stored_tx = _sum_optional(v4_stored_tx, tx)
                 elif src == 'llm':
                     llm_bytes_total = (llm_bytes_total or 0) + rx + (tx or 0)
+                if d.get('failed_bytes') is not None:
+                    failed_bytes_total += int(d['failed_bytes'])
+                if d.get('protocol_overhead_bytes') is not None:
+                    protocol_overhead_total += int(d['protocol_overhead_bytes'])
+
+            tables_r = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            if 'budget_reservations' in tables_r:
+                for res_id, prod_r, st_r, res_b, act_b, fb_r, oh_r, rec_ev, exp_ms, rec_ms, cr_ms in conn.execute(
+                    'SELECT reservation_id, producer, status, reserved_bytes, actual_bytes, '
+                    'failed_bytes, protocol_overhead_bytes, recorded_in_events, expires_ms, reconciled_ms, created_ms '
+                    'FROM budget_reservations'
+                ).fetchall():
+                    if res_id in seen_res_ids:
+                        continue
+                    seen_res_ids.add(res_id)
+                    if st_r == 'active' and int(exp_ms or 0) > now:
+                        active_reserved_total += int(res_b or 0)
+                        active_reservations_count += 1
+                    elif st_r == 'reconciled' and not rec_ev:
+                        eff_ts = int(rec_ms if rec_ms is not None else cr_ms)
+                        if since <= eff_ts <= now:
+                            failed_bytes_total += int(fb_r or 0)
+                            protocol_overhead_total += int(oh_r or 0)
 
             lcols = {r[1] for r in conn.execute('PRAGMA table_info(llm_telemetry)').fetchall()}
             lsel = ['ts_ms', 'stage', 'prompt_tokens', 'completion_tokens', 'estimated_usd', 'output_bytes', 'error']
@@ -1230,6 +2275,9 @@ def unified_resource_summary(
     native_obj = {'bytes_rx_total': total_native_rx, 'bytes_tx_total': total_native_tx} if (
         total_native_rx is not None or total_native_tx is not None
     ) else None
+    v4_failed_b = (v4_summary or {}).get('failed_bytes')
+    if type(v4_failed_b) is int and v4_failed_b >= 0:
+        failed_bytes_total += v4_failed_b
     combined = combined_bandwidth(
         v4_summary=v4_obj,
         native_summary=native_obj,
@@ -1237,6 +2285,10 @@ def unified_resource_summary(
         daily_target_bytes=daily_target_bytes,
         native_window_ms=(window_ms if native_obj is not None else None),
         llm_window_ms=(window_ms if llm_bytes_total is not None else None),
+        failed_bytes=failed_bytes_total,
+        protocol_overhead_bytes=protocol_overhead_total,
+        active_reserved_bytes=active_reserved_total,
+        os_wire_sample=os_wire_sample,
     )
     reconciliation = reconcile_native_ledgers(
         native_json_summary,
@@ -1276,6 +2328,11 @@ def unified_resource_summary(
         'native_direction_gaps': sorted(native_direction_gaps),
         'coverage_complete': combined['coverage_complete'] and not local_issues,
         'native_tx_bytes_total': total_native_tx,
+        'active_reserved_bytes': active_reserved_total,
+        'active_reservations_count': active_reservations_count,
+        'projected_with_reservations_bytes': combined['measured_payload_bytes'] + active_reserved_total,
+        'failed_bytes_24h': failed_bytes_total,
+        'protocol_overhead_bytes_24h': protocol_overhead_total,
         'by_source_transport': by_source_transport,
         'by_component': by_component,
         'by_symbol': by_symbol,

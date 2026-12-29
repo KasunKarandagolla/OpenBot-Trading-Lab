@@ -148,7 +148,7 @@ impl SyncEngine {
             reports.push(rep);
         }
         let daily = db.build_dirty_daily_rollups(ts_ms).unwrap_or(0);
-        let snap = budget::snapshot(&db.conn, &self.cfg.bandwidth, ts_ms)?;
+        let snap = budget::shared_snapshot(&db.conn, &self.cfg.bandwidth, ts_ms)?;
         let disk = db.disk_stats();
         Ok(SyncCycleReport {
             ts_ms,
@@ -211,7 +211,7 @@ impl SyncEngine {
         };
 
         // 1. Fetch `/v4/status` (bounded, persistent connection).
-        let snap_pre = match budget::snapshot(&db.conn, &self.cfg.bandwidth, ts_ms) {
+        let snap_pre = match budget::shared_snapshot(&db.conn, &self.cfg.bandwidth, ts_ms) {
             Ok(s) => s,
             Err(e) => {
                 rep.error = Some(format!("{e:#}"));
@@ -224,6 +224,29 @@ impl SyncEngine {
         }
         let status_url = format!("{}/v4/status", ep.url.trim_end_matches('/'));
         let tx_est = 160u64 + status_url.len() as u64;
+        let status_res = if self.cfg.bandwidth.shared_budget_ledger_path.is_some() {
+            match budget::try_reserve_shared(
+                &db.conn,
+                &self.cfg.bandwidth,
+                true,
+                tx_est.saturating_add(64 * 1024),
+                "/v4/status",
+                ts_ms,
+                budget::DEFAULT_SHARED_RESERVATION_TTL_MS,
+            ) {
+                Ok(Some(r)) => Some(r),
+                Ok(None) => {
+                    rep.error = Some("budget_hard_limit".into());
+                    return rep;
+                }
+                Err(e) => {
+                    rep.error = Some(format!("shared_budget_error: {e:#}"));
+                    return rep;
+                }
+            }
+        } else {
+            None
+        };
         let resp = match self
             .client
             .get(&status_url)
@@ -244,6 +267,9 @@ impl SyncEngine {
                     None,
                     Some("connect_error"),
                 );
+                if let Some(ref sr) = status_res {
+                    let _ = budget::reconcile_shared(sr, tx_est, 0, false, now_ms());
+                }
                 rep.bytes_tx += tx_est;
                 self.bump_backoff(ep.shard, ts_ms, None);
                 rep.error = Some(format!("status connect: {e}"));
@@ -271,6 +297,9 @@ impl SyncEngine {
             Some(code),
             if ok { None } else { Some("status_http_error") },
         );
+        if let Some(ref sr) = status_res {
+            let _ = budget::reconcile_shared(sr, tx_est, rx_total, ok, now_ms());
+        }
         if code == 429 || code == 503 {
             self.bump_backoff(ep.shard, ts_ms, retry_after_s);
             rep.error = Some(format!("HTTP {code}"));
@@ -413,7 +442,7 @@ impl SyncEngine {
         }
 
         // Priority B: older backfill within retention window (only if budget leaves core reserve!).
-        let snap_mid = budget::snapshot(&db.conn, &self.cfg.bandwidth, ts_ms).ok();
+        let snap_mid = budget::shared_snapshot(&db.conn, &self.cfg.bandwidth, ts_ms).ok();
         if snap_mid
             .as_ref()
             .is_some_and(|s| budget::max_allowed_payload(s, false, self.cfg.bandwidth.core_reserve_bytes).is_some())
@@ -484,7 +513,7 @@ impl SyncEngine {
         let max_packs = if is_live_core { 8usize } else { 4usize };
         let mut continuation: Option<collector_proto::PullCursor> = None;
         for _pack_idx in 0..max_packs {
-            let snap = budget::snapshot(&db.conn, &self.cfg.bandwidth, ts_ms)?;
+            let snap = budget::shared_snapshot(&db.conn, &self.cfg.bandwidth, ts_ms)?;
             let Some(allowed_bytes) =
                 budget::max_allowed_payload(&snap, is_live_core, self.cfg.bandwidth.core_reserve_bytes)
             else {
@@ -539,6 +568,38 @@ impl SyncEngine {
             }
             let url = format!("{}/v4/pull", ep.url.trim_end_matches('/'));
             let tx_total = 220u64 + url.len() as u64 + req_bytes.len() as u64;
+            let pull_res = if self.cfg.bandwidth.shared_budget_ledger_path.is_some() {
+                let res_est = tx_total.saturating_add(max_payload_bytes).saturating_add(64 * 1024);
+                match budget::try_reserve_shared(
+                    &db.conn,
+                    &self.cfg.bandwidth,
+                    is_live_core,
+                    res_est,
+                    "/v4/pull",
+                    ts_ms,
+                    budget::DEFAULT_SHARED_RESERVATION_TTL_MS,
+                )? {
+                    Some(r) => Some(r),
+                    None => {
+                        for r in &ranges {
+                            let _ = db.record_gap(
+                                ep.shard,
+                                &r.lane,
+                                r.start_ms,
+                                r.end_ms,
+                                "budget_deferred",
+                                Some("shared_24h_mobile_budget_guard"),
+                                ts_ms,
+                            );
+                            rep.segments_deferred += 1;
+                            rep.gaps_recorded += 1;
+                        }
+                        return Ok(());
+                    }
+                }
+            } else {
+                None
+            };
             rep.bytes_tx += tx_total;
 
             let resp = match self
@@ -562,6 +623,9 @@ impl SyncEngine {
                         None,
                         Some("pull_connect_error"),
                     );
+                    if let Some(ref sr) = pull_res {
+                        let _ = budget::reconcile_shared(sr, tx_total, 0, false, now_ms());
+                    }
                     self.bump_backoff(ep.shard, ts_ms, None);
                     rep.error = Some(format!("pull connect: {e}"));
                     return Err(e.into());
@@ -586,6 +650,9 @@ impl SyncEngine {
                     Some(code),
                     Some("pull_http_error"),
                 );
+                if let Some(ref sr) = pull_res {
+                    let _ = budget::reconcile_shared(sr, tx_total, rx_total, false, now_ms());
+                }
                 // Surface the server error body (e.g. pull_body_bound) and
                 // back off on every failure class so a deterministic bad
                 // request cannot be retried every poll cycle at full size.
@@ -621,6 +688,9 @@ impl SyncEngine {
                 Some(200),
                 outcome.stream_error.as_deref(),
             );
+            if let Some(ref sr) = pull_res {
+                let _ = budget::reconcile_shared(sr, tx_total, rx_total, stream_ok, now_ms());
+            }
 
             if let Some(m) = &outcome.manifest {
                 if let Err(e) = validate_manifest_frame(m, ep.shard) {
@@ -808,4 +878,43 @@ fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<u64> {
         .get(RETRY_AFTER)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.trim().parse::<u64>().ok())
+}
+
+#[cfg(test)]
+mod sync_backoff_tests {
+    use super::*;
+    use crate::config::{BandwidthPolicy, PluginConfig, RetentionPolicy, ShardEndpoint};
+
+    #[test]
+    fn bounded_backoff_exponential_and_retry_after_clamped() -> Result<()> {
+        let cfg = PluginConfig {
+            db_path: "unused.sqlite3".into(),
+            shards: vec![
+                ShardEndpoint { shard: 0, url: "http://127.0.0.1:9000".into(), token_env: "T0".into() },
+                ShardEndpoint { shard: 1, url: "http://127.0.0.1:9001".into(), token_env: "T1".into() },
+            ],
+            poll_interval_s: 60,
+            warm_start_hours: 6,
+            soft_disk_bytes: 1_000_000,
+            hard_disk_bytes: 2_000_000,
+            free_space_floor_bytes: 1024,
+            wal_checkpoint_bytes: 1_000_000,
+            retention: RetentionPolicy::default(),
+            bandwidth: BandwidthPolicy { allow_insecure_loopback: true, ..Default::default() },
+            focus_enabled: false,
+        };
+        let mut eng = SyncEngine::new(cfg)?;
+        let t0 = 1_798_500_000_000u64;
+        eng.bump_backoff(0, t0, None);
+        assert_eq!(eng.backoff_s[0], 2);
+        assert_eq!(eng.backoff_s[1], 0, "shard 1 backoff must remain independent");
+        for _ in 0..10 {
+            eng.bump_backoff(0, t0, None);
+        }
+        assert_eq!(eng.backoff_s[0], 120, "exponential backoff must stay bounded at 120s");
+        eng.bump_backoff(1, t0, Some(9_999));
+        assert_eq!(eng.backoff_s[1], 300, "Retry-After header must be clamped at 300s");
+        assert!(eng.next_eligible_ms[1] >= t0 + 300_100 && eng.next_eligible_ms[1] <= t0 + 300_600);
+        Ok(())
+    }
 }

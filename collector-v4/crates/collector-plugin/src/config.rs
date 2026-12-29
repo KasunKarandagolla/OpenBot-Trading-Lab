@@ -100,6 +100,11 @@ pub struct BandwidthPolicy {
     /// Allow HTTP loopback strictly for offline local fixture testing.
     #[serde(default)]
     pub allow_insecure_loopback: bool,
+    /// Optional shared SQLite bandwidth ledger (`bandwidth_ledger.sqlite3`) for atomic
+    /// cross-process reservation coordination with Python Research REST / C05 REST / C05 WS.
+    /// Defaults to `None` (legacy standalone collector accounting).
+    #[serde(default)]
+    pub shared_budget_ledger_path: Option<String>,
 }
 
 fn default_soft_bw() -> u64 { DEFAULT_SOFT_BUDGET_BYTES }
@@ -116,6 +121,7 @@ impl Default for BandwidthPolicy {
             unmetered_catchup_enabled: false,
             unmetered_hard_bytes_24h: 600_000_000,
             allow_insecure_loopback: false,
+            shared_budget_ledger_path: None,
         }
     }
 }

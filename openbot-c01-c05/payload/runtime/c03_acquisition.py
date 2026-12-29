@@ -1152,6 +1152,15 @@ class PooledPublicTransport:
         self.application_transfer_budget = None
         self.application_headroom = None
         self.transfer_priority = None
+        self.shared_bandwidth_ledger = None
+        self.shared_budget_producer = 'research_rest'
+        self.shared_collector_v4_path = None
+        self.shared_peer_ledger_paths = ()
+        self.shared_require_collector = None
+        self.shared_collector_stale_ms = 180_000
+        self.shared_v4_summary_fn = None
+        self.shared_record_event_on_reconcile = True
+        self.shared_clock_ms = None
         self.sessions = []
         self.lock = threading.Lock()
 
@@ -1195,6 +1204,12 @@ class PooledPublicTransport:
         fapi_reserved = False
         reservation = None
         charged = None
+        shared_res = None
+        shared_dispatched = False
+        shared_failed = False
+        shared_resp_hdr_bytes = 0
+        shared_tx = None
+        shared_rx = None
         try:
             if domain == 'binance_fapi_funding_5m':
                 fapi_rid = self.pacers['binance_fapi_weight'].reserve(1, path, track_attempt=False)
@@ -1208,30 +1223,75 @@ class PooledPublicTransport:
             session = self.local.session
             response_cap = 12 * 1024 * 1024
             chunk_size = 65536
-            if getattr(self, 'application_transfer_budget', None) is None:
+            shared_ledger = getattr(self, 'shared_bandwidth_ledger', None)
+            legacy_budget = getattr(self, 'application_transfer_budget', None)
+            if shared_ledger is None and legacy_budget is None:
                 response = session.get(base + path, params=params, timeout=(5, self.timeout), allow_redirects=False, stream=True)
             else:
-                priority = self.transfer_priority()
+                priority = self.transfer_priority() if callable(getattr(self, 'transfer_priority', None)) else 'normal'
                 request = session.prepare_request(self.requests.Request(
                     'GET', base + path, params=params, headers={'Accept-Encoding': 'identity'}))
                 tx = self._request_wire_proxy(request, path)
-                # C05 responses are small selective quote, depth or history calls. Reserve the
-                # full body cap plus TX before dispatch, including connection/error paths.
-                response_cap = 512 * 1024 if priority == 'normal' else 128 * 1024
-                remaining_normal, sampled_ms = self.application_headroom() if self.application_headroom else (None, None)
-                reservation = self.application_transfer_budget.reserve(
-                    tx + response_cap, priority=priority, remaining_normal=remaining_normal, sampled_ms=sampled_ms)
+                shared_tx = tx
+                self.local.meta['bytes_tx'] = tx
+                if shared_ledger is not None:
+                    # Endpoint-aware bounded response reservation cap (Research bulk endpoints may need up to 2 MiB;
+                    # selective C05/protective endpoints stay tightly bounded).
+                    is_bulk_ep = (
+                        path == '/fapi/v1/exchangeInfo'
+                        or (path in ('/fapi/v1/ticker/24hr', '/api/v3/ticker/24hr') and 'symbol' not in (params or {}))
+                        or (path in ('/fapi/v1/klines', '/api/v3/klines') and int((params or {}).get('limit', 500) or 500) >= 500)
+                    )
+                    if priority in ('critical', 'emergency'):
+                        response_cap = 256 * 1024 if is_bulk_ep else 128 * 1024
+                    elif self.shared_budget_producer == 'research_rest' and is_bulk_ep:
+                        response_cap = 2 * 1024 * 1024
+                    else:
+                        response_cap = 512 * 1024
+                    now_res_ms = int(self.shared_clock_ms()) if callable(getattr(self, 'shared_clock_ms', None)) else None
+                    v4_sum = self.shared_v4_summary_fn() if callable(getattr(self, 'shared_v4_summary_fn', None)) else None
+                    shared_res = shared_ledger.reserve_budget(
+                        self.shared_budget_producer,
+                        tx + response_cap,
+                        priority=priority,
+                        now_ms=now_res_ms,
+                        endpoint=path,
+                        collector_v4_path=self.shared_collector_v4_path,
+                        v4_summary=v4_sum,
+                        require_collector=self.shared_require_collector,
+                        collector_stale_ms=self.shared_collector_stale_ms,
+                        peer_ledger_paths=self.shared_peer_ledger_paths,
+                    )
+                if legacy_budget is not None:
+                    # C05 responses are small selective quote, depth or history calls. Reserve the
+                    # full body cap plus TX before dispatch, including connection/error paths.
+                    if shared_ledger is None:
+                        response_cap = 512 * 1024 if priority == 'normal' else 128 * 1024
+                    remaining_normal, sampled_ms = self.application_headroom() if self.application_headroom else (None, None)
+                    reservation = legacy_budget.reserve(
+                        tx + response_cap, priority=priority, remaining_normal=remaining_normal, sampled_ms=sampled_ms)
+                shared_dispatched = True
                 response = session.send(request, timeout=(5, self.timeout), allow_redirects=False, stream=True)
                 chunk_size = 4096
             with response as r:
-                bounded = reservation is not None
+                bounded = (reservation is not None) or (shared_res is not None)
                 if bounded and r.headers.get('Content-Encoding', 'identity').lower() != 'identity':
+                    shared_failed = True
                     raise ValueError('bounded response requires identity encoding')
+                try:
+                    shared_resp_hdr_bytes = 32 + sum(
+                        len(str(k).encode('utf-8')) + len(str(v).encode('utf-8')) + 4
+                        for k, v in (r.headers or {}).items()
+                    )
+                except Exception:
+                    shared_resp_hdr_bytes = 0
                 # Measure application-layer HTTP request TX size (request line + headers; TLS/TCP wire overhead remains unmeasured).
                 try:
                     preq = r.request
                     if preq is not None:
-                        self.local.meta['bytes_tx'] = self._request_wire_proxy(preq, path)
+                        tx_m = self._request_wire_proxy(preq, path)
+                        self.local.meta['bytes_tx'] = tx_m
+                        shared_tx = tx_m
                 except Exception:
                     pass
                 header = r.headers.get('X-MBX-USED-WEIGHT-1M', '')
@@ -1239,6 +1299,7 @@ class PooledPublicTransport:
                     self.local.weight = int(header)
                 self.local.meta['status'] = r.status_code
                 if not 200 <= r.status_code < 300:
+                    shared_failed = True
                     # Measure bounded error response body bytes so failed HTTP traffic is accounted honestly (S4-04).
                     err_bytes = 0
                     try:
@@ -1251,9 +1312,10 @@ class PooledPublicTransport:
                     if err_bytes is not None:
                         self.local.meta['bytes'] = err_bytes
                         self.local.meta['error_response'] = True
+                        shared_rx = err_bytes
                         # Stopping at the error-body cap may leave additional bytes unread.
                         if bounded and err_bytes < 65536:
-                            charged = tx + err_bytes
+                            charged = (shared_tx or 0) + err_bytes
                     self.local.meta['error_kind'] = f'http_{r.status_code}'
                     if r.status_code == 429:
                         denied = True
@@ -1270,6 +1332,7 @@ class PooledPublicTransport:
                         stop_reason = f'HTTP {r.status_code} on {path}'
                     raise core.HttpStatusError(r.status_code, 'public endpoint HTTP failure', headers=dict(r.headers))
                 if path == '/fapi/v1/klines' and self.local.weight is None:
+                    shared_failed = True
                     denied = True
                     hard_stop = True
                     stop_reason = 'weight metadata unavailable on /fapi/v1/klines'
@@ -1290,12 +1353,16 @@ class PooledPublicTransport:
                     raw.extend(chunk)
                     if len(raw) > response_cap or (bounded and len(raw) == response_cap):
                         self.local.meta['bytes'] = len(raw)
+                        shared_rx = len(raw)
+                        shared_failed = True
                         raise ValueError('response size limit')
                 self.local.meta['bytes'] = len(raw)
+                shared_rx = len(raw)
                 if bounded:
-                    charged = tx + len(raw)
+                    charged = (shared_tx or 0) + len(raw)
                 return json.loads(raw)
         except self.requests.exceptions.RequestException as e:
+            shared_failed = True
             if getattr(self.local, 'meta', None) is not None:
                 self.local.meta['error_kind'] = f'transport_{type(e).__name__}'
             raise OSError('public HTTPS transport failed') from e
@@ -1308,6 +1375,36 @@ class PooledPublicTransport:
                 self.pacers['binance_fapi_weight'].finish(1, self.local.weight, rid=fapi_rid, denied=denied, stop_reason=stop_reason, retry_after_s=retry_after_s, hard_stop=hard_stop)
             if reservation is not None and charged is not None:
                 self.application_transfer_budget.finish(reservation, charged)
+            if shared_res is not None and getattr(self, 'shared_bandwidth_ledger', None) is not None:
+                try:
+                    meta_now = getattr(self.local, 'meta', None) or {}
+                    now_rec_ms = int(self.shared_clock_ms()) if callable(getattr(self, 'shared_clock_ms', None)) else None
+                    if not shared_dispatched:
+                        self.shared_bandwidth_ledger.reconcile_reservation(
+                            shared_res['reservation_id'], release_only=True, now_ms=now_rec_ms,
+                        )
+                    else:
+                        has_measured = (shared_rx is not None) or (shared_tx is not None)
+                        rec_ev = bool(getattr(self, 'shared_record_event_on_reconcile', True))
+                        self.shared_bandwidth_ledger.reconcile_reservation(
+                            shared_res['reservation_id'],
+                            bytes_rx=shared_rx,
+                            bytes_tx=shared_tx,
+                            failed=shared_failed,
+                            protocol_overhead_bytes=shared_resp_hdr_bytes,
+                            now_ms=now_rec_ms,
+                            record_event=rec_ev,
+                            already_recorded_in_events=(not rec_ev and has_measured),
+                            transport='rest',
+                            component=self.shared_budget_producer,
+                            symbol=(params or {}).get('symbol'),
+                            endpoint=path,
+                            http_status=meta_now.get('status'),
+                            request_weight=meta_now.get('weight'),
+                            error_kind=meta_now.get('error_kind'),
+                        )
+                except Exception:
+                    pass
 
     @staticmethod
     def _request_wire_proxy(request, path):
@@ -1484,6 +1581,24 @@ class C03BoundedClient(core.BoundedClient):
         return True
 
 
+def _discover_shared_bandwidth_ledger(ledger_path):
+    """Discover an existing operational bandwidth_ledger.sqlite3 for Research REST without breaking isolated tests."""
+    env_p = str(os.environ.get('JACKAL_SHARED_BANDWIDTH_LEDGER') or '').strip()
+    if env_p:
+        return Path(env_p)
+    if not ledger_path:
+        return None
+    base = Path(ledger_path).resolve().parent
+    for cand in (
+        base / 'bandwidth_ledger.sqlite3',
+        base.parent / 'state' / 'bandwidth_ledger.sqlite3',
+        base.parent.parent / 'state' / 'bandwidth_ledger.sqlite3',
+    ):
+        if cand.is_file():
+            return cand
+    return None
+
+
 def public_client(
     max_attempts,
     weight_cap,
@@ -1498,6 +1613,12 @@ def public_client(
     critical_reserve_daily=None,
     emergency_max_per_window=None,
     emergency_min_interval_s=5.0,
+    shared_bandwidth_ledger=None,
+    collector_v4_path=None,
+    budget_producer='research_rest',
+    peer_ledger_paths=None,
+    require_collector=None,
+    auto_discover_shared_ledger=True,
     **kw,
 ):
     is_rolling = bool(rolling_attempt_window_s and (max_attempts_per_window is not None or daily_max_attempts is not None))
@@ -1520,7 +1641,32 @@ def public_client(
     )
     transport = PooledPublicTransport(weight_cap, ledger=ledger, domain_caps=domain_caps, **kw)
     eff_local_max = 10_000_000 if (is_rolling or max_attempts is None) else max_attempts
-    return C03BoundedClient(transport, max_attempts=eff_local_max, retry_backoff_s=0.5, ledger=ledger)
+    client = C03BoundedClient(transport, max_attempts=eff_local_max, retry_backoff_s=0.5, ledger=ledger)
+
+    # Wire Research REST (or caller-specified producer) into the shared DailyBandwidthLedger reservation path!
+    bw_ledger_obj = None
+    if shared_bandwidth_ledger is not None:
+        if hasattr(shared_bandwidth_ledger, 'reserve_budget'):
+            bw_ledger_obj = shared_bandwidth_ledger
+        else:
+            from shared_evidence import DailyBandwidthLedger
+            bw_ledger_obj = DailyBandwidthLedger(shared_bandwidth_ledger, collector_v4_path=collector_v4_path)
+    elif auto_discover_shared_ledger:
+        disc = _discover_shared_bandwidth_ledger(ledger_path)
+        if disc is not None:
+            from shared_evidence import DailyBandwidthLedger
+            env_v4 = str(os.environ.get('JACKAL_COLLECTOR_V4_DB') or '').strip()
+            eff_v4 = collector_v4_path or (env_v4 if env_v4 else None)
+            bw_ledger_obj = DailyBandwidthLedger(disc, collector_v4_path=eff_v4)
+
+    if bw_ledger_obj is not None:
+        transport.shared_bandwidth_ledger = bw_ledger_obj
+        transport.shared_budget_producer = str(budget_producer or 'research_rest')
+        transport.shared_collector_v4_path = collector_v4_path if collector_v4_path is not None else bw_ledger_obj.collector_v4_path
+        transport.shared_peer_ledger_paths = tuple(peer_ledger_paths or ())
+        transport.shared_require_collector = require_collector
+        transport.transfer_priority = lambda: getattr(client._req_priority, 'value', 'normal')
+    return client
 
 
 def acquire_histories(client, symbols, lanes, cutoff_ms, history_dir, prior_history_dir=None, prior_cutoff_ms=None, depths=None, workers=4):
