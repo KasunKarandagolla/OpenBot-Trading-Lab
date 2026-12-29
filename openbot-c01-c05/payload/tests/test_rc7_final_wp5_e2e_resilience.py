@@ -112,13 +112,17 @@ def _install_disposable_release(target_root: Path, *, previous_settings: Path | 
     sums_path = PACKAGE_DIR / "SHA256SUMS.txt"
     sums_text = sums_path.read_text(encoding="utf-8") if sums_path.is_file() else ""
     rel_self = f"payload/tests/{Path(__file__).name}"
-    if rel_self not in sums_text:
+    has_private_overlays = (
+        (PACKAGE_DIR / "v13_dev_baseline").exists()
+        or (PACKAGE_DIR / "payload" / "tests" / "fixtures" / "c05_real").exists()
+    )
+    if rel_self not in sums_text or has_private_overlays:
         staged_pkg = target_root.parent / f"_staged_pkg_{target_root.name}"
         if not staged_pkg.exists():
             shutil.copytree(
                 PACKAGE_DIR,
                 staged_pkg,
-                ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".pytest_cache", "tests"),
+                ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".pytest_cache", "tests", "v13_dev_baseline"),
             )
             # Recompute ephemeral SHA256SUMS.txt inside the disposable copy only
             entries = []
