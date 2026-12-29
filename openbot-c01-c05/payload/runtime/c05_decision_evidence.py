@@ -18,6 +18,7 @@ MAX_EXTRA_KEYS = 16
 
 MATERIAL_DECISION_EVENTS = frozenset((
     'plan_armed',
+    'plan_monitor_only',
     'confirmation',
     'confirmation_contradicted',
     'confirmation_recovered',
@@ -63,6 +64,8 @@ ACTION_TO_DECISION_KIND: Dict[str, Optional[str]] = {
     'EXPIRED_ENTRY': 'expired_entry',
     'SUSPENDED': 'suspended',
     'PLAN_ARMED': 'plan_armed',
+    'PLAN_MONITOR_ONLY': 'plan_monitor_only',
+    'PLAN_SUSPENDED': 'suspended',
     'CONDITION_SATISFIED': 'confirmation',
     'ENTRY_ELIGIBLE': 'entry_eligibility',
     'SIM_ORDER_SUBMITTED': 'order_submitted',
@@ -91,7 +94,7 @@ ACTION_TO_DECISION_KIND: Dict[str, Optional[str]] = {
 
 STATE_TO_DECISION_KIND: Dict[str, str] = {
     'ARMED': 'plan_armed',
-    'MONITOR_ONLY': 'plan_armed',
+    'MONITOR_ONLY': 'plan_monitor_only',
     'CONDITION_SATISFIED': 'confirmation',
     'ENTRY_ELIGIBLE': 'entry_eligibility',
     'SIM_ORDER_SUBMITTED': 'order_submitted',

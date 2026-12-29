@@ -217,6 +217,16 @@ def combined_bandwidth(v4_summary=None, native_summary=None, llm_bytes=None,
         }.items() if v is None),
         'coverage_complete': len(measured) == len(parts) and None not in (v4_rx, v4_tx, native_rx, native_tx),
         'window_ms_by_source': windows,
+        'measured_payload_by_source': {
+            'collector': v4_total, 'native': native_total, 'model_provider': llm,
+        },
+        'application_soft_checkpoint_bytes': 120_000_000,
+        'application_hard_checkpoint_bytes': 135_000_000,
+        'application_checkpoint_state': (
+            'unknown' if not comparable else
+            'hard_exceeded' if total >= 135_000_000 else
+            'soft_exceeded' if total >= 120_000_000 else 'below_soft_checkpoint'
+        ),
         'comparable_windows': comparable,
         'daily_target_bytes': daily_target_bytes,
         'daily_target_mb': round(daily_target_bytes / 1_000_000, 6),
@@ -1001,12 +1011,15 @@ def unified_resource_summary(
     llm_output_bytes = 0
     llm_usage_sources = {}
 
+    seen_ledgers = set()
     for raw_p in (ledger_paths or ()):
         if not raw_p:
             continue
         p = Path(raw_p)
-        if not p.is_file():
+        resolved = p.resolve()
+        if resolved in seen_ledgers or not p.is_file():
             continue
+        seen_ledgers.add(resolved)
         ledgers_read.append(str(p))
         with ExitStack() as stack:
             read_path = stack.enter_context(stable_snapshot(p)) if snapshot_sources else p
@@ -1024,7 +1037,7 @@ def unified_resource_summary(
                 if d.get('bytes_basis') != 'measured':
                     continue
                 dk = d.get('dedup_key')
-                uniq = ('dk', dk) if dk else ('row', str(p.resolve()), d['id'])
+                uniq = ('dk', d['source'], dk) if dk else ('row', str(resolved), d['id'])
                 if uniq in seen_bw_keys:
                     continue
                 seen_bw_keys.add(uniq)

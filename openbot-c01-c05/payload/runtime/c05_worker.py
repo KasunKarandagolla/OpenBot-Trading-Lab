@@ -1095,11 +1095,11 @@ class BinanceBookTickerWS:
                 self.mark_price_frames_received += 1
             self._record_stream_frame('market', mp_kind, len(raw_bytes), ts_avail, symbol=sym, obs_ms=obs, stream=stream or f'{sym.lower()}@markPrice@1s')
             self.hub.record_ws_bytes(len(raw_bytes), ts_ms=ts_avail, note=f'binance_ws_{mp_kind}_payload', symbol=sym, stream_kind=mp_kind)
-            mark_px = float(data['p'])
-            idx_px = float(data['i']) if data.get('i') is not None else None
+            mark_px = self.hub._rest_field_number(data.get('p'), positive=True)
+            idx_px = self.hub._rest_field_number(data.get('i'), positive=True)
             if data.get('r') is not None and data.get('T'):
                 try:
-                    cad_h, cad_src = self.hub.funding_cadence(sym)
+                    cad_h, cad_src = self.hub.funding_cadence(sym, now_ms=ts_avail)
                     self.hub.ingest_funding_snapshot(
                         sym,
                         last_funding_rate=float(data['r']),
@@ -1113,8 +1113,10 @@ class BinanceBookTickerWS:
                     )
                 except Exception:
                     pass
+            if mark_px is None and idx_px is None:
+                return {'kind': 'invalid_mark_index_payload', 'symbol': sym, 'bytes': len(raw_bytes)}
             self.hub.ingest_tick(
-                sym, last=mark_px, mark=mark_px, index=idx_px,
+                sym, last=mark_px if mark_px is not None else idx_px, mark=mark_px, index=idx_px,
                 observation_ms=obs, available_ms=ts_avail,
                 source_lineage={'source': 'binance_fapi_ws_markPrice', 'stream': stream or f'{sym.lower()}@markPrice@1s'},
                 mark_index_only=True,
@@ -3591,8 +3593,18 @@ class C05WorkerLoop:
         updated: List[str] = []
         errors: List[Dict[str, str]] = []
         emergency_used: List[str] = []
+        funding_updated: set = set()
+        premium_attempted: set = set()
+        premium_updated: set = set()
+
+        def poll(batch, priority):
+            result = fn(batch, priority=priority, **kwargs)
+            funding_updated.update(result.get('funding_updated', ()))
+            premium_attempted.update(result.get('premium_attempted', ()))
+            premium_updated.update(result.get('premium_updated', ()))
+            return result
         if crit:
-            r_c = fn(crit, priority='critical', **kwargs)
+            r_c = poll(crit, 'critical')
             upd_c = list(r_c.get('updated') or ())
             updated.extend(upd_c)
             err_c = list(r_c.get('errors') or ())
@@ -3602,7 +3614,7 @@ class C05WorkerLoop:
                 if e.get('symbol') in crit and 'budget' in str(e.get('error') or '').lower()
             ]
             if missing_budget:
-                r_em = fn(missing_budget, priority='emergency', **kwargs)
+                r_em = poll(missing_budget, 'emergency')
                 upd_em = list(r_em.get('updated') or ())
                 updated.extend(upd_em)
                 emergency_used.extend(upd_em)
@@ -3613,10 +3625,12 @@ class C05WorkerLoop:
             else:
                 errors.extend(err_c)
         if norm:
-            r_n = fn(norm, priority='normal', **kwargs)
+            r_n = poll(norm, 'normal')
             updated.extend(r_n.get('updated') or ())
             errors.extend(r_n.get('errors') or ())
-        return {'ok': bool(updated) or not symbols, 'updated': updated, 'errors': errors, 'emergency_used': emergency_used}
+        return {'ok': bool(updated or funding_updated or premium_updated) or not symbols, 'updated': updated,
+                'errors': errors, 'emergency_used': emergency_used, 'funding_updated': sorted(funding_updated),
+                'premium_attempted': sorted(premium_attempted), 'premium_updated': sorted(premium_updated)}
 
     def run_once(self, *, now_ms: Optional[int] = None) -> Dict[str, Any]:
         """Execute one complete non-blocking operational cycle with fresh evaluation timestamps (RC5 D-11/§37)."""
@@ -3816,7 +3830,8 @@ class C05WorkerLoop:
                     obs_age = now - int(tk.get('observation_end_ms') or tk.get('available_ms') or 0)
                     if is_open_s and tk.get('bbo_genuine') and tk.get('bbo_observation_ms') is not None:
                         bbo_age_c = now - int(tk['bbo_observation_ms'])
-                        tk_stale = (bbo_age_c > sym_stale_ms) or (av_age > sym_stale_ms)
+                        bbo_av_age = now - int(tk.get('bbo_available_ms') or 0)
+                        tk_stale = not (0 <= bbo_age_c <= sym_stale_ms and 0 <= bbo_av_age <= sym_stale_ms)
                     else:
                         tk_stale = (av_age > sym_stale_ms) or (obs_age > max(sym_stale_ms, 30_000))
                 if not tk_stale:
@@ -3840,6 +3855,7 @@ class C05WorkerLoop:
                 acq_info['backoff_skipped'].append('funding_refresh')
             funding_attempted_this_tick = False
             funding_succeeded_this_tick = False
+            premium_attempted = set()
             if need_rest_bbo:
                 if include_fund:
                     funding_attempted_this_tick = True
@@ -3856,11 +3872,13 @@ class C05WorkerLoop:
                 )
                 upd_ticks = set(poll.get('updated') or ())
                 acq_info['polled_symbols'] = sorted(upd_ticks)
+                premium_attempted.update(poll.get('premium_attempted') or ())
+                acq_info['premium_index_polled'] = sorted(set(poll.get('premium_updated') or ()))
                 if poll.get('emergency_used'):
                     acq_info['emergency_protective_used'].extend(f'tick:{s}' for s in poll['emergency_used'])
                 for s in need_rest_bbo:
                     self._acq_record_attempt(f'rest_tick:{s}', now, ok=(s in upd_ticks), base_backoff_ms=5_000, max_backoff_ms=120_000)
-                if include_fund and upd_ticks:
+                if include_fund and poll.get('funding_updated'):
                     funding_succeeded_this_tick = True
                     self._last_funding_refresh_ms = now
             # Non-BBO symbols fall back via lightweight 1-call /fapi/v1/premiumIndex (weight=1, half the REST cost!)
@@ -3878,12 +3896,13 @@ class C05WorkerLoop:
                     include_funding=inc_f_mark,
                     now_ms=poll_now_arg,
                 )
+                premium_attempted.update(need_rest_mark)
                 upd_mark_fb = set(pm_fb.get('updated') or ())
                 acq_info['polled_symbols'] = sorted(set(acq_info['polled_symbols']) | upd_mark_fb)
                 acq_info['premium_index_polled'] = sorted(set(acq_info['premium_index_polled']) | upd_mark_fb)
                 for s in need_rest_mark:
                     self._acq_record_attempt(f'rest_mark:{s}', now, ok=(s in upd_mark_fb), base_backoff_ms=15_000, max_backoff_ms=300_000)
-                if inc_f_mark and upd_mark_fb:
+                if inc_f_mark and pm_fb.get('funding_updated'):
                     funding_succeeded_this_tick = True
                     self._last_funding_refresh_ms = now
             # Independent /fapi/v1/premiumIndex refresh ONLY for symbols with stale/missing index/mark
@@ -3891,7 +3910,7 @@ class C05WorkerLoop:
             pm_due = (now - self._last_premium_index_ms) >= int(self.premium_index_refresh_interval_s * 1000)
             if (mark_idx_set or (include_fund and not funding_succeeded_this_tick)) and (pm_due or (include_fund and not funding_succeeded_this_tick)):
                 need_pm = []
-                already_polled = set(acq_info.get('polled_symbols') or ()) | set(acq_info.get('premium_index_polled') or ())
+                already_polled = premium_attempted
                 for s in sorted(mark_idx_set | ({'BTCUSDT', 'ETHUSDT'} if (include_fund and not funding_succeeded_this_tick) else set())):
                     if s in already_polled:
                         continue
@@ -3899,8 +3918,13 @@ class C05WorkerLoop:
                         acq_info['backoff_skipped'].append(f'budget_shed_pm:{s}')
                         continue
                     tk = self.runtime.hub.latest_tick(s)
-                    idx_av = tk.get('index_available_ms') if isinstance(tk, dict) else None
-                    if tk is None or tk.get('index') is None or idx_av is None or (now - int(idx_av)) >= int(self.premium_index_refresh_interval_s * 1000):
+                    fresh_limit = int(self.premium_index_refresh_interval_s * 1000)
+                    funding_requested = include_fund and not funding_succeeded_this_tick
+                    stale_premium = tk is None or any(
+                        not 0 <= now - int(tk.get(f'{field}_{clock}_ms') or 0) < fresh_limit
+                        for field in ('mark', 'index') for clock in ('observation', 'available')
+                    )
+                    if funding_requested or stale_premium:
                         if self._acq_can_attempt(f'premium_index:{s}', now):
                             need_pm.append(s)
                         else:
@@ -3926,9 +3950,9 @@ class C05WorkerLoop:
                         self._acq_record_attempt(f'premium_index:{s}', now, ok=(s in upd_pm), base_backoff_ms=15_000, max_backoff_ms=300_000)
                     if upd_pm:
                         self._last_premium_index_ms = now
-                        if inc_f_pm:
-                            funding_succeeded_this_tick = True
-                            self._last_funding_refresh_ms = now
+                    if inc_f_pm and pm_res.get('funding_updated'):
+                        funding_succeeded_this_tick = True
+                        self._last_funding_refresh_ms = now
             if funding_attempted_this_tick:
                 self._acq_record_attempt('funding_refresh', now, ok=funding_succeeded_this_tick, base_backoff_ms=30_000, max_backoff_ms=600_000)
 
@@ -4905,6 +4929,8 @@ def _read_worker_status(args: argparse.Namespace) -> Dict[str, Any]:
                 metered_rolling_24h_bytes=args.metered_rolling_24h_bytes,
             )
             out['qualification_resource_guard']['unavailable_inputs'] = unavailable_inputs
+        if args.plan_id is not None:
+            out['plan_lifecycle'] = worker.runtime.store.read_plan_lifecycle(args.plan_id)
         return out
 
 
@@ -4947,6 +4973,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     sp_st.add_argument('--db', required=True)
     sp_st.add_argument('--collector-v4')
     sp_st.add_argument('--bandwidth-ledger')
+    sp_st.add_argument('--plan-id', help='Include the recorded lifecycle of one simulated plan')
 
     sp_guard = sub.add_parser('resource-guard', help='Read-only mobile-data assessment for an authorized C05 observation')
     sp_guard.add_argument('--db', required=True)

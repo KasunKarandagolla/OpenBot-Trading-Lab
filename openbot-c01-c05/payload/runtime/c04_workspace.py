@@ -32,9 +32,12 @@ def _resolve_live_source_type(tool, extra_prov=None):
     raise ValueError(f'cannot determine authoritative source_type for live evidence tool={tool!r}')
 
 
-def _load_or_fetch_funding_info(native_client, symbol, *, cache_path=None, ttl_s=12 * 3600, now_ms=None):
+def _load_or_fetch_funding_info(native_client, symbol, *, cache_path=None, ttl_s=12 * 3600, now_ms=None, clock=None):
     """Reuse shared funding_info_cache.json (12h TTL) before hitting /fapi/v1/fundingInfo (WP4.2)."""
-    now = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    from comp01_core import funding_info_snapshot, funding_interval_hours
+    if clock is None:
+        clock = (lambda: int(time.time() * 1000)) if now_ms is None else (lambda: int(now_ms))
+    now = clock()
     cp = Path(cache_path) if cache_path else None
     if cp is not None:
         try:
@@ -44,7 +47,7 @@ def _load_or_fetch_funding_info(native_client, symbol, *, cache_path=None, ttl_s
                 fi_map = cached['payload'].get('funding_info') if isinstance(cached['payload'].get('funding_info'), dict) else cached['payload']
                 hrs = fi_map.get(symbol)
                 return {
-                    'funding_interval_hours': (float(hrs) if isinstance(hrs, (int, float)) and not isinstance(hrs, bool) else None),
+                    'funding_interval_hours': funding_interval_hours(hrs),
                     'from_cache': True,
                     'retrieved_ms': cached.get('fetched_ms') or now,
                 }
@@ -54,13 +57,10 @@ def _load_or_fetch_funding_info(native_client, symbol, *, cache_path=None, ttl_s
         return {'funding_interval_hours': None, 'from_cache': False, 'retrieved_ms': None}
     try:
         fi_raw = native_client.get('/fapi/v1/fundingInfo', {}, tag='c04_funding_info')
-        finfo_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
-        if isinstance(fi_raw, list):
-            fi_map = {}
-            for x in fi_raw:
-                if isinstance(x, dict) and x.get('symbol') and isinstance(x.get('fundingIntervalHours'), (int, float)) and not isinstance(x.get('fundingIntervalHours'), bool):
-                    fi_map[str(x['symbol'])] = float(x['fundingIntervalHours'])
-            if cp is not None and fi_map:
+        finfo_ms = clock()
+        fi_map = funding_info_snapshot(fi_raw)
+        if fi_map is not None:
+            if cp is not None:
                 try:
                     import market_cache as _mc
                     _mc.write_cached_json(
@@ -595,7 +595,7 @@ class C04Workspace:
                     if isinstance(p_raw,dict):prem=p_raw
                 except Exception:prem=None
                 fi_cache = getattr(self, 'funding_info_cache_path', None)
-                fi_res = _load_or_fetch_funding_info(self.native_client, sym, cache_path=fi_cache, now_ms=self._now_ms())
+                fi_res = _load_or_fetch_funding_info(self.native_client, sym, cache_path=fi_cache, clock=self._now_ms)
                 cad = fi_res.get('funding_interval_hours')
                 finfo_ms = fi_res.get('retrieved_ms')
                 for _t in (prem_ms,finfo_ms):
@@ -722,18 +722,15 @@ class C04Workspace:
                     ))
                 return _lineage_finish(am.lvn_zones(levels, low_volume_fraction=a.get('low_volume_fraction',0.4), card=card, decision_ms=self.decision_ms))
             if op=='flow_persistence':
-                from opportunity_discovery import collector_window_facts
                 handles=a.get('handles') or ([h] if h else [])
                 if not sym or not 1 <= len(handles) <= 16 or len(set(handles)) != len(handles):
                     raise ValueError('flow_persistence requires symbol and one to 16 distinct flow-card handles')
-                rows=[r for hid in handles for r in (_load(hid).get('rows') or []) if r.get('symbol')==sym]
-                facts=[collector_window_facts(r, decision_ms=self.decision_ms) for r in rows]
-                if len(rows) != len(handles) or any(f['status'] != 'evaluated' for f in facts) or any(r.get('lane') != 'flow' for r in rows):
-                    return _lineage_finish({'status':'insufficient','reason':'one qualified flow card per handle required'})
-                rows.sort(key=lambda r:r['start_ms'])
-                if any(x['end_ms'] != y['start_ms'] for x,y in zip(rows, rows[1:])) or len({tuple(r.get('grid') or ()) for r in rows}) != 1:
-                    return _lineage_finish({'status':'insufficient','reason':'consecutive comparable flow windows required'})
-                return _lineage_finish(am.v4_flow_persistence(rows))
+                groups=[[r for r in (_load(hid).get('rows') or []) if r.get('symbol')==sym]
+                        for hid in handles]
+                if any(len(group) != 1 for group in groups):
+                    return _lineage_finish({'status':'insufficient','reason':'one flow card per handle required'})
+                return _lineage_finish(am.v4_flow_persistence(
+                    [group[0] for group in groups], symbol=sym, decision_ms=self.decision_ms))
             if op=='developing_structure':
                 if not sym:raise ValueError('developing_structure requires symbol')
                 loaded=_load(h) if h else None
@@ -752,13 +749,16 @@ class C04Workspace:
                 prof=next((r for r in (loaded.get('rows') or []) if r.get('symbol')==sym),None) if (loaded and (loaded.get('provenance') or {}).get('tool')!='live_price_and_bars') else None
                 return _lineage_finish(am.developing_structure(bars,profile=prof,cutoff_ms=cut,recent_bars=a.get('recent_bars')))
             if op=='flow_oi_co_movement':
-                if not h or not a.get('oi_handle'):raise ValueError('flow_oi_co_movement requires handle_id and oi_handle')
-                frows=[r for r in (_load(h).get('rows') or []) if not sym or r.get('symbol')==sym]
-                o_art=_load(a['oi_handle'])
-                orows=[r for r in (o_art.get('rows') or []) if not sym or r.get('symbol')==sym]
-                # Unwrap live_positioning nested rows if present
-                if len(orows)==1 and isinstance(orows[0].get('rows'),list):orows=orows[0]['rows']
-                return _lineage_finish(am.flow_oi_co_movement(frows,orows,bucket_ms=a.get('bucket_ms')))
+                flow_handles=a.get('handles') or ([h] if h else [])
+                if not a.get('oi_handle') or not sym or not 1 <= len(flow_handles) <= 16:
+                    raise ValueError('flow_oi_co_movement requires a symbol, flow handles and oi_handle')
+                if len(set(flow_handles)) != len(flow_handles):
+                    raise ValueError('flow handles must be distinct')
+                frows=[r for ref in flow_handles for r in _load(ref).get('rows', []) if r.get('symbol')==sym]
+                orows=list(am.positioning_rows(_load(a['oi_handle']),sym))
+                return _lineage_finish(am.flow_oi_co_movement(
+                    frows, orows, bucket_ms=a.get('bucket_ms'),
+                    observation_cutoff_ms=self.decision_ms, decision_ms=self.decision_ms))
             raise ValueError(f'unsupported live_v4_primitives op: {op!r}')
         if method=='validate_draft':
             d=a['draft']

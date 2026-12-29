@@ -482,48 +482,82 @@ class ShadowExecutionEngine:
         mark_price: float,
         cadence_hours: Optional[float] = None,
         cadence_source: Optional[str] = None,
+        available_ms: Optional[int] = None,
         epistemic_class: str = 'hypothetical_simulated_execution',
     ) -> Dict[str, Any]:
-        """Idempotently accrue cadence-matched funding while position is open.
-
-        Positive funding_usd = paid cost; negative = credit received.
-        Never fabricates an assumed 8h cadence when cadence is unavailable.
-        """
+        """Book a supplied, qualified settlement once using boundary-time quantity."""
+        rate_pct = sem._num(rate_pct)
+        mark_price = sem._num(mark_price)
+        if (type(settlement_ts_ms) is not int or settlement_ts_ms <= 0 or rate_pct is None
+                or mark_price is None or mark_price <= 0
+                or (available_ms is not None and
+                    (type(available_ms) is not int or available_ms < settlement_ts_ms))):
+            return {'status': 'settlement_unqualified', 'execution_authorized': False}
         event_id = f'fund:{position_id}:{settlement_ts_ms}'
         with self.store._tx() as conn:
-            if conn.execute('SELECT event_id FROM events WHERE event_id=?', (event_id,)).fetchone():
+            if conn.execute('SELECT 1 FROM events WHERE event_id=?', (event_id,)).fetchone():
                 return {'status': 'duplicate_ignored', 'event_id': event_id, 'execution_authorized': False}
-            pos = conn.execute("SELECT * FROM positions WHERE position_id=? AND status='OPEN'", (position_id,)).fetchone()
-            if pos is None:
-                return {'status': 'position_not_open', 'position_id': position_id, 'execution_authorized': False}
-            notional = pos['qty_remaining'] * mark_price
+            pos = conn.execute('SELECT * FROM positions WHERE position_id=?', (position_id,)).fetchone()
+            if (pos is None or settlement_ts_ms <= pos['opened_ms']
+                    or (pos['closed_ms'] is not None and settlement_ts_ms > pos['closed_ms'])):
+                return {'status': 'position_not_held_at_boundary', 'position_id': position_id, 'execution_authorized': False}
+            qty = self._quantity_at_funding_boundary(conn, pos, settlement_ts_ms)
+            if qty is None or qty <= 0:
+                return {'status': 'boundary_quantity_unresolved', 'position_id': position_id, 'execution_authorized': False}
             sign = 1.0 if pos['direction'] == 'long' else -1.0
-            funding_cost_usd = round(sign * notional * (rate_pct / 100.0), 6)
+            funding_cost_usd = round(sign * qty * mark_price * (rate_pct / 100.0), 6)
+            if not math.isfinite(funding_cost_usd):
+                return {'status': 'settlement_unqualified', 'execution_authorized': False}
             new_funding = round(pos['incurred_funding_usd'] + funding_cost_usd, 6)
+            breached = bool(pos['involuntary_risk_breach'] or
+                            pos['realized_loss_usd'] + pos['incurred_fees_usd'] + max(0, new_funding)
+                            > pos['owner_authorized_risk_usd'] + 1e-6)
             conn.execute(
-                'UPDATE positions SET incurred_funding_usd=?, last_funding_ms=? WHERE position_id=?',
-                (new_funding, settlement_ts_ms, position_id),
+                'UPDATE positions SET incurred_funding_usd=?, last_funding_ms=?, involuntary_risk_breach=? WHERE position_id=?',
+                (new_funding, max(settlement_ts_ms, pos['last_funding_ms'] or 0), int(breached), position_id),
             )
+            payload = {
+                'rate_pct': rate_pct, 'cadence_hours': cadence_hours,
+                'cadence_source': cadence_source or ('supplied' if cadence_hours is not None else 'unknown'),
+                'mark_price': mark_price, 'funding_cost_usd': funding_cost_usd, 'boundary_qty': qty,
+                'settlement_status': 'verified_zero_booked' if rate_pct == 0 else 'verified_booked',
+                'available_ms': available_ms,
+            }
             conn.execute(
                 'INSERT INTO events(event_id,plan_id,position_id,ts_ms,event_type,epistemic_class,payload_json) '
                 'VALUES(?,?,?,?,?,?,?)',
-                (event_id, pos['plan_id'], position_id, settlement_ts_ms, 'SIM_FUNDING_ACCRUAL', epistemic_class,
-                 store_mod._dumps({
-                     'rate_pct': rate_pct,
-                     'cadence_hours': cadence_hours,
-                     'cadence_source': cadence_source or ('supplied' if cadence_hours is not None else 'unknown'),
-                     'mark_price': mark_price,
-                     'funding_cost_usd': funding_cost_usd,
-                 })),
+                (event_id, pos['plan_id'], position_id, settlement_ts_ms, 'SIM_FUNDING_ACCRUAL',
+                 epistemic_class, store_mod._dumps(payload)),
             )
-            return {
-                'status': 'accrued',
-                'funding_cost_usd': funding_cost_usd,
-                'incurred_funding_usd': new_funding,
-                'cadence_hours': cadence_hours,
-                'cadence_source': cadence_source or ('supplied' if cadence_hours is not None else 'unknown'),
-                'execution_authorized': False,
-            }
+            return {'status': 'accrued', **payload, 'incurred_funding_usd': new_funding, 'execution_authorized': False}
+
+    @staticmethod
+    def _quantity_at_funding_boundary(conn, position, settlement_ms):
+        rows = conn.execute(
+            "SELECT ts_ms,event_type,payload_json FROM events WHERE position_id=? AND event_type IN "
+            "('SIM_FILL','SIM_EXIT','SIM_PARTIAL_EXIT') ORDER BY ts_ms,rowid",
+            (position['position_id'],),
+        )
+        qty = None
+        last_recorded_qty = None
+        for row in rows:
+            event = json.loads(row['payload_json'])
+            if row['ts_ms'] == settlement_ms:
+                return None
+            if row['event_type'] == 'SIM_FILL':
+                filled = sem._num(event.get('fill_qty'))
+                if filled is None or filled <= 0:
+                    return None
+                last_recorded_qty = filled if last_recorded_qty is None else round(last_recorded_qty + filled, 10)
+            else:
+                last_recorded_qty = sem._num(event.get('qty_remaining_after'))
+                if last_recorded_qty is None or last_recorded_qty < 0:
+                    return None
+            if row['ts_ms'] < settlement_ms:
+                qty = last_recorded_qty
+        if last_recorded_qty is not None and last_recorded_qty == position['qty_remaining']:
+            return qty
+        return None
 
     def exit_position(
         self,
@@ -580,15 +614,12 @@ class ShadowExecutionEngine:
                 # including residuals smaller than the normal close tolerance.
                 exit_qty = min(q_rem_before * fraction, math.nextafter(q_rem_before, 0.0))
                 rem_qty = q_rem_before - exit_qty
-            elif fraction >= 0.999999:
+            elif fraction == 1.0:
                 exit_qty = q_rem_before
                 rem_qty = 0.0
             else:
-                exit_qty = round(q_rem_before * fraction, 10)
-                rem_qty = round(max(0.0, q_rem_before - exit_qty), 10)
-                if rem_qty <= 1e-9:
-                    exit_qty = q_rem_before
-                    rem_qty = 0.0
+                exit_qty = min(q_rem_before * fraction, math.nextafter(q_rem_before, 0.0))
+                rem_qty = q_rem_before - exit_qty
             if exit_qty <= 0.0:
                 raise C05StateError(f'computed exit_qty must be positive (qty_remaining={q_rem_before}, fraction={fraction})')
             gross_pnl = _signed_pnl(pos['direction'], pos['entry_avg_price'], exit_price, exit_qty)
@@ -625,7 +656,7 @@ class ShadowExecutionEngine:
                  store_mod._dumps({
                      'exit_price': exit_price, 'exit_qty': exit_qty, 'qty_remaining_after': rem_qty,
                      'gross_pnl_usd': gross_pnl,
-                     'exit_fee_usd': exit_fee, 'applied_fee_bps': fee_bps, 'net_pnl_usd': net_pnl, 'reason': reason,
+                     'exit_fee_usd': exit_fee, 'applied_fee_bps': fee_bps, 'net_pnl_usd': net_pnl, 'economic_outcome_status': 'incomplete_funding_or_cost_coverage', 'reason': reason,
                      'slippage_model': slippage_model, 'slippage_bps': slippage_bps,
                      'liquidity_measured': eff_liq_measured,
                      'fully_covered': fully_covered,
@@ -648,6 +679,7 @@ class ShadowExecutionEngine:
                 'exit_qty': exit_qty,
                 'qty_remaining': rem_qty,
                 'net_pnl_usd': net_pnl,
+                'economic_outcome_status': 'incomplete_funding_or_cost_coverage',
                 'involuntary_risk_breach': bool(breached),
                 'sequencing_status': sequencing_status,
                 'dual_bounds': dual_bounds,
@@ -1609,7 +1641,7 @@ def recover_offline_gap(
                     position_id=pos_init['position_id'], settlement_ts_ms=be,
                     rate_pct=event['rate_pct'], mark_price=event['mark_price'],
                     cadence_hours=event.get('cadence_hours'), cadence_source=event.get('cadence_source'),
-                    epistemic_class=epistemic,
+                    available_ms=event.get('available_ms'), epistemic_class=epistemic,
                 )
                 if result['status'] in ('accrued', 'duplicate_ignored'):
                     accrued_funding.add(be)

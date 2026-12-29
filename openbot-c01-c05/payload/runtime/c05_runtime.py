@@ -105,7 +105,6 @@ class SharedEvidenceHub:
         self._funding_info_last_attempt_ms: Optional[int] = None
         self._funding_info_fail_count: int = 0
         self._funding_info_next_retry_ms: int = 0
-        self._funding_info_seq: int = 0
         self._oi_snapshots: Dict[str, Dict[str, Any]] = {}
         self._oi_periods: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
         self._bar_max_len: int = 512
@@ -1266,55 +1265,42 @@ class SharedEvidenceHub:
                 'source_lineage': copy.deepcopy(source_lineage or {'source': 'native_public_orderbook', 'symbol': symbol}),
             }
 
-    def ingest_funding_info(self, records: Iterable[Dict[str, Any]], *, fetched_ms: Optional[int] = None) -> int:
-        """Store Binance `/fapi/v1/fundingInfo` adjusted funding cadences (hours)."""
-        now = store_mod._now_ms() if fetched_ms is None else int(fetched_ms)
-        loaded = 0
+    def _replace_funding_info(self, intervals: Dict[str, int], fetched_ms: int, *, ttl_ms: int) -> bool:
         with self._lock:
-            for r in records or ():
-                if not isinstance(r, dict):
-                    continue
-                sym = r.get('symbol')
-                hrs = r.get('fundingIntervalHours')
-                if sym and isinstance(hrs, (int, float)) and not isinstance(hrs, bool) and hrs > 0:
-                    self._funding_info[str(sym)] = float(hrs)
-                    loaded += 1
-            self._funding_info_fetched_ms = now
-        return loaded
+            if self._funding_info_fetched_ms is not None and fetched_ms < self._funding_info_fetched_ms:
+                return False
+            self._funding_info = intervals
+            self._funding_info_fetched_ms = fetched_ms
+            self._funding_info_ttl_ms = ttl_ms
+            return True
+
+    def ingest_funding_info(self, records: Iterable[Dict[str, Any]], *, fetched_ms: Optional[int] = None) -> int:
+        """Ingest a complete snapshot of adjusted cadences."""
+        from comp01_core import funding_info_snapshot
+        intervals = funding_info_snapshot(list(records))
+        now = store_mod._now_ms() if fetched_ms is None else int(fetched_ms)
+        if intervals is None or not self._replace_funding_info(intervals, now, ttl_ms=12 * 3_600_000):
+            return 0
+        return len(intervals)
 
     def _load_funding_info_cache(self) -> None:
-        cands = []
-        if self.funding_info_cache_path is not None:
-            cands.append(self.funding_info_cache_path)
+        import market_cache as mc
+        from comp01_core import funding_interval_hours
+        candidates = [self.funding_info_cache_path]
         if self.market_cache_path is not None:
-            shared_fi = self.market_cache_path.parent / 'funding_info_cache.json'
-            if shared_fi not in cands:
-                cands.append(shared_fi)
-        if not cands:
-            return
-        try:
-            import market_cache as _mc
-            best_obj = None
-            best_fetched = 0
-            for p in cands:
-                if not p.is_file():
-                    continue
-                # Read with generous outer TTL to restore cache; refresh_funding_info enforces actual TTL.
-                cached = _mc.read_cached_json_with_ttl(p, ttl_s=7 * 86_400)
-                obj = (cached or {}).get('payload') if cached else None
-                fetched = (cached or {}).get('fetched_ms') if cached else None
-                if isinstance(obj, dict) and fetched and int(fetched) > best_fetched:
-                    best_obj = obj
-                    best_fetched = int(fetched)
-            if isinstance(best_obj, dict) and best_fetched > 0:
-                fi_map = best_obj.get('funding_info') if isinstance(best_obj.get('funding_info'), dict) else best_obj
-                with self._lock:
-                    for k, v in fi_map.items():
-                        if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
-                            self._funding_info[str(k)] = float(v)
-                    self._funding_info_fetched_ms = best_fetched
-        except Exception:
-            pass
+            candidates.append(self.market_cache_path.parent / 'funding_info_cache.json')
+        for path in set(candidates) - {None}:
+            cached = mc.read_cached_json_with_ttl(path, ttl_s=12 * 3600)
+            if not cached or not isinstance(cached.get('payload'), dict):
+                continue
+            payload = cached['payload']
+            intervals = payload.get('funding_info', payload)
+            if not isinstance(intervals, dict):
+                continue
+            converted = {sym: funding_interval_hours(value) for sym, value in intervals.items()}
+            if any(v is None for v in converted.values()):
+                continue
+            self._replace_funding_info(converted, cached['fetched_ms'], ttl_ms=int(cached['ttl_s'] * 1000))
 
     def _save_funding_info_cache(self, *, ttl_s: int = 6 * 3600) -> None:
         p = self.funding_info_cache_path
@@ -1449,32 +1435,30 @@ class SharedEvidenceHub:
             return False
         now = store_mod._now_ms() if now_ms is None else int(now_ms)
         with self._lock:
-            if (not force) and self._funding_info_fetched_ms is not None and (now - self._funding_info_fetched_ms) < max_age_ms:
+            if (not force) and self._funding_info_fetched_ms is not None and 0 <= now - self._funding_info_fetched_ms < min(max_age_ms, self._funding_info_ttl_ms):
                 return False
             if (not force) and self._funding_info_next_retry_ms > 0 and now < self._funding_info_next_retry_ms:
                 return False
             self._funding_info_last_attempt_ms = now
+        from comp01_core import funding_info_snapshot
         try:
             raw = self._native_get('/fapi/v1/fundingInfo', {}, tag='c05_funding_info', priority=priority, ts_ms=now)
-            if isinstance(raw, list):
-                self.ingest_funding_info(raw, fetched_ms=now)
+            completed = store_mod._now_ms() if now_ms is None else int(now_ms)
+            intervals = funding_info_snapshot(raw)
+            self._sync_native_bandwidth(ts_ms=completed, note='c05_funding_info', transport='rest')
+            if intervals is not None and self._replace_funding_info(intervals, completed, ttl_ms=max_age_ms):
                 with self._lock:
                     self._funding_info_fail_count = 0
                     self._funding_info_next_retry_ms = 0
-                    self._funding_info_seq += 1
-                    fi_seq = self._funding_info_seq
                 self._save_funding_info_cache(ttl_s=max(1, int(max_age_ms // 1000)))
-                self._sync_native_bandwidth(
-                    ts_ms=now, note='c05_funding_info', transport='rest',
-                    dedup_key=f'funding_info:{now}:{fi_seq}',
-                )
                 return True
         except Exception:
             pass
         with self._lock:
             self._funding_info_fail_count += 1
             backoff_ms = min(600_000, 30_000 * (2 ** min(self._funding_info_fail_count - 1, 5)))
-            self._funding_info_next_retry_ms = now + backoff_ms
+            completed = store_mod._now_ms() if now_ms is None else int(now_ms)
+            self._funding_info_next_retry_ms = completed + backoff_ms
         return False
 
     def ingest_funding_rate_history(self, symbol: str, records: Iterable[Dict[str, Any]]) -> Optional[float]:
@@ -1492,7 +1476,8 @@ class SharedEvidenceHub:
             return cand
         return None
 
-    def funding_cadence(self, symbol: str, *, allow_documented_exchange_default: bool = False) -> Tuple[Optional[float], str]:
+    def funding_cadence(self, symbol: str, *, allow_documented_exchange_default: bool = False,
+                        now_ms: Optional[int] = None) -> Tuple[Optional[float], str]:
         """Resolve funding cadence aligned with C03 (S4-04): NEVER silently default omitted symbols to 8h!
 
         Distinguishes:
@@ -1503,11 +1488,16 @@ class SharedEvidenceHub:
         - `unknown_fundingInfo_not_fetched`: `fundingInfo` not yet retrieved.
         """
         with self._lock:
-            if symbol in self._funding_info:
+            fetched = self._funding_info_fetched_ms
+            now = store_mod._now_ms() if now_ms is None else int(now_ms)
+            current = fetched is not None and 0 <= now - fetched <= self._funding_info_ttl_ms
+            if symbol in self._funding_info and current:
                 return (self._funding_info[symbol], 'verified_from_fundingInfo')
             if symbol in self._funding_inferred:
                 return (self._funding_inferred[symbol], 'inferred_from_fundingRate_history')
-            if self._funding_info_fetched_ms is not None:
+            if fetched is not None:
+                if not current:
+                    return (None, 'unverified_stale_fundingInfo')
                 if allow_documented_exchange_default:
                     return (8.0, 'documented_exchange_default_unverified')
                 return (None, 'unverified_omitted_from_fundingInfo')
@@ -1518,30 +1508,32 @@ class SharedEvidenceHub:
         symbol: str,
         *,
         last_funding_rate: float,
-        mark_price: float,
+        mark_price: Optional[float],
         next_funding_time_ms: int,
         index_price: Optional[float] = None,
         cadence_hours: Optional[float] = None,
         cadence_source: Optional[str] = None,
         observation_ms: Optional[int] = None,
         available_ms: Optional[int] = None,
-    ) -> None:
+    ) -> bool:
         now = store_mod._now_ms()
         obs = now if observation_ms is None else int(observation_ms)
         avail = now if available_ms is None else int(available_ms)
+        if not math.isfinite(last_funding_rate) or not 0 < obs <= avail or next_funding_time_ms <= obs:
+            return False
         if cadence_hours is not None:
             cad_val: Optional[float] = float(cadence_hours)
             cad_src = cadence_source or 'supplied'
         else:
-            cad_val, cad_src = self.funding_cadence(symbol)
+            cad_val, cad_src = self.funding_cadence(symbol, now_ms=avail)
         with self._lock:
             existing = self._funding_state.get(symbol)
             if obs > avail or (existing is not None and obs < int(existing['observation_end_ms'])):
-                return
+                return False
             self._funding_state[symbol] = {
                 'symbol': symbol,
                 'rate_pct': float(last_funding_rate) * 100.0,
-                'mark_price': float(mark_price),
+                'mark_price': self._rest_field_number(mark_price, positive=True),
                 'index_price': float(index_price) if index_price is not None else None,
                 'next_funding_time_ms': int(next_funding_time_ms),
                 'cadence_hours': cad_val,
@@ -1549,7 +1541,9 @@ class SharedEvidenceHub:
                 'cadence_verified': cad_src == 'verified_from_fundingInfo',
                 'observation_end_ms': obs,
                 'available_ms': avail,
+                'settlement_status': 'estimated',
             }
+            return True
 
     def ingest_oi_snapshot(
         self,
@@ -2009,6 +2003,23 @@ class SharedEvidenceHub:
         except Exception:
             return 0
 
+    @staticmethod
+    def _rest_field_number(value: Any, *, positive: bool = False) -> Optional[float]:
+        if isinstance(value, bool):
+            return None
+        try:
+            number = float(value)
+        except (ValueError, TypeError, OverflowError):
+            return None
+        return number if math.isfinite(number) and (not positive or number > 0) else None
+
+    @staticmethod
+    def _rest_observation(raw: Dict[str, Any], available_ms: int) -> int:
+        observation = raw.get('time', available_ms)
+        if type(observation) is not int or not 0 < observation <= available_ms:
+            raise ValueError('invalid_exchange_observation_time')
+        return observation
+
     def poll_native_ticks(
         self,
         symbols: Iterable[str],
@@ -2018,57 +2029,49 @@ class SharedEvidenceHub:
         now_ms: Optional[int] = None,
         priority: str = 'normal',
     ) -> Dict[str, Any]:
-        """Targeted live native REST acquisition reusing C03BoundedClient + measured bandwidth accounting."""
+        """Acquire BBO and optional premium data independently, including on partial failure."""
         if self.native_client is None:
             return {'ok': False, 'reason': 'native_client_not_configured', 'updated': [], 'errors': []}
         syms = sorted({str(s) for s in symbols if s})
-        mi_set = {str(s) for s in (mark_index_symbols or ())}
+        pm_syms = syms if include_funding else sorted(set(syms) & set(mark_index_symbols or ()))
         updated: List[str] = []
         errors: List[Dict[str, str]] = []
-        if include_funding:
-            self.refresh_funding_info(now_ms=now_ms, priority=priority)
+        path = '/fapi/v1/ticker/bookTicker'
         for sym in syms:
             try:
-                raw = self._native_get('/fapi/v1/ticker/bookTicker', {'symbol': sym}, tag=f'c05_bt_{sym}', priority=priority, ts_ms=now_ms)
+                started = store_mod._now_ms() if now_ms is None else int(now_ms)
+                raw = self._native_get(path, {'symbol': sym}, tag=f'c05_bt_{sym}', priority=priority, ts_ms=started)
                 avail = store_mod._now_ms() if now_ms is None else int(now_ms)
-                bid = float(raw['bidPrice'])
-                ask = float(raw['askPrice'])
-                mid = (bid + ask) / 2.0
-                obs = int(raw['time']) if type(raw.get('time')) is int and raw['time'] > 0 else avail
-                mark = None
-                idx_px = None
-                if include_funding or sym in mi_set:
-                    try:
-                        pm = self._native_get('/fapi/v1/premiumIndex', {'symbol': sym}, tag=f'c05_pm_{sym}', priority=priority, ts_ms=now_ms)
-                        mark = float(pm.get('markPrice', mid))
-                        if pm.get('indexPrice') is not None:
-                            idx_px = float(pm['indexPrice'])
-                        pm_obs = int(pm['time']) if type(pm.get('time')) is int and pm['time'] > 0 else avail
-                        if pm.get('lastFundingRate') is not None and pm.get('nextFundingTime'):
-                            cad_h, cad_src = self.funding_cadence(sym)
-                            self.ingest_funding_snapshot(
-                                sym,
-                                last_funding_rate=float(pm['lastFundingRate']),
-                                mark_price=mark,
-                                index_price=idx_px,
-                                next_funding_time_ms=int(pm['nextFundingTime']),
-                                cadence_hours=cad_h,
-                                cadence_source=cad_src,
-                                observation_ms=pm_obs,
-                                available_ms=avail,
-                            )
-                    except Exception as exc:
-                        errors.append({'symbol': sym, 'endpoint': '/fapi/v1/premiumIndex', 'error': str(exc)[:160]})
+                if not isinstance(raw, dict) or raw.get('symbol', sym) != sym:
+                    raise ValueError('invalid_bbo_payload')
+                bid = self._rest_field_number(raw.get('bidPrice'), positive=True)
+                ask = self._rest_field_number(raw.get('askPrice'), positive=True)
+                if bid is None or ask is None or ask < bid:
+                    raise ValueError('invalid_bbo_prices')
+                obs = self._rest_observation(raw, avail)
                 self.ingest_tick(
-                    sym, last=mid, bid=bid, ask=ask, mark=mark, index=idx_px,
+                    sym, last=(bid + ask) / 2.0, bid=bid, ask=ask,
                     observation_ms=obs, available_ms=avail,
-                    source_lineage={'source': 'binance_fapi_rest', 'path': '/fapi/v1/ticker/bookTicker', 'symbol': sym},
+                    source_lineage={'source': 'binance_fapi_rest', 'path': path, 'symbol': sym,
+                                    'request_started_ms': started, 'request_completed_ms': avail},
                 )
+                accepted = self.latest_tick(sym)
+                if accepted is None or (obs, avail) != (accepted.get('bbo_observation_ms'), accepted.get('bbo_available_ms')):
+                    raise ValueError('out_of_order_bbo_observation')
                 updated.append(sym)
             except Exception as exc:
-                errors.append({'symbol': sym, 'endpoint': '/fapi/v1/ticker/bookTicker', 'error': str(exc)[:160]})
+                errors.append({'symbol': sym, 'endpoint': path, 'error': str(exc)[:160]})
         delta_b = self._sync_native_bandwidth(ts_ms=now_ms, note='c05_rest_tick_poll')
-        return {'ok': bool(updated) or not syms, 'updated': updated, 'errors': errors, 'bytes_recorded': delta_b}
+        pm = self.poll_native_premium_index(pm_syms, include_funding=include_funding,
+                                            now_ms=now_ms, priority=priority) if pm_syms else {}
+        return {
+            'ok': bool(updated or pm.get('updated') or pm.get('funding_updated')) or not syms,
+            'updated': updated, 'premium_updated': pm.get('updated', []),
+            'premium_attempted': pm_syms,
+            'funding_updated': pm.get('funding_updated', []),
+            'errors': errors + pm.get('errors', []),
+            'bytes_recorded': delta_b + pm.get('bytes_recorded', 0),
+        }
 
     def poll_native_premium_index(
         self,
@@ -2078,52 +2081,53 @@ class SharedEvidenceHub:
         now_ms: Optional[int] = None,
         priority: str = 'normal',
     ) -> Dict[str, Any]:
-        """Independent `/fapi/v1/premiumIndex` acquisition that NEVER triggers redundant `bookTicker` calls (WP2 2.01)."""
+        """Acquire each premium field on its own evidence clock without refreshing BBO."""
         if self.native_client is None:
             return {'ok': False, 'reason': 'native_client_not_configured', 'updated': [], 'errors': []}
         syms = sorted({str(s) for s in symbols if s})
         updated: List[str] = []
+        funded: List[str] = []
         errors: List[Dict[str, str]] = []
         if include_funding:
             self.refresh_funding_info(now_ms=now_ms, priority=priority)
+        path = '/fapi/v1/premiumIndex'
         for sym in syms:
             try:
-                pm = self._native_get('/fapi/v1/premiumIndex', {'symbol': sym}, tag=f'c05_pm_only_{sym}', priority=priority)
-                if not isinstance(pm, dict):
-                    raise ValueError('invalid_premium_index_payload')
+                started = store_mod._now_ms() if now_ms is None else int(now_ms)
+                pm = self._native_get(path, {'symbol': sym}, tag=f'c05_pm_only_{sym}', priority=priority, ts_ms=started)
                 avail = store_mod._now_ms() if now_ms is None else int(now_ms)
-                mark = float(pm['markPrice']) if pm.get('markPrice') is not None else None
-                idx_px = float(pm['indexPrice']) if pm.get('indexPrice') is not None else None
-                pm_obs = int(pm['time']) if type(pm.get('time')) is int and pm['time'] > 0 else avail
-                if pm.get('lastFundingRate') is not None and pm.get('nextFundingTime'):
-                    cad_h, cad_src = self.funding_cadence(sym)
-                    self.ingest_funding_snapshot(
-                        sym,
-                        last_funding_rate=float(pm['lastFundingRate']),
-                        mark_price=float(mark if mark is not None else 0.0),
-                        index_price=idx_px,
-                        next_funding_time_ms=int(pm['nextFundingTime']),
-                        cadence_hours=cad_h,
-                        cadence_source=cad_src,
-                        observation_ms=pm_obs,
-                        available_ms=avail,
-                    )
-                if mark is not None or idx_px is not None:
-                    self.ingest_tick(
-                        sym,
-                        last=float(mark if mark is not None else idx_px),
-                        mark=mark,
-                        index=idx_px,
-                        observation_ms=pm_obs,
-                        available_ms=avail,
-                        source_lineage={'source': 'binance_fapi_rest', 'path': '/fapi/v1/premiumIndex', 'symbol': sym},
+                if not isinstance(pm, dict) or pm.get('symbol', sym) != sym:
+                    raise ValueError('invalid_premium_index_payload')
+                obs = self._rest_observation(pm, avail)
+                mark = self._rest_field_number(pm.get('markPrice'), positive=True)
+                index = self._rest_field_number(pm.get('indexPrice'), positive=True)
+                rate = self._rest_field_number(pm.get('lastFundingRate'))
+                boundary = pm.get('nextFundingTime')
+                if rate is not None and type(boundary) is int and boundary > obs:
+                    if self.ingest_funding_snapshot(
+                        sym, last_funding_rate=rate, mark_price=mark, index_price=index,
+                        next_funding_time_ms=boundary, observation_ms=obs, available_ms=avail,
+                    ):
+                        funded.append(sym)
+                if mark is not None or index is not None:
+                    result = self.ingest_tick(
+                        sym, last=mark if mark is not None else index,
+                        mark=mark, index=index, observation_ms=obs, available_ms=avail,
+                        source_lineage={'source': 'binance_fapi_rest', 'path': path, 'symbol': sym,
+                                        'request_started_ms': started, 'request_completed_ms': avail},
                         mark_index_only=True,
                     )
-                    updated.append(sym)
+                    if any(value is not None and (obs, avail) == (result.get(f'{field}_observation_ms'),
+                              result.get(f'{field}_available_ms'))
+                           for field, value in (('mark', mark), ('index', index))):
+                        updated.append(sym)
+                if sym not in funded and sym not in updated:
+                    raise ValueError('no_admitted_premium_fields')
             except Exception as exc:
-                errors.append({'symbol': sym, 'endpoint': '/fapi/v1/premiumIndex', 'error': str(exc)[:160]})
+                errors.append({'symbol': sym, 'endpoint': path, 'error': str(exc)[:160]})
         delta_b = self._sync_native_bandwidth(ts_ms=now_ms, note='c05_rest_premium_index')
-        return {'ok': bool(updated) or not syms, 'updated': updated, 'errors': errors, 'bytes_recorded': delta_b}
+        return {'ok': bool(updated or funded) or not syms, 'updated': updated,
+                'funding_updated': funded, 'errors': errors, 'bytes_recorded': delta_b}
 
     def local_benchmark_move_bps(
         self,
@@ -4957,6 +4961,7 @@ class Tier1Worker:
         self._monitor_trigger_active: Dict[str, bool] = {}
         self._monitor_deadline_active: Dict[str, str] = {}
         self._funding_schedule_keys: Dict[str, Tuple[Any, Any, Any]] = {}
+        self._funding_due_recorded: set = set()
         # WP05: Rate-limit rapid protection-flap rows in decision_evidence while keeping raw accounting exact
         self._last_prot_ev_ms: Dict[str, Tuple[str, int]] = {}
 
@@ -5459,31 +5464,43 @@ class Tier1Worker:
                         )
                     except Exception:
                         pass
-            # Cadence-matched funding settlement accrual while position is OPEN
+            # Announcements establish expected boundaries. Settlement data is reconciled separately.
             fund = self.hub.latest_funding(prec['symbol'])
-            if fund is not None and 0 < fund['observation_end_ms'] <= fund['available_ms'] <= now < fund['next_funding_time_ms']:
-                funding_key = (fund['next_funding_time_ms'], fund.get('cadence_hours'), fund.get('cadence_source'))
-                if self._funding_schedule_keys.get(prec['symbol']) != funding_key:
-                    # Keep the observed schedule for restart recovery. An indicated
-                    # funding rate is never persisted as a historical settlement.
+            if fund is None:
+                fund = self.store.get_meta(f"funding_schedule:{prec['symbol']}")
+            if fund is not None and 0 < fund['observation_end_ms'] <= fund['available_ms'] <= now:
+                symbol = prec['symbol']
+                boundary = fund['next_funding_time_ms']
+                funding_key = (boundary, fund.get('cadence_hours'), fund.get('cadence_source'))
+                if self._funding_schedule_keys.get(symbol) != funding_key:
                     schedule = {name: fund.get(name) for name in (
                         'next_funding_time_ms', 'cadence_hours', 'cadence_source',
                         'observation_end_ms', 'available_ms',
                     )}
-                    self.store.set_meta(f"funding_schedule:{prec['symbol']}", schedule, ts_ms=now)
-                    self._funding_schedule_keys[prec['symbol']] = funding_key
-            if fund is not None and fund.get('next_funding_time_ms') and now >= int(fund['next_funding_time_ms']):
-                if pos.get('last_funding_ms') is None or int(fund['next_funding_time_ms']) > int(pos['last_funding_ms']):
-                    fres = self.shadow.accrue_funding(
-                        position_id=pos['position_id'],
-                        settlement_ts_ms=int(fund['next_funding_time_ms']),
-                        rate_pct=float(fund['rate_pct']),
-                        mark_price=float(fund['mark_price']),
-                        cadence_hours=fund.get('cadence_hours'),
-                        cadence_source=fund.get('cadence_source'),
+                    prior = self.store.get_meta(f'funding_schedule:{symbol}')
+                    if isinstance(prior, dict) and prior.get('next_funding_time_ms') != boundary:
+                        for held in self.store.list_positions(status='OPEN'):
+                            if held['symbol'] != symbol:
+                                continue
+                            seen = max(held['opened_ms'], prior.get('available_ms') or 0)
+                            due, _, count = shadow_mod._funding_boundaries(prior, seen, fund['observation_end_ms'])
+                            for previous in due:
+                                self.store.record_event_idempotent(
+                                    f'fund_due:{held["position_id"]}:{previous}', 'SIM_FUNDING_EXPECTED',
+                                    plan_id=held['plan_id'], position_id=held['position_id'], ts_ms=previous,
+                                    payload={'settlement_status': 'unresolved', 'schedule': prior,
+                                             'boundary_list_truncated': count > len(due)},
+                                )
+                    self.store.set_meta(f'funding_schedule:{symbol}', schedule, ts_ms=now)
+                    self._funding_schedule_keys[symbol] = funding_key
+                due_key = (pos['position_id'], boundary)
+                if pos['opened_ms'] < boundary <= now and due_key not in self._funding_due_recorded:
+                    self.store.record_event_idempotent(
+                        f'fund_due:{pos["position_id"]}:{boundary}', 'SIM_FUNDING_EXPECTED',
+                        plan_id=pid, position_id=pos['position_id'], ts_ms=boundary,
+                        payload={'settlement_status': 'unresolved', 'schedule': funding_key},
                     )
-                    if fres.get('status') == 'accrued':
-                        actions.append({'plan_id': pid, 'action': 'funding_accrued', 'result': fres})
+                    self._funding_due_recorded.add(due_key)
 
             # When unobservable: NEVER execute stop/target on stale cache; STILL check TIME_STOP & management horizon!
             if cur_st == 'unobservable':
@@ -6762,6 +6779,23 @@ class C05Runtime:
                     pid, reason='tier2_routed', episode_key=f'shock:{t2["regime_revision"]}', now_ms=now_ms,
                 ))
         return {'tier2': t2, 'tier3_results': t3_results, 'execution_authorized': False}
+
+    def reconcile_funding_settlements(self, funding_events_by_symbol, *, now_ms):
+        """Book admissible settlement evidence for recorded open or closed simulated exposures."""
+        outcomes = []
+        for position in self.store.list_positions():
+            rows = funding_events_by_symbol.get(position['symbol'], ())
+            qualified = shadow_mod._qualified_funding_events(rows, position['opened_ms'], now_ms)
+            for boundary, event in sorted(qualified.items()):
+                if position['closed_ms'] is not None and boundary >= position['closed_ms']:
+                    continue
+                outcomes.append(self.shadow.accrue_funding(
+                    position_id=position['position_id'], settlement_ts_ms=boundary,
+                    rate_pct=event['rate_pct'], mark_price=event['mark_price'],
+                    cadence_hours=event.get('cadence_hours'), cadence_source=event.get('cadence_source'),
+                    available_ms=event.get('available_ms', boundary),
+                ))
+        return outcomes
 
     def recover_from_offline(self, *, now_ms: int, bars_by_symbol: Dict[str, List[Dict[str, Any]]],
                              v4_integrity_ok: bool = True, btc_eth_move_bps: Optional[float] = None,

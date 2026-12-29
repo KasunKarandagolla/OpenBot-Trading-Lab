@@ -28,7 +28,7 @@ import sqlite3
 import time
 import zlib
 from contextlib import contextmanager
-from decimal import Decimal
+from decimal import Decimal, Context
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -125,7 +125,7 @@ def decode_u128(val: Any) -> int:
 def scale_decimal(unscaled: int, scale: int) -> Decimal:
     if not isinstance(scale, int) or scale < 0 or scale > 36:
         raise CollectorV4Error(f"invalid decimal scale: {scale}")
-    return Decimal(unscaled).scaleb(-scale)
+    return Decimal(f"{unscaled}e-{scale}")
 
 
 def _read_uleb128(data: bytes, pos: int) -> tuple[int, int]:
@@ -729,7 +729,9 @@ class CollectorV4Reader:
             prev = best.get(key)
             if prev is None:
                 best[key] = r
-            elif r["revision"] > prev["revision"]:
+            elif (not r["retrieved_after_cutoff"], r["availability_known"], r["revision"]) > (
+                not prev["retrieved_after_cutoff"], prev["availability_known"], prev["revision"]
+            ):
                 best[key] = r
                 dropped += 1
             else:
@@ -745,9 +747,9 @@ class CollectorV4Reader:
         deduplicate_boots: bool,
     ) -> tuple[list[dict[str, Any]], bool, list[str], int]:
         """Detect cross-boot overlap on (symbol, start_ms, part) and optionally deduplicate deterministically."""
-        by_slot: dict[tuple[str, int, int], list[dict[str, Any]]] = {}
+        by_slot: dict[tuple[str, int], list[dict[str, Any]]] = {}
         for r in rows:
-            by_slot.setdefault((r["symbol"], r["start_ms"], r["part"]), []).append(r)
+            by_slot.setdefault((r["symbol"], r["start_ms"]), []).append(r)
 
         overlap_boots: set[str] = set()
         has_overlap = False
@@ -762,9 +764,11 @@ class CollectorV4Reader:
                 overlap_boots.update(distinct_boots)
                 if deduplicate_boots:
                     # Prefer active manifest boot for that shard, then highest ingest_ms, observed_minutes, revision, boot_id
-                    def _rank(item: dict[str, Any]) -> tuple[int, int, int, int, str]:
+                    def _rank(item: dict[str, Any]) -> tuple:
                         is_active = 1 if active_boot_by_shard.get(item["shard"]) == item["boot_id"] else 0
                         return (
+                            not item["retrieved_after_cutoff"],
+                            item["availability_known"],
                             is_active,
                             item.get("ingest_ms") or 0,
                             item.get("observed_minutes") or 0,
@@ -774,6 +778,10 @@ class CollectorV4Reader:
                     winner = max(group, key=_rank)
                     winner["cross_boot_overlap"] = True
                     winner["overlapping_boot_ids"] = sorted(distinct_boots)
+                    winner["physical_partition_conflict"] = len({
+                        (row["shard"], row["boot_id"], row["part"]) for row in group
+                        if row["boot_id"] == winner["boot_id"]
+                    }) > 1
                     out.append(winner)
                     dropped += len(group) - 1
                 else:
@@ -784,6 +792,7 @@ class CollectorV4Reader:
             else:
                 for g in group:
                     g["cross_boot_overlap"] = False
+                    g["physical_partition_conflict"] = len(group) > 1
                     out.append(g)
         return out, has_overlap, sorted(overlap_boots), dropped
 
@@ -809,8 +818,8 @@ class CollectorV4Reader:
         cap = self._bounded_limit(limit)
         now = int(time.time() * 1000) if now_ms is None else int(now_ms)
 
-        # Fetch slightly above cap to detect truncation cleanly before revision dedup
-        sql_limit = min(cap + 1, HARD_MAX_ROWS + 1)
+        # The output limit applies after revision selection. Bound the raw scan independently.
+        sql_limit = HARD_MAX_ROWS + 1
         cols = (
             "shard, boot_id, symbol, start_ms, part, revision, interval_ms, observed_minutes, "
             "price_scale, qty_scale, tick_units, order_tick_units, "
@@ -838,9 +847,9 @@ class CollectorV4Reader:
                     (start_ms, end_ms, sql_limit),
                 ).fetchall()
 
-        truncated = len(raw_rows) > cap
+        scan_truncated = len(raw_rows) == sql_limit
         decoded: list[dict[str, Any]] = []
-        for r in raw_rows[:cap]:
+        for r in raw_rows[:HARD_MAX_ROWS]:
             sh, boot_b, _, s_ms, part, rev = int(r[0]), r[1], r[2], int(r[3]), int(r[4]), int(r[5])
             b_hex = _boot_hex(boot_b)
             iv_ms = int(r[6])
@@ -861,6 +870,8 @@ class CollectorV4Reader:
         final_rows, cross_boot_overlap, overlap_boots, overlap_dropped = self._handle_cross_boot_overlap(
             selected, active_boot_by_shard=active_boot_by_shard, deduplicate_boots=deduplicate_boots
         )
+        truncated = scan_truncated or len(final_rows) > cap
+        final_rows = final_rows[:cap]
         return {
             "lane": "flow",
             "symbol": symbol,
@@ -902,7 +913,7 @@ class CollectorV4Reader:
             raise CollectorV4Error(f"profile query span exceeds {max_span // DAY_MS}-day safety bound")
         cap = self._bounded_limit(limit)
         now = int(time.time() * 1000) if now_ms is None else int(now_ms)
-        sql_limit = min(cap + 1, HARD_MAX_ROWS + 1)
+        sql_limit = HARD_MAX_ROWS + 1
 
         cols = (
             "shard, boot_id, symbol, start_ms, part, revision, interval_ms, observed_minutes, "
@@ -932,9 +943,9 @@ class CollectorV4Reader:
                     (lane, start_ms, end_ms, sql_limit),
                 ).fetchall()
 
-        truncated = len(raw_rows) > cap
+        scan_truncated = len(raw_rows) == sql_limit
         decoded: list[dict[str, Any]] = []
-        for r in raw_rows[:cap]:
+        for r in raw_rows[:HARD_MAX_ROWS]:
             sh, boot_b, sym, s_ms, part, rev = int(r[0]), r[1], str(r[2]), int(r[3]), int(r[4]), int(r[5])
             b_hex = _boot_hex(boot_b)
             iv_ms = int(r[6])
@@ -977,6 +988,8 @@ class CollectorV4Reader:
         final_rows, cross_boot_overlap, overlap_boots, overlap_dropped = self._handle_cross_boot_overlap(
             selected, active_boot_by_shard=active_boot_by_shard, deduplicate_boots=deduplicate_boots
         )
+        truncated = scan_truncated or len(final_rows) > cap
+        final_rows = final_rows[:cap]
         return {
             "lane": lane,
             "symbol": symbol,
@@ -1140,6 +1153,8 @@ class CollectorV4Reader:
                     partial_reasons.append("mixed_grids")
                 if res["truncated"]:
                     partial_reasons.append("truncated_result")
+                if any(r.get("physical_partition_conflict") for r in rows):
+                    partial_reasons.append("physical_partition_conflict")
                 if partial_reasons:
                     agg_quality = "partial"
                 elif row_qualities == {"verified_zero_trade"}:
@@ -1428,6 +1443,25 @@ class CollectorV4Reader:
             ],
         }
 
+    @staticmethod
+    def qualified_flow_row(row: dict[str, Any], *, cutoff_ms: int, decision_ms: int | None = None) -> bool:
+        """Native flow requires its own window, receipt, qualified minutes and physical identity."""
+        start, end = row.get("start_ms"), row.get("end_ms")
+        available = row.get("available_ms")
+        step = V4_LANES["flow"]
+        decision = cutoff_ms if decision_ms is None else decision_ms
+        return (
+            row.get("lane") == "flow" and isinstance(row.get("symbol"), str)
+            and type(start) is int and type(end) is int and 0 <= start < end <= cutoff_ms + 1
+            and start % step == 0 and end - start == step
+            and row.get("interval_ms") == step and row.get("observed_minutes") == step // MINUTE_MS
+            and row.get("quality") in ("observed_contiguous", "complete", "correction", "verified_zero_trade")
+            and row.get("availability_known") is True and type(available) is int and end <= available <= decision
+            and bool(row.get("receipt_sha256")) and bool(row.get("segment_id"))
+            and row.get("multipart_complete") is True and bool(row.get("boot_id"))
+            and not row.get("cross_boot_overlap") and not row.get("physical_partition_conflict")
+        )
+
     def scan_flow_anomalies(
         self,
         *,
@@ -1453,64 +1487,42 @@ class CollectorV4Reader:
             raise CollectorV4Error("scan_flow_anomalies requires a valid window <= 48h")
         k_lim = min(50, max(3, int(top_k)))
         now = int(time.time() * 1000) if now_ms is None else int(now_ms)
-        with self._connect() as conn:
-            raw_rows = conn.execute(
-                """
-                SELECT symbol, start_ms, revision, price_scale, qty_scale,
-                       open_u, close_u, buy_u, sell_u, quote_u, quality_code
-                FROM flow_rows
-                WHERE start_ms >= ? AND start_ms < ? AND close_ms <= ?
-                ORDER BY symbol, start_ms, revision DESC
-                """,
-                (s_al, e_al, c_al),
-            ).fetchall()
-        # Keep highest revision per (symbol, start_ms) and aggregate per symbol in Python (exact lossless u64/u128 decode)
         per_sym: dict[str, dict[str, Any]] = {}
-        seen_key: set[tuple[str, int]] = set()
-        for sym, st_ms, _rev, ps, qs, op_u, cl_u, b_u, s_u, q_u, qcode in raw_rows:
-            if (sym, st_ms) in seen_key:
-                continue
-            seen_key.add((sym, st_ms))
-            qual = quality_from_code(qcode)
-            if qual in ("quarantined", "missing", "evicted"):
-                continue
-            bu = decode_u128(b_u)
-            su = decode_u128(s_u)
-            qu = decode_u128(q_u)
-            ou = decode_u64(op_u)
-            cu = decode_u64(cl_u)
-            acc = per_sym.get(sym)
-            if acc is None:
-                acc = {
-                    "symbol": sym, "ps": int(ps), "qs": int(qs),
-                    "first_start": int(st_ms), "first_open_u": ou,
-                    "last_start": int(st_ms), "last_close_u": cu,
-                    "buy_u": bu, "sell_u": su, "quote_u": qu, "rows": 1,
-                }
-                per_sym[sym] = acc
-            else:
-                if int(st_ms) < acc["first_start"]:
-                    acc["first_start"] = int(st_ms)
-                    acc["first_open_u"] = ou
-                if int(st_ms) > acc["last_start"]:
-                    acc["last_start"] = int(st_ms)
-                    acc["last_close_u"] = cu
-                acc["buy_u"] += bu
-                acc["sell_u"] += su
-                acc["quote_u"] += qu
+        decimals = Context(prec=90)
+        excluded = 0
+        # Bound each raw window without diluting earlier windows or truncating revisions to top_k.
+        for start in range(s_al, e_al, 3_600_000):
+            end = min(start + 3_600_000, e_al)
+            result = self.query_flow(start_ms=start, end_ms=end, cutoff_ms=c_al,
+                                     limit=HARD_MAX_ROWS, deduplicate_boots=True, now_ms=now)
+            if result["truncated"]:
+                return {"status": "insufficient", "reason": "flow_scan_truncated", "lane": "flow"}
+            for row in result["rows"]:
+                if not self.qualified_flow_row(row, cutoff_ms=c_al):
+                    excluded += 1
+                    continue
+                sym = row["symbol"]
+                if sym not in per_sym:
+                    per_sym[sym] = {
+                        "symbol": sym, "first_open": Decimal(row["open"]),
+                        "buy": Decimal(0), "sell": Decimal(0), "quote": Decimal(0), "rows": 0,
+                    }
+                acc = per_sym[sym]
+                acc["last_close"] = Decimal(row["close"])
+                for field in ("buy", "sell", "quote"):
+                    acc[field] = decimals.add(acc[field], Decimal(row[field]))
                 acc["rows"] += 1
         expected_rows = max(1, (e_al - s_al) // step)
         candidates = []
         for acc in per_sym.values():
-            tot_u = acc["buy_u"] + acc["sell_u"]
-            if tot_u <= 0 or acc["first_open_u"] <= 0:
+            total = decimals.add(acc["buy"], acc["sell"])
+            if total <= 0 or acc["first_open"] <= 0:
                 continue
-            ps, qs = acc["ps"], acc["qs"]
-            quote_usd = acc["quote_u"] / (10 ** (ps + qs))
-            if quote_usd < float(min_quote_usd):
+            quote_usd = acc["quote"]
+            if quote_usd < Decimal(str(min_quote_usd)):
                 continue
-            df = (acc["buy_u"] - acc["sell_u"]) / tot_u
-            ret_pct = 100.0 * (acc["last_close_u"] / acc["first_open_u"] - 1.0)
+            df = float(decimals.divide(decimals.subtract(acc["buy"], acc["sell"]), total))
+            ret_pct = float(100 * (acc["last_close"] / acc["first_open"] - 1))
             cov_ratio = min(1.0, acc["rows"] / expected_rows)
             # Objective divergence score: opposite-sign flow vs return, or strong delta with muted move
             div_score = abs(df) * max(0.0, 1.0 - abs(ret_pct) / 2.0) if (df * ret_pct <= 0 or abs(ret_pct) < 1.0) else 0.0
@@ -1518,7 +1530,10 @@ class CollectorV4Reader:
                 "symbol": acc["symbol"],
                 "delta_fraction": round(df, 6),
                 "return_pct": round(ret_pct, 4),
-                "quote_usd": round(quote_usd, 2),
+                "quote_usd": round(float(quote_usd), 2),
+                "quote_usd_exact": str(quote_usd),
+                "base_volume_exact": str(total),
+                "coverage_status": "complete" if acc["rows"] == expected_rows else "partial",
                 "coverage_ratio": round(cov_ratio, 4),
                 "rows": acc["rows"],
                 "flow_price_divergence_score": round(div_score, 6),
@@ -1534,6 +1549,7 @@ class CollectorV4Reader:
             "start_ms": s_al,
             "end_ms": e_al,
             "evaluated_symbols": len(candidates),
+            "excluded_unqualified_rows": excluded,
             "min_quote_usd": float(min_quote_usd),
             "universe_breadth_positive_share": round(pos_cnt / len(candidates), 6) if candidates else None,
             "top_positive_delta": top_pos,

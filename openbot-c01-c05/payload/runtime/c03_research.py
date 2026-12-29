@@ -16,7 +16,7 @@ from c03_sandbox import IsolatedRunner
 import c03_retained as retained
 import collector_evidence as collector
 
-VERSION='1.4.0-rc7-dev8'
+VERSION='1.4.0-rc7-dev9'
 OPERATIONS={n:getattr(core,n) for n in ('returns_at','efficiency_at','block_table','episode_metrics','range_at','rolling_range_percentile','atr_pct','vwap','vol_split')}
 OPERATIONS.update({n:getattr(cm,n) for n in ('wilder_atr','signed_efficiency','strict_swings_causal','frozen_range_chronology','lag_trained_residual_split','reference_distance')})
 OPERATIONS.update(range_at=cm.range_with_time,episode_metrics=cm.episode_with_time,pearson_corr_beta=cm.pearson_aligned,anchored_vwap=cm.anchored_vwap)
@@ -444,11 +444,13 @@ class Research:
                 if (not isinstance(refs, list) or not 1 <= len(refs) <= 16 or len(set(refs)) != len(refs)
                         or (handles and (handle or not symbol))):
                     raise ValueError('flow_persistence requires one handle or distinct handles with symbol')
-                rows = [r for ref in refs for r in (self.store.load(ref).get('rows') or [])
-                        if not symbol or r.get('symbol') == symbol]
-                if handles and len(rows) != len(refs):
+                groups = [[r for r in (self.store.load(ref).get('rows') or [])
+                           if isinstance(r, dict) and (not symbol or r.get('symbol') == symbol)]
+                          for ref in refs]
+                rows = [r for group in groups for r in group]
+                if handles and any(len(group) != 1 for group in groups):
                     return {'status': 'insufficient', 'reason': 'one flow window per handle required'}
-                return am.v4_flow_persistence(rows)
+                return am.v4_flow_persistence(rows, symbol=symbol, **_window_kw)
             v4_path = getattr(self, 'collector_db', None)
             if not v4_path or not symbol:
                 raise ValueError('flow_persistence requires handle OR (configured collector V4 db and symbol)')
@@ -456,7 +458,9 @@ class Research:
             e_ms = int(end_ms) if end_ms is not None else int(self.cutoff)
             s_ms = int(start_ms) if start_ms is not None else max(0, e_ms - 4 * 3_600_000)
             qres = CollectorV4Reader(v4_path).query_flow(symbol=symbol, start_ms=s_ms, end_ms=e_ms, cutoff_ms=self.cutoff)
-            return am.v4_flow_persistence(qres.get('rows') or [])
+            if qres['truncated']:
+                return {'status': 'insufficient', 'reason': 'flow_query_truncated'}
+            return am.v4_flow_persistence(qres.get('rows') or [], symbol=symbol, **_window_kw)
         if op in ('benchmark_1m', 'daily_continuity', 'collector_discovery_scan'):
             v4_path = getattr(self, 'collector_db', None)
             if not v4_path:
@@ -487,18 +491,17 @@ class Research:
                 prof = next((r for r in (obj.get('rows') or []) if r.get('symbol') == symbol), None)
             return am.developing_structure(got['rows'], profile=prof, cutoff_ms=self.cutoff, recent_bars=recent_bars)
         if op == 'flow_oi_co_movement':
-            if not handle or not oi_handle:
-                raise ValueError('flow_oi_co_movement requires handle and oi_handle')
-            fobj = self.store.load(handle)
-            oobj = self.store.load(oi_handle)
-            frows = [r for r in (fobj.get('rows') or []) if not symbol or r.get('symbol') == symbol]
-            orows = [r for r in (oobj.get('rows') or []) if not symbol or r.get('symbol') == symbol]
-            prows = None
-            if symbol:
-                got = self.evidence.get(self.evidence.scope([symbol])[0], lane)
-                if got['status'] == 'evaluated':
-                    prows = got['rows']
-            return am.flow_oi_co_movement(frows, orows, bucket_ms=bucket_ms, price_rows=prows)
+            flow_handles = handles or ([handle] if handle else [])
+            if not oi_handle or not symbol or not 1 <= len(flow_handles) <= 16:
+                raise ValueError('flow_oi_co_movement requires a symbol, flow handles and oi_handle')
+            if len(set(flow_handles)) != len(flow_handles):
+                raise ValueError('flow handles must be distinct')
+            frows = [r for ref in flow_handles for r in self.store.load(ref).get('rows', [])
+                     if r.get('symbol') == symbol]
+            orows = list(am.positioning_rows(self.store.load(oi_handle), symbol))
+            got = self.evidence.get(self.evidence.scope([symbol])[0], lane)
+            prows = got['rows'] if got['status'] == 'evaluated' else None
+            return am.flow_oi_co_movement(frows, orows, bucket_ms=bucket_ms, price_rows=prows, **_window_kw)
         raise ValueError(f'unsupported v4_primitives op: {op!r}')
 
     def collector_reconcile(self,handle,lane):
@@ -534,7 +537,10 @@ class Research:
         if name not in RESOURCES:raise ValueError('resource not allowed')
         if name in ('C03_RESEARCH_GUIDANCE.md','C02_GUIDANCE.md') and self.arm=='baseline':raise ValueError('not in baseline arm')
         if name=='C03_TRANSLATION_EXAMPLES.md' and self.arm!='examples':raise ValueError('new examples off for this arm')
-        return {'name':name,'text':(Path(__file__).parent/name).read_text(encoding='utf-8')}
+        raw = (Path(__file__).parent / name).read_bytes()
+        return {'name': name, 'text': raw.decode('utf-8').replace('\r\n', '\n'),
+                'source_sha256': hashlib.sha256(raw).hexdigest(), 'source_bytes': len(raw),
+                'load_status': 'read_from_bound_runtime', 'provider_delivery': 'unverified'}
     def context(self,include_text=False):
         """Operator sets actual dynamic inputs, no model-provided filesystem paths."""
         out={'cutoff_ms':self.cutoff,'mode':self.evidence.mode,'intellectual_arm':self.arm,'evidence_summary':self.evidence_summary(),'inputs':{}}
@@ -2243,7 +2249,7 @@ class Research:
                     mtf[tf]={'status':'evaluated','bars':len(r_tf),'last_close':last_c,'last_close_ms':r_tf[-1]['ct'],'window_change_pct':chg_pct}
             except Exception:
                 continue
-        slippage_sum={'status':'unavailable_in_c03_dossier','note':'Query native_l2_depth or basis_specialist(orderbook_read) if execution friction is required.'}
+        slippage_sum={'status':'unavailable_in_c03_dossier','note':'Query native_l2_depth if execution friction is required.'}
         funding_sum={'status':'unavailable_in_c03_dossier','note':'Query normalized_positioning_snapshot or targeted_positioning if carry sensitivity is required.'}
         liq_card=None
         pos_card=None

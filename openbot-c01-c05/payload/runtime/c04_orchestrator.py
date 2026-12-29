@@ -14,7 +14,7 @@ import sys
 import time
 import uuid
 
-ORCHESTRATOR_VERSION = '1.4.0-rc7-dev8'
+ORCHESTRATOR_VERSION = '1.4.0-rc7-dev9'
 DEFAULT_RELEASE_DIR = Path(__file__).resolve().parents[1]
 DEFAULT_C04_SKILL_NAME = 'openbot-opportunity-research'
 DEFAULT_C04_SKILL_ID = 'resolve-enabled-skill-by-name-on-current-agent'
@@ -407,6 +407,19 @@ def prepare_c04_session(
     }
     handoff_path = c04_dir / 'c04_handoff.json'
     _write_json_atomic(handoff_path, handoff_obj)
+    from c04_tool_schema import SCHEMAS
+    release_root = Path(rel_info['release_dir'])
+    local_skill = release_root / 'skills' / DEFAULT_C04_SKILL_NAME / 'SKILL.md'
+    release_hash = hashlib.sha256((release_root / 'INSTALLED_MANIFEST.json').read_bytes()).hexdigest()
+    context_delivery = {
+        'release_manifest_sha256': release_hash,
+        'local_skill_sha256': hashlib.sha256(local_skill.read_bytes()).hexdigest() if local_skill.is_file() else None,
+        'tool_contract_sha256': hashlib.sha256(json.dumps(SCHEMAS, sort_keys=True).encode('utf-8')).hexdigest(),
+        'handoff_sha256': hashlib.sha256(handoff_path.read_bytes()).hexdigest(),
+        'local_resolution': 'available' if local_skill.is_file() else 'missing',
+        'provider_delivery': 'unverified', 'provider_truncation': None,
+        'provider_session_identity': None, 'provider_resource_limits': None,
+    }
     invocation_obj = {
         'schema': 'openbot-c04-invocation-v1',
         'c04_run_id': c04_run_id,
@@ -423,6 +436,7 @@ def prepare_c04_session(
         'candidate_dossier_count': len(candidate_dossiers),
         'candidate_dossier_synthesis': dossier_synthesis,
         'task_brief': render_c04_task_brief(handoff_path),
+        'context_delivery': context_delivery,
         'execution_authorized': False,
     }
     invocation_path = c04_dir / 'c04_invocation.json'

@@ -185,29 +185,26 @@ def run_c01_routine_v2(
         with c01_spans.span('binance_snapshots', stage='native_acquisition'):
             snaps = acquire.fetch_binance_snapshots(client, root / 'raw')
         cutoff_ms = snaps['cutoff_ms']
-        snap_avail_ms = int(time.time() * 1000)
         # Bind the successful native snapshot to the shared cache consumed by
         # C04 positioning and C05 recovery. Omitted symbols stay unknown.
         funding_rows = snaps.get('funding_info')
-        if isinstance(funding_rows, list):
-            funding_info = {
-                row['symbol']: float(row['fundingIntervalHours']) for row in funding_rows
-                if isinstance(row, dict) and isinstance(row.get('symbol'), str)
-                and type(row.get('fundingIntervalHours')) in (int, float)
-                and 0 < row['fundingIntervalHours'] <= 24
-            }
-            if funding_info:
-                try:
-                    mc.write_cached_json(
-                        Path(cache_path).resolve().parent / 'funding_info_cache.json',
-                        {'funding_info': funding_info}, fetched_ms=snap_avail_ms, ttl_s=3600,
-                        source='binance_fapi_fundingInfo', cache_key='funding_info',
-                    )
-                except OSError:
-                    # The retained raw snapshot remains authoritative for this run.
-                    pass
+        funding_info = mc.core.funding_info_snapshot(funding_rows)
+        snapshot_times = {
+            tag: int(datetime.fromisoformat(timestamp.replace('Z', '+00:00')).timestamp() * 1000)
+            for tag, timestamp in snaps['watermarks_utc'].items()
+        }
+        if funding_info is not None:
+            try:
+                mc.write_cached_json(
+                    Path(cache_path).resolve().parent / 'funding_info_cache.json',
+                    {'funding_info': funding_info}, fetched_ms=snapshot_times['funding_info'], ttl_s=3600,
+                    source='binance_fapi_fundingInfo', cache_key='funding_info',
+                )
+            except OSError:
+                # The retained raw snapshot remains authoritative for this run.
+                pass
         for tag in ('server_time', 'exchange_info', 'ticker24h', 'premium_all', 'funding_info'):
-            _record(file_avail, sha_map, root, root / 'raw' / f'{tag}.json', snap_avail_ms)
+            _record(file_avail, sha_map, root, root / 'raw' / f'{tag}.json', snapshot_times[tag])
 
         taxonomy = mc.parse_universe_taxonomy(snaps['exchange_info'], snaps['ticker24h'], top_n=top_n, pinned=benchmarks)
         # Keep backward-compatible universe_parsed.json and cohort_top50.json shapes for c03_retained
@@ -224,8 +221,8 @@ def run_c01_routine_v2(
         }
         write_json(root / 'raw' / 'universe_parsed.json', universe_compat)
         write_json(root / 'raw' / 'universe_taxonomy_v2.json', taxonomy)
-        _record(file_avail, sha_map, root, root / 'raw' / 'universe_parsed.json', snap_avail_ms)
-        _record(file_avail, sha_map, root, root / 'raw' / 'universe_taxonomy_v2.json', snap_avail_ms)
+        _record(file_avail, sha_map, root, root / 'raw' / 'universe_parsed.json', int(time.time() * 1000))
+        _record(file_avail, sha_map, root, root / 'raw' / 'universe_taxonomy_v2.json', int(time.time() * 1000))
 
         # Cohort tag preserved strictly as metadata / liquidity reference
         if sync_scope == 'targeted':
@@ -244,11 +241,11 @@ def run_c01_routine_v2(
             'note': 'top_50 is a liquidity metadata tag only, never an acquisition boundary for broad sync.',
         }
         write_json(root / 'raw' / 'cohort_top50.json', coh_compat)
-        _record(file_avail, sha_map, root, root / 'raw' / 'cohort_top50.json', snap_avail_ms)
+        _record(file_avail, sha_map, root, root / 'raw' / 'cohort_top50.json', int(time.time() * 1000))
 
         prem_sum = core.premium_universe_summary(snaps['premium_all'], taxonomy['eligible_coin'], snaps['funding_info'])
         write_json(root / 'raw' / 'premium_summary_raw.json', prem_sum)
-        _record(file_avail, sha_map, root, root / 'raw' / 'premium_summary_raw.json', snap_avail_ms)
+        _record(file_avail, sha_map, root, root / 'raw' / 'premium_summary_raw.json', int(time.time() * 1000))
 
         # 3. Hybrid incremental cache sync (per-series watermarks + 15M->1H/4H splice + benchmark 1D)
         sync_mode = 'targeted' if sync_scope == 'targeted' else ('cold' if is_cold else 'auto')
@@ -476,7 +473,7 @@ def run_c01_routine_v2(
             'sync_scope': sync_scope, 'active_symbols': active_syms,
         }
         write_json(root / 'raw' / 'snapshot_summary.json', snap_sum)
-        _record(file_avail, sha_map, root, root / 'raw' / 'snapshot_summary.json', snap_avail_ms)
+        _record(file_avail, sha_map, root, root / 'raw' / 'snapshot_summary.json', int(time.time() * 1000))
 
         acq_end_ms = int(time.time() * 1000)
         c01_spans.record('c01_total_routine', started_ms=acq_start_ms, ended_ms=acq_end_ms, stage='c01_pipeline', meta={'sync_scope': sync_scope})

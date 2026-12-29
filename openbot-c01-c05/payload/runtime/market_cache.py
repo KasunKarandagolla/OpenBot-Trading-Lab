@@ -53,13 +53,17 @@ def read_cached_json_with_ttl(path, *, ttl_s, now_ms=None):
         return None
     cur_ms = _now_ms() if now_ms is None else int(now_ms)
     age_ms = cur_ms - fetched_ms
-    if age_ms < 0 or age_ms > int(ttl_s * 1000):
+    stored_ttl = env.get('ttl_s')
+    effective_ttl = min(ttl_s, stored_ttl) if (
+        type(stored_ttl) in (int, float) and math.isfinite(stored_ttl) and stored_ttl > 0
+    ) else ttl_s
+    if age_ms < 0 or age_ms > int(effective_ttl * 1000):
         return None
     return {
         'payload': env.get('payload'),
         'fetched_ms': fetched_ms,
         'age_ms': age_ms,
-        'ttl_s': float(ttl_s),
+        'ttl_s': float(effective_ttl),
         'source': env.get('source'),
         'cache_key': env.get('cache_key'),
     }

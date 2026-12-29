@@ -2,7 +2,7 @@
 import argparse, hashlib, json, os, shutil, sys, tempfile
 from pathlib import Path
 
-VERSION='1.4.0-rc7-dev8'
+VERSION='1.4.0-rc7-dev9'
 HERE=Path(__file__).resolve().parent
 WIN_PATH_BUDGET=240
 
@@ -111,6 +111,7 @@ def main():
         for name in ('openbot-strategy-compilation',):
             dst=st/'skills'/name/'SKILL.md';dst.parent.mkdir(parents=True)
             src=(HERE/'payload'/'skills'/name/'SKILL.md').read_text(encoding='utf-8').replace('@VERSION@',VERSION)
+            src = src.replace('Architecture D, Release 1.4.0-rc7-dev8', 'Architecture D, Release '+VERSION)
             dst.write_text(src+'\nBound release: '+release.as_posix()+'\nPython: '+py_posix+'\nSettings: '+settings.as_posix()+'\nReal-money execution: hard-locked disabled (`execution_authorized=false`).\n',encoding='utf-8')
         dst=st/'skills'/'openbot-c01-c04-orchestration'/'SKILL.md';dst.parent.mkdir(parents=True)
         dst.write_text((HERE/'ORCHESTRATION_SKILL.template.md').read_text(encoding='utf-8').replace('@PYTHON@',py_posix).replace('@RELEASE@',release.as_posix()).replace('@SETTINGS@',settings.as_posix()).replace('@VERSION@',VERSION),encoding='utf-8')

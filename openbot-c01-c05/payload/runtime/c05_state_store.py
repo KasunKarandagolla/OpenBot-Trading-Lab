@@ -1088,10 +1088,14 @@ class C05StateStore:
                     ),
                 )
                 ev_id = f'intake:{bundle_id}:{pid}'
+                event_type = {
+                    'ARMED': 'PLAN_ARMED', 'MONITOR_ONLY': 'PLAN_MONITOR_ONLY',
+                    'SUSPENDED': 'PLAN_SUSPENDED',
+                }[init_state]
                 conn.execute(
                     'INSERT OR IGNORE INTO events(event_id,plan_id,position_id,ts_ms,event_type,epistemic_class,payload_json) '
                     'VALUES(?,?,NULL,?,?,?,?)',
-                    (ev_id, pid, now, 'PLAN_ARMED', 'observed_live_shadow_decision',
+                    (ev_id, pid, now, event_type, 'observed_live_shadow_decision',
                      _dumps({'bundle_id': bundle_id, 'state': init_state, 'disposition': disp})),
                 )
                 persisted_ids.append(pid)
@@ -2113,6 +2117,78 @@ class C05StateStore:
         }
 
     # --- Positions & idempotent shadow event application ---
+    def read_plan_lifecycle(self, plan_id: str, *, max_events: int = 256) -> Dict[str, Any]:
+        """Project existing lifecycle records with provenance and explicit gaps."""
+        if type(max_events) is not int or not 1 <= max_events <= 1024:
+            raise ValueError('max_events must be an integer between 1 and 1024')
+        with self._ro() as conn:
+            state = conn.execute('SELECT * FROM plans WHERE plan_id=?', (plan_id,)).fetchone()
+            if state is None:
+                return {'status': 'plan_unavailable', 'plan_id': plan_id}
+            plan = json.loads(state['plan_json'])
+            intake = conn.execute(
+                'SELECT consumed_ms,c04_run_id FROM handover_intake WHERE bundle_id=?', (state['bundle_id'],)
+            ).fetchone()
+            rows = conn.execute(
+                'SELECT event_id,event_type,ts_ms,position_id,epistemic_class,payload_json '
+                'FROM events WHERE plan_id=? ORDER BY ts_ms,rowid LIMIT ?', (plan_id, max_events + 1),
+            ).fetchall()
+            positions = conn.execute(
+                'SELECT position_id,opened_ms,closed_ms,qty_remaining,incurred_fees_usd,'
+                'incurred_funding_usd,realized_pnl_usd FROM positions WHERE plan_id=? ORDER BY opened_ms',
+                (plan_id,),
+            ).fetchall()
+        points = []
+        first_armed = eligibility = submission = fill = None
+        booked = set()
+        expected = set()
+        for row in rows[:max_events]:
+            payload = json.loads(row['payload_json'])
+            event_type = row['event_type']
+            at = row['ts_ms']
+            if event_type == 'PLAN_ARMED' and payload.get('state') in ('MONITOR_ONLY', 'SUSPENDED'):
+                event_type = 'PLAN_' + payload['state']
+            if first_armed is None and (event_type in ('PLAN_ARMED', 'STATE_ARMED')
+                                        or payload.get('to') == 'ARMED'):
+                first_armed = at
+            if eligibility is None and (event_type in ('ENTRY_ELIGIBLE', 'STATE_ENTRY_ELIGIBLE')
+                                        or payload.get('to') == 'ENTRY_ELIGIBLE'):
+                eligibility = at
+            if submission is None and (event_type in ('SIM_ORDER_SUBMITTED', 'STATE_SIM_ORDER_SUBMITTED')
+                                       or payload.get('to') == 'SIM_ORDER_SUBMITTED'):
+                submission = at
+            if fill is None and event_type == 'SIM_FILL':
+                fill = at
+            if event_type == 'SIM_FUNDING_EXPECTED':
+                expected.add((row['position_id'], at))
+            if event_type == 'SIM_FUNDING_ACCRUAL' and payload.get('settlement_status') in (
+                    'verified_booked', 'verified_zero_booked'):
+                booked.add((row['position_id'], at))
+            points.append({
+                'event_id': row['event_id'], 'event_type': event_type, 'recorded_event_type': row['event_type'],
+                'ts_ms': at, 'position_id': row['position_id'], 'epistemic_class': row['epistemic_class'],
+                'data': {k: payload[k] for k in (
+                    'state', 'from', 'to', 'reason', 'disposition', 'fill_price', 'fill_qty',
+                    'exit_price', 'exit_qty', 'qty_remaining_after', 'settlement_status',
+                ) if k in payload},
+            })
+        return {
+            'status': 'recorded', 'plan_id': plan_id, 'opportunity_id': plan.get('opportunity_id'),
+            'bundle_id': state['bundle_id'], 'state': state['state'], 'as_recorded': True,
+            'c04_run_id': intake['c04_run_id'] if intake else None,
+            'intake_ms': intake['consumed_ms'] if intake else None,
+            'recorded_plan_geometry': {key: plan.get(key) for key in ('entry', 'stops_and_targets', 'sizing_and_costs')},
+            'first_armed_ms': first_armed, 'first_eligible_ms': eligibility,
+            'first_submission_ms': submission, 'first_fill_ms': fill,
+            'eligibility_to_fill_ms': fill - eligibility if fill is not None and eligibility is not None and fill >= eligibility else None,
+            'events': points, 'events_truncated': len(rows) > max_events,
+            'positions': [dict(p) for p in positions],
+            'booked_verified_funding_count': len(booked),
+            'unresolved_expected_funding': sorted(expected - booked),
+            'funding_coverage_status': 'incomplete' if expected - booked else 'full_lifecycle_coverage_unverified',
+            'verified_net_pnl_usd': None,
+        }
+
     def get_open_position(self, plan_id: str) -> Optional[Dict[str, Any]]:
         with self._ro() as conn:
             row = conn.execute("SELECT * FROM positions WHERE plan_id=? AND status='OPEN'", (plan_id,)).fetchone()

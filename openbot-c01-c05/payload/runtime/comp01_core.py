@@ -1030,11 +1030,20 @@ def pearson_corr_beta(sym_rows, bench_rows):
     """Compute Pearson correlation and OLS beta of 1-bar returns on aligned rows."""
     if not sym_rows or not bench_rows or len(sym_rows) != len(bench_rows) or len(sym_rows) < 3:
         return {"corr": None, "beta": None, "n_returns": 0}
+    clocks = [[row.get('t', row.get('open_time_ms')) if isinstance(row, dict) else None
+               for row in series] for series in (sym_rows, bench_rows)]
+    if any(ts is not None for group in clocks for ts in group):
+        if (clocks[0] != clocks[1] or any(type(ts) is not int for ts in clocks[0])
+                or any(a >= b for a, b in zip(clocks[0], clocks[0][1:]))):
+            return {"corr": None, "beta": None, "n_returns": 0}
     xs, ys = [], []
     for i in range(1, len(sym_rows)):
-        bx = pct_change(bench_rows[i]["c"], bench_rows[i - 1]["c"])
-        sy = pct_change(sym_rows[i]["c"], sym_rows[i - 1]["c"])
-        if bx is None or sy is None:
+        try:
+            bx = pct_change(bench_rows[i]["c"], bench_rows[i - 1]["c"])
+            sy = pct_change(sym_rows[i]["c"], sym_rows[i - 1]["c"])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return {"corr": None, "beta": None, "n_returns": 0}
+        if not (_finite(bx) and _finite(sy)):
             return {"corr": None, "beta": None, "n_returns": 0}
         xs.append(bx)
         ys.append(sy)
@@ -1096,6 +1105,29 @@ def funding_summary(rows, last_n=9, expected_interval_hours=None):
     return out
 
 
+def funding_interval_hours(value):
+    """Return a finite integral funding interval supported by the venue schema."""
+    if type(value) in (int, float) and 0 < value <= 24 and value == int(value):
+        return int(value)
+    return None
+
+
+def funding_info_snapshot(rows):
+    """Parse an entire adjusted-cadence response. Empty is a valid replacement."""
+    if not isinstance(rows, list):
+        return None
+    intervals = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            return None
+        symbol = row.get('symbol')
+        interval = funding_interval_hours(row.get('fundingIntervalHours'))
+        if not isinstance(symbol, str) or not symbol or symbol in intervals or interval is None:
+            return None
+        intervals[symbol] = interval
+    return intervals
+
+
 def premium_universe_summary(rows, eligible_symbols, funding_info_rows=None, *, verified_default_interval_hours=None):
     """Validate and summarize Binance /fapi/v1/premiumIndex across eligible symbols.
 
@@ -1145,11 +1177,11 @@ def premium_universe_summary(rows, eligible_symbols, funding_info_rows=None, *, 
             sym = info["symbol"]
             if sym not in elig:
                 continue  # intentional subset of venue universe
-            hours = info.get("fundingIntervalHours")
-            if sym in fi_map or type(hours) is not int or hours <= 0:
+            hours = funding_interval_hours(info.get("fundingIntervalHours"))
+            if sym in fi_map or hours is None:
                 funding_info_errors.append(sym)
                 continue
-            fi_map[sym] = info
+            fi_map[sym] = hours
 
     bases, fundings = {}, {}
     next_buckets = Counter()
@@ -1191,7 +1223,7 @@ def premium_universe_summary(rows, eligible_symbols, funding_info_rows=None, *, 
         hours = None
         if funding_info_rows is not None:
             if fi and sym not in funding_info_errors:
-                hours = fi["fundingIntervalHours"]
+                hours = fi
                 interval_buckets[f"adjusted_{hours}h"] += 1
             elif sym in funding_info_errors:
                 interval_buckets["invalid_adjustment_record"] += 1

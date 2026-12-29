@@ -535,11 +535,13 @@ def profile_position(price, profile):
         except (TypeError, ValueError):
             dist[lvl] = None
             continue
-        dist[lvl] = round((p - fv) / fv * 10000.0, 4) if fv > 0 else None
+        dist[lvl] = round((p - fv) / fv * 10000.0, 4) if math.isfinite(fv) and fv > 0 else None
     vah, val = (profile or {}).get('vah'), (profile or {}).get('val')
     try:
         fv, fl = float(vah), float(val)
-        pos = 'inside_value_area' if fl <= p <= fv else ('above_value_area' if p > fv else 'below_value_area')
+        pos = None
+        if math.isfinite(fv) and math.isfinite(fl) and 0 < fl <= fv:
+            pos = 'inside_value_area' if fl <= p <= fv else ('above_value_area' if p > fv else 'below_value_area')
     except (TypeError, ValueError):
         pos = None
     return {'status': 'ok' if any(v is not None for v in dist.values()) else 'insufficient',
@@ -556,7 +558,22 @@ def _series_time(r):
     return None
 
 
-def flow_oi_co_movement(flow_rows, oi_rows, *, bucket_ms=None, price_rows=None):
+def positioning_rows(artifact, symbol):
+    """Unwrap retained and live positioning envelopes without inventing row clocks."""
+    provenance = artifact.get('provenance') or {}
+    for row in artifact.get('rows') or ():
+        if not isinstance(row, dict) or (symbol is not None and row.get('symbol') != symbol):
+            continue
+        if row.get('kind', provenance.get('kind', 'oi')) not in ('oi', 'open_interest', 'oi_history'):
+            continue
+        envelope_clock = row.get('retrieved_ms', provenance.get('retrieved_ms'))
+        for child in row.get('rows') or [row.get('observation', row)]:
+            if isinstance(child, dict) and child.get('symbol', row.get('symbol')) == row.get('symbol'):
+                yield dict(child, retrieved_ms=child.get('retrieved_ms', envelope_clock))
+
+
+def flow_oi_co_movement(flow_rows, oi_rows, *, bucket_ms=None, price_rows=None,
+                        mode=None, observation_cutoff_ms=None, decision_ms=None):
     """Signed delta alongside base-OI change on aligned timestamps.
 
     Flow rows: {t|timestamp|start_ms, delta_quote|delta}. OI rows:
@@ -567,26 +584,52 @@ def flow_oi_co_movement(flow_rows, oi_rows, *, bucket_ms=None, price_rows=None):
     """
     def key(t):
         return (t // bucket_ms) * bucket_ms if bucket_ms else t
-    deltas = {}
-    for r in flow_rows or []:
-        t = _series_time(r)
-        d = r.get('delta_quote', r.get('delta'))
-        if t is None or d is None:
-            continue
+
+    def number(value):
         try:
-            deltas[key(t)] = deltas.get(key(t), 0.0) + float(d)
-        except (TypeError, ValueError):
+            val = float(value)
+            return val if math.isfinite(val) and not isinstance(value, bool) else None
+        except (TypeError, ValueError, OverflowError):
+            return None
+
+    if bucket_ms is not None and (type(bucket_ms) is not int or bucket_ms <= 0):
+        return {'status': 'invalid', 'reason': 'bucket_ms must be a positive integer'}
+    deltas, ois = {}, {}
+    bound = mode is not None or observation_cutoff_ms is not None or decision_ms is not None
+    for row in flow_rows or ():
+        if not isinstance(row, dict):
             continue
-    ois = {}
-    for r in oi_rows or []:
-        t = _series_time(r)
-        v = r.get('sumOpenInterest', r.get('open_interest', r.get('oi')))
-        if t is None or v is None:
+        if bound:
+            if row.get('lane') != 'flow' or _card_evidence_disqualification(
+                row, mode=mode, observation_cutoff_ms=observation_cutoff_ms, decision_ms=decision_ms
+            ) is not None or not row.get('proof_sha256'):
+                continue
+            t = row.get('end_ms')
+            value, _ = _v4_quote_figures(row)
+        else:
+            t = _series_time(row)
+            value = row.get('delta_quote', row.get('delta'))
+        value = number(value)
+        if type(t) is int and value is not None:
+            if key(t) in deltas:
+                return {'status': 'insufficient', 'reason': 'overlapping_flow_bucket'}
+            deltas[key(t)] = value
+    for row in oi_rows or ():
+        if not isinstance(row, dict):
             continue
-        try:
-            ois[key(t)] = float(v)
-        except (TypeError, ValueError):
+        t = _series_time(row)
+        v = number(row.get('sumOpenInterest', row.get('open_interest', row.get('oi'))))
+        if type(t) is not int or v is None or v <= 0:
             continue
+        if bound:
+            available = row.get('available_ms', row.get('retrieved_ms'))
+            if observation_cutoff_ms is not None and t > observation_cutoff_ms:
+                continue
+            if decision_ms is not None and (type(available) is not int or not t <= available <= decision_ms):
+                continue
+        if key(t) in ois:
+            return {'status': 'insufficient', 'reason': 'ambiguous_oi_bucket'}
+        ois[key(t)] = v
     common = sorted(set(deltas) & set(ois))
     if len(common) < 3:
         return {'status': 'insufficient', 'construct_type': 'flow_oi_co_movement',
@@ -605,7 +648,9 @@ def flow_oi_co_movement(flow_rows, oi_rows, *, bucket_ms=None, price_rows=None):
     if price_rows:
         prices = {}
         for r in price_rows:
-            t = _series_time(r)
+            if not isinstance(r, dict):
+                continue
+            t = r.get('ct', _series_time(r)) if bound else _series_time(r)
             v = r.get('c', r.get('close'))
             if t is None or v is None:
                 continue
@@ -623,6 +668,8 @@ def flow_oi_co_movement(flow_rows, oi_rows, *, bucket_ms=None, price_rows=None):
         'aligned_points': len(common),
         'from_ms': common[0], 'to_ms': common[-1],
         'sum_delta_quote': round(sum(d_series), 6),
+        'delta_quote_basis': 'estimated_base_delta_times_vwap' if bound else 'caller_supplied',
+        'open_interest_units': 'base_asset_quantity',
         'oi_first': o_series[0], 'oi_last': o_series[-1],
         'oi_change_pct': oi_change_pct,
         'price_first': price_first, 'price_last': price_last,
@@ -1162,7 +1209,12 @@ def developing_structure(rows, profile=None, *, cutoff_ms=None, recent_bars=None
         'limitations': ['Window-relative compression/delta measurements only; no intent, absorption or breakout verdict is asserted.'],
     }
     if profile:
-        out['profile_position'] = profile_position(last_close, profile)
+        if isinstance(profile, dict) and 'profile_prices_display' in profile:
+            levels = profile.get('profile_prices_display') if _card_evidence_disqualification(
+                profile, observation_cutoff_ms=cutoff_ms) is None else None
+        else:
+            levels = profile
+        out['profile_position'] = profile_position(last_close, levels)
     return out
 
 
@@ -1542,19 +1594,43 @@ def v4_composite_auction(profiles, *, value_area_pct: float = 0.70, mode=None,
     }
 
 
-def v4_flow_persistence(rows, *, split_ratio: float = 0.5) -> dict:
+def v4_flow_persistence(rows, *, split_ratio: float = 0.5, mode=None,
+                        observation_cutoff_ms=None, decision_ms=None, symbol=None) -> dict:
     """Measure executed flow persistence, sign streaks, and participation shift across V4 rows (WP3 3.08)."""
     pts = []
     windows = []
     symbols = set()
     excluded = 0
+    bound_evidence = observation_cutoff_ms is not None or decision_ms is not None or mode is not None
+    from collector_v4 import CollectorV4Reader, V4_LANES
+    boot_ids = set()
     for r in rows or ():
         if not isinstance(r, dict):
             excluded += 1
             continue
-        if r.get('symbol') is not None:
-            symbols.add(r['symbol'])
+        row_symbol = r.get('symbol')
+        if isinstance(row_symbol, str):
+            symbols.add(row_symbol)
         start, end = r.get('start_ms'), r.get('end_ms')
+        if bound_evidence:
+            cutoff = observation_cutoff_ms if observation_cutoff_ms is not None else decision_ms
+            decision = decision_ms if decision_ms is not None else cutoff
+            step = V4_LANES['flow']
+            if (not row_symbol or (symbol is not None and row_symbol != symbol) or r.get('lane') != 'flow'
+                    or type(start) is not int or type(end) is not int or start % step
+                    or end <= start or end % step or end > cutoff + 1):
+                excluded += 1
+                continue
+            if r.get('source_schema') == 'collector_v4':
+                qualified = CollectorV4Reader.qualified_flow_row(r, cutoff_ms=cutoff, decision_ms=decision)
+            else:
+                qualified = _card_evidence_disqualification(
+                    r, mode=mode, observation_cutoff_ms=cutoff, decision_ms=decision_ms,
+                ) is None and bool(r.get('proof_sha256'))
+            if not qualified:
+                excluded += 1
+                continue
+            boot_ids.update(r.get('boot_ids') or ([r['boot_id']] if r.get('boot_id') else []))
         if type(start) is int and type(end) is int and end > start:
             windows.append((start, end))
         if r.get('quality') in ('missing', 'unavailable', 'quarantined', 'partial', 'stale', 'evicted', 'unknown'):
@@ -1600,7 +1676,7 @@ def v4_flow_persistence(rows, *, split_ratio: float = 0.5) -> dict:
         or len({end - beg for beg, end in windows}) != 1
     )
     duplicate_start = any(left[0] == right[0] for left, right in zip(pts, pts[1:]))
-    if len(pts) < 4 or excluded or discontinuous or duplicate_start or len(symbols) > 1:
+    if len(pts) < 4 or excluded or discontinuous or duplicate_start or len(symbols) > 1 or len(boot_ids) > 1:
         return {
             'status': 'insufficient',
             'construct_type': 'v4_flow_persistence',
