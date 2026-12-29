@@ -1578,6 +1578,7 @@ def positioning_watermark(rows, kind):
 
 def positioning(client, symbol, kind, cutoff_ms, limit=100, period=None, start_ms=None, *, clock_ms=None):
     """Explicit read-only positioning histories or live OI snapshot at cutoff."""
+    bound_clock = clock_ms is not None
     if clock_ms is None:
         clock_ms = lambda: int(time.time() * 1000)
     if not valid_symbol(symbol):
@@ -1628,7 +1629,10 @@ def positioning(client, symbol, kind, cutoff_ms, limit=100, period=None, start_m
     # the hit time; eligibility is judged at the original availability.
     _cache_meta = client.pop_cache_meta() if callable(getattr(client, 'pop_cache_meta', None)) else None
     _last_ret = client.last_retrieved_ms() if callable(getattr(client, 'last_retrieved_ms', None)) else None
-    _retrieved = int(_cache_meta['retrieved_ms']) if _cache_meta else (int(_last_ret) if _last_ret is not None else _now)
+    if _cache_meta:
+        _retrieved = int(_cache_meta['retrieved_ms'])
+    else:
+        _retrieved = _now if bound_clock or _last_ret is None else int(_last_ret)
     _obs_end = max((int(r[key]) for r in rows), default=None)
     return {
         'kind': kind, 'symbol': symbol, 'source': 'Binance USD-M public REST', 'path': path, 'params': params,

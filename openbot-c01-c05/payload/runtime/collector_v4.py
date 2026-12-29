@@ -1499,7 +1499,7 @@ class CollectorV4Reader:
         step = V4_LANES["flow"]
         s_al = (int(start_ms) // step) * step
         e_al = (int(end_ms) // step) * step
-        c_al = min(int(cutoff_ms), e_al)
+        decision_ms = int(cutoff_ms)
         if e_al <= s_al or (e_al - s_al) > 2 * DAY_MS:
             raise CollectorV4Error("scan_flow_anomalies requires a valid window <= 48h")
         k_lim = min(50, max(3, int(top_k)))
@@ -1510,12 +1510,12 @@ class CollectorV4Reader:
         # Bound each raw window without diluting earlier windows or truncating revisions to top_k.
         for start in range(s_al, e_al, 3_600_000):
             end = min(start + 3_600_000, e_al)
-            result = self.query_flow(start_ms=start, end_ms=end, cutoff_ms=c_al,
+            result = self.query_flow(start_ms=start, end_ms=end, cutoff_ms=decision_ms,
                                      limit=HARD_MAX_ROWS, deduplicate_boots=True, now_ms=now)
             if result["truncated"]:
                 return {"status": "insufficient", "reason": "flow_scan_truncated", "lane": "flow"}
             for row in result["rows"]:
-                if not self.qualified_flow_row(row, cutoff_ms=c_al):
+                if not self.qualified_flow_row(row, cutoff_ms=min(e_al, decision_ms), decision_ms=decision_ms):
                     excluded += 1
                     continue
                 sym = row["symbol"]
