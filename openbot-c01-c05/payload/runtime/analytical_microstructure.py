@@ -58,6 +58,16 @@ def anchored_session_vwap(
             'formula_bound': True,
             'limitations': ['No closed bars available at or before cutoff_ms.'],
         }
+    if _overlapping_bars(seg):
+        return {
+            'status': 'invalid',
+            'reason': 'invalid_timestamp',
+            'construct_type': 'anchored_session_vwap',
+            'anchor_kind': anchor_kind,
+            'vwap': None,
+            'formula_bound': True,
+            'limitations': ['Duplicate, overlapping, inverted or out-of-order bars.'],
+        }
 
     ref_ts = cutoff_ms if cutoff_ms is not None else seg[-1]['t']
     anchor_start = utc_session_anchor_ms(ref_ts, anchor_kind)
@@ -151,8 +161,27 @@ def _bar_price_range(row):
     return low, high
 
 
+def _invalid_bar_clock(row):
+    if not isinstance(row, dict):
+        return True
+    t = row.get('t')
+    if type(t) is not int or t < 0:
+        return True
+    ct = row.get('ct')
+    if ct is not None and (type(ct) is not int or ct < t):
+        return True
+    return False
+
+
+def _bar_close_ms(row):
+    ct = row.get('ct')
+    return row['t'] if ct is None else ct
+
+
 def _overlapping_bars(rows):
-    return any(right['t'] <= left.get('ct', left['t']) for left, right in zip(rows, rows[1:]))
+    if any(_invalid_bar_clock(row) for row in rows):
+        return True
+    return any(right['t'] <= _bar_close_ms(left) for left, right in zip(rows, rows[1:]))
 
 
 def _quantity_units_fit(base, quote, low, high):
@@ -201,7 +230,7 @@ def approximate_volume_profile(
                  tick_reconciled=False, poc=None, vah=None, val=None)
     if _overlapping_bars(closed):
         return dict(empty, status='invalid', coverage_status='unavailable',
-                    limitations=['Duplicate, overlapping or out-of-order bars.'])
+                    limitations=['Duplicate, overlapping, inverted or out-of-order bars.'])
     if len(seg) < 2:
         return dict(empty, status='invalid' if excluded else 'insufficient',
                     limitations=['At least 2 valid closed bars required for a bar-derived profile.'])
@@ -220,7 +249,7 @@ def approximate_volume_profile(
             'tick_reconciled': False,
             **coverage,
             'from_open_ms': seg[0]['t'],
-            'to_close_ms': seg[-1]['ct'],
+            'to_close_ms': _bar_close_ms(seg[-1]),
             'price_low': lo,
             'price_high': hi,
             'bins': 1,
@@ -294,7 +323,7 @@ def approximate_volume_profile(
         'tick_reconciled': False,
         **coverage,
         'from_open_ms': seg[0]['t'],
-        'to_close_ms': seg[-1]['ct'],
+        'to_close_ms': _bar_close_ms(seg[-1]),
         'price_low': lo,
         'price_high': hi,
         'bins': bins,
@@ -340,7 +369,7 @@ def candle_taker_delta_proxy(
     if _overlapping_bars(sub):
         return {'status': 'unavailable', 'construct_type': 'candle_taker_buy_delta_proxy',
                 'tick_reconciled': False, 'coverage_status': 'unavailable',
-                'limitations': ['Duplicate, overlapping or out-of-order bars.']}
+                'limitations': ['Duplicate, overlapping, inverted or out-of-order bars.']}
     measured_q = measured_b = taker_buy_q = taker_buy_b = unknown_q = 0.0
     estimated_q = estimated_taker_q = 0.0
     measured_bars = measured_base_bars = estimated_bars = unknown_total_bars = 0
@@ -426,7 +455,7 @@ def candle_taker_delta_proxy(
         'coverage_status': coverage_status,
         'base_coverage_status': base_cov_status,
         'from_open_ms': sub[0]['t'],
-        'to_close_ms': sub[-1]['ct'],
+        'to_close_ms': _bar_close_ms(sub[-1]),
         'total_quote_volume': total_q_all,
         'measured_quote_volume': measured_q,
         'unknown_volume_quote': unknown_q,
@@ -488,6 +517,9 @@ def effort_vs_result(rows, *, cutoff_ms=None):
     displacement is zero (no division by a flat result).
     """
     seg = core.closed_bars(rows, cutoff_ms)
+    if seg and _overlapping_bars(seg):
+        return {'status': 'invalid', 'construct_type': 'effort_vs_result',
+                'limitations': ['Duplicate, overlapping, inverted or out-of-order bars.']}
     if len(seg) < 2:
         return {'status': 'insufficient', 'construct_type': 'effort_vs_result',
                 'limitations': ['At least 2 closed bars required.']}
@@ -511,7 +543,7 @@ def effort_vs_result(rows, *, cutoff_ms=None):
     total_qv = sum(max(0.0, float(r.get('qv') or 0.0)) for r in seg)
     return {
         'status': 'ok', 'construct_type': 'effort_vs_result',
-        'bar_count': len(seg), 'from_open_ms': seg[0]['t'], 'to_close_ms': seg[-1]['ct'],
+        'bar_count': len(seg), 'from_open_ms': seg[0]['t'], 'to_close_ms': _bar_close_ms(seg[-1]),
         'displacement_pct': displacement_pct,
         'path_pct': round(path_pct, 6),
         'signed_efficiency': round((last_close - first_open) / path_price, 6) if path_price > 0 else None,
@@ -1199,6 +1231,10 @@ def developing_structure(rows, profile=None, *, cutoff_ms=None, recent_bars=None
     outputs are numbers/booleans describing the windows, not verdicts.
     """
     seg = core.closed_bars(rows, cutoff_ms)
+    if seg and _overlapping_bars(seg):
+        return {'status': 'invalid', 'construct_type': 'developing_structure',
+                'available_bars': len(seg),
+                'limitations': ['Duplicate, overlapping, inverted or out-of-order bars.']}
     req_recent = int(recent_bars) if recent_bars is not None else None
     if req_recent is not None and req_recent < 2:
         return {'status': 'insufficient', 'construct_type': 'developing_structure',

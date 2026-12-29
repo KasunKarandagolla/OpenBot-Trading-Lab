@@ -734,12 +734,14 @@ class C04Workspace:
             if op=='developing_structure':
                 if not sym:raise ValueError('developing_structure requires symbol')
                 loaded = None
+                load_err = None
                 if h:
                     try:
                         loaded = _load(h)
-                    except ValueError:
+                    except ValueError as exc:
                         if h not in self.permitted_handles or self.snapshot is None:
                             raise
+                        load_err = str(exc)
                 bars=None
                 if loaded and (loaded.get('provenance') or {}).get('tool')=='live_price_and_bars':
                     row0=next((r for r in (loaded.get('rows') or []) if r.get('symbol')==sym),None)
@@ -752,17 +754,39 @@ class C04Workspace:
                     cut=self.snapshot.cutoff
                 else:
                     cut=self.decision_ms
+                mode = 'live_closed' if self.clock_mode == 'live_advancing' else 'strict_asof'
                 prof = None
+                profile_reason_override = None
                 if h and (not loaded or (loaded.get('provenance') or {}).get('tool') != 'live_price_and_bars'):
                     cards = [r for r in (loaded or {}).get('rows', []) if r.get('symbol') == sym]
                     meta = self.reader.inspect(h) if self.reader else {}
                     available = meta.get('available_ms')
-                    prof = (cards[0] if len(cards) == 1 and type(available) is int
-                            and available <= self.decision_ms else {})
-                mode = 'live_closed' if self.clock_mode == 'live_advancing' else 'strict_asof'
-                return _lineage_finish(am.developing_structure(
+                    if available is None and self.reader is not None:
+                        reg_entry = (getattr(self.reader, 'registry', None) or {}).get(h)
+                        if isinstance(reg_entry, dict):
+                            available = reg_entry.get('available_ms')
+                    is_late = (
+                        (type(available) is int and available > self.decision_ms)
+                        or (load_err is not None and 'future' in load_err)
+                        or ('future' in str(meta.get('limitation') or ''))
+                    )
+                    if is_late:
+                        prof = {}
+                        profile_reason_override = (
+                            'evidence became available after live decision'
+                            if mode == 'live_closed'
+                            else 'evidence became available after historical decision'
+                        )
+                    elif len(cards) == 1 and type(available) is int and available <= self.decision_ms:
+                        prof = cards[0]
+                    else:
+                        prof = {}
+                res = am.developing_structure(
                     bars, profile=prof, cutoff_ms=cut, recent_bars=a.get('recent_bars'),
-                    mode=mode, decision_ms=self.decision_ms))
+                    mode=mode, decision_ms=self.decision_ms)
+                if profile_reason_override and isinstance(res.get('profile_position'), dict):
+                    res['profile_position']['reason'] = profile_reason_override
+                return _lineage_finish(res)
             if op=='flow_oi_co_movement':
                 flow_handles=a.get('handles') or ([h] if h else [])
                 if not a.get('oi_handle') or not sym or not 1 <= len(flow_handles) <= 16:
