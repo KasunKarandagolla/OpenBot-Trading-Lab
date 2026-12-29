@@ -152,7 +152,7 @@ def _bar_price_range(row):
 
 
 def _overlapping_bars(rows):
-    return any(right['t'] <= left['ct'] for left, right in zip(rows, rows[1:]))
+    return any(right['t'] <= left.get('ct', left['t']) for left, right in zip(rows, rows[1:]))
 
 
 def _quantity_units_fit(base, quote, low, high):

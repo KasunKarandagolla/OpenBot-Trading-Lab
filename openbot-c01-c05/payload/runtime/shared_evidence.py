@@ -232,7 +232,8 @@ def combined_bandwidth(v4_summary=None, native_summary=None, llm_bytes=None,
         'daily_target_bytes': daily_target_bytes,
         'daily_target_mb': round(daily_target_bytes / 1_000_000, 6),
         'daily_target_mib': round(daily_target_bytes / 1_048_576, 6),
-        'fraction_of_target': round(total / daily_target_bytes, 6) if local_complete else None,
+        'fraction_of_target': round(total / daily_target_bytes, 6) if comparable else None,
+        'fraction_of_target_basis': 'measured_total' if local_complete and llm is not None else 'measured_lower_bound',
         'remaining_headroom_bytes': headroom,
         'remaining_headroom_mb': round(headroom / 1_000_000, 6) if headroom is not None else None,
         'remaining_headroom_mib': round(headroom / 1_048_576, 6) if headroom is not None else None,
@@ -1258,7 +1259,7 @@ def unified_resource_summary(
     if local_issues and combined['application_checkpoint_state'] == 'below_soft_checkpoint':
         combined['application_checkpoint_state'] = 'unknown'
     if local_issues:
-        for key in ('fraction_of_target', 'remaining_headroom_bytes', 'remaining_headroom_mb', 'remaining_headroom_mib'):
+        for key in ('remaining_headroom_bytes', 'remaining_headroom_mb', 'remaining_headroom_mib'):
             combined[key] = None
     combined.update({
         'application_coverage_issues': local_issues,

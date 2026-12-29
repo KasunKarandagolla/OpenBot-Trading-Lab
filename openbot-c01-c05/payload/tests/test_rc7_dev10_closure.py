@@ -22,7 +22,7 @@ from test_rc7_s1_wp1_simulation import _make_wld_short_plan, _seed_open_position
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
 from forward_calibration import SealedConfirmationReceipts, _scenario_identity, calibrate_archive, evaluate_scenario_forward
-from opportunity_trace import build_trace
+from opportunity_trace import _compare_economics, build_trace
 
 
 def bars():
@@ -161,6 +161,10 @@ def test_pinned_confirmation_and_separate_censored_population():
                 dict(proof, valid_until_ms=1500), dict(proof, superseded_ms=1500)):
         assert outcome(scenario, sealed(bad))['mfe_r'] is None
     assert outcome(scenario, None)['mfe_r'] is None
+    typed = dict(scenario, conditions={'readiness': [{'type': 'closed_price'}]})
+    del typed['confirmation']
+    assert outcome(typed, None)['mfe_r'] is None
+    assert outcome(typed, sealed(dict(proof, scenario_sha256=_scenario_identity(typed))))['mfe_r'] == 2
     assert outcome(dict(scenario, confirmation={}), sealed(proof))['simulated_fill_ms'] is None
     bare = {k: v for k, v in scenario.items() if k not in ('confirmation', 'eligibility_evidence')}
     report = calibrate_archive([{ 'scenario': bare, 'bars': data, 'decision_ms': 1000, 'horizon_end_ms': h}
@@ -244,3 +248,16 @@ def test_trace_explicit_bundle_and_missing_joins():
     assert trace['unlinked_plan_count'] == 1 and deferred['disposition'] == 'defer'
     assert complete['executions'][0]['intervals'] == dict(discovery_to_research_ms=130, research_to_preparation_ms=70,
         preparation_to_arming_ms=50, trigger_to_decision_ms=9, eligibility_to_fill_ms=5, decision_to_fill_ms=6)
+
+
+def test_economic_comparison_requires_causal_and_matching_inputs():
+    initial = dict(scenario_id='s', symbol='BTCUSDT', direction='long', entry_low=98, entry_high=103,
+                   invalidation=90, destination=120, obstacle_refs=['o'], cost_basis='fees_and_slippage',
+                   observed_ms=10, available_ms=11, cutoff_ms=12, entry_quote_with_spread=100,
+                   price_evidence_ref='p1', cost_evidence_ref='c1', remaining_cost_bps=10)
+    later = dict(initial, observed_ms=20, available_ms=21, cutoff_ms=22, entry_quote_with_spread=102,
+                 price_evidence_ref='p2', confirmation_ref='confirmed')
+    result = _compare_economics(initial, later)
+    assert result['change_r'] < 0 and result['confirmation_interval'] == 'confirmed'
+    assert _compare_economics(initial, dict(later, available_ms=23)) is None
+    assert _compare_economics(initial, dict(later, obstacle_refs=['revised'])) is None

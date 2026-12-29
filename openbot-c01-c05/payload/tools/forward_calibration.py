@@ -86,17 +86,29 @@ class SealedConfirmationReceipts:
         return available, expires, superseded
 
 
+def _declared_confirmation(scenario):
+    if 'confirmation' in scenario:
+        return scenario['confirmation']
+    conditions = scenario.get('conditions')
+    if isinstance(conditions, dict):
+        return conditions.get('readiness')
+    return None
+
+
 def _confirmation_required(scenario):
     # Historical geometry-only scenario records omit confirmation entirely.
     # A supplied receipt, condition, or readiness claim cannot use that legacy path.
     flag = scenario.get('confirmation_required')
+    conditions = scenario.get('conditions')
     assertive_context = ('eligibility_evidence' in scenario or bool(scenario.get('readiness'))
                         or bool(scenario.get('entry_sequence')) or bool(scenario.get('confirmation_expr')))
     if assertive_context:
         return True
-    if 'confirmation' not in scenario:
-        return 'confirmation_required' in scenario and flag is not False
-    return not (flag is False and scenario['confirmation'] is None)
+    if 'confirmation' in scenario:
+        return not (flag is False and scenario['confirmation'] is None)
+    if 'conditions' in scenario:
+        return not isinstance(conditions, dict) or conditions.get('readiness') != [] or flag is True
+    return 'confirmation_required' in scenario and flag is not False
 
 
 def evaluate_scenario_forward(
@@ -133,6 +145,7 @@ def evaluate_scenario_forward(
     }
 
     admitted = []
+    post_activation_gap = False
 
     def finish(reason, outcome='indeterminable_or_censored', excursions=False):
         path_status = 'resolved' if outcome != 'indeterminable_or_censored' else 'censored'
@@ -142,6 +155,7 @@ def evaluate_scenario_forward(
                       path_coverage=(result['bars_evaluated'] / len(admitted)) if admitted else 0.0)
         if not excursions or not result['post_activation_bars']:
             return result
+        result['excursion_coverage'] = 'partial' if post_activation_gap or path_status != 'resolved' else 'complete'
         result['mfe_r'] = round(favorable / risk, 4)
         result['mae_r'] = round(adverse / risk, 4)
         try:
@@ -204,7 +218,8 @@ def evaluate_scenario_forward(
     receipt = scenario.get('eligibility_evidence')
     window = None
     if confirmation and isinstance(receipt, dict) and isinstance(confirmation_receipts, SealedConfirmationReceipts):
-        if receipt.get('confirmed') is True and isinstance(scenario.get('confirmation'), dict) and scenario['confirmation']:
+        declared = _declared_confirmation(scenario)
+        if receipt.get('confirmed') is True and isinstance(declared, (dict, list)) and declared:
             window = confirmation_receipts.resolve(scenario, receipt.get('proof_ref'), decision_ms, horizon_end_ms)
     result['confirmed_eligibility_ms'] = window[0] if window else None
     activation = None
@@ -234,6 +249,8 @@ def evaluate_scenario_forward(
                 result.update(triggered=True, trigger_ms=available, activation_basis='illustrative_entry_contact')
             continue
         if start < activation:
+            if end > activation:
+                post_activation_gap = True
             if end > activation and (stop_hit or target_hit):
                 return finish('bar_overlaps_activation_with_terminal_touch', excursions=True)
             continue
@@ -287,21 +304,23 @@ def calibrate_archive(records, *, confirmation_receipts=None):
             confirmation_receipts=confirmation_receipts,
         )
         counts[res['outcome']] += 1
-        if res['path_status'] == 'resolved' and res.get('mfe_r') is not None:
+        if res.get('excursion_coverage') == 'complete' and res.get('mfe_r') is not None:
             mfe_vals.append(res['mfe_r'])
-        if res['path_status'] == 'resolved' and res.get('mae_r') is not None:
+        if res.get('excursion_coverage') == 'complete' and res.get('mae_r') is not None:
             mae_vals.append(res['mae_r'])
         evaluated.append(res)
     populations = {}
     for path_status in ('resolved', 'ambiguous', 'censored'):
         rows = [res for res in evaluated if res['path_status'] == path_status]
         assumed = [res['net_mfe_r_illustration'] for res in rows if res['net_mfe_r_illustration'] is not None]
+        complete_assumed = [res['net_mfe_r_illustration'] for res in rows
+                            if res.get('excursion_coverage') == 'complete' and res['net_mfe_r_illustration'] is not None]
         populations[path_status] = {
             'count': len(rows), 'share': len(rows) / len(evaluated) if evaluated else None,
             'reasons': dict(Counter(res['reason'] for res in rows)),
             'gross_excursion_samples': sum(res['mfe_r'] is not None for res in rows),
             'assumed_net_excursion_samples': len(assumed),
-            'median_assumed_net_mfe_r': round(median(assumed), 4) if assumed and path_status == 'resolved' else None,
+            'median_assumed_net_mfe_r': round(median(complete_assumed), 4) if complete_assumed else None,
             'verified_simulated_net_samples': 0,
         }
     return {

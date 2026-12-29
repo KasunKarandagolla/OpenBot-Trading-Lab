@@ -4,6 +4,7 @@ from collections import Counter, defaultdict
 from contextlib import closing
 import hashlib
 import json
+import math
 from pathlib import Path
 import sqlite3
 
@@ -71,6 +72,51 @@ def _positions_report(positions, events):
     return reports
 
 
+def _compare_economics(before, after):
+    """Compare independently indexed executable quotes on the same geometry and cost basis."""
+    if not isinstance(before, dict) or not isinstance(after, dict):
+        return None
+    identity = ('scenario_id', 'symbol', 'direction', 'entry_low', 'entry_high', 'invalidation',
+                'destination', 'obstacle_refs', 'cost_basis')
+    if any(key not in before or before[key] != after.get(key) for key in identity):
+        return None
+    if not isinstance(before['obstacle_refs'], list) or not before['cost_basis']:
+        return None
+    if before['direction'] not in ('long', 'short'):
+        return None
+    clocks = []
+    net = []
+    sign = 1 if before['direction'] == 'long' else -1
+    for point in (before, after):
+        observed, available, cutoff = (point.get(key) for key in ('observed_ms', 'available_ms', 'cutoff_ms'))
+        if (not point.get('price_evidence_ref') or not point.get('cost_evidence_ref')
+                or any(type(clock) is not int for clock in (observed, available, cutoff))
+                or not 0 < observed <= available <= cutoff):
+            return None
+        quote, low, high, stop, target, cost = (point.get(key) for key in (
+            'entry_quote_with_spread', 'entry_low', 'entry_high', 'invalidation', 'destination', 'remaining_cost_bps'))
+        values = (quote, low, high, stop, target, cost)
+        if any(type(value) not in (int, float) or not math.isfinite(value) for value in values):
+            return None
+        if not 0 < low <= quote <= high or min(stop, target) <= 0 or cost < 0:
+            return None
+        risk = sign * (quote - stop)
+        reward = sign * (target - quote)
+        if risk <= 0 or reward <= 0:
+            return None
+        # The executable-side quote already contains spread. Only the separately
+        # evidenced remaining cost contributes to this comparison.
+        net.append((reward - quote * cost / 10_000) / risk)
+        clocks.append(cutoff)
+    if clocks[1] <= clocks[0]:
+        return None
+    return {'initial_assumed_net_r': round(net[0], 6), 'subsequent_assumed_net_r': round(net[1], 6),
+            'change_r': round(net[1] - net[0], 6), 'cutoff_ms': clocks,
+            'confirmation_interval': after.get('confirmation_ref') if after.get('confirmation_ref') else None,
+            'certainty_comparison': after.get('certainty_change') if after.get('certainty_evidence_ref') else None,
+            'basis': 'causal matched geometry with assumed remaining costs'}
+
+
 def build_trace(handover, research, plans, positions, events, decisions):
     """Use exact run/opportunity/bundle/plan/position identifiers. Missing joins stay visible."""
     if not _qualified_handover(handover):
@@ -125,7 +171,8 @@ def build_trace(handover, research, plans, positions, events, decisions):
                        'research_evidence_refs': upstream.get('evidence_handles', []),
                        'source_lineage': final.get('research_lineage'), 'clocks': clocks, 'intervals': _intervals(clocks),
                        'executions': executions,
-                       'comparable_economic_deterioration': None,
+                       'comparable_economic_deterioration': _compare_economics(upstream.get('initial_economics'),
+                                                                                upstream.get('subsequent_economics')),
                        'limitation': 'requires matched direction, geometry, costs and causal observations'})
     return {'status': 'trace', 'source_run_id': run, 'c04_run_id': handover['c04_run_id'],
             'bundle_id': handover['bundle_id'], 'state_revision': handover['state_revision'],

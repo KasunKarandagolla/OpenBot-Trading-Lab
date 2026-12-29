@@ -1341,14 +1341,27 @@ impl PluginDb {
                 if !malformed {
                     return Err(error);
                 }
-                let identity = format!("daily:{shard}:{}:{symbol}:{start_ms}", bytes_to_hex(boot));
+                let failed_row = error.downcast_ref::<DailySourceRow>();
+                let identity = match failed_row {
+                    Some(row) => format!("daily:{shard}:{}:{symbol}:{}:{}:{}",
+                        bytes_to_hex(boot), row.start_ms, row.part, row.revision),
+                    None => format!("daily:{shard}:{}:{symbol}:{start_ms}", bytes_to_hex(boot)),
+                };
                 let tx = self.conn.transaction()?;
+                if let Some(row) = failed_row {
+                    tx.execute(
+                        "UPDATE profile_rows SET quality_code=?1 WHERE lane=?2 AND shard=?3
+                           AND boot_id=?4 AND symbol=?5 AND start_ms=?6 AND part=?7 AND revision=?8",
+                        params![QualityStatus::Quarantined.to_code() as i64, lane, shard as i64,
+                                boot, symbol, row.start_ms, row.part, row.revision],
+                    )?;
+                }
                 tx.execute(
                     "INSERT INTO quarantine_events(ts_ms,shard,lane,segment_id,reason,detail)
                      SELECT ?1,?2,?3,?4,'daily_source_decode',?5 WHERE NOT EXISTS (
                          SELECT 1 FROM quarantine_events WHERE segment_id=?4 AND lane=?3 AND reason='daily_source_decode'
                      )",
-                    params![now_ms as i64, shard as i64, lane, &identity, error.to_string()],
+                    params![now_ms as i64, shard as i64, lane, &identity, format!("{error:#}")],
                 )?;
                 tx.execute(
                     "UPDATE profile_rows SET quality_code=?1 WHERE lane='daily' AND shard=?2 AND boot_id=?3 AND symbol=?4 AND start_ms=?5
@@ -1387,9 +1400,11 @@ impl PluginDb {
                  AND newer.symbol=profile_rows.symbol AND newer.start_ms=profile_rows.start_ms AND newer.part=profile_rows.part)
              ORDER BY start_ms, part",
         )?;
-        let rows = stmt.query_map(
-            params![lane, shard as i64, boot_bytes, symbol, start_ms as i64, end_ms as i64],
-            |r| {
+        let mut rows = stmt.query(params![lane, shard as i64, boot_bytes, symbol, start_ms as i64, end_ms as i64])?;
+        let mut retained = Vec::new();
+        while let Some(r) = rows.next()? {
+            let identity = DailySourceRow { start_ms: r.get(23)?, part: r.get(24)?, revision: r.get(25)? };
+            let parsed = (|| -> rusqlite::Result<StoredRow> {
                 let avail = r.get::<_, i64>(21)? != 0;
                 let blob: Option<Vec<u8>> = r.get(22)?;
                 let levels = match (avail, blob) {
@@ -1439,14 +1454,23 @@ impl PluginDb {
                     profile_available: avail,
                     levels,
                 })
-            },
-        )?;
-        // The query selects the highest immutable revision before decoding.
-        let mut dedup = Vec::new();
-        for item in rows {
-            dedup.push(item?);
+            })().context(identity)?;
+            retained.push(parsed);
         }
-        Ok((lane, dedup))
+        Ok((lane, retained))
+    }
+}
+
+#[derive(Debug)]
+struct DailySourceRow {
+    start_ms: i64,
+    part: i64,
+    revision: i64,
+}
+
+impl std::fmt::Display for DailySourceRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "daily source row {}/{}/{}", self.start_ms, self.part, self.revision)
     }
 }
 
@@ -1738,6 +1762,7 @@ mod daily_quarantine_tests {
         assert_eq!(row, ("profile".into(), QualityStatus::Partial.to_code() as i64, 15, encode_u128(2)));
         assert_eq!(db.conn.query_row("SELECT COUNT(*) FROM daily_lineage", [], |r| r.get::<_, i64>(0))?, 2);
         assert_eq!(db.conn.query_row("SELECT COUNT(*) FROM quarantine_events WHERE lane='benchmark'", [], |r| r.get::<_, i64>(0))?, 1);
+        assert_eq!(db.conn.query_row("SELECT quality_code FROM profile_rows WHERE lane='benchmark' AND symbol='BTCUSDT'", [], |r| r.get::<_, i64>(0))?, QualityStatus::Quarantined.to_code() as i64);
         drop(db);
         std::fs::remove_file(path)?;
         Ok(())

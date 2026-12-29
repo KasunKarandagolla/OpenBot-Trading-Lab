@@ -1208,7 +1208,7 @@ class PooledPublicTransport:
             session = self.local.session
             response_cap = 12 * 1024 * 1024
             chunk_size = 65536
-            if self.application_transfer_budget is None:
+            if getattr(self, 'application_transfer_budget', None) is None:
                 response = session.get(base + path, params=params, timeout=(5, self.timeout), allow_redirects=False, stream=True)
             else:
                 priority = self.transfer_priority()

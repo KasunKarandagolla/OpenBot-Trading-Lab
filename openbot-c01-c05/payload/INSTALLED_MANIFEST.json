@@ -27,7 +27,7 @@
     "runtime/SKILL.template.md": "892bcee6fae7f4aafa8899c384644c9468897d8f652c0d95318e86595b7676eb",
     "runtime/VISUAL_ANALYST_SKILL.md": "0f73d95a23f865e9b4472a67f805f64deae3ec0cf897142f9622dcfbd42f68dd",
     "runtime/active_research_lock.py": "f4c62800851c2c966d0cbaf4a80e7243363b1189c7b39ff3dcd37b9bea793963",
-    "runtime/analytical_microstructure.py": "98c3f6493ae80d030460d82ce360b99933d8084fed8f80c129a0ef8c1c03944a",
+    "runtime/analytical_microstructure.py": "6e6c74287741ee41db460eb5b83eefc62240579adf328980d501901ce375c405",
     "runtime/basis_accounted.py": "efebd0d724171a514c203875c0372767278dce98d7ec4f0297330055685c8dad",
     "runtime/basis_mcp_min.py": "a94441725f595429a5ddcad2fe399420d6837d6305e65c05641b12d6491befc7",
     "runtime/basis_qualified_catalogue.json": "aafeeb877c5f792c9a6042287ce0ef52a075271054d5a0d2688d07ef5abf1bc0",
@@ -36,7 +36,7 @@
     "runtime/c01_digest.py": "8ac2c6eff37f773827edf67ac121d4fea4a690d566cc4e48822083747bf17890",
     "runtime/c01_routine.py": "c2d203ed9e342f9a4f775a4de077dfd169c3432ea5d5db4d9023c0515501afc0",
     "runtime/c01_routine_v2.py": "d9fe4a591401f83f078a385e1b941eff4752615b330871fae66de8723f534b04",
-    "runtime/c03_acquisition.py": "e649f203a9987c75ba935ffb576f4273a6d14d7d11306b1d6668faf1bbcd24ca",
+    "runtime/c03_acquisition.py": "0783175213eca5ed7bb861be0a6253338fd2ba99bd315d68be713279e8c1caff",
     "runtime/c03_cli.py": "a55f93b7a1c1c188fb9a4847806691852990994d0dd82fe8a2c3eab718a4ae68",
     "runtime/c03_dossier.py": "bc811287ffb6480f11d5a728f24151342930cab9ea3ee037946653de4bffc124",
     "runtime/c03_evidence.py": "b68625dbbd79516c4064ea3248015295dbfa69b26e7757beff9e6f539bc44f4c",
@@ -81,7 +81,7 @@
     "runtime/c05_shadow.py": "3c5153d554a27c915ed9d3c1e9814ce720d1bdf4fbafdfa7fe4177282ae83ad6",
     "runtime/c05_state_store.py": "8d1a29c2f4d11cbedf8fb40c0dca7dceb66201f27b5b5f114f508793e05a3109",
     "runtime/c05_store.py": "a693d22c2e7cb965ea0a829b6b830d24ebb31b44575fdbfd9159a589cc6c3079",
-    "runtime/c05_worker.py": "e636cd964bc02e8aaaef33e07bc76f0bc08ca0dd4f9a3e99875ca03e3d4df3e5",
+    "runtime/c05_worker.py": "1eeaf77ed5614d26ff585beed478594fdb87c7c35a3671fbf3e660da5a5a10be",
     "runtime/chart_renderer.py": "dd809f53c40480f85f2ae8d83001ec5eb0bbceaa4fa4382802ec5679ec887bdf",
     "runtime/collector_admin.py": "6084f3b034f1a773cef5d24227da0c91a84167d1f82dedac6c6a1618c4cdf3e2",
     "runtime/collector_client.py": "967a3fff4b4e847c0b2a3894d705334c434ec038ef2c12d952beb767f6f48223",
@@ -102,7 +102,7 @@
     "runtime/qualification_resources.py": "3d4f5a0dd868ed84687991b69b642822ea522e5ef7e041eaaee941b03f88aa18",
     "runtime/register_c05_windows_task.ps1": "9e26084783b70fe90f0873ea9532b661100ede3fff2ce5ba35b3298d89428af1",
     "runtime/research_session.py": "71cbfdf16300cfc11c260aadf19b1feba430cc739fa6290f2fb2b263b94f2bba",
-    "runtime/shared_evidence.py": "47fdae6bd43ffbb2ee3f9949e81350b10b44241e7648b107b520afe5ec339e14",
+    "runtime/shared_evidence.py": "d2183085d8cb32a0171691823c5039b5d8175afdde08774540b1bb2aed66a85a",
     "runtime/sqlite_readonly.py": "f2b011aa45fbc49ad8a4e4f4b9298659eaf324223e396e81dded162b423ffa8d",
     "runtime/visual_worker.py": "8bb7962d19e857e75860069b0c86af80535e7ad13a791fb5bbb3e54876bb2159",
     "skills/openbot-c01-c04-orchestration/SKILL.md": "c62e40f3ec0d6778d4a79ec2b72b97c1ce35031f79ca396531d6be59e1e4313f",
@@ -192,7 +192,7 @@
     "tests/verify_retained.py": "eb30e1894555466787eeeb6d8ff82e398cad6c671bd12578f25fc0128f96aaa7",
     "tests/verify_t01_corrections.py": "2b4e2a8ab00eda1995cc849bd2e226ca999efe564d0f3c2a7e868c874f31e473",
     "tests/verify_t02_presentation.py": "3572032f1dbec25644733da5a5c1f3370b99edc55bb6ce4ca1c8064f755f557b",
-    "tools/forward_calibration.py": "086769bf1d3861b26fef58b9be0eb37a22e00497040e1405c192801e56fe5bf4",
-    "tools/opportunity_trace.py": "242c14d85f288d7f22895e63ea0f3f5c82a61acb907432b427c2a61a5715d057"
+    "tools/forward_calibration.py": "797d1a01a38b3799cd16bb9f92d237f1e8428054c289193e317f1d0cfa2217cf",
+    "tools/opportunity_trace.py": "e3e12253abffa2901f817b15176c9180aeece4b963ad756d2c36fb8a84bf3de6"
   }
 }

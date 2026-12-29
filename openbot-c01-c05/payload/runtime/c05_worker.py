@@ -1518,10 +1518,11 @@ class C05WorkerLoop:
             if isinstance(prior, dict) and prior.get('state') in ('soft_exceeded', 'hard_exceeded'):
                 self._application_checkpoint = prior['state']
                 self._application_known_bytes = prior.get('known_bytes')
-            self.runtime.hub.application_budget_gate = self._application_budget_admission
             client = self.runtime.hub.native_client
             transport = getattr(client, 'transport', None)
             ledger = self.runtime.hub.bandwidth_ledger
+            if ledger is not None or isinstance(transport, acq.PooledPublicTransport):
+                self.runtime.hub.application_budget_gate = self._application_budget_admission
             if isinstance(transport, acq.PooledPublicTransport) and ledger is not None:
                 transport.application_transfer_budget = se.ApplicationTransferBudget(
                     Path(ledger.path).with_name('application_rest_budget.sqlite3'),
@@ -3614,6 +3615,7 @@ class C05WorkerLoop:
             return
         protective = priority in ('critical', 'emergency') and path in (
             '/fapi/v1/ticker/bookTicker', '/fapi/v1/premiumIndex', '/fapi/v1/depth',
+            '/fapi/v1/klines',  # Priority is assigned to carried exposure for gap recovery.
         )
         if not protective:
             raise RuntimeError(f'application_budget_restricted:{self._application_checkpoint}')
@@ -3845,7 +3847,8 @@ class C05WorkerLoop:
             normal_budget_low = bool(
                 b_stat_pre.get('normal_exhausted') is True
                 or b_stat_pre.get('stopped') is True
-                or self._application_checkpoint != 'below_soft_checkpoint'
+                or (getattr(self.runtime.hub, 'application_budget_gate', None) is not None
+                    and self._application_checkpoint != 'below_soft_checkpoint')
                 or (type(norm_rem_pre) is int and norm_rem_pre <= 45)
             )
             # WP03: Strictly prioritize open-position protection & working orders; use endpoint-minimal
