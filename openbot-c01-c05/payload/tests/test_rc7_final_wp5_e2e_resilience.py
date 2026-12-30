@@ -306,7 +306,8 @@ def staged_release(tmp_path_factory):
 # =============================================================================
 
 
-def test_01_full_e2e_collector_v4_c01_c02_c03_c04_c05_wp05_positive_and_abstention(tmp_path, staged_release):
+@pytest.mark.parametrize('promote', [False, True], ids=['direct-prepare', 'typed-monitor-promotion'])
+def test_01_full_e2e_collector_v4_c01_c02_c03_c04_c05_wp05_positive_and_abstention(tmp_path, staged_release, promote):
     """Real production entrypoints end-to-end with positive `prepare` + `monitor_only` abstention."""
     # --- A. Staged release & skill resolution (offline, all 3 safety flags False) ---
     receipt = staged_release["receipt"]
@@ -459,6 +460,22 @@ def test_01_full_e2e_collector_v4_c01_c02_c03_c04_c05_wp05_positive_and_abstenti
     pos_readiness["max_age_ms"] = 7_200_000
     pos_opp["scenarios"][0]["conditions"]["readiness"] = pos_readiness
     pos_opp["scenarios"][0]["conditions"]["invalidation"]["max_age_ms"] = 7_200_000
+    # The fixture's generic feasibility reminder accompanies the existing economics gate.
+    pos_opp['scenarios'][0]['c05_obligation_bindings'] = [{'kind': 'context'}]
+    if promote:
+        review = {
+            'kind': 'qualitative', 'id': 'closed_retest_review',
+            'description': 'Review the structural close and require acceptable depth at the planned size.',
+            'evidence': {'kind': 'all', 'conditions': [
+                {'kind': 'metric', 'unit': 'price', 'metric': {
+                    'id': 'inv_1h', 'capability': 'bar.close', 'symbol': 'EXAMPLEUSDT',
+                    'lane': '1h', 'params': {}, 'max_age_ms': 7_200_000, 'required': True}},
+                {'kind': 'metric', 'unit': 'bps', 'op': 'lte', 'value': 10, 'recheck': True, 'metric': {
+                    'id': 'operating_depth', 'capability': 'l2.rt_slippage_bps', 'symbol': 'EXAMPLEUSDT',
+                    'lane': None, 'params': {'notional_usd': 2_000}, 'max_age_ms': 15_000, 'required': True}},
+            ]},
+        }
+        pos_opp['scenarios'][0]['conditions']['readiness'] = {'kind': 'all', 'conditions': [pos_readiness, review]}
 
     # Add legitimate abstention / monitor-only opportunity requiring professional judgment
     mon_opp = deepcopy(pos_opp)
@@ -553,7 +570,7 @@ def test_01_full_e2e_collector_v4_c01_c02_c03_c04_c05_wp05_positive_and_abstenti
             "scenario_id": "s1_pos",
             "symbol": "EXAMPLEUSDT",
             "direction": "long",
-            "disposition": "prepare",
+            "disposition": "monitor_only" if promote else "prepare",
             "rationale": "Positive E2E prepared long with verified closed-bar confirmation and R:R > 2.5.",
             "execution_authorized": False,
             "cluster_id": "majors",
@@ -642,7 +659,7 @@ def test_01_full_e2e_collector_v4_c01_c02_c03_c04_c05_wp05_positive_and_abstenti
     plans_by_oid = {p["plan"]["opportunity_id"]: p["plan_id"] for p in c05_app.store.list_plans()}
     pos_pid = plans_by_oid["opp_pos_example"]
     mon_pid = plans_by_oid["opp_abstain_monitor"]
-    assert c05_app.store.get_plan(pos_pid)["state"] == "ARMED"
+    assert c05_app.store.get_plan(pos_pid)["state"] == ('MONITOR_ONLY' if promote else 'ARMED')
     assert c05_app.store.get_plan(mon_pid)["state"] == "MONITOR_ONLY"
 
     # Abstention control: unsubstantiated monitor_only promotion is rejected!
@@ -663,6 +680,20 @@ def test_01_full_e2e_collector_v4_c01_c02_c03_c04_c05_wp05_positive_and_abstenti
         observation_ms=t_bar - 1, available_ms=t_bar,
     )
     c05_app.hub.ingest_tick("EXAMPLEUSDT", last=101.0, bid=100.99, ask=101.01, mark=101.0, observation_ms=t_bar, available_ms=t_bar)
+    if promote:
+        c05_app.hub.ingest_l2_book('EXAMPLEUSDT', {'bids': [['100.99', '500']], 'asks': [['101.01', '500']]},
+                                   observation_ms=t_bar-1, available_ms=t_bar)
+        ready = c05_app.tier3.prepare_async_consultation(pos_pid, reason='monitor_only_promotion_review',
+                                                         episode_key='published-retest', now_ms=t_bar, allow_refresh=False)
+        assert ready['ready'], ready
+        activated = c05_app.tier3.apply_response(pos_pid, snapshot=ready['snapshot'], current_price=101,
+            now_ms=t_bar, response={'action': 'promote_monitor_only', 'readiness_adjudications': [{
+                'condition_id': 'closed_retest_review', 'evidence_ids': ['metric:inv_1h'],
+                'finding': 'The fixture close supports a retest.'}]})
+        assert activated['applied'], activated
+        assert c05_app.store.get_plan(pos_pid)['state'] == 'SUPERSEDED'
+        pos_pid = activated['plan_id']
+        assert c05_app.store.get_plan(pos_pid)['state'] == 'ARMED'
     c05_app.step_tick(now_ms=t_bar)
     assert c05_app.store.get_plan(pos_pid)["state"] == "SIM_ORDER_SUBMITTED"
     assert c05_app.portfolio.risk_capacity_summary()["active_portfolio_risk_usd"] > 0
@@ -676,6 +707,9 @@ def test_01_full_e2e_collector_v4_c01_c02_c03_c04_c05_wp05_positive_and_abstenti
         observation_ms=t_fill - 1, available_ms=t_fill,
     )
     c05_app.hub.ingest_tick("EXAMPLEUSDT", last=101.1, bid=101.09, ask=101.11, mark=101.1, observation_ms=t_fill, available_ms=t_fill)
+    if promote:
+        c05_app.hub.ingest_l2_book('EXAMPLEUSDT', {'bids': [['101.09', '500']], 'asks': [['101.11', '500']]},
+                                   observation_ms=t_fill-1, available_ms=t_fill)
     c05_app.step_tick(now_ms=t_fill)
     pos = c05_app.store.get_open_position(pos_pid)
     assert pos is not None and pos["status"] == "OPEN"
@@ -732,12 +766,12 @@ def test_01_full_e2e_collector_v4_c01_c02_c03_c04_c05_wp05_positive_and_abstenti
     by_oid = {o["opportunity_id"]: o for o in trace["opportunities"]}
     pos_trace = by_oid["opp_pos_example"]
     mon_trace = by_oid["opp_abstain_monitor"]
-    assert len(pos_trace["executions"]) == 1
+    assert len(pos_trace["executions"]) == (2 if promote else 1)
     assert len(mon_trace["executions"]) == 1
     assert mon_trace["executions"][0]["state"] == "MONITOR_ONLY"
     assert mon_trace["executions"][0]["positions"] == []
 
-    ex = pos_trace["executions"][0]
+    ex = next(ex for ex in pos_trace['executions'] if ex['state'] == 'SIM_CLOSED')
     assert ex["state"] == "SIM_CLOSED"
     assert ex["clocks"]["discovery"]["ms"] == c04_cutoff - 100_000
     assert ex["clocks"]["research"]["ms"] == c04_cutoff

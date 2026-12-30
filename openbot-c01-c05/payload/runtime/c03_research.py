@@ -16,7 +16,7 @@ from c03_sandbox import IsolatedRunner
 import c03_retained as retained
 import collector_evidence as collector
 
-VERSION='1.4.0-rc7-dev11'
+VERSION='1.4.0-rc7-dev12'
 OPERATIONS={n:getattr(core,n) for n in ('returns_at','efficiency_at','block_table','episode_metrics','range_at','rolling_range_percentile','atr_pct','vwap','vol_split')}
 OPERATIONS.update({n:getattr(cm,n) for n in ('wilder_atr','signed_efficiency','strict_swings_causal','frozen_range_chronology','lag_trained_residual_split','reference_distance')})
 OPERATIONS.update(range_at=cm.range_with_time,episode_metrics=cm.episode_with_time,pearson_corr_beta=cm.pearson_aligned,anchored_vwap=cm.anchored_vwap)
@@ -585,6 +585,7 @@ class Research:
             FAMILY_DIRECTIONS, LANES as discovery_lanes, aligned_relative_return, collector_window_facts,
             investigation_preview, measure_lane, preview_symbol_comparisons, rank_population,
         )
+        from collections import Counter
 
         if type(preview_per_group) is not int or not 0 <= preview_per_group <= 5:
             raise ValueError("preview_per_group must be between 0 and 5")
@@ -600,6 +601,19 @@ class Research:
                 card, mode=self.evidence.mode, observation_cutoff_ms=self.cutoff,
                 decision_ms=decision_ms if self.evidence.mode=="live_closed" else None,
             )
+
+        def input_coverage(population_rows):
+            counts = {lane: {source: Counter() for source in ('flow', 'profile', 'oi')}
+                      for lane in discovery_lanes}
+            for row in population_rows:
+                lane = row['lane']
+                counts[lane]['flow'][(row.get('flow_evidence') or {}).get(
+                    'input_status', 'unavailable' if lane == '15m' else 'unrequested',
+                )] += 1
+                counts[lane]['profile'][(row.get('profile_evidence') or {}).get('input_status', 'unrequested')] += 1
+                counts[lane]['oi'][(row.get('positioning_evidence') or {}).get('input_status', 'unavailable')] += 1
+            return {lane: {source: dict(by_status) for source, by_status in sources.items()}
+                    for lane, sources in counts.items()}
         cache = getattr(self, "_opportunity_scan", None)
         if cache is None or cache[0] != self._index_stamp:
             rows = []
@@ -646,11 +660,16 @@ class Research:
                                     position['last_observation_ms'] in (end_stamp-1,end_stamp)):
                                 changes = core.oi_changes(position['rows'],{'eight_intervals':8},expected_interval_ms=step)
                                 quantity = (changes.get('changes') or {}).get('eight_intervals',{})
-                                if quantity.get('cadence_matches_expected') is True:
+                                if quantity.get('cadence_matches_expected') is True and quantity.get('quantity_pct') is not None:
                                     row['features']['oi_change_pct'] = quantity.get('quantity_pct')
                                     row['positioning_evidence'] = {key:position.get(key) for key in (
                                         'sha256','first_observation_ms','last_observation_ms','available_ms','after_anchor',
                                     )}
+                                    row['positioning_evidence']['input_status'] = 'qualified'
+                                else:
+                                    row['positioning_evidence'] = {'input_status': 'partial', 'reason': 'insufficient aligned OI history'}
+                            elif position.get('last_observation_ms') is not None and position['last_observation_ms'] < end_stamp - 1:
+                                row['positioning_evidence'] = {'input_status': 'expired', 'reason': 'OI history does not reach the price close'}
                     if lane == "15m" and symbol in flow_by_symbol:
                         flow_facts = flow_by_symbol[symbol]
                         row["flow_evidence"] = flow_facts
@@ -668,8 +687,8 @@ class Research:
                 for symbol in symbols for lane in discovery_lanes
             )
             trace["qualified_price_rows"] = sum(r["status"]=="evaluated" for r in population["rows"])
-            from collections import Counter
             trace["flow_exclusions"] = dict(Counter(f["reason"] for f in flow_by_symbol.values() if f["status"]!="evaluated"))
+            trace['enrichment_input_coverage'] = input_coverage(population['rows'])
             trace["liquidity_status"] = "unverified: request targeted displayed depth and economics before promotion"
             trace["model_evidence_status"] = "family preview delivered through this tool; model inspection and influence are not observed"
             obj = self.store.put(population["rows"], self.provenance(
@@ -684,7 +703,6 @@ class Research:
             if cached_enrichment is not None and cached_enrichment[0] == key:
                 _, handle, trace, population = cached_enrichment
             else:
-                from collections import Counter
                 from opportunity_discovery import number
 
                 def load_cards(card_handle, expected_lane):
@@ -720,13 +738,16 @@ class Research:
                     facts = profiles.get(symbol, {})
                     value = facts.get('value') or {}
                     row = dict(base)
-                    if row['status'] != 'evaluated':
-                        enriched.append(row)
-                        continue
-                    row['features'] = dict(base['features'])
                     flow = flows.get(lane, {}).get(symbol)
                     if flow is not None:
                         row['flow_evidence'] = flow
+                    if row['status'] != 'evaluated':
+                        if profile_handle is not None:
+                            row['profile_evidence'] = {'input_status': 'price_unavailable'}
+                        enriched.append(row)
+                        continue
+                    row['features'] = dict(base['features'])
+                    if flow is not None:
                         for field in ('flow_delta_fraction', 'flow_return_pct'):
                             row['features'].pop(field, None)
                         if flow['status'] == 'evaluated':
@@ -739,12 +760,24 @@ class Research:
                             all(number(value.get(field)) for field in ('vah','val')) and 0 < value['val'] < value['vah']):
                         row['features'].update(profile_vah=value['vah'], profile_val=value['val'])
                         row['profile_evidence']={key:facts.get(key) for key in ('start_ms','end_ms','availability_ms','proof_sha256')}
-                    elif facts:
-                        profile_exclusions[facts.get('reason') or 'profile not frozen before price bar or unusable value bounds'] += 1
+                        row['profile_evidence']['input_status'] = 'qualified'
+                    elif profile_handle is not None:
+                        context = facts.get('input_status', 'unavailable')
+                        if context == 'qualified':
+                            context = 'expired' if type(end) is int and end < row['last_close_ms']-86_400_000 else 'unavailable'
+                        reason = facts.get('reason') or ('profile symbol not requested' if not facts else 'profile not frozen before price bar or unusable value bounds')
+                        row['profile_evidence'] = {'input_status': 'unrequested' if not facts else context, 'reason': reason}
+                        if facts:
+                            profile_exclusions[reason] += 1
                     enriched.append(row)
                 population=rank_population(enriched,eligible_symbols=symbols,lanes=discovery_lanes,cutoff_ms=self.cutoff)
                 trace=dict(trace,lane_coverage=population['lane_coverage'],family_coverage=population['family_coverage'])
                 trace['profile_exclusions'] = dict(profile_exclusions)
+                trace['flow_exclusions'] = dict(Counter(
+                    row['flow_evidence']['reason'] for row in population['rows']
+                    if (row.get('flow_evidence') or {}).get('status') == 'unavailable'
+                ))
+                trace['enrichment_input_coverage'] = input_coverage(population['rows'])
                 trace['targeted_flow_lanes'] = sorted(flows)
                 dependencies = [handle, *key[2]]
                 if profile_handle is not None:
@@ -2240,7 +2273,9 @@ class Research:
         sym=self.evidence.scope([symbol])[0]
         got=self.evidence.get(sym,lane)
         if got.get('status')!='evaluated':raise ValueError(f"history unavailable for {sym} {lane}: {got.get('reason')}")
-        sh=list(supporting_handles or [])
+        requested_handles=list(dict.fromkeys(supporting_handles or []))
+        sh=[]
+        collector_supplements=[]
         mtf={}
         for tf in ('1d','4h','1h','15m'):
             try:
@@ -2257,22 +2292,23 @@ class Research:
         liq_card=None
         pos_card=None
         direct_profiles=[];direct_flow=[]
-        for h_ref in sh:
+        for h_ref in requested_handles:
             # Evidence-qualified dossiers: an unloadable supporting handle is a hard error, never silently dropped.
             loaded=self.store.load(h_ref)
             prov=loaded.get('provenance') or {}
+            if (prov.get('run_id')!=self.run_id or prov.get('manifest_sha256')!=self.evidence.manifest_sha
+                    or prov.get('cutoff_ms')!=self.cutoff):
+                raise ValueError('dossier reference outside current run')
             t_name=prov.get('tool')
             rows_h=loaded.get('rows') or []
             match_row=next((r for r in rows_h if isinstance(r,dict) and r.get('symbol')==sym),None)
-            if t_name in collector.TOOLS and match_row:
-                if prov.get('run_id')!=self.run_id or prov.get('manifest_sha256')!=self.evidence.manifest_sha or prov.get('cutoff_ms')!=self.cutoff:
-                    raise ValueError('collector dossier reference outside current run')
-                direct_flow.append(dict(handle=h_ref,source_class='collector_binance_usdm_aggtrade',status=collector.SUPPORT_ONLY,
-                    quality=match_row.get('quality'),window=prov.get('arguments'),summary={k:match_row.get(k) for k in ('buy_units','sell_units','delta_units','delta_fraction','grid','observed_minutes','expected_minutes','vwap_price_display')}))
-                if match_row.get('profile_available'):
-                    direct_profiles.append(dict(handle=h_ref,source_class='collector_binance_usdm_aggtrade',status=collector.SUPPORT_ONLY,
-                        quality=match_row.get('quality'),window=prov.get('arguments'),summary=match_row.get('profile_prices_display'),method=(match_row.get('profile') or {}).get('method')))
-            elif t_name=='native_l2_depth' and match_row and match_row.get('depth_status')=='measured':
+            if t_name in collector.TOOLS or prov.get('collector_dependency') is True:
+                # Keep the source separately inspectable; none of its values or
+                # dependencies enter the independently calculated native card.
+                collector_supplements.append(h_ref)
+                continue
+            sh.append(h_ref)
+            if t_name=='native_l2_depth' and match_row and match_row.get('depth_status')=='measured':
                 tiers=match_row.get('tiers') or []
                 ee_n=match_row.get('executionEstimate') if isinstance(match_row.get('executionEstimate'),dict) else {}
                 t_sel={}
@@ -2365,6 +2401,8 @@ class Research:
             supporting_handles=sh,slippage_summary=slippage_sum,funding_summary=funding_sum,
             multi_timeframe_summary=mtf,outstanding_questions=oqs,vp_bins=vp_bins,delta_window=delta_window,
         )
+        if collector_supplements:
+            dossier['limitations'].append('Collector observations are separate source artifacts. They do not contribute to the dossier calculations.')
         # Attach real, populated 10-group microstructure_card
         dossier['microstructure_card']=build_microstructure_card(
             candidate_id=f"{sym}_{lane}",
@@ -2379,5 +2417,6 @@ class Research:
             unresolved_questions=oqs,
             supporting_handles=sh,
         )
-        obj=self.store.put([{'symbol':sym,'status':'evaluated',**dossier}],self.provenance('candidate_dossier',symbol=sym,lane=lane,supporting_handles=sh))
-        return {'handle':obj['handle'],'symbol':sym,'lane':lane,'dossier':dossier,'provenance':obj['provenance']}
+        supplement_provenance={'collector_supplement_handles':collector_supplements} if collector_supplements else {}
+        obj=self.store.put([{'symbol':sym,'status':'evaluated',**dossier}],self.provenance('candidate_dossier',symbol=sym,lane=lane,supporting_handles=sh,**supplement_provenance))
+        return {'handle':obj['handle'],'symbol':sym,'lane':lane,'dossier':dossier,'provenance':obj['provenance'],**supplement_provenance}

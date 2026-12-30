@@ -41,6 +41,11 @@ def normalize(method,args):
     return a
 
 
+def validate_artifact_view(args):
+    if args.get('full') is True and any(k in args for k in ('symbol', 'fields')):
+        raise ValueError('full cannot be combined with projection; omit full for symbol/fields or omit symbol/fields for the complete artifact')
+
+
 def schema_for(method):
     out=deepcopy(SCHEMAS[method])
     for k,v in out['properties'].items():
@@ -50,5 +55,9 @@ def schema_for(method):
         out['properties']['handle_id']={**out['properties']['handle_id'],'description':'Original 32-hex evidence handle. Legacy handle accepted as alias; do not supply conflicting values.'}
     if method in ('artifact','artifact_unqualified'):
         out['properties']['fields']={**out['properties']['fields'],'description':'Exact original paths, or paths relative to each matching symbol object. Original array indices retained.'}
-        out['properties']['full']={**out['properties']['full'],'description':'Explicit opt-in to complete source; omit for compact view.'}
+        out['properties']['full']={**out['properties']['full'],'description':'Opt in to the complete source. With full=true, omit symbol and fields.'}
+        out.update({
+            'if': {'properties': {'full': {'const': True}}, 'required': ['full']},
+            'then': {'not': {'anyOf': [{'required': ['symbol']}, {'required': ['fields']}]}},
+        })
     return out

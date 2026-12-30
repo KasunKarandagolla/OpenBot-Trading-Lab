@@ -43,15 +43,28 @@ _POST_SCAN_RES: Sequence[Tuple[str, re.Pattern[str]]] = (
     ('authorization_header', re.compile(r'(?i)authorization["\']?\s*[:=]\s*["\']?(?:bearer|basic|token)\s+(?!\[REDACTED\])[^\s"\',;&}#\])]{8,}')),
     ('sensitive_header_or_key', re.compile(r'(?i)(?:x[-_]mbx[-_]apikey|x[-_]openbot[-_]signature|webhook[_-]?secret|private[_-]?key|api[_-]?key)["\']?\s*[:=]\s*["\']?(?!\[REDACTED\]|null|false|true)[^\s"\',;&}#\])]{8,}')),
 )
+_PRIVATE_LOCATION = re.compile(
+    r'''(?ix)(?:https?://[^/\s"']+/v1/webhooks/|(?<![\w])(?:[a-z]:(?:\\+|/)|\\{2,}|/(?:home|Users|mnt|var|private|tmp|opt)/))[^\r\n"'<>|]*'''
+)
 
 
 def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _strip_export_locations(value):
+    if isinstance(value, str):
+        return _PRIVATE_LOCATION.sub('[PRIVATE_LOCATION]', value)
+    if isinstance(value, dict):
+        return {_strip_export_locations(key): _strip_export_locations(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_strip_export_locations(item) for item in value]
+    return value
+
+
 def _redact_json_bytes(obj: Any, literals: Sequence[str], *, indent: Optional[int] = None,
                        include_measured_token_counts: bool = False) -> bytes:
-    cleaned = log_mod.redact_value(obj, _literals=literals)
+    cleaned = _strip_export_locations(log_mod.redact_value(obj, _literals=literals))
     if include_measured_token_counts:
         # Only the exporter-built accounting summary can restore these
         # numeric counters. Host packets and arbitrary token fields stay redacted.
@@ -69,7 +82,16 @@ def _redact_json_bytes(obj: Any, literals: Sequence[str], *, indent: Optional[in
 
 
 def _redact_text_bytes(raw_text: str, literals: Sequence[str]) -> bytes:
-    return log_mod._redact_string(raw_text, literals).encode('utf-8')
+    cleaned = []
+    for line in raw_text.splitlines(keepends=True):
+        try:
+            value = json.loads(line)
+        except ValueError:
+            cleaned.append(_strip_export_locations(log_mod._redact_string(line, literals)))
+        else:
+            cleaned.append(_redact_json_bytes(value, literals).decode('utf-8').rstrip('\n')
+                           + ('\n' if line.endswith('\n') else ''))
+    return ''.join(cleaned).encode('utf-8')
 
 
 def _scan_bytes_for_leaks(data: bytes, literals: Sequence[str]) -> List[str]:

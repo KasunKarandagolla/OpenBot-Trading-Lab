@@ -26,12 +26,12 @@ import intelligence_state as ist
 import market_cache as mc
 from active_research_lock import acquire_lease, verify_lease, renew_lease, release_lease, inspect_lease
 
-VERSION='1.4.0-rc7-dev11'  # Runtime version
-RELEASE_ID='1.4.0-rc7-dev11'  # Upgraded C01-C05 Architecture D release identity
+VERSION='1.4.0-rc7-dev12'  # Runtime version
+RELEASE_ID='1.4.0-rc7-dev12'  # Upgraded C01-C05 Architecture D release identity
 _ROOT_DIR=Path(__file__).resolve().parents[1]
 # Immutable install nests runtime under <root>/releases/<version>; legacy layouts differ.
 _SETTINGS_ROOT=_ROOT_DIR.parent.parent if _ROOT_DIR.parent.name=='releases' else _ROOT_DIR
-DEFAULT_SETTINGS=_SETTINGS_ROOT/'settings.1.4.0-rc7-dev11.json'
+DEFAULT_SETTINGS=_SETTINGS_ROOT/'settings.1.4.0-rc7-dev12.json'
 RUN_RE=re.compile(r'^research-[0-9]{8}T[0-9]{6}Z-[a-f0-9]{8}$')
 
 def now_ms():return int(time.time()*1000)
@@ -795,10 +795,19 @@ def finish(s,run_id,partial=False,degraded=False,*,release_lease_on_finish=None,
             # v1.3: evidence-qualified dossier transfer gate (declared dossiers only).
             if any(isinstance(it,dict) and it.get('dossier_handles') is not None for tier in ('priority','reserve') for it in (ho_obj.get(tier) or ())):
                 from c03_dossier import qualify_candidate_dossiers
+                from c04_context import EvidenceReader
                 def _load_result(h):
                     return read(out/'results'/(h+'.json'))
-                qualified_dossiers=qualify_candidate_dossiers(ho_obj,_load_result,expected_cutoff_ms=st['cutoff_ms'])
-                handover_info={**(handover_info or {}),'qualified_dossiers':[{'handle':q['handle'],'opportunity_id':q['opportunity_id'],'symbol':q['symbol'],'lane':q['lane']} for q in qualified_dossiers]}
+                declared_dossiers=qualify_candidate_dossiers(ho_obj,_load_result,expected_cutoff_ms=st['cutoff_ms'])
+                staged=(ist.load_staging_registry(out/'evidence_staging_registry.json') or {}).get('entries', {})
+                dossier_reader=EvidenceReader(staged, Path(s['runs_dir']).resolve(), now_ms())
+                checked=[]
+                for dossier in declared_dossiers:
+                    source=dossier_reader.inspect(dossier['handle'])
+                    checked.append({**{k:dossier[k] for k in ('handle','opportunity_id','symbol','lane')},
+                                    'qualified':source['eligible'],'source_status':source['status']})
+                handover_info={**(handover_info or {}), 'dossier_declarations':checked,
+                               'qualified_dossiers':[item for item in checked if item['qualified']]}
         if use_v2:
             st_dir=_state_dir(s)
             # Collect ALL consumed inputs for immutable evidence_snapshot.sqlite (Finding 4)

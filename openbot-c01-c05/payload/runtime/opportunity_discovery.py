@@ -282,7 +282,20 @@ def collector_window_facts(card, *, mode=None, observation_cutoff_ms=None, decis
             card.get("quality") in ("partial", "missing", "unavailable", "unknown", "stale", "evicted", "quarantined") or
             card.get("multipart_complete") is False or
             card.get("partial_reasons") or card.get("cross_boot_overlap") or card.get("gaps_in_window")):
-        return {"status": "unavailable", **timing, "reason": card.get("reason") or "window is incomplete or unqualified"}
+        quality = card.get("quality")
+        if quality in ("stale", "evicted"):
+            input_status = "expired"
+        elif card.get("status") == "evaluated" and card.get("source_class") != "collector_v4_binance_usdm_aggtrade":
+            input_status = "unsupported"
+        elif quality not in ("unavailable", "missing", None) and (
+            quality == "partial" or card.get("partial_reasons") or card.get("gaps_in_window")
+            or card.get("multipart_complete") is False
+        ):
+            input_status = "partial"
+        else:
+            input_status = "unavailable"
+        return {"status": "unavailable", "input_status": input_status, **timing,
+                "reason": card.get("reason") or "window is incomplete or unqualified"}
     if mode not in (None, "archive_reconstruction", "strict_asof", "live_closed"):
         raise ValueError("unknown Collector V4 evidence mode")
     start, end = timing["start_ms"], timing["end_ms"]
@@ -314,12 +327,12 @@ def collector_window_facts(card, *, mode=None, observation_cutoff_ms=None, decis
         ):
             reason = "evidence became available after live decision"
     if reason:
-        return {"status": "unavailable", **timing, "reason": reason}
+        return {"status": "unavailable", "input_status": "unavailable", **timing, "reason": reason}
     delta = card.get("delta_fraction")
     first, last = card.get("first_open_display"), card.get("last_close_display")
     displacement = ratio(last, first)
     return {
-        "status": "evaluated", **timing,
+        "status": "evaluated", "input_status": "qualified", **timing,
         "delta_fraction": ratio(*delta) if isinstance(delta, (list, tuple)) and len(delta) == 2 else None,
         "return_pct": 100 * (displacement - 1) if displacement is not None else None,
         "executed_vwap_price": card.get("vwap_price_display"),

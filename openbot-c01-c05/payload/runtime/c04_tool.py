@@ -15,7 +15,7 @@ from c04_context import EvidenceReader, read_json, parse_json, _case_path
 from c04_frozen import FrozenSnapshot
 from c04_offline import write_bundle, dump
 from c04_workspace import C04Workspace
-from c04_tool_schema import schema_for,normalize,SCHEMAS
+from c04_tool_schema import schema_for,normalize,SCHEMAS,validate_artifact_view
 from c04_handover import compact_receipt
 
 TOOL_SPECS = [
@@ -608,6 +608,8 @@ def main(argv=None):
     setup_started = time.monotonic()
     setup_ms = None
     try:
+        if tool_label in ('artifact', 'artifact_unqualified'):
+            validate_artifact_view(args)
         ws, snap = _build_workspace(cfg)
         setup_ms = round((time.monotonic() - setup_started) * 1000, 2)
         if a.cmd == 'call':

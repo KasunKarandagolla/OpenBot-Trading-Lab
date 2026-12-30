@@ -1255,17 +1255,24 @@ class SharedEvidenceHub:
         obs = int(observation_ms) if observation_ms is not None else (int(ev) if type(ev) is int and ev > 0 else now)
         avail = int(available_ms) if available_ms is not None else now
         tmeta = se.timing(obs, avail, decision_ms=avail, now_ms=avail)
+        if not isinstance(book, dict):
+            return
+        lineage = source_lineage or {'source': 'native_public_orderbook', 'symbol': symbol}
+        if lineage.get('symbol') != symbol:
+            return
         with self._lock:
             existing = self._l2_books.get(symbol)
-            if existing is not None and obs < int(existing['observation_end_ms']):
+            if existing is not None and (obs, avail) < (existing['observation_end_ms'], existing['available_ms']):
                 return
             self._l2_books[symbol] = {
                 'book': copy.deepcopy(book),
+                'observation_sha256': _readiness_plan_digest({'book': book, 'observation_ms': obs,
+                                                             'available_ms': avail, 'source_lineage': lineage}),
                 'observation_end_ms': obs,
                 'available_ms': avail,
                 'delivery_latency_ms': tmeta['delivery_latency_ms'],
                 'clock_inconsistent': tmeta['clock_inconsistent'],
-                'source_lineage': copy.deepcopy(source_lineage or {'source': 'native_public_orderbook', 'symbol': symbol}),
+                'source_lineage': copy.deepcopy(lineage),
             }
 
     def _replace_funding_info(self, intervals: Dict[str, int], fetched_ms: int, *, ttl_ms: int) -> bool:
@@ -2230,7 +2237,8 @@ class SharedEvidenceHub:
             obs = int(ev) if type(ev) is int and ev > 0 else avail
             self.ingest_l2_book(
                 symbol, book, observation_ms=obs, available_ms=avail,
-                source_lineage={'source': 'binance_fapi_rest', 'path': '/fapi/v1/depth', 'limit': int(limit), 'symbol': symbol},
+                source_lineage={'source': 'binance_fapi_rest', 'path': '/fapi/v1/depth', 'limit': int(limit), 'symbol': symbol,
+                                'timestamp_basis': 'exchange_event' if type(ev) is int and ev > 0 else 'receipt_only'},
             )
             self._sync_native_bandwidth(ts_ms=avail, note=f'c05_l2_{symbol}')
             return book
@@ -2827,6 +2835,7 @@ class V2MetricView:
                 'value': str(val), 'event_ms': obs, 'available_ms': avail,
                 'delivery_latency_ms': tm['delivery_latency_ms'],
                 'window_ms': rec.get('window_ms'), 'lane': rec.get('lane'),
+                'source_lineage': rec.get('source_lineage'), 'quality': rec.get('quality'),
             }
         if cap.startswith('bar.'):
             lane = m.get('lane') or '1m'
@@ -2845,7 +2854,8 @@ class V2MetricView:
                     name = cap[4:]
                     bmap = {'open': 'o', 'high': 'h', 'low': 'l', 'close': 'c', 'quote_volume': 'qv', 'base_volume': 'v', 'trade_count': 'tc'}
                     if name in bmap and bar.get(bmap[name]) is not None:
-                        return {'value': str(bar[bmap[name]]), 'event_ms': obs, 'available_ms': avail, 'delivery_latency_ms': tm['delivery_latency_ms']}
+                        return {'value': str(bar[bmap[name]]), 'event_ms': obs, 'available_ms': avail,
+                            'delivery_latency_ms': tm['delivery_latency_ms'], 'source_lineage': bar.get('source_lineage')}
                     if name in ('taker_buy_share', 'taker_delta'):
                         basis = (m.get('params') or {}).get('basis', 'quote')
                         tot_k, buy_k = ('qv', 'tq') if basis == 'quote' else ('v', 'tb')
@@ -2896,7 +2906,8 @@ class V2MetricView:
                             return {
                                 'value': str(val),
                                 'event_ms': obs,
-                                'available_ms': avail,
+                                'available_ms': max(row['available_ms'] for row in seg),
+                                'source_lineage': cur_oi.get('source_lineage'),
                                 'base_event_ms': int(base_oi['observation_end_ms']),
                                 'window_ms_actual': obs - int(base_oi['observation_end_ms']),
                             }
@@ -2956,6 +2967,7 @@ class V2MetricView:
                             'available_ms': int(l2_rec['available_ms']),
                             'delivery_latency_ms': l2_rec.get('delivery_latency_ms'),
                             'source_lineage': l2_rec.get('source_lineage'),
+                            'observation_sha256': l2_rec['observation_sha256'],
                         }
             if self.wp1_view is not None:
                 return self.wp1_view.metric(m, t)
@@ -2988,6 +3000,7 @@ class V2MetricView:
                             'available_ms': int(l2_rec['available_ms']),
                             'delivery_latency_ms': l2_rec.get('delivery_latency_ms'),
                             'source_lineage': l2_rec.get('source_lineage'),
+                            'observation_sha256': l2_rec['observation_sha256'],
                         }
             return None
         if cap in ('snapshot.funding_rate', 'snapshot.funding_rate_bps', 'snapshot.funding_next_ms'):
@@ -3502,72 +3515,191 @@ def _readiness_plan_digest(plan):
     return hashlib.sha256(encoded.encode('utf-8')).hexdigest()
 
 
-def _readiness_record_current(hub, plan, ref, rec, now):
-    """Whether a cited dispatch observation is still the eligible current evidence.
+def _readiness_metric_record(view, plan, metric, now):
+    value = view.metric(metric, now) or {}
+    observed, available = value.get('event_ms'), value.get('available_ms')
+    if sem._num(value.get('value')) is None or not (
+        type(observed) is int and type(available) is int and 0 <= observed <= available <= now
+    ):
+        return None
+    capability = metric['capability']
+    lineage = value.get('source_lineage') or {}
+    if capability in compiler.READINESS_DEPTH_CAPABILITIES:
+        if (lineage.get('symbol') != metric['symbol'] or not value.get('observation_sha256')
+                or lineage.get('source') not in ('binance_fapi_rest', 'native_public_orderbook')
+                or lineage.get('timestamp_basis') == 'receipt_only'):
+            return None
+    if capability.startswith('v4.'):
+        expected_window = metric['params'].get('window_ms')
+        lane, _ = view.hub.resolve_v4_lane_and_window(metric['lane'], capability=capability,
+                                                      default_window_ms=expected_window)
+        if (value.get('window_ms') != expected_window or value.get('lane') != lane
+                or lineage.get('symbol') != metric['symbol'] or lineage.get('source') != 'collector_v4'
+                or value.get('quality') not in ('complete', 'observed_contiguous', 'observed_contiguous_not_reconciled',
+                                               'verified_zero_trade', 'correction')):
+            return None
+    policy = plan.get('entry_policy') or {}
+    policy_ages = {
+        'live.bid': policy.get('max_bbo_age_ms') or 15_000,
+        'live.ask': policy.get('max_bbo_age_ms') or 15_000,
+        'live.spread_bps': policy.get('max_bbo_age_ms') or 15_000,
+        'live.mark': policy.get('max_mark_age_ms') or 60_000,
+        'live.index': policy.get('max_index_age_ms') or policy.get('max_mark_age_ms') or 60_000,
+        'live.last': policy.get('max_tick_age_ms') or 300_000,
+    }
+    age = metric['max_age_ms']
+    maximum = min(age, policy_ages.get(capability, age))
+    if now > observed + maximum:
+        return None
+    record = {
+        'kind': capability, 'symbol': metric['symbol'], 'lane': metric['lane'],
+        'unit': compiler.readiness_metric_unit(metric), 'params': metric['params'],
+        'observed_ms': observed, 'available_ms': available, 'value': value['value'],
+        'valid_until_ms': observed + maximum,
+        'source': value.get('source') or value.get('source_lineage'),
+    }
+    for field in ('observation_sha256', 'base_event_ms', 'window_ms', 'window_ms_actual', 'quality'):
+        if field in value:
+            record[field] = value[field]
+    return record
 
-    Discrete observations (closed bars, bar-derived math, V4 windows, snapshot
-    series) are bound to exact identity: a newer observation supersedes the
-    cited one even when its value happens to match, because temporal context
-    is part of that evidence and no equivalence mechanism exists. Continuously
-    updating `live.*` quotes (and synthetic `plan.*` values, whose event time
-    is the query time) remain the cited evidence only while the current value
-    and source still match inside the cited validity window. Ordered
-    entry-sequence witnesses must match exactly. Anything missing, corrected,
-    superseded or expired fails safe.
-    """
+
+def _readiness_record_current(hub, plan, ref, rec, now):
+    """Verify exact discrete identity and preserve the bounded same-value live quote rule."""
     try:
         if not isinstance(rec, dict) or type(rec.get('valid_until_ms')) is not int or now > rec['valid_until_ms']:
             return False
         if ref == 'entry_sequence':
             current = hub.entry_sequence_status(plan, now)
             return bool(current and current['satisfied'] and current['witnesses'] == rec.get('witnesses'))
-        metric = next(
-            (m for m in (plan.get('metrics') or ())
-             if isinstance(m, dict) and f"metric:{m.get('id')}" == ref),
-            None,
-        )
+        metric = next((m for m in plan.get('metrics') or () if f"metric:{m['id']}" == ref), None)
         if metric is None:
             return False
-        current = V2MetricView(hub).metric(metric, now)
-        if (not current or type(current.get('event_ms')) is not int
-                or current['value'] != rec['value']
-                or (current.get('source') or current.get('source_lineage')) != rec.get('source')):
+        current = _readiness_metric_record(V2MetricView(hub), plan, metric, now)
+        if not current:
             return False
-        if metric['capability'].startswith(('live.', 'plan.')):
-            return current['event_ms'] >= rec['observed_ms']
-        return (current['event_ms'] == rec['observed_ms']
-                and current.get('available_ms') == rec.get('available_ms'))
+        if metric['capability'].startswith('live.'):
+            times = ('observed_ms', 'available_ms', 'valid_until_ms')
+            return (current['observed_ms'] >= rec['observed_ms']
+                    and current['available_ms'] >= rec['available_ms']
+                    and all(current[key] == rec.get(key) for key in current if key not in times))
+        return current == rec
     except (KeyError, TypeError, ValueError, OverflowError):
         return False
 
 
-def _readiness_receipt_evidence_current(hub, plan, receipt, now):
-    """Revalidate every cited record of a stored/generated readiness receipt."""
-    try:
-        return all(
-            _readiness_record_current(hub, plan, ref, rec, now)
-            for condition in (receipt.get('conditions') or {}).values()
-            for ref, rec in ((condition or {}).get('evidence') or {}).items()
-        )
-    except (AttributeError, TypeError, ValueError):
+def _readiness_evidence_ref(leaf):
+    return 'entry_sequence' if leaf['kind'] == 'entry_sequence' else f"metric:{leaf['metric']['id']}"
+
+
+def _readiness_comparison(leaf, record):
+    if not record:
         return False
+    if leaf['kind'] == 'entry_sequence':
+        return bool(record.get('witnesses'))
+    metric = leaf['metric']
+    if (record.get('kind'), record.get('symbol'), record.get('lane'), record.get('params'), record.get('unit')) != (
+        metric['capability'], metric['symbol'], metric['lane'], metric['params'], leaf['unit']
+    ):
+        return False
+    if leaf.get('op'):
+        value = sem._num(record.get('value'))
+        return value is not None and compiler.OPS[leaf['op']](Decimal(str(record['value'])), Decimal(str(leaf['value'])))
+    return True
 
 
-def _active_readiness_ids(store, prec, now, hub=None):
+def _readiness_evidence_path(node, evidence, worker_checks):
+    """Return the first satisfied declared path, keeping qualifications scoped to that path."""
+    kind = node['kind']
+    if kind in ('all', 'any'):
+        matched = []
+        for child in node['conditions']:
+            refs = _readiness_evidence_path(child, evidence, worker_checks)
+            if refs is None:
+                if kind == 'all':
+                    return None
+            elif kind == 'any':
+                return refs
+            else:
+                matched.extend(refs)
+        return matched if kind == 'all' else None
+    ref = _readiness_evidence_ref(node)
+    worker_owned = bool(node.get('recheck'))
+    record = (worker_checks if worker_owned else evidence).get(ref)
+    return [node] if _readiness_comparison(node, record) else None
+
+
+def _readiness_worker_checks(hub, plan, tree, now):
+    """Refresh only explicitly deterministic comparisons, on the already acquired native book."""
+    view = V2MetricView(hub)
+    checks = {}
+    for leaf in compiler.readiness_evidence_leaves(tree):
+        if not leaf.get('recheck'):
+            continue
+        metric = leaf['metric']
+        if metric not in (plan.get('metrics') or ()):
+            continue
+        record = _readiness_metric_record(view, plan, metric, now)
+        if record:
+            checks[_readiness_evidence_ref(leaf)] = record
+    return checks
+
+
+def _readiness_revalidated(hub, plan, receipt, now, *, exact_worker_checks=False):
+    """Return qualified IDs and the fresh observations used by deterministic checks."""
+    if not isinstance(receipt, dict) or receipt.get('evidence_contract_version') != 1:
+        return {}
+    try:
+        requirements = compiler.readiness_requirements(plan)
+        valid = {}
+        for condition_id, condition in receipt['conditions'].items():
+            tree = requirements.get(condition_id)
+            if tree is None:
+                continue
+            evidence = condition['evidence']
+            if not all(_readiness_record_current(hub, plan, ref, rec, now) for ref, rec in evidence.items()):
+                continue
+            # Track exactly the authored branch selected at dispatch.
+            # A refreshed number cannot switch to another qualitative premise.
+            current_checks = _readiness_worker_checks(hub, plan, tree, now)
+            applied_checks = condition['worker_checks_at_confirmation']
+            current_checks = {ref: current_checks[ref] for ref in applied_checks if ref in current_checks}
+            branch = condition['selected_requirements']
+            selected = {}
+            for leaf in branch:
+                ref = _readiness_evidence_ref(leaf)
+                record = (current_checks if leaf.get('recheck') else evidence).get(ref)
+                if not _readiness_comparison(leaf, record):
+                    break
+                selected[ref] = record
+            else:
+                if selected and (not exact_worker_checks or current_checks == applied_checks):
+                    valid[condition_id] = selected
+        return valid
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+        return {}
+
+
+def _readiness_receipt_evidence_current(hub, plan, receipt, now):
+    return set(_readiness_revalidated(hub, plan, receipt, now, exact_worker_checks=True)) == set(receipt['conditions'])
+
+
+def _active_readiness_ids(store, prec, now, hub=None, observation_records=None):
     receipt = store.get_meta(f"readiness_adjudication:{prec['plan_id']}")
     if (
-        not receipt or not receipt['confirmed_ms'] <= now <= receipt['valid_until_ms']
-        or receipt['plan_sha256'] != _readiness_plan_digest(prec['plan'])
-        or receipt['regime_revision'] != store.current_regime_revision()
-        or receipt['cluster_revision'] != store.current_cluster_revision(prec['cluster_id'])
+        not isinstance(receipt, dict) or type(receipt.get('confirmed_ms')) is not int
+        or type(receipt.get('valid_until_ms')) is not int
+        or not receipt['confirmed_ms'] <= now <= receipt['valid_until_ms']
+        or receipt.get('plan_sha256') != _readiness_plan_digest(prec['plan'])
+        or receipt.get('regime_revision') != store.current_regime_revision()
+        or receipt.get('cluster_revision') != store.current_cluster_revision(prec['cluster_id'])
+        or hub is None
     ):
         return ()
-    # Downstream eligibility must not reuse a confirmation whose cited
-    # observations have since been superseded or corrected. Fail safe when
-    # continued validity cannot be established against the live evidence hub.
-    if hub is None or not _readiness_receipt_evidence_current(hub, prec['plan'], receipt, now):
-        return ()
-    return tuple(receipt['conditions'])
+    records = _readiness_revalidated(hub, prec['plan'], receipt, now)
+    if observation_records is not None:
+        observation_records.update(records)
+    return tuple(records)
 
 
 class Tier3ConsultationManager:
@@ -3927,34 +4059,19 @@ class Tier3ConsultationManager:
         if prec['state'] in ACTIVE_PRE_ENTRY_STATES and compiler.readiness_qualitative_ids(plan):
             evidence = {}
             view = V2MetricView(self.hub)
-            for metric in (plan.get('metrics') or ())[:64]:
+            scope = {ref for tree in compiler.readiness_requirements(plan).values()
+                     for leaf in compiler.readiness_evidence_leaves(tree)
+                     if (ref := _readiness_evidence_ref(leaf)) != 'entry_sequence'}
+            for metric in plan.get('metrics') or ():
+                ref = f"metric:{metric['id']}"
+                if ref not in scope:
+                    continue
                 try:
-                    value = view.metric(metric, now_ms) or {}
+                    record = _readiness_metric_record(view, plan, metric, now_ms)
                 except (KeyError, TypeError, ValueError, OverflowError):
                     continue
-                obs, available = value.get('event_ms'), value.get('available_ms')
-                if sem._num(value.get('value')) is None or not (
-                    type(obs) is int and type(available) is int and 0 <= obs <= available <= now_ms
-                ):
-                    continue
-                age_limit = int(metric['max_age_ms'])
-                policy = plan.get('entry_policy') or {}
-                capability = metric['capability']
-                if capability in ('live.bid', 'live.ask', 'live.spread_bps'):
-                    age_limit = min(age_limit, int(policy.get('max_bbo_age_ms') or 15_000))
-                elif capability == 'live.mark':
-                    age_limit = min(age_limit, int(policy.get('max_mark_age_ms') or 60_000))
-                elif capability == 'live.index':
-                    age_limit = min(age_limit, int(policy.get('max_index_age_ms') or policy.get('max_mark_age_ms') or 60_000))
-                elif capability == 'live.last':
-                    age_limit = min(age_limit, int(policy.get('max_tick_age_ms') or 300_000))
-                if now_ms <= obs + age_limit:
-                    evidence[f"metric:{metric['id']}"] = {
-                        'kind': capability, 'symbol': metric['symbol'], 'lane': metric.get('lane'),
-                        'observed_ms': obs, 'available_ms': available, 'value': value['value'],
-                        'valid_until_ms': obs + age_limit,
-                        'source': value.get('source') or value.get('source_lineage'),
-                    }
+                if record:
+                    evidence[ref] = record
             sequence = self.hub.entry_sequence_status(plan, now_ms)
             if sequence and sequence['satisfied']:
                 source = plan['strategy_source']['entry_sequence']
@@ -3969,9 +4086,46 @@ class Tier3ConsultationManager:
             )
         return snapshot
 
+    def _readiness_status(self, plan, current, now):
+        evidence = current.get('readiness_evidence') or {}
+        normal_checkpoint = (self.store.get_meta('application_restrictive_checkpoint') or {}).get('state')
+        details = {}
+        for condition, tree in compiler.readiness_requirements(plan).items():
+            if tree is None:
+                details[condition] = {'status': 'unresolved', 'reason': 'authoritative_C04_evidence_declaration_missing'}
+                continue
+            status = {}
+            for leaf in compiler.readiness_evidence_leaves(tree):
+                ref = _readiness_evidence_ref(leaf)
+                if ref in evidence:
+                    state = 'available' if _readiness_comparison(leaf, evidence[ref]) else 'comparison_failed'
+                elif leaf['kind'] == 'entry_sequence':
+                    state = 'awaiting_sequence'
+                else:
+                    metric = leaf['metric']
+                    capability = metric['capability']
+                    native = self.hub.native_client is not None
+                    budget = self.hub.native_budget_status() or {}
+                    if capability in compiler.READINESS_DEPTH_CAPABILITIES and self.hub.latest_l2_record(
+                        metric['symbol'], now_ms=now, max_age_ms=metric['max_age_ms'],
+                    ):
+                        state = 'insufficient_qualified_depth'
+                    elif capability.startswith('v4.'):
+                        state = 'scheduled' if self.hub.collector_v4_path is not None else 'unavailable'
+                    elif native and (budget.get('degraded') or normal_checkpoint in ('soft_exceeded', 'hard_exceeded')):
+                        state = 'budget_exhausted'
+                    else:
+                        state = 'scheduled' if native else 'unavailable'
+                status[ref] = state
+            available = _readiness_evidence_path(tree, evidence, evidence) is not None
+            details[condition] = {'status': 'available' if available else 'waiting', 'observations': status,
+                                  'requirements': tree}
+        return details
+
+
     def _readiness_receipt(self, prec, plan, snapshot, response, *, now, request_id):
         """Bind the professional judgment to dispatch evidence issued by this host."""
-        authored = compiler.readiness_qualitative_ids(prec['plan'])
+        authored = compiler.readiness_requirements(prec['plan'])
         supplied = response.get('readiness_adjudications', [])
         if not isinstance(supplied, list) or len(supplied) > min(32, len(authored)):
             raise ValueError('invalid readiness adjudication list')
@@ -3983,7 +4137,6 @@ class Tier3ConsultationManager:
                 or type(issued_ms) is not int or not 0 <= issued_ms <= now):
             raise ValueError('readiness evidence belongs to a different plan or decision time')
         evidence = snapshot.get('readiness_evidence') or {}
-        metrics = {f"metric:{metric['id']}": metric for metric in prec['plan'].get('metrics') or ()}
         conditions = {}
         expiry = int(snapshot['deadline_ms'])
         for item in supplied:
@@ -3992,29 +4145,55 @@ class Tier3ConsultationManager:
             condition_id, refs, finding = item['condition_id'], item['evidence_ids'], item['finding']
             if not isinstance(condition_id, str) or condition_id not in authored or condition_id in conditions:
                 raise ValueError('condition_id must be a unique authored qualitative readiness condition')
+            tree = authored[condition_id]
+            if tree is None:
+                raise ValueError(f'{condition_id}: C04 readiness evidence is unresolved; publish an authoritative evidence declaration')
             if not isinstance(finding, str) or not finding.strip() or len(finding) > 1000:
                 raise ValueError('readiness adjudication requires a bounded decision-specific finding')
-            if not isinstance(refs, list) or not 1 <= len(refs) <= 16 or any(not isinstance(ref, str) for ref in refs):
-                raise ValueError('readiness adjudication requires named dispatch evidence')
+            if (not isinstance(refs, list) or len(refs) > 16 or any(not isinstance(ref, str) for ref in refs)
+                    or len(set(refs)) != len(refs)):
+                raise ValueError('readiness adjudication requires unique named dispatch evidence')
+            leaves = list(compiler.readiness_evidence_leaves(tree))
+            allowed_refs = {_readiness_evidence_ref(leaf) for leaf in leaves if not leaf.get('recheck')}
+            worker_refs = {_readiness_evidence_ref(leaf) for leaf in leaves if leaf.get('recheck')}
             records = {}
             for ref in refs:
+                if ref not in allowed_refs:
+                    raise ValueError(f'{condition_id}: {ref} is not authorized qualitative evidence for this requirement')
                 rec = evidence.get(ref)
                 if not rec or now > rec['valid_until_ms']:
                     raise ValueError('cited readiness evidence was absent at dispatch or has expired')
-                if ref == 'entry_sequence':
-                    if not _readiness_record_current(self.hub, prec['plan'], ref, rec, now):
+                if not _readiness_record_current(self.hub, prec['plan'], ref, rec, now):
+                    if ref == 'entry_sequence':
                         raise ValueError('cited entry sequence is no longer the active closed sequence')
-                else:
-                    # A superseded observation (newer timestamp) must not pass
-                    # merely because the spot price stayed inside its band:
-                    # discrete evidence requires exact identity, and live
-                    # evidence requires the cited value to still be current.
-                    if ref not in metrics or not _readiness_record_current(self.hub, prec['plan'], ref, rec, now):
-                        raise ValueError('cited readiness observation is no longer eligible or has been corrected')
-                expiry = min(expiry, rec['valid_until_ms'])
+                    raise ValueError('cited readiness observation is no longer eligible or has been corrected')
+                if not _readiness_record_current(self.hub, plan, ref, rec, now):
+                    raise ValueError('proposed change does not preserve the cited readiness observation')
                 records[ref] = rec
-            conditions[condition_id] = {'finding': finding.strip(), 'evidence': records}
+            dispatch_checks = {ref: evidence[ref] for ref in worker_refs if ref in evidence}
+            path = _readiness_evidence_path(tree, records, dispatch_checks)
+            if path is None:
+                raise ValueError(f'{condition_id}: dispatch evidence does not satisfy the authored readiness requirement')
+            stable = {_readiness_evidence_ref(leaf): records[_readiness_evidence_ref(leaf)]
+                      for leaf in path if not leaf.get('recheck')}
+            # Recheck the selected comparisons, using the record actually
+            # available now rather than prolonging the dispatch observation.
+            worker_now = _readiness_worker_checks(self.hub, plan, tree, now)
+            used_at_dispatch = {}
+            used_at_confirmation = {}
+            for leaf in path:
+                if leaf.get('recheck'):
+                    ref = _readiness_evidence_ref(leaf)
+                    if not _readiness_comparison(leaf, worker_now.get(ref)):
+                        raise ValueError(f'{condition_id}: current book is unavailable, too thin, stale or above the authored cost bound')
+                    used_at_dispatch[ref] = dispatch_checks[ref]
+                    used_at_confirmation[ref] = worker_now[ref]
+            expiry = min([expiry, *(rec['valid_until_ms'] for rec in stable.values())])
+            conditions[condition_id] = {'finding': finding.strip(), 'evidence': stable, 'selected_requirements': path,
+                                        'worker_checks_at_dispatch': used_at_dispatch,
+                                        'worker_checks_at_confirmation': used_at_confirmation}
         return {
+            'evidence_contract_version': 1,
             'conditions': conditions, 'request_id': request_id,
             'source_plan_id': prec['plan_id'], 'source_plan_revision': prec['plan_revision'],
             'confirmed_ms': now, 'valid_until_ms': expiry, 'plan_sha256': _readiness_plan_digest(plan),
@@ -4177,7 +4356,12 @@ class Tier3ConsultationManager:
                             'reason': 'cited readiness observation superseded before confirmation commit'},
                             'execution_authorized': False}
                 if receipt and current['state'] in ('ARMED', 'CONDITION_SATISFIED', 'ENTRY_ELIGIBLE', 'SIM_ORDER_SUBMITTED'):
-                    self.store.set_meta(f'readiness_adjudication:{plan_id}', receipt, ts_ms=now)
+                    receipt_key = f'readiness_adjudication:{plan_id}'
+                    previous = self.store.get_meta(receipt_key) or {}
+                    if request_id is not None and previous.get('request_id') == request_id:
+                        return {'applied': False, 'validation': {'status': 'duplicate_readiness_reply'},
+                                'execution_authorized': False}
+                    self.store.set_meta(receipt_key, receipt, ts_ms=now)
                 self.store.record_event_idempotent(
                     f't3conf:{plan_id}:{prec["plan_revision"]}:{now}', 'QUALITATIVE_CONFIRMED',
                     plan_id=plan_id, payload={'verdict': response.get('verdict'), 'reason': response.get('reason'),
@@ -4200,10 +4384,17 @@ class Tier3ConsultationManager:
                 return {'applied': False, 'validation': {'status': 'immutable_disposition_use_transition'},
                         'execution_authorized': False}
             has_open = self.store.get_open_position(plan_id) is not None
+            revision_receipt = None
+            if not has_open and 'readiness_adjudications' in response:
+                try:
+                    revision_receipt = self._readiness_receipt(prec, merged_plan, snapshot, response, now=now, request_id=request_id)
+                except ValueError as exc:
+                    return {'applied': False, 'validation': {'status': 'invalid_readiness_adjudication', 'reason': str(exc)},
+                            'execution_authorized': False}
             val_res = compiler.validate_plan_v2(
                 merged_plan, bundle_id=prec['bundle_id'], decision_ms=now, now_ms=now,
                 has_open_position=has_open, direction=prec.get('direction'),
-                confirmed_source_ids=_active_readiness_ids(self.store, prec, now, hub=self.hub),
+                confirmed_source_ids=(revision_receipt or {}).get('conditions', ()),
             )
             if not val_res['valid']:
                 return {
@@ -4238,15 +4429,25 @@ class Tier3ConsultationManager:
                         'execution_context': exec_ctx,
                         'execution_authorized': False,
                     }
-            # Deterministic runtime independently evaluates risk-reduction; LLM is_protective cannot bypass!
-            updated = self.store.revise_plan_in_place(
-                plan_id, expected_revision=snapshot['plan_revision'],
-                updates=updates,
-                reason=response.get('reason') or 'tier3_revision',
-                is_protective=False,
-                max_cluster_risk_usd=(self.portfolio.max_cluster_risk_usd if self.portfolio is not None else None),
-                ts_ms=now,
-            )
+            # Revision and replacement receipt commit under the same plan CAS.
+            with self.store.atomic():
+                if revision_receipt is not None and (
+                    revision_receipt['regime_revision'] != self.store.current_regime_revision()
+                    or revision_receipt['cluster_revision'] != self.store.current_cluster_revision(prec['cluster_id'])
+                    or not _readiness_receipt_evidence_current(self.hub, merged_plan, revision_receipt, now)
+                ):
+                    return {'applied': False, 'validation': {'status': 'revision_evidence_context_changed'},
+                            'execution_authorized': False}
+                updated = self.store.revise_plan_in_place(
+                    plan_id, expected_revision=snapshot['plan_revision'],
+                    updates=updates,
+                    reason=response.get('reason') or 'tier3_revision',
+                    is_protective=False,
+                    max_cluster_risk_usd=(self.portfolio.max_cluster_risk_usd if self.portfolio is not None else None),
+                    ts_ms=now,
+                )
+                if revision_receipt is not None:
+                    self.store.set_meta(f'readiness_adjudication:{plan_id}', revision_receipt, ts_ms=now)
             # Keep working_order limit synced when an explicit repricing revision updates the resting limit price.
             if exec_ctx == 'repricing_working_order' and isinstance(wo_cur, dict):
                 new_lim = sem.resting_price(merged_plan, prec['direction'] or 'long')
@@ -4467,9 +4668,26 @@ class Tier3ConsultationManager:
             )
             return {'applied': True, 'action': 'cancel', 'state': updated['state'], 'execution_authorized': False}
         if action == 'request_evidence':
+            requested_metrics = response.get('metric_ids', [])
+            definitions = compiler.readiness_metric_specifications(prec['plan'])
+            if (not isinstance(requested_metrics, list) or len(requested_metrics) > 16
+                    or any(not isinstance(ref, str) or ref not in definitions for ref in requested_metrics)):
+                return {'applied': False, 'validation': {'status': 'unsupported_evidence_request',
+                        'reason': 'Use metric_ids declared by the authoritative C04 readiness requirement'},
+                        'execution_authorized': False}
             for sym in response.get('symbols') or ():
                 self.hub.add_dependency_symbol(sym)
-            return {'applied': True, 'action': 'request_evidence', 'requested_symbols': list(response.get('symbols') or ()), 'execution_authorized': False}
+            result = {'applied': True, 'action': 'request_evidence',
+                      'requested_symbols': list(response.get('symbols') or ()), 'execution_authorized': False}
+            if requested_metrics:
+                current = self.snapshot_6_fields(prec, price=current_price, now_ms=now)
+                states = self._readiness_status(prec['plan'], current, now)
+                result['requested_metrics'] = {
+                    ref: next((item['observations'][f'metric:{ref}'] for item in states.values()
+                               if f'metric:{ref}' in item.get('observations', {})), 'unavailable')
+                    for ref in requested_metrics
+                }
+            return result
         if action == 'shadow_manage_action':
             pos = self.store.get_open_position(plan_id)
             if pos is None:
@@ -4669,6 +4887,17 @@ class Tier3ConsultationManager:
                 'execution_authorized': False,
             }
 
+        snap = self.snapshot_6_fields(prec, price=price, data_freshness_ok=True, now_ms=now)
+        plan_obj = prec['plan'] or {}
+        requirements = self._readiness_status(plan_obj, snap, now) if prec['state'] in ACTIVE_PRE_ENTRY_STATES else {}
+        promotion_review = reason in ('monitor_only_promotion_review', 'monitor_only_entry_sequence_completed',
+                                      'readiness_evidence_renewal')
+        if promotion_review and not compiler.readiness_path_available(
+            plan_obj, (condition for condition, item in requirements.items() if item['status'] == 'available')
+        ):
+            return {'ready': False, 'status': 'readiness_evidence_pending', 'requirements': requirements,
+                    'diagnostics': compiler.readiness_diagnostics(plan_obj), 'execution_authorized': False}
+
         resv = self.store.reserve_consultation_budget(
             priority=prio, plan_id=plan_id, est_tokens=est_tokens, est_usd=est_usd,
             max_tokens_24h=self.max_tokens_24h, max_usd_24h=self.max_usd_24h,
@@ -4678,9 +4907,7 @@ class Tier3ConsultationManager:
             fb = self._execute_fallback(prec, price=price, reason=resv['reason'], now_ms=now)
             return {'ready': False, 'status': 'budget_fallback', 'budget': resv, 'fallback': fb, 'execution_authorized': False}
         fresh = fresh_eval['freshness']
-        snap = self.snapshot_6_fields(prec, price=price, data_freshness_ok=True, now_ms=now)
         # WP5 5.08: Compact yet decision-complete consultation packet (thesis, metrics, benchmarks, authority)
-        plan_obj = prec['plan'] or {}
         eval_metrics = {}
         try:
             mv = V2MetricView(self.hub)
@@ -4746,10 +4973,12 @@ class Tier3ConsultationManager:
             entry_sequence = self.hub.entry_sequence_status(plan_obj, now)
             if entry_sequence is not None:
                 packet['entry_sequence_status'] = entry_sequence
+            packet['decision_authority']['readiness_diagnostics'] = compiler.readiness_diagnostics(plan_obj)
             if 'readiness_evidence' in snap:
                 packet['decision_authority']['readiness_adjudications'] = {
-                    'condition_ids': sorted(compiler.readiness_qualitative_ids(plan_obj)),
+                    'condition_ids': sorted(requirements),
                     'evidence_ids': sorted(snap['readiness_evidence']),
+                    'requirements': requirements,
                     'fields': ['condition_id', 'evidence_ids', 'finding'],
                 }
         return {
@@ -6220,7 +6449,8 @@ class Tier1Worker:
                     self.store.set_meta(wo_flag_key, wo_flag, ts_ms=now)
                 # Pause once on a mandatory gate loss. On recovery, ignore
                 # bars printed during the paused interval, including across restart.
-                guarded_plan = sequence_status is not None or source_invalidation or typed_conditions.get('readiness') is not None
+                guarded_plan = (sequence_status is not None or source_invalidation or typed_conditions.get('readiness') is not None
+                                or compiler.readiness_obligations_unresolved(plan))
                 gate_was_blocked = bool(wo_flag.get('strategy_gate_blocked'))
                 if guarded_plan and not entry_gates_ok and not gate_was_blocked:
                     wo_flag['strategy_gate_blocked'] = True
@@ -6625,20 +6855,17 @@ class Tier1Worker:
                         if price is None:
                             actions.append({'plan_id': prec['plan_id'], 'symbol': prec['symbol'], 'action': 'entry_blocked_stale_price', 'reason': 'market_entry_requires_fresh_price'})
                             continue
-                        resv = self.portfolio.try_reserve_for_entry(prec, ts_ms=now)
-                        if not resv['reserved']:
-                            actions.append({'plan_id': prec['plan_id'], 'action': 'entry_blocked_capacity', 'reason': resv['reason']})
-                            continue
                         fees_m = sem.resolve_plan_fee_and_slippage(plan)
                         tk_m = self.hub.latest_tick(prec['symbol']) or {}
                         quote_age = self._executable_bbo_age(tk_m, now)
                         max_quote_age = ep.get('max_bbo_age_ms')
                         max_quote_age = max_quote_age if type(max_quote_age) is int and max_quote_age >= 0 else 15_000
                         bbo_m_ok = quote_age is not None and quote_age <= max_quote_age
+                        fill_book = self.hub.latest_l2_record(prec['symbol'], now_ms=now, max_age_ms=15_000)
                         mres = shadow_mod.compute_market_fill_price(
                             direction=prec['direction'] or 'long', is_entry=True, reference_price=price,
                             notional_usd=notional,
-                            l2_book=self.hub.latest_l2(prec['symbol'], now_ms=now, max_age_ms=15_000),
+                            l2_book=fill_book['book'] if fill_book else None,
                             symbol=prec['symbol'],
                             synthetic_slippage_bps=fees_m['synthetic_slippage_bps'],
                             best_bid=(float(tk_m['bid']) if bbo_m_ok else None),
@@ -6653,11 +6880,25 @@ class Tier1Worker:
                         if current['plan_revision'] != prec['plan_revision']:
                             actions.append({'plan_id': prec['plan_id'], 'action': 'FILL_BLOCKED_PLAN_CHANGED'})
                             continue
-                        if compiler.readiness_qualitative_ids(plan):
+                        fill_readiness = {}
+                        if compiler.readiness_qualitative_ids(plan) or compiler.readiness_obligations_unresolved(plan):
                             metrics = {metric['id']: metric for metric in plan.get('metrics') or ()}
-                            active_ids = _active_readiness_ids(self.store, current, now, hub=self.hub)
+                            active_ids = _active_readiness_ids(self.store, current, now, hub=self.hub,
+                                                               observation_records=fill_readiness)
                             if not compiler.readiness_preserved(plan, metrics, active_ids):
                                 actions.append({'plan_id': prec['plan_id'], 'action': 'FILL_BLOCKED_READINESS_EVIDENCE'})
+                                continue
+                            if not is_maker:
+                                book_ids = {record['observation_sha256']
+                                            for records in fill_readiness.values() for record in records.values()
+                                            if record['kind'] in compiler.READINESS_DEPTH_CAPABILITIES}
+                                if book_ids and (not fill_book or book_ids != {fill_book['observation_sha256']}):
+                                    actions.append({'plan_id': prec['plan_id'], 'action': 'FILL_BLOCKED_BOOK_CHANGED'})
+                                    continue
+                        if not is_maker:
+                            resv = self.portfolio.try_reserve_for_entry(current, ts_ms=now)
+                            if not resv['reserved']:
+                                actions.append({'plan_id': prec['plan_id'], 'action': 'entry_blocked_capacity', 'reason': resv['reason']})
                                 continue
                         filled = self.shadow.open_or_fill_position(
                             plan_id=prec['plan_id'], event_id=fill_event_id,
@@ -6667,6 +6908,11 @@ class Tier1Worker:
                             slippage_model=sl_model, slippage_bps=sl_bps, fill_confidence=f_conf,
                             require_active_reservation=True, ts_ms=now,
                         )
+                        if fill_readiness:
+                            self.store.record_event_idempotent(
+                                f'{fill_event_id}:readiness', 'SHADOW_FILL_READINESS', plan_id=prec['plan_id'],
+                                payload={'readiness_observations': fill_readiness}, ts_ms=now,
+                            )
                     actions.append({'plan_id': prec['plan_id'], 'action': 'SIM_FILL', 'result': filled})
 
         if prot_health_map:

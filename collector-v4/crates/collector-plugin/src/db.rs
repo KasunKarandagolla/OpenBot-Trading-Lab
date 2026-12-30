@@ -252,9 +252,13 @@ impl PluginDb {
         detail: Option<&str>,
         now_ms: u64,
     ) -> Result<()> {
+        // A pull summary can be processed after the profile frames that fill its gap.
+        let resolved = lane == "profile"
+            && matches!(reason, "not_received" | "budget_deferred" | "server_unavailable" | "evicted_mid_pack")
+            && profile_transport_covers(&self.conn, shard, start_ms as i64, end_ms as i64)?;
         self.conn.execute(
             "INSERT OR IGNORE INTO gaps(shard, lane, start_ms, end_ms, reason, detail, recorded_ms, resolved)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)",
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 shard as i64,
                 lane,
@@ -262,7 +266,8 @@ impl PluginDb {
                 end_ms as i64,
                 reason,
                 detail,
-                now_ms as i64
+                now_ms as i64,
+                i64::from(resolved)
             ],
         )?;
         Ok(())
@@ -589,18 +594,18 @@ impl PluginDb {
             ],
         )?;
 
-        // Mark previously recorded missing/deferred gaps that match this window as resolved.
-        tx.execute(
-            "UPDATE gaps SET resolved=1
-             WHERE shard=?1 AND lane=?2 AND start_ms>=?3 AND end_ms<=?4
-               AND reason IN ('not_received','budget_deferred','server_unavailable','evicted_mid_pack')",
-            params![
-                header.shard as i64,
-                &header.lane,
-                header.start_ms as i64,
-                header.end_ms as i64
-            ],
-        )?;
+        // Profile gaps can span several fragments. Reconcile only complete,
+        // same-boot transport coverage and leave source quality untouched.
+        if header.lane == "profile" {
+            resolve_profile_transport_gaps(&tx, header.shard, header.start_ms as i64, header.end_ms as i64)?;
+        } else {
+            tx.execute(
+                "UPDATE gaps SET resolved=1
+                 WHERE shard=?1 AND lane=?2 AND start_ms>=?3 AND end_ms<=?4
+                   AND reason IN ('not_received','budget_deferred','server_unavailable','evicted_mid_pack')",
+                params![header.shard, &header.lane, header.start_ms as i64, header.end_ms as i64],
+            )?;
+        }
 
         // Increment monotonic DB generation.
         let next_gen = tx
@@ -1713,6 +1718,73 @@ fn init_schema(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn resolve_profile_transport_gaps(conn: &Connection, shard: u8, start_ms: i64, end_ms: i64) -> Result<()> {
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT start_ms, end_ms FROM gaps
+         WHERE shard=?1 AND lane='profile' AND resolved=0 AND start_ms<?3 AND end_ms>?2
+           AND reason IN ('not_received','budget_deferred','server_unavailable','evicted_mid_pack')",
+    )?;
+    let gaps = stmt
+        .query_map(params![shard, start_ms, end_ms], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<Vec<(i64, i64)>>>()?;
+    for (start_ms, end_ms) in gaps {
+        if profile_transport_covers(conn, shard, start_ms, end_ms)? {
+            conn.execute(
+                "UPDATE gaps SET resolved=1
+                 WHERE shard=?1 AND lane='profile' AND start_ms=?2 AND end_ms=?3
+                   AND reason IN ('not_received','budget_deferred','server_unavailable','evicted_mid_pack')",
+                params![shard, start_ms, end_ms],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn profile_transport_covers(conn: &Connection, shard: u8, start_ms: i64, end_ms: i64) -> Result<bool> {
+    if start_ms >= end_ms {
+        return Ok(false);
+    }
+    // Each receipt is committed after verification of its compressed segment.
+    // Group all parts at the latest revision and reject conflicting extents.
+    let mut stmt = conn.prepare(
+        "WITH candidates AS (
+            SELECT boot_id, start_ms, end_ms, part, expected_parts,
+                   MAX(revision) OVER (PARTITION BY boot_id, start_ms) AS latest, revision
+            FROM receipts WHERE shard=?1 AND lane='profile' AND start_ms<?3 AND start_ms>=?4
+        )
+        SELECT boot_id, start_ms, MAX(end_ms),
+               MIN(end_ms)=MAX(end_ms) AND MIN(expected_parts)=MAX(expected_parts)
+               AND COUNT(*)=MAX(expected_parts) AND MIN(part)=0 AND MAX(part)=MAX(expected_parts)-1
+        FROM candidates WHERE revision=latest
+        GROUP BY boot_id, start_ms HAVING MAX(end_ms)>?2
+        ORDER BY boot_id, start_ms",
+    )?;
+    let earliest = start_ms.saturating_sub(15 * MINUTE_MS as i64);
+    let mut rows = stmt.query(params![shard, start_ms, end_ms, earliest])?;
+    let mut boot = Vec::<u8>::new();
+    let mut cursor = start_ms;
+    let mut complete = true;
+    while let Some(row) = rows.next()? {
+        let current_boot: Vec<u8> = row.get(0)?;
+        if current_boot != boot {
+            if complete && cursor == end_ms {
+                return Ok(true);
+            }
+            boot = current_boot;
+            cursor = start_ms;
+            complete = true;
+        }
+        let start: i64 = row.get(1)?;
+        let end: i64 = row.get(2)?;
+        let parts_complete: bool = row.get(3)?;
+        if !parts_complete || start.max(start_ms) != cursor || end <= start {
+            complete = false;
+        }
+        cursor = end.min(end_ms);
+    }
+    Ok(complete && cursor == end_ms)
+}
+
 /// Ensure unused import warnings stay silent if `MINUTE_MS` / `WireRecord` referenced by tests.
 #[allow(dead_code)]
 fn _proto_refs(_: WireRecord) -> u64 {
@@ -1776,15 +1848,23 @@ mod daily_quarantine_tests {
         buy: u128,
         sell: u128,
     ) -> Result<(V4SegmentHeader, Vec<u8>)> {
+        make_test_segment_gz(shard, boot_id, "flow", start_ms, 5, 0, 1, revision, buy, sell)
+    }
+
+    fn make_test_segment_gz(
+        shard: u8, boot_id: &str, lane: &str, start_ms: u64, minutes: u16,
+        part: u16, expected_parts: u16, revision: u16, buy: u128, sell: u128,
+    ) -> Result<(V4SegmentHeader, Vec<u8>)> {
         use collector_proto::{format_v4_segment_id, WireRow};
         use flate2::{write::GzEncoder, Compression};
         use std::io::Write;
+        let interval_ms = u64::from(minutes) * MINUTE_MS;
         let rec = WireRecord {
-            interval_ms: 5 * MINUTE_MS,
-            observed_minutes: 5,
+            interval_ms,
+            observed_minutes: minutes.into(),
             profile_available: false,
             row: WireRow {
-                symbol: "BTCUSDT".into(),
+                symbol: if part == 0 { "BTCUSDT" } else { "LINKUSDT" }.into(),
                 minute_ms: start_ms,
                 price_scale: 2,
                 qty_scale: 3,
@@ -1794,7 +1874,7 @@ mod daily_quarantine_tests {
                 low: 9900,
                 close: 10050,
                 open_ms: start_ms,
-                close_ms: start_ms + 5 * MINUTE_MS - 1,
+                close_ms: start_ms + interval_ms - 1,
                 buy,
                 sell,
                 quote: (buy + sell) * 10000,
@@ -1807,30 +1887,30 @@ mod daily_quarantine_tests {
                 off_order_tick_count: 0,
                 metadata_epoch: 1,
                 first_recv_ms: Some(start_ms + 100),
-                last_recv_ms: Some(start_ms + 5 * MINUTE_MS - 10),
+                last_recv_ms: Some(start_ms + interval_ms - 10),
                 verified_zero_activity: false,
             },
-            part: 0,
-            expected_parts: 1,
+            part,
+            expected_parts,
             revision,
-            seal_ms: Some(start_ms + 5 * MINUTE_MS + 100),
+            seal_ms: Some(start_ms + interval_ms + 100),
         };
         let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
         writeln!(enc, "{}", serde_json::to_string(&rec)?)?;
         let gz = enc.finish()?;
         let sha = collector_proto::sha256_hex(&gz);
-        let end_ms = start_ms + 5 * MINUTE_MS;
+        let end_ms = start_ms + interval_ms;
         let hdr = V4SegmentHeader {
-            id: format_v4_segment_id(start_ms, end_ms, boot_id, 0, revision, 1, &sha),
+            id: format_v4_segment_id(start_ms, end_ms, boot_id, part, revision, 1, &sha),
             shard,
             boot_id: boot_id.to_owned(),
-            lane: "flow".into(),
+            lane: lane.into(),
             start_ms,
             end_ms,
-            interval_ms: 5 * MINUTE_MS,
-            symbol_partition: 0,
-            part: 0,
-            expected_parts: 1,
+            interval_ms,
+            symbol_partition: part,
+            part,
+            expected_parts,
             revision,
             seq: 1,
             schema_version: 4,
@@ -1846,6 +1926,47 @@ mod daily_quarantine_tests {
             supersedes_sha256: None,
         };
         Ok((hdr, gz))
+    }
+
+    #[test]
+    fn adaptive_profile_gap_needs_one_complete_receipt_chain() -> Result<()> {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
+        let path = std::env::temp_dir().join(format!("jackal-profile-gap-{}-{nonce}.sqlite", std::process::id()));
+        let boot = "0000000001a2a128dcf600000374dd66";
+        let other = "0000000001a2a125111500000347c79b";
+        let start = 20 * DAY_MS;
+        let at = |minute| start + minute * MINUTE_MS;
+        let mut db = PluginDb::open_writer(&path)?;
+        let unresolved = |db: &PluginDb| -> Result<i64> {
+            Ok(db.conn.query_row("SELECT COUNT(*) FROM gaps WHERE resolved=0", [], |row| row.get(0))?)
+        };
+        let ingest = |db: &mut PluginDb, boot, offset, minutes, part, parts| -> Result<()> {
+            let (header, body) = make_test_segment_gz(1, boot, "profile", at(offset), minutes, part, parts, 0, 500, 400)?;
+            assert_eq!(db.ingest_segment(&header, &body, None, at(20))?, IngestOutcome::Accepted { rows: 1 });
+            Ok(())
+        };
+        db.record_gap(1, "profile", at(0), at(15), "server_unavailable", None, at(1))?;
+        db.record_gap(1, "profile", at(3), at(8), "not_received", None, at(4))?;
+        db.record_gap(1, "profile", at(0), at(15), "corrupt_rejected", None, at(4))?;
+        ingest(&mut db, boot, 0, 3, 0, 1)?;
+        ingest(&mut db, boot, 3, 4, 0, 2)?;
+        ingest(&mut db, boot, 7, 3, 0, 1)?;
+        ingest(&mut db, boot, 10, 4, 0, 1)?;
+        ingest(&mut db, other, 14, 1, 0, 1)?;
+        assert_eq!(unresolved(&db)?, 3, "missing partition and separate boot cannot fill a gap");
+        ingest(&mut db, boot, 3, 4, 1, 2)?;
+        assert_eq!(unresolved(&db)?, 2, "a fully received inner interval recovers independently");
+        ingest(&mut db, boot, 14, 1, 0, 1)?;
+        let residual: Vec<String> = db.conn.prepare("SELECT reason FROM gaps WHERE resolved=0 ORDER BY reason")?
+            .query_map([], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
+        assert_eq!(residual, ["boot_seam", "corrupt_rejected"], "transport recovery must preserve safety gaps");
+        db.record_gap(1, "profile", at(7), at(11), "server_unavailable", None, at(20))?;
+        assert_eq!(unresolved(&db)?, 2, "a delayed pull summary cannot reintroduce the transport gap");
+        db.record_gap(1, "profile", at(14), at(16), "server_unavailable", None, at(20))?;
+        assert_eq!(unresolved(&db)?, 3, "actual uncovered minutes remain unresolved");
+        drop(db);
+        std::fs::remove_file(path)?;
+        Ok(())
     }
 
     #[test]

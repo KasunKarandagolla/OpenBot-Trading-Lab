@@ -20,7 +20,63 @@ def text(v, name):
     return v
 
 
-def validate_condition(node, depth=0, *, allow_clock=True):
+def validate_readiness_evidence(node, depth=0):
+    """Validate the portable shape. C05 checks capability, scope and acquisition semantics."""
+    if depth > 5 or not isinstance(node, dict):
+        raise ValueError('invalid or overly nested readiness evidence')
+    kind = node.get('kind')
+    if kind in ('all', 'any'):
+        children = node.get('conditions')
+        if set(node) != {'kind', 'conditions'} or not isinstance(children, list) or not 1 <= len(children) <= 16:
+            raise ValueError('readiness evidence requires 1?16 children')
+        return sum(validate_readiness_evidence(child, depth + 1) for child in children)
+    if kind == 'entry_sequence' and set(node) == {'kind'}:
+        return 1
+    required = {'kind', 'metric', 'unit'}
+    if kind != 'metric' or not required <= set(node) <= required | {'op', 'value', 'recheck'}:
+        raise ValueError('readiness metric requires metric, unit and optional comparison/recheck')
+    if not isinstance(node['metric'], dict):
+        raise ValueError('readiness evidence metric must be an object')
+    text(node['unit'], 'readiness evidence unit')
+    if ('op' in node) != ('value' in node) or ('op' in node and node['op'] not in OPS):
+        raise ValueError('readiness evidence comparison requires supported op and value')
+    if 'value' in node:
+        number(node['value'], 'readiness evidence threshold')
+    if 'recheck' in node and type(node['recheck']) is not bool:
+        raise ValueError('readiness evidence recheck must be boolean')
+    return 1
+
+
+def validate_obligation_bindings(bindings, obligations, conditions, entry_sequence):
+    """Classify source prose explicitly at C04, by original obligation index."""
+    if bindings is None:
+        return
+    if (not isinstance(bindings, list) or not isinstance(obligations, list)
+            or len(bindings) != len(obligations) or len(bindings) > 32):
+        raise ValueError('c05_obligation_bindings must classify every c05_obligations item in order')
+
+    def readiness_ids(node):
+        kind = (node or {}).get('kind')
+        if kind in ('all', 'any'):
+            return {value for child in node['conditions'] for value in readiness_ids(child)}
+        return {node['id']} if kind == 'qualitative' and 'evidence' in node else set()
+
+    conditions = conditions or {}
+    ids = readiness_ids(conditions.get('readiness'))
+    for item in bindings:
+        kind = item.get('kind') if isinstance(item, dict) else None
+        if kind == 'readiness' and set(item) == {'kind', 'condition_id'} and item['condition_id'] in ids:
+            continue
+        if kind == 'entry_sequence' and set(item) == {'kind'} and entry_sequence is not None:
+            continue
+        if kind in ('invalidation', 'expiry') and set(item) == {'kind'} and conditions.get(kind) is not None:
+            continue
+        if kind == 'context' and set(item) == {'kind'}:
+            continue
+        raise ValueError('c05 obligation must reference a declared readiness, ordered sequence, invalidation, expiry or contextual item')
+
+
+def validate_condition(node, depth=0, *, allow_clock=True, allow_evidence=True):
     if depth>8 or not isinstance(node,dict):
         raise ValueError('invalid or overly nested condition')
     kind=node.get('kind')
@@ -28,7 +84,7 @@ def validate_condition(node, depth=0, *, allow_clock=True):
         children=node.get('conditions')
         if set(node)!={'kind','conditions'} or not isinstance(children,list) or not 1<=len(children)<=32:
             raise ValueError('boolean condition requires 1–32 children')
-        for c in children: validate_condition(c, depth+1,allow_clock=allow_clock)
+        for c in children: validate_condition(c, depth+1,allow_clock=allow_clock,allow_evidence=allow_evidence)
     elif kind=='clock_at_or_after':
         if not allow_clock or set(node)!={'kind','at_ms'}:
             raise ValueError('calendar clock allowed only for wake/expiry, not readiness/invalidation')
@@ -50,8 +106,13 @@ def validate_condition(node, depth=0, *, allow_clock=True):
             if b.get('lane') is not None and b.get('lane') not in LANES:
                 raise ValueError('price predicate binding lane invalid')
     elif kind in ('event_confirmed','qualitative'):
-        if set(node)!={'kind','id','description'}: raise ValueError('condition requires id and description')
+        required = {'kind', 'id', 'description'}
+        optional = {'evidence'} if kind == 'qualitative' and allow_evidence else set()
+        if not required <= set(node) <= required | optional:
+            raise ValueError('condition requires id and description')
         text(node['id'],'id'); text(node['description'],'description')
+        if 'evidence' in node and validate_readiness_evidence(node['evidence']) > 16:
+            raise ValueError('at most 16 observations may support a readiness condition')
     else: raise ValueError(f'unsupported condition kind: {kind}')
 
 

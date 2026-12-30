@@ -9,7 +9,7 @@ import math
 import re
 from c04_context import HANDLE, permitted_evidence_scope
 from c04_scenario_state import contract_blockers, leaves
-from c04_conditions import validate_condition, validate_entry_sequence, ms, text, LANES
+from c04_conditions import validate_condition, validate_entry_sequence, validate_obligation_bindings, ms, text, LANES
 from c04_economics import geometry, number, reference_friction, carry_sensitivity, settlements_for_horizon, adjusted_geometry, slippage_only_adjusted_geometry
 import intelligence_state as ist
 
@@ -589,7 +589,7 @@ def validate_draft(obj, context, *, reader=None, known_prior_ids=(), authorized_
         conditions=o.get('conditions')
         if not isinstance(conditions,dict) or set(conditions)!={'wake','readiness','invalidation','expiry'}:raise ValueError('four distinct condition groups required')
         for k,v in conditions.items():
-            if v is not None:validate_condition(v,allow_clock=k in ('wake','expiry'));_condition_refs(v,hs,reader,blockers)
+            if v is not None:validate_condition(v,allow_clock=k in ('wake','expiry'),allow_evidence=k == 'readiness');_condition_refs(v,hs,reader,blockers)
         if o.get('visual_records') is not None:
             _validate_visual_records(o['visual_records'], symbol, hs, blockers)
             for vr in o['visual_records']:
@@ -611,6 +611,8 @@ def validate_draft(obj, context, *, reader=None, known_prior_ids=(), authorized_
         scenario_contracts=[]
         for s in scenarios:
             sb=contract_blockers(s,symbol=o['symbol'])
+            validate_obligation_bindings(s.get('c05_obligation_bindings'), o.get('c05_obligations'),
+                                         s.get('conditions') or conditions, s.get('entry_sequence'))
             if s.get('conditions') is not None:
                 for k,v in s['conditions'].items():_condition_refs(v,hs,reader,blockers)
             # Explicit scenario-specific professional conditions, not legacy opportunity-level claims.

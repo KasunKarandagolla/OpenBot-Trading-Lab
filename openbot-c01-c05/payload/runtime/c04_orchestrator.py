@@ -14,7 +14,7 @@ import sys
 import time
 import uuid
 
-ORCHESTRATOR_VERSION = '1.4.0-rc7-dev11'
+ORCHESTRATOR_VERSION = '1.4.0-rc7-dev12'
 DEFAULT_RELEASE_DIR = Path(__file__).resolve().parents[1]
 DEFAULT_C04_SKILL_NAME = 'openbot-opportunity-research'
 DEFAULT_C04_SKILL_ID = 'resolve-enabled-skill-by-name-on-current-agent'
@@ -339,8 +339,10 @@ def prepare_c04_session(
         for item in norm_handover.get(tier) or []:
             for h in item.get('dossier_handles') or []:
                 if not reader.inspect(h).get('eligible'):continue
-                single={tier:[dict(item,dossier_handles=[h])]}
-                candidate_dossiers.extend(qualify_candidate_dossiers(single,reader.artifact,expected_cutoff_ms=cutoff_ms))
+                single={'run_id': run_id, tier:[dict(item,dossier_handles=[h])]}
+                candidate_dossiers.extend(qualify_candidate_dossiers(
+                    single, reader.artifact, expected_cutoff_ms=cutoff_ms, reader=reader,
+                ))
     _qualified_oids={d.get('opportunity_id') for d in candidate_dossiers}
     _packet_oids=[]
     _ev_backed=0

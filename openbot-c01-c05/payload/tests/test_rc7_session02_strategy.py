@@ -126,15 +126,19 @@ def _monitor_with_professional_review(tmp_path):
     handover, proposal = _typed_strategy()
     scenario = handover['opportunities'][0]['scenarios'][0]
     readiness = scenario['conditions']['readiness']
+    tick_metric = {
+        'id': 'review_tick', 'symbol': SYMBOL, 'lane': None, 'capability': 'live.last', 'params': {},
+        'max_age_ms': 1_000, 'required': True,
+    }
     scenario['conditions']['readiness'] = {'kind': 'all', 'conditions': [readiness, {
         'kind': 'qualitative', 'id': 'professional_review', 'description': 'Review the retained closes for structural acceptance.',
+        'evidence': {'kind': 'any', 'conditions': [
+            {'kind': 'metric', 'metric': deepcopy(proposal['metrics'][0]), 'unit': 'price'},
+            {'kind': 'metric', 'metric': tick_metric, 'unit': 'price'},
+        ]},
     }]}
     proposal['disposition'] = 'monitor_only'
     proposal['sizing_and_costs']['order_type'] = 'market'
-    proposal['metrics'].append({
-        'id': 'review_tick', 'symbol': SYMBOL, 'lane': None, 'capability': 'live.last', 'params': {},
-        'max_age_ms': 1_000, 'required': False,
-    })
     app = c05_runtime.C05Runtime(tmp_path / 'monitor.sqlite3')
     compiled = accept(app, handover=handover, proposal=proposal)
     assert compiled['status'] == 'consumed', compiled

@@ -196,6 +196,23 @@ class TestWP5Observability(unittest.TestCase):
             self.assertIn('consultations/failures.json', zf.namelist())
 
 
+    def test_dev12_export_masks_private_locations_inside_structured_worker_lines(self):
+        import diagnostic_export
+
+        event = {'event': 'compile_queued', 'created_ms': 1234, 'request_id': 'hreq-fixture', 'nested': {
+            'db_path': r'C:\Users\Fixture Person\private.sqlite',
+            'serialized': json.dumps({'root': r'D:\Workspace\private-copy'}),
+            'url': 'https://example.invalid/v1/webhooks/opaque-route',
+            'endpoint': '/fapi/v1/depth',
+        }}
+        out = diagnostic_export._redact_text_bytes(json.dumps(event) + '\n', ())
+        result = json.loads(out)
+        self.assertEqual(result['created_ms'], 1234)
+        self.assertEqual(result['request_id'], 'hreq-fixture')
+        self.assertEqual(result['nested']['endpoint'], '/fapi/v1/depth')
+        for private in (b'Fixture Person', b'private-copy', b'opaque-route'):
+            self.assertNotIn(private, out)
+
     def test_wp5_5_export_does_not_modify_ledger_or_overwrite_existing_output(self):
         ledger_path = self.td / 'native.json'
         ledger = acq.SharedLedger(ledger_path, run_id='test-run', clock=lambda: 1700000000)
@@ -212,7 +229,7 @@ class TestWP5Observability(unittest.TestCase):
         self.assertEqual(after, before)
         with zipfile.ZipFile(output) as zf:
             summary = json.loads(zf.read('summary.json'))
-            self.assertEqual(summary['release_version'], '1.4.0-rc7-dev11')
+            self.assertEqual(summary['release_version'], '1.4.0-rc7-dev12')
             self.assertIsNotNone(summary['release_manifest_sha256'])
             self.assertEqual(summary['native_ledger_read_only']['sidecar_transfers_included'], 1)
         original_export = output.read_bytes()

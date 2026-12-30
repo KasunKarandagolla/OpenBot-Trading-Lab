@@ -55,7 +55,7 @@ TOOL_EXAMPLES={
     'collector_market':'{"start_ms":1734825600000,"end_ms":1734829200000,"symbols":["BTCUSDT","ETHUSDT"]}',
     'candidate_dossier':'{"symbol":"BTCUSDT","lane":"1h","vp_bins":24,"delta_window":32}',
     'batch_candidate_bundle':'{"symbols":["BTCUSDT","ETHUSDT"],"period":"4h","positioning_limit":48,"include_l2":true,"notionals_usd":[10000,100000],"collector_lane":"profile","collector_start_ms":1734825600000,"collector_end_ms":1734829200000}',
-    'v4_primitives':'{"op":"composite_auction","handles":["<prior-profile-handle>","<next-profile-handle>"],"symbol":"BTCUSDT"}',
+    'v4_primitives':'{"op":"flow_breadth","handle":"<collector flow result handle>"}',
     'opportunity_discovery':'{"preview_per_group":3,"profile_handle":"<frozen-profile-handle>","flow_handles":["<closed-1h-flow-handle>"]}',
     'candidate_correlation_matrix':'{"symbols":["BTCUSDT","ETHUSDT"],"lane":"1h","lookback":48,"min_overlap":16}',
 }
@@ -114,6 +114,11 @@ TOOLS={
 'candidate_dossier':('Build compact native-Python candidate dossier (anchored daily/weekly VWAP, bar-approximated VP, candle taker-delta proxy) for one authorized symbol.',{'type':'object','additionalProperties':False,'required':['symbol'],'properties':{'symbol':{'type':'string'},'lane':{'type':'string','enum':['15m','1h','4h','1d']},'vp_bins':{'type':'integer','minimum':4,'maximum':200},'delta_window':{'type':'integer','minimum':1,'maximum':240},'supporting_handles':{'type':'array','items':{'type':'string'}},'outstanding_questions':{'type':'array','items':{'type':'string'}}}}),
 'render_report':('Write C03_RESEARCH.md and the evidence receipt. Completed independent_discovery requires status=completed, method_or_query, material_findings and current evidence_handles. Bind shortlisted_symbols to comparative_decisions and supply no_investigation_reason when empty. Document a real evidence exception with status=exception and exception_reason. Use {{table:key}} with exact handle columns when useful.',schema(['markdown'],{'markdown':S,'tables':O,'evidence_handles':STRINGS,'specialist_review':{'type':'array','items':O},'independent_discovery':O})),
 }
+
+TOOLS['v4_primitives'][1].update({
+    'if': {'properties': {'op': {'const': 'flow_breadth'}}, 'required': ['op']},
+    'then': {'required': ['handle']},
+})
 
 
 class ValidationError(ValueError):
@@ -174,6 +179,8 @@ def validate_args(spec,args,tool_name=None):
     hint=f" Example: {TOOL_EXAMPLES[tool_name]}" if tool_name in TOOL_EXAMPLES else ''
     if not isinstance(args,dict):raise ValidationError('tool arguments must be an object'+hint)
     missing=sorted(set(spec['required'])-set(args))
+    if tool_name == 'v4_primitives' and args.get('op') == 'flow_breadth' and not args.get('handle'):
+        missing.append('handle')
     extra=sorted(set(args)-set(spec['properties']))
     if missing or extra:
         parts=[]
@@ -241,13 +248,15 @@ def dispatch(research,msg,*,from_cli=False):
     method=msg.get('method');params=msg.get('params') or {}
     if method=='initialize':
         requested=params.get('protocolVersion');version=requested if requested in ('2024-11-05','2025-03-26','2025-06-18') else '2025-03-26'
-        return {'protocolVersion':version,'capabilities':{'tools':{}},'serverInfo':{'name':'openbot-c03','version':'1.4.0-rc7-dev11'}}
+        return {'protocolVersion':version,'capabilities':{'tools':{}},'serverInfo':{'name':'openbot-c03','version':'1.4.0-rc7-dev12'}}
     if method=='ping':return {}
     if method=='tools/list':return {'tools':advertised_tools(novel_python_enabled=getattr(getattr(research, 'runner', None), 'available', False))}
     if method=='tools/call':
         name=params.get('name');args=params.get('arguments',{})
         if name in RETIRED_TOOLS:return {'isError':True,'errorCategory':'validation','content':[{'type':'text','text':f'tool retired: {name} (Basis is permanently excluded from active dependencies)'}]}
-        if name not in TOOLS:return {'isError':True,'errorCategory':'validation','content':[{'type':'text','text':'unknown tool'}]}
+        if name not in TOOLS:
+            hint = ' Use snapshot_table for retained market snapshots.' if name == 'snapshot' else ' See tools/list for supported names.'
+            return {'isError':True,'errorCategory':'validation','content':[{'type':'text','text':'unknown tool.' + hint}]}
         t_start_ms = int(time.time() * 1000)
         t0 = time.monotonic()
         try:

@@ -5,6 +5,7 @@ import sqlite3
 import tempfile
 import unittest
 import zlib
+from contextlib import closing
 from pathlib import Path
 
 import collector_evidence as ce
@@ -269,6 +270,143 @@ class TestCollectorV4Adapter(unittest.TestCase):
             self.assertEqual(row2["present_parts"], 1)
             self.assertEqual(row2["quality"], "partial")
 
+    @staticmethod
+    def _profile_fragment(conn, start, minutes, *, part=0, expected_parts=1, revision=0,
+                          boot=1, quality=1, price_scale=1, observed=None, ingest_delay=150,
+                          receipt=True, units=1):
+        minute = v4.MINUTE_MS
+        duration = minutes * minute
+        end = start + duration
+        boot_id = boot.to_bytes(16, "big")
+        key = f"profile-{boot}-{start}-{part}-{revision}"
+        levels = [(100000, 300 * units, 100 * units, 2 * units),
+                  (100010, 500 * units, 300 * units, 3 * units),
+                  (100020, 100 * units, 100 * units, units)]
+        buy = sum(level[1] for level in levels)
+        sell = sum(level[2] for level in levels)
+        quote = sum(price * (b + s) for price, b, s, _ in levels)
+        count = sum(level[3] for level in levels)
+        if receipt:
+            conn.execute(
+                "INSERT INTO receipts VALUES (0,?,'profile',?,?,?,?,?,?,?,256,1,1,?,?,?, ?,0)",
+                (boot_id, start, end, part, revision, expected_parts, key,
+                 hashlib.sha256(key.encode()).digest(), quality, end + 50, end + 100, end + ingest_delay),
+            )
+        conn.execute(
+            "INSERT INTO profile_rows VALUES ('profile',0,?,'BTCUSDT',?,?,?,?,?,?,3,1,1,100000,100020,100000,100020,?,?, ?,?,?,?,1,30,0,1,?,0,?,?,1,?)",
+            (boot_id, start, part, revision, duration, minutes if observed is None else observed,
+             price_scale, start, end - 1, buy, sell, quote, count, quality,
+             start + 10, end - 5, _encode_levels_compact(levels)),
+        )
+
+    def _profile_card(self, root, name, fragments, setup=None):
+        base = 1_797_998_400_000
+        end = base + v4.V4_LANES["profile"]
+        db = root / f"{name}.sqlite3"
+        _create_v4_db(db, now_ms=end + 1_000)
+        with closing(sqlite3.connect(db)) as conn, conn:
+            conn.execute("DELETE FROM profile_rows")
+            conn.execute("DELETE FROM receipts WHERE lane='profile'")
+            for offset, duration, options in fragments:
+                self._profile_fragment(conn, base + offset * v4.MINUTE_MS, duration, **options)
+            if setup:
+                setup(conn, base, end)
+        return v4.open_v4(db).summarize_window(
+            scope=["BTCUSDT"], lane="profile", start_ms=base, end_ms=end,
+            cutoff_ms=end - 1, now_ms=end + 1_000, detail=True,
+        )[0]
+
+    def test_adaptive_profile_partition_has_exact_monolithic_parity(self):
+        fragments = [(0, 3, {}), (3, 4, {}), (7, 3, {}), (10, 4, {}), (14, 1, {})]
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            monolithic = self._profile_card(root, 'single', [(0, 15, {'units': 5})])
+            adaptive = self._profile_card(root, 'adaptive', fragments)
+            corrected = self._profile_card(root, 'corrected', fragments + [
+                (3, 4, {'revision': 1, 'quality': 9}),
+                (14, 1, {'revision': 1, 'quality': 9, 'units': 25, 'ingest_delay': 2_000}),
+            ])
+            for card in (monolithic, adaptive, corrected):
+                self.assertEqual(card['status'], 'evaluated', card['partial_reasons'])
+                self.assertEqual(card['quality'], 'observed_contiguous_not_reconciled')
+                self.assertTrue(card['retrieved_after_cutoff'])
+                self.assertTrue(card['availability_known'])
+                self.assertFalse(card['production_routable'])
+            fields = ('profile', 'levels', 'observed_minutes', 'buy_units', 'sell_units',
+                      'delta_units', 'vwap_fraction', 'agg_count')
+            expected = {field: monolithic[field] for field in fields}
+            for card in (adaptive, corrected):
+                self.assertEqual({field: card[field] for field in fields}, expected)
+            self.assertEqual(adaptive['records'], 5)
+            self.assertEqual(corrected['superseded_revisions_dropped'], 1)
+            self.assertNotEqual(monolithic['proof_sha256'], adaptive['proof_sha256'])
+            self.assertNotEqual(adaptive['proof_sha256'], corrected['proof_sha256'])
+
+    def test_adaptive_profile_refuses_gaps_conflicts_and_unverified_receipts(self):
+        cases = {
+            'missing_interval': ([(0, 3, {}), (4, 11, {})], 'non_contiguous_windows'),
+            'overlap_and_hole': ([(0, 6, {}), (5, 3, {}), (9, 6, {})], 'non_contiguous_windows'),
+            'overshoot': ([(0, 3, {}), (3, 13, {})], 'non_contiguous_windows'),
+            'prior_overlap': ([(-1, 2, {}), (0, 15, {})], 'non_contiguous_windows'),
+            'unequal_minutes': ([(0, 5, {'observed': 6}), (5, 10, {'observed': 9})], 'incomplete_minute_coverage'),
+            'mixed_grid': ([(0, 3, {}), (3, 12, {'price_scale': 2})], 'mixed_grids'),
+            'boot_seam': ([(0, 3, {}), (3, 12, {'boot': 2})], 'profile_source_discontinuity'),
+            'boot_overlap': ([(0, 15, {}), (0, 15, {'boot': 2})], 'profile_source_discontinuity'),
+            'duplicate_partition': ([(0, 15, {'expected_parts': 2}), (0, 15, {'part': 1, 'expected_parts': 2})], 'physical_partition_conflict'),
+            'missing_part': ([(0, 15, {'expected_parts': 2})], 'multipart_incomplete'),
+            'wrong_missing_part_interval': ([(0, 15, {'expected_parts': 2}), (0, 14, {'part': 1, 'expected_parts': 2})], 'multipart_incomplete'),
+            'future_availability': ([(0, 3, {}), (3, 12, {'ingest_delay': 2_000})], 'non_contiguous_windows'),
+            'missing_receipt': ([(0, 15, {'receipt': False})], 'profile_receipt_unverified'),
+            'partial': ([(0, 3, {}), (3, 12, {'quality': 4})], 'degraded_row_quality'),
+            'quarantined': ([(0, 3, {}), (3, 12, {'quality': 7})], 'quarantined_rows'),
+        }
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for name, (fragments, reason) in cases.items():
+                with self.subTest(name=name):
+                    card = self._profile_card(root, name, fragments)
+                    self.assertEqual(card['status'], 'insufficient', card)
+                    self.assertIn(reason, card['partial_reasons'])
+                    if name == 'overlap_and_hole':
+                        self.assertEqual(card['observed_minutes'], 15)
+
+            def gap(conn, base, end):
+                conn.execute("INSERT INTO gaps VALUES (0,'profile',?,?,'server_unavailable',NULL,?,0)",
+                             (base, end, end + 100))
+
+            card = self._profile_card(root, 'gap', [(0, 15, {})], setup=gap)
+            self.assertEqual(card['status'], 'insufficient')
+            self.assertIn('unresolved_shard_gaps', card['partial_reasons'])
+
+            def resolved_gap(conn, base, end):
+                gap(conn, base, end)
+                conn.execute('UPDATE gaps SET resolved=1')
+
+            card = self._profile_card(root, 'resolved_gap', [(0, 3, {}), (3, 12, {})], setup=resolved_gap)
+            self.assertEqual(card['status'], 'evaluated')
+            card = self._profile_card(root, 'resolved_gap_after_decision', [
+                (0, 3, {}), (3, 12, {'ingest_delay': 2_000}),
+            ], setup=resolved_gap)
+            self.assertEqual(card['status'], 'insufficient')
+            self.assertIn('non_contiguous_windows', card['partial_reasons'])
+
+    def test_multipart_profile_uses_each_part_at_its_available_time(self):
+        def other_partition(ingest_delay):
+            def setup(conn, base, end):
+                self._profile_fragment(conn, base, 15, expected_parts=2, part=1, ingest_delay=ingest_delay)
+                conn.execute("UPDATE profile_rows SET symbol='ETHUSDT' WHERE part=1")
+            return setup
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            requested = [(0, 15, {'expected_parts': 2})]
+            card = self._profile_card(root, 'multipart', requested, setup=other_partition(500))
+            self.assertEqual(card['status'], 'evaluated')
+            self.assertEqual(card['availability_ms'], card['observation_end_ms'] + 500)
+            card = self._profile_card(root, 'future-part', requested, setup=other_partition(2_000))
+            self.assertEqual(card['status'], 'insufficient')
+            self.assertIn('multipart_incomplete', card['partial_reasons'])
+
     def test_short_lived_wal_allows_concurrent_writer_checkpoint(self):
         with tempfile.TemporaryDirectory() as td:
             db = Path(td) / "collector_v4.sqlite3"
@@ -304,6 +442,11 @@ class TestCollectorV4Adapter(unittest.TestCase):
             cutoff = base + 900_000 - 1  # closed 15m bar at base + 900_000 - 1
             db = root / "collector_v4.sqlite3"
             _create_v4_db(db, now_ms=base + 1_000_000)
+            with closing(sqlite3.connect(db)) as conn, conn:
+                conn.execute("DELETE FROM profile_rows")
+                conn.execute("DELETE FROM receipts WHERE lane='profile'")
+                for offset, duration in ((0, 3), (3, 4), (7, 3), (10, 4), (14, 1)):
+                    self._profile_fragment(conn, base + offset * v4.MINUTE_MS, duration)
 
             # Build valid C03 live_closed evidence + receipt for BTCUSDT and ETHUSDT
             ev = root / "ev"
@@ -381,6 +524,8 @@ class TestCollectorV4Adapter(unittest.TestCase):
 
                 # 2. collector_cards detail=True on profile lane + collector_detail paging
                 card = res_obj.collector_cards(["BTCUSDT"], "profile", base, base + 900_000, detail=True)
+                self.assertEqual(card["preview"][0]["records"], 5)
+                self.assertEqual(card["preview"][0]["status"], 'evaluated')
                 self.assertTrue(card["preview"][0]["profile_available"])
                 self.assertEqual(card["preview"][0]["profile"]["poc"], 100010)
                 det = res_obj.collector_detail(card["handle"], "levels", 0, 10)

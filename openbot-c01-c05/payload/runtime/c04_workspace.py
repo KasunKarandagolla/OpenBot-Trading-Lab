@@ -631,7 +631,7 @@ class C04Workspace:
             eff_as_of=self._eff_as_of(a.get('as_of_ms')) if explicit_as_of else (
                 max(self.effective_decision_ms, self._now_ms()) if self.clock_mode == 'live_advancing' else self.decision_ms
             )
-            cards=CollectorV4Reader(self.collector_v4_path).summarize_window(scope=syms,lane=lane,start_ms=int(a['start_ms']),end_ms=int(a['end_ms']),cutoff_ms=eff_as_of,detail=full_detail)
+            cards=CollectorV4Reader(self.collector_v4_path).summarize_window(scope=syms,lane=lane,start_ms=int(a['start_ms']),end_ms=int(a['end_ms']),cutoff_ms=eff_as_of,detail=full_detail,now_ms=eff_as_of if lane=='profile' else None)
             obs_ms=max((c.get('observation_end_ms') for c in cards if type(c.get('observation_end_ms')) is int),default=int(a['end_ms']))
             avails=[c.get('availability_ms') for c in cards if type(c.get('availability_ms')) is int]
             all_avail_known=bool(cards) and all(c.get('availability_known') is True and type(c.get('availability_ms')) is int for c in cards)
@@ -802,7 +802,8 @@ class C04Workspace:
         if method=='validate_draft':
             d=a['draft']
             if type(a.get('full_receipt',False)) is not bool:raise ValueError('full_receipt must be boolean')
-            if d.get('decision_ms')!=self.decision_ms:raise ValueError('draft decision clock differs from bound clock')
+            if d.get('decision_ms')!=self.decision_ms:
+                raise ValueError(f'draft decision clock differs from bound clock ({self.decision_ms}); refresh context and revalidate evidence at that clock')
             receipt=validate_draft(d,self.context,reader=self.reader,authorized_handles=self.authorized_handles,chart_verifier=lambda vr,hs:verify_record(vr,hs,chart_dir=self.chart_dir,snapshot=self.snapshot,reader=self.reader),require_two_book=self.require_two_book,prior_revisions_by_id=self.prior_revisions_by_id)
             return receipt if a.get('full_receipt') else compact_receipt(receipt)
         raise ValueError('unsupported C04 method')

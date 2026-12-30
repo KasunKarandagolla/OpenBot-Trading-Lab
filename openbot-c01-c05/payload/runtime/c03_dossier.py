@@ -500,7 +500,75 @@ def handover_candidate_packet(item, tier, cutoff_ms, *, reader=None):
     }
 
 
-def qualify_candidate_dossiers(handover, artifact_loader, *, expected_cutoff_ms):
+def dossier_collector_supplements(provenance, evidence_handles, *, symbol, cutoff_ms, reader):
+    """Describe explicitly cited source artifacts without importing their values or authority."""
+    import re
+    import collector_evidence as collector
+
+    refs = provenance.get('collector_supplement_handles', [])
+    if (not isinstance(refs, list)
+            or any(not isinstance(h, str) or not re.fullmatch(r'[a-f0-9]{32}', h) for h in refs)
+            or len(refs) != len(set(refs)) or set(refs) & set(provenance.get('supporting_handles') or [])):
+        raise ValueError('candidate dossier collector supplement handles must be unique and separate from native support')
+    allowed = set(evidence_handles)
+    results = []
+    for handle in refs:
+        rec = {'handle': handle, 'status': 'unavailable', 'qualified_supporting': False,
+               'eligible_authoritative': False}
+        results.append(rec)
+        if handle not in allowed:
+            rec['reason'] = 'supplement_not_in_candidate_evidence_scope'
+            continue
+        meta = reader.inspect(handle)
+        if meta.get('status') not in ('collector_supporting_only', 'evaluated'):
+            rec.update(reason='supplement_unavailable_or_failed_integrity', source_status=meta.get('status'))
+            continue
+        try:
+            artifact = reader.artifact_unqualified(handle)['data']
+        except (KeyError, OSError, ValueError, TypeError):
+            rec.update(reason='supplement_unavailable_or_failed_integrity', source_status=meta.get('status'))
+            continue
+        prov = artifact.get('provenance') or {}
+        tool = prov.get('tool')
+        if tool not in collector.TOOLS:
+            rec['reason'] = ('collector_derived_diagnostic' if prov.get('collector_dependency') is True
+                             else 'not_a_collector_source')
+            continue
+        if (prov.get('run_id') != provenance.get('run_id') or prov.get('cutoff_ms') != cutoff_ms
+                or prov.get('manifest_sha256') != provenance.get('manifest_sha256')):
+            rec['reason'] = 'collector_source_identity_mismatch'
+            continue
+        rows = [r for r in artifact.get('rows') or [] if isinstance(r, dict) and r.get('symbol') == symbol]
+        if len(rows) != 1:
+            rec['reason'] = 'collector_symbol_row_missing_or_ambiguous'
+            continue
+        row = rows[0]
+        start, end, available = (row.get(k) for k in ('start_ms', 'end_ms', 'availability_ms'))
+        source = prov.get('arguments') or {}
+        rec.update(source_status=meta.get('status'), sha256=meta.get('sha256'), symbol=symbol,
+                   lane=row.get('lane'), quality=row.get('quality'),
+                   start_ms=start, observation_end_ms=end, availability_ms=available,
+                   availability_basis=row.get('availability_basis'),
+                   retrieved_after_cutoff=row.get('retrieved_after_cutoff'))
+        if row.get('schema_version') != '4':
+            rec['reason'] = 'legacy_collector_support_only'
+        elif (type(start) is not int or type(end) is not int or not 0 <= start < end <= cutoff_ms + 1
+              or (start, end, row.get('lane')) != (source.get('start_ms'), source.get('end_ms'), source.get('lane'))):
+            rec['reason'] = 'collector_window_identity_mismatch'
+        elif (row.get('status') != 'evaluated' or row.get('quality') not in
+              ('observed_contiguous_not_reconciled', 'verified_zero_trade')
+              or row.get('observed_minutes') != row.get('expected_minutes') or row.get('partial_reasons')):
+            rec['reason'] = row.get('reason') or 'collector_row_not_qualified'
+        elif (row.get('availability_known') is not True or type(available) is not int
+              or not end <= available <= reader.decision_ms or not row.get('proof_sha256')):
+            rec['reason'] = 'collector_timing_or_lineage_unverified'
+        else:
+            rec.update(status='qualified_supporting', qualified_supporting=True,
+                       reason='qualified_closed_window_collector_support')
+    return results
+
+
+def qualify_candidate_dossiers(handover, artifact_loader, *, expected_cutoff_ms, reader=None):
     """Evidence-qualified C03 dossier transfer (v1.3 host correction 5).
 
     Only dossiers explicitly declared per candidate in ``dossier_handles``
@@ -542,6 +610,8 @@ def qualify_candidate_dossiers(handover, artifact_loader, *, expected_cutoff_ms)
                     raise ValueError(f'dossier {h} provenance symbol {prov.get("symbol")!r} != item symbol {sym!r}')
                 if prov.get('cutoff_ms') is not None and prov.get('cutoff_ms') != expected_cutoff_ms:
                     raise ValueError(f'dossier {h} provenance cutoff mismatch')
+                if handover.get('run_id') is not None and prov.get('run_id') != handover['run_id']:
+                    raise ValueError(f'dossier {h} provenance run mismatch')
                 rows = obj.get('rows') or []
                 row = rows[0] if rows and isinstance(rows[0], dict) else {}
                 if row.get('schema') != DOSSIER_SCHEMA or row.get('symbol') != sym or row.get('cutoff_ms') != expected_cutoff_ms:
@@ -556,6 +626,8 @@ def qualify_candidate_dossiers(handover, artifact_loader, *, expected_cutoff_ms)
                 sup = row.get('supporting_handles') or []
                 if any(not isinstance(x, str) or not _re.fullmatch(r'[a-f0-9]{32}', x) for x in sup):
                     raise ValueError(f'dossier {h} supporting_handles must be 32-hex handles')
+                if 'supporting_handles' in prov and set(prov['supporting_handles']) != set(sup):
+                    raise ValueError(f'dossier {h} supporting_handles provenance mismatch')
                 card=row.get('microstructure_card')
                 if card is not None:
                     if not isinstance(card,dict) or card.get('schema')!='openbot-microstructure-card-v1':raise ValueError('invalid microstructure card')
@@ -568,6 +640,9 @@ def qualify_candidate_dossiers(handover, artifact_loader, *, expected_cutoff_ms)
                     'tick_reconciled': False,
                     'limitations': list(lims),
                     'supporting_handles': list(sup),
+                    'collector_supplements': dossier_collector_supplements(
+                        prov, ev, symbol=sym, cutoff_ms=expected_cutoff_ms, reader=reader,
+                    ) if reader is not None else [],
                     'anchored_vwap': row.get('anchored_vwap'),
                     'approx_volume_profile': row.get('approx_volume_profile'),
                     'taker_delta_proxy': row.get('taker_delta_proxy'),

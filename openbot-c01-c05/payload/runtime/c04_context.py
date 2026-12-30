@@ -280,6 +280,7 @@ def candidate_lineage(context, opportunity):
 
 
 def prepare(root, *, reader=None, expected_run_id=None, expected_cutoff_ms=None, expected_handover_sha256=None):
+    from c03_dossier import dossier_collector_supplements, handover_candidate_packet
     obj,receipt,digest=load_case(root,expected_run_id=expected_run_id,expected_cutoff_ms=expected_cutoff_ms,expected_handover_sha256=expected_handover_sha256)
     records=[]
     # Same fields for both tiers; deterministic alphabetic ordering avoids rank-by-position.
@@ -295,9 +296,6 @@ def prepare(root, *, reader=None, expected_run_id=None, expected_cutoff_ms=None,
             # qualification status; otherwise emit one compact handover
             # packet so candidate_dossiers is never silently empty.
             rec['candidate_dossiers']=[]
-            if not rec.get('dossier_handles'):
-                from c03_dossier import handover_candidate_packet
-                rec['candidate_dossiers'].append(handover_candidate_packet(item,tier,obj['cutoff_ms'],reader=reader))
             for _h in rec.get('dossier_handles') or []:
                 _meta={'handle':_h,'eligible':False,'qualified':False}
                 if reader is not None:
@@ -308,6 +306,10 @@ def prepare(root, *, reader=None, expected_run_id=None, expected_cutoff_ms=None,
                             _meta['qualified']=bool(_row.get('schema')=='openbot-c03-candidate-dossier-v1' and _row.get('symbol')==rec['symbol'] and _row.get('cutoff_ms')==obj['cutoff_ms'] and (_row.get('approx_volume_profile') or {}).get('tick_reconciled') is False and (_row.get('taker_delta_proxy') or {}).get('tick_reconciled') is False)
                             _meta['lane']=_row.get('primary_lane'); _meta['limitations']=_row.get('limitations')
                             if _meta['qualified']:
+                                _meta['collector_supplements']=dossier_collector_supplements(
+                                    _obj.get('provenance') or {}, rec['evidence_handles'] or [],
+                                    symbol=rec['symbol'], cutoff_ms=obj['cutoff_ms'], reader=reader,
+                                )
                                 _meta['microstructure_card']=_row.get('microstructure_card')
                                 # Embed compact evidence-linked summary + drill-down handles so C04
                                 # avoids redundant symbol-by-symbol artifact reads while keeping full access.
@@ -329,8 +331,11 @@ def prepare(root, *, reader=None, expected_run_id=None, expected_cutoff_ms=None,
                                 }
                                 _meta['drill_down_refs']=[{'handle_id': sh, 'symbol': rec['symbol']} for sh in (_row.get('supporting_handles') or ())]
                         except Exception as _exc:
+                            _meta['qualified']=False
                             _meta['qualification_error']=str(_exc)[:200]
                 rec['candidate_dossiers'].append(_meta)
+            if not any(d.get('qualified') for d in rec['candidate_dossiers']):
+                rec['candidate_dossiers'].append(handover_candidate_packet(item,tier,obj['cutoff_ms'],reader=reader))
             records.append(rec)
     records.sort(key=lambda v:(v['symbol'],v['horizon'],v['opportunity_id']))
     docs={}

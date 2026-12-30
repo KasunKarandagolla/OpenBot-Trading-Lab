@@ -25,7 +25,7 @@ import re
 from decimal import Decimal, InvalidOperation
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
-from c04_conditions import validate_entry_sequence
+from c04_conditions import OPS, validate_entry_sequence, validate_obligation_bindings, validate_readiness_evidence
 import c05_schema as ws1
 import c05_semantics as sem
 
@@ -74,6 +74,8 @@ V4_WINDOW_MS_BY_LANE = {
 }
 V4_STEP_MS_BY_LANE = {'benchmark': 60_000, 'flow': 300_000, 'profile': 900_000, 'daily': 86_400_000}
 V4_VALID_LANES = frozenset(('1m', '5m', '15m', '30m', '1h', '4h', '1d', 'flow', 'profile', 'benchmark', 'daily'))
+READINESS_DEPTH_CAPABILITIES = frozenset(('l2.rt_slippage_bps', 'snapshot.depth_impact_bps'))
+MAX_READINESS_BOOK_AGE_MS = 15_000
 
 
 def validate_v2_metric(m: Dict[str, Any], path: str) -> None:
@@ -470,6 +472,8 @@ def validate_plan_v2(
     for i, m in enumerate(plan.get('metrics') or ()):
         try:
             validate_v2_metric(m, f'metrics.{i}')
+            if m['id'] in metrics_map:
+                err(f'metrics.{i}.id', 'metric IDs must be unique')
             metrics_map[m['id']] = m
         except ws1.ContractError as exc:
             err(exc.item['path'], exc.item['message'])
@@ -507,7 +511,10 @@ def validate_plan_v2(
             if closed is not None and (not isinstance(closed, dict) or set(closed) != {'symbol', 'lane', 'level', 'direction'}):
                 err('strategy_source.closed_invalidation', 'invalid inherited closed-bar boundary')
             else:
-                errors.extend(_source_condition_errors(plan, metrics_map, source, confirmed_source_ids=confirmed_source_ids))
+                errors.extend(_source_condition_errors(plan, metrics_map, source, confirmed_source_ids=confirmed_source_ids,
+                                                       has_open_position=has_open_position))
+                if not errors:
+                    warnings.extend(readiness_diagnostics(plan))
     if isinstance(wakes, dict) and wakes.get('trigger_expr') is not None:
         try:
             ws1.expression(wakes['trigger_expr'], metrics_map, 'wake_triggers.trigger_expr', count)
@@ -762,7 +769,7 @@ def render_capability_reference_card() -> str:
         "  4. Elastic repricing economics: enable `allow_elastic_repricing: true` only if repricing within `elastic_tolerance` remains above `min_remaining_r_ratio`.\n"
         "  5. Individualized clocks & priority: tailor `entry_expiry_ts`, `reassessment_deadline_ts`, and `position_management_horizon_ts` per thesis; assign distinct integer `priority_rank` (1 = highest) to competing `prepare` plans.\n"
         "  6. Adaptive authority: author `worker_autonomy` (`contradiction_reassess_ms`, `wake_on_reprice_defer: false`) and `fallback_behavior` cleanly.\n"
-        "  7. Use exact source `opportunity_id` and `scenario_id`. Preserve mandatory C04 readiness, including closed-bar guards. A filled price band or inverse invalidation is not confirmation. Where an essential professional or event condition has no executable equivalent, select `monitor_only` and state what must be checked. The host inherits `strategy_source` and any ordered `entry_sequence`; do not echo or edit them."
+        "  7. Use exact source `opportunity_id` and `scenario_id`. Preserve mandatory C04 readiness, including closed-bar guards. A filled price band or inverse invalidation is not confirmation. Where an essential professional or event condition has no executable equivalent, select `monitor_only` and state what must be checked. The host inherits `strategy_source` and any ordered `entry_sequence`; do not echo or edit them. The host also binds source-declared readiness metrics and checks C04 obligation classifications. A missing declaration remains unresolved; never guess it from prose."
     )
 
 
@@ -867,20 +874,149 @@ def _signature_includes_closed_boundary(signature, closed):
             and op in expected_ops and (closed.get('level') is None or level == Decimal(str(closed['level']))))
 
 
-def readiness_qualitative_ids(plan):
-    """Names issued by the immutable selected source, never by a C05 response."""
+def readiness_requirements(plan):
+    """Use only declarations issued in the authoritative selected C04 source."""
     source = plan.get('strategy_source') or {}
 
-    def ids(node):
+    def declared(node):
         if not isinstance(node, dict):
             return
-        if node.get('kind') == 'qualitative':
-            if isinstance(node.get('id'), str):
-                yield node['id']
+        if node.get('kind') == 'qualitative' and isinstance(node.get('id'), str):
+            yield node['id'], node.get('evidence')
         for child in node.get('conditions') or ():
-            yield from ids(child)
+            yield from declared(child)
 
-    return frozenset(ids((source.get('typed_conditions') or {}).get('readiness')))
+    out = {}
+    for condition, evidence in declared((source.get('typed_conditions') or {}).get('readiness')):
+        if condition in out:
+            raise ValueError(f'duplicate authored readiness condition: {condition}')
+        out[condition] = evidence
+    return out
+
+
+def readiness_qualitative_ids(plan):
+    return frozenset(readiness_requirements(plan))
+
+
+def readiness_evidence_leaves(node):
+    if node is None:
+        return
+    if node['kind'] in ('all', 'any'):
+        for child in node['conditions']:
+            yield from readiness_evidence_leaves(child)
+    else:
+        yield node
+
+
+def readiness_metric_unit(metric):
+    capability = metric['capability']
+    return (V2_EXTRA_CAPABILITIES.get(capability) or ws1.CATALOG[capability])['unit']
+
+
+def readiness_metric_specifications(plan):
+    source = plan.get('strategy_source') or {}
+    specifications = {}
+    for condition, tree in readiness_requirements(plan).items():
+        if tree is None:
+            continue
+        if validate_readiness_evidence(tree) > 16:
+            raise ValueError(f'{condition}: exceeds readiness evidence limits')
+        for leaf in readiness_evidence_leaves(tree):
+            if leaf['kind'] == 'entry_sequence':
+                if source.get('entry_sequence') is None:
+                    raise ValueError(f'{condition}: requires an authored ordered entry sequence')
+                continue
+            metric = leaf['metric']
+            path = f'readiness.{condition}.{metric.get("id")}'
+            if not isinstance(metric.get('capability'), str) or not isinstance(metric.get('id'), str):
+                raise ValueError(f'{path}: metric requires a named executable capability')
+            validate_v2_metric(metric, path)
+            capability = metric['capability']
+            if capability.startswith('plan.') or not metric['required'] or leaf['unit'] != readiness_metric_unit(metric):
+                raise ValueError(f'{path}: expected a required observation in {readiness_metric_unit(metric)} units')
+            if metric['symbol'] not in {source.get('symbol'), 'BTCUSDT', 'ETHUSDT'}:
+                raise ValueError(f'{path}: symbol is outside the selected instrument and benchmark scope')
+            params = metric['params']
+            if capability.startswith('v4.'):
+                if (type(params.get('window_ms')) is not int or metric['lane'] is None
+                        or params.get('observation_mode', 'closed') != 'closed'
+                        or set(params) - {'window_ms', 'observation_mode'}):
+                    raise ValueError(f'{path}: needs one explicit closed V4 lane and window_ms')
+                lane = metric['lane']
+                if capability in ('v4.flow_delta_fraction', 'v4.delta_displacement'):
+                    if lane not in V4_LANE_SUPPORTED_ALIASES['flow']:
+                        raise ValueError(f'{path}: flow readiness requires a flow-compatible lane')
+                timeframe = V4_WINDOW_MS_BY_LANE.get(lane)
+                if timeframe is not None and params['window_ms'] != timeframe:
+                    raise ValueError(f'{path}: V4 window_ms must match the declared timeframe')
+            if capability == 'snapshot.oi_change_pct':
+                if (metric['lane'] not in ('5m', '15m', '30m', '1h', '4h')
+                        or set(params) not in ({'window_ms'}, {'length'})):
+                    raise ValueError(f'{path}: needs one explicit OI period and lookback')
+            if capability in READINESS_DEPTH_CAPABILITIES:
+                if metric['symbol'] != source.get('symbol'):
+                    raise ValueError(f'{path}: book must belong to the selected instrument')
+                if leaf.get('op') not in ('lt', 'lte') or leaf['value'] < 0:
+                    raise ValueError(f'{path}: book cost requires an authored nonnegative upper bound in bps')
+                if metric['max_age_ms'] > MAX_READINESS_BOOK_AGE_MS:
+                    raise ValueError(f'{path}: book age exceeds the existing {MAX_READINESS_BOOK_AGE_MS}ms fill age')
+                if capability == 'l2.rt_slippage_bps':
+                    if not set(params) <= {'notional_usd', 'depth_limit'} or not sem._num(params.get('notional_usd')):
+                        raise ValueError(f'{path}: round-trip cost needs an exact intended order size')
+                elif params['side'] != {'long': 'buy', 'short': 'sell'}.get(source.get('direction')):
+                    raise ValueError(f'{path}: book side contradicts the selected scenario direction')
+            elif leaf.get('recheck'):
+                raise ValueError(f'{path}: recheck is reserved for deterministic native book comparisons')
+            if metric['id'] in specifications and specifications[metric['id']] != metric:
+                raise ValueError(f'{path}: conflicting definitions share a readiness metric ID')
+            specifications[metric['id']] = metric
+    if len(specifications) > 64:
+        raise ValueError('at most 64 readiness metrics are permitted per plan')
+    return specifications
+
+
+def readiness_obligations_unresolved(plan):
+    source = plan.get('strategy_source') or {}
+    obligations = source.get('c05_obligations')
+    return bool(obligations and source.get('c05_obligation_bindings') is None)
+
+
+def readiness_diagnostics(plan):
+    warnings = [
+        {'path': f'strategy_source.typed_conditions.readiness.{condition}',
+         'message': '[c04_readiness_evidence_unresolved] Author the observable evidence in the selected C04 scenario'}
+        for condition, requirement in readiness_requirements(plan).items()
+        if requirement is None
+    ]
+    if readiness_obligations_unresolved(plan):
+        warnings.append({
+            'path': 'strategy_source.c05_obligations',
+            'message': '[c04_prose_obligations_unresolved] Classify each C04 obligation as a typed gate or contextual guidance before activation',
+        })
+    return warnings
+
+
+def _source_evidence_errors(plan, metrics, source, *, opening):
+    try:
+        definitions = readiness_metric_specifications(plan)
+        validate_obligation_bindings(source.get('c05_obligation_bindings'), source.get('c05_obligations'),
+                                     source.get('typed_conditions'), source.get('entry_sequence'))
+    except (TypeError, ValueError, KeyError) as exc:
+        return [{'path': 'strategy_source.typed_conditions.readiness', 'message': str(exc)}]
+    errors = []
+    if opening and readiness_obligations_unresolved(plan):
+        errors.append(readiness_diagnostics(plan)[-1])
+    for metric_id, definition in definitions.items():
+        if metrics.get(metric_id) != definition:
+            errors.append({'path': f'metrics.{metric_id}', 'message': 'preserve exact required C04 readiness metric'})
+        if opening and definition['capability'] in READINESS_DEPTH_CAPABILITIES:
+            params = definition['params']
+            expected = sem._num(params.get('notional_usd', params.get('notional_quote')))
+            actual = sem._num((plan.get('sizing_and_costs') or {}).get('reference_notional_usd'))
+            if expected is None or actual != expected:
+                errors.append({'path': 'sizing_and_costs.reference_notional_usd',
+                               'message': f'{metric_id}: intended size must match authoritative book evidence size'})
+    return errors
 
 
 def _readiness_signature(node, confirmed_source_ids):
@@ -893,7 +1029,7 @@ def _readiness_signature(node, confirmed_source_ids):
         return None
     kind = node.get('kind')
     if kind == 'qualitative':
-        return True if node.get('id') in confirmed_source_ids else None
+        return True if node.get('evidence') is not None and node.get('id') in confirmed_source_ids else None
     if kind not in ('all', 'any'):
         return _condition_signature(node)
     children = [_readiness_signature(child, confirmed_source_ids) for child in node.get('conditions') or ()]
@@ -924,9 +1060,18 @@ def _signature_implies(actual, required):
     return actual[0] == 'all' and any(_signature_implies(term, required) for term in actual[1])
 
 
+def readiness_path_available(plan, eligible_ids):
+    if readiness_obligations_unresolved(plan):
+        return False
+    readiness = ((plan.get('strategy_source') or {}).get('typed_conditions') or {}).get('readiness')
+    return readiness is None or _readiness_signature(readiness, frozenset(eligible_ids)) is not None
+
+
 def readiness_preserved(plan, metrics, confirmed_source_ids=()):
     source = plan.get('strategy_source') or {}
     readiness = (source.get('typed_conditions') or {}).get('readiness')
+    if _source_evidence_errors(plan, metrics, source, opening=True):
+        return False
     if readiness is None:
         return True
     expected = _readiness_signature(readiness, frozenset(confirmed_source_ids))
@@ -935,15 +1080,16 @@ def readiness_preserved(plan, metrics, confirmed_source_ids=()):
     return isinstance(policy, dict) and policy.get('confirmation_mode') != 'advisory' and _signature_implies(actual, expected)
 
 
-def _source_condition_errors(plan, metrics, source, *, confirmed_source_ids=()):
+def _source_condition_errors(plan, metrics, source, *, confirmed_source_ids=(), has_open_position=False):
     typed = source.get('typed_conditions') or {}
     closed = source.get('closed_invalidation')
     if not isinstance(typed, dict):
         return [{'path': 'strategy_source.typed_conditions', 'message': 'invalid inherited conditions'}]
-    if not typed:
-        return _closed_invalidation_errors(plan, metrics, closed)
-    errors = []
     preparing = plan.get('disposition') == 'prepare'
+    opening = preparing and not has_open_position
+    errors = _source_evidence_errors(plan, metrics, source, opening=opening)
+    if not typed:
+        return errors + _closed_invalidation_errors(plan, metrics, closed)
     invalidation = typed.get('invalidation')
     expected = _condition_signature(invalidation)
     inv_expr = plan.get('invalidation_expr')
@@ -967,7 +1113,7 @@ def _source_condition_errors(plan, metrics, source, *, confirmed_source_ids=()):
         errors.extend(_closed_invalidation_errors(plan, metrics, closed))
 
     readiness = typed.get('readiness')
-    if preparing and readiness is not None:
+    if opening and readiness is not None:
         expected = _readiness_signature(readiness, frozenset(confirmed_source_ids))
         if not readiness_preserved(plan, metrics, confirmed_source_ids):
             errors.append({
@@ -1072,6 +1218,18 @@ def _inherit_strategy_source(proposal, opportunity, context):
             proposal['strategy_source']['references'] = copy.deepcopy(references)
         if opportunity.get('c05_obligations'):
             proposal['strategy_source']['c05_obligations'] = copy.deepcopy(opportunity['c05_obligations'])
+            bindings = (scenario or {}).get('c05_obligation_bindings')
+            if bindings is not None:
+                proposal['strategy_source']['c05_obligation_bindings'] = copy.deepcopy(bindings)
+        try:
+            source_metrics = readiness_metric_specifications(proposal)
+        except (TypeError, ValueError, KeyError):
+            # Validation reports the malformed immutable declaration; no dependency is inferred.
+            return proposal
+        if source_metrics and isinstance(proposal.get('metrics'), list):
+            declared = {metric.get('id') for metric in proposal['metrics'] if isinstance(metric, dict)}
+            proposal['metrics'].extend(copy.deepcopy(definition) for metric_id, definition in source_metrics.items()
+                                       if metric_id not in declared)
     return proposal
 
 

@@ -302,7 +302,7 @@ def _sequence_monitor(tmp_path):
     scenario['entry_sequence'] = entry_sequence()
     scenario['conditions']['readiness'] = {'kind': 'all', 'conditions': [scenario['conditions']['readiness'], {
         'kind': 'qualitative', 'id': 'professional_review',
-        'description': 'Review the ordered sequence witnesses.'}]}
+        'description': 'Review the ordered sequence witnesses.', 'evidence': {'kind': 'entry_sequence'}}]}
     proposal['disposition'] = 'monitor_only'
     proposal['sizing_and_costs']['order_type'] = 'market'
     app = c05_runtime.C05Runtime(tmp_path / 'seq.sqlite3')

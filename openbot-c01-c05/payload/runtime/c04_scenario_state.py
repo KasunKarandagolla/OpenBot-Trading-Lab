@@ -18,7 +18,7 @@ def contract_blockers(s, *, symbol=None):
     if conditions is None:return ['scenario-specific conditions missing; legacy opportunity predicates are not sufficient for promotion']
     if not isinstance(conditions,dict) or set(conditions)!=GROUPS:raise ValueError('scenario conditions must contain wake/readiness/invalidation/expiry')
     for k,v in conditions.items():
-        if v is not None:validate_condition(v,allow_clock=k in ('wake','expiry'))
+        if v is not None:validate_condition(v,allow_clock=k in ('wake','expiry'),allow_evidence=k == 'readiness')
     blockers=[]
     for k in ('readiness','invalidation','expiry'):
         if conditions[k] is None:blockers.append(f'scenario {k} unspecified')

@@ -202,7 +202,8 @@ def _derive_source_status(data, reg_entry):
         # Legacy V3/unqualified collector outputs remain supporting only.
         # Qualified Collector V4 profile/daily WAL cards with complete coverage
         # (no partial/missing/degraded rows) may serve as authoritative refs.
-        if prov.get('source_class') == 'collector_v4_wal' and prov.get('lane') in ('profile', 'daily'):
+        if (tool == 'collector_cards' and prov.get('collector_dependency') is not True
+                and prov.get('source_class') == 'collector_v4_wal' and prov.get('lane') in ('profile', 'daily')):
             _rows = data.get('rows') if isinstance(data.get('rows'), list) else []
             _bad = frozenset(('unknown', 'partial', 'missing', 'stale', 'evicted', 'unavailable', 'quarantined', 'invalid'))
             if _rows and all(
