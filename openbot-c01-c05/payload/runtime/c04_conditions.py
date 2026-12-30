@@ -1,5 +1,7 @@
 """Typed, bounded three-valued predicates. Pure evaluation; no polling or execution."""
 from c04_economics import number
+from decimal import Decimal
+from math import gcd
 import operator
 
 OPS = {'gt':operator.gt,'gte':operator.ge,'lt':operator.lt,'lte':operator.le,'eq':operator.eq}
@@ -199,7 +201,14 @@ def validate_entry_sequence(sequence, symbol):
         else:
             raise ValueError('entry_sequence supports closed price conditions only')
 
+    def price_matches(node, price):
+        if node['kind'] == 'price':
+            return OPS[node['op']](price, Decimal(str(node['level'])))
+        combine = all if node['kind'] == 'all' else any
+        return combine(price_matches(child, price) for child in node['conditions'])
+
     stage_ids = set()
+    previous_step = None
     for stage in stages:
         if not isinstance(stage, dict) or set(stage) != {'id', 'when', 'max_wait_ms'}:
             raise ValueError('entry_sequence stage requires id, when and max_wait_ms')
@@ -219,6 +228,17 @@ def validate_entry_sequence(sequence, symbol):
             for term in terms
         ):
             raise ValueError('entry_sequence stage requires 1–16 fresh, evidence-bound predicates on its own symbol and one closed lane')
+        # All terms inside a stage apply to the same close. Distinct stages
+        # may occupy different ranges because each uses a later bar.
+        levels = sorted({Decimal(str(term['level'])) for term in terms})
+        candidates = [levels[0] / 2, *levels, levels[-1] * 2]
+        candidates.extend((a + b) / 2 for a, b in zip(levels, levels[1:]))
+        if not any(price_matches(condition, value) for value in candidates):
+            raise ValueError(f'entry_sequence stage {stage_id}: no price satisfies the simultaneous predicates')
+        step = LANE_STEP_MS[lane]
+        if previous_step is not None and stage['max_wait_ms'] < gcd(previous_step, step):
+            raise ValueError(f'entry_sequence stage {stage_id}: wait cannot reach a strictly later close on its lane')
+        previous_step = step
     if entry_sequence_lookback(sequence) > MAX_ENTRY_SEQUENCE_MS:
         raise ValueError('entry_sequence replay horizon exceeds four days of retained closed bars')
 

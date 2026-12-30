@@ -615,6 +615,16 @@ def validate_draft(obj, context, *, reader=None, known_prior_ids=(), authorized_
                                          s.get('conditions') or conditions, s.get('entry_sequence'))
             if s.get('conditions') is not None:
                 for k,v in s['conditions'].items():_condition_refs(v,hs,reader,blockers)
+                # Validate authored capability, unit, size and side with the same
+                # contract that will compile this scenario before it is published.
+                from c05_compiler import readiness_metric_specifications
+                try:
+                    readiness_metric_specifications({'strategy_source': {
+                        'symbol': symbol, 'direction': s['direction'],
+                        'typed_conditions': s['conditions'], 'entry_sequence': s.get('entry_sequence'),
+                    }})
+                except (ValueError, TypeError, KeyError) as exc:
+                    sb.append(f'uncallable readiness evidence: {exc}')
             # Explicit scenario-specific professional conditions, not legacy opportunity-level claims.
             scenario_contracts.append({'scenario_id':s['scenario_id'],'contract_blockers':sb,'production_routable':False})
         if len({x['scenario_id'] for x in computed})!=len(computed):raise ValueError('duplicate scenario id')

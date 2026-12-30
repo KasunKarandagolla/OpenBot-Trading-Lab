@@ -229,7 +229,7 @@ class TestWP5Observability(unittest.TestCase):
         self.assertEqual(after, before)
         with zipfile.ZipFile(output) as zf:
             summary = json.loads(zf.read('summary.json'))
-            self.assertEqual(summary['release_version'], '1.4.0-rc7-dev12')
+            self.assertEqual(summary['release_version'], '1.4.0-rc7-dev13')
             self.assertIsNotNone(summary['release_manifest_sha256'])
             self.assertEqual(summary['native_ledger_read_only']['sidecar_transfers_included'], 1)
         original_export = output.read_bytes()

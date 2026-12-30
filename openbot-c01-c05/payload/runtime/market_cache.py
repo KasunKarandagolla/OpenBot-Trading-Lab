@@ -936,6 +936,7 @@ def _write_snapshot_sqlite(
     contract_meta_map,
     *,
     eligible_count=None,
+    lane_requested_symbols=None,
     universe_hash=None,
     snapshots=None,
     positioning=None,
@@ -1045,7 +1046,14 @@ def _write_snapshot_sqlite(
                         for r in rows
                     ],
                 )
-            lane_counts[lane] = {'evaluated': ev_count, 'requested': len(symbols)}
+            scoped = (lane_requested_symbols or {}).get(lane)
+            if scoped is None:
+                requested = len(symbols)
+            else:
+                requested = len(set(scoped))
+                if any(sym not in scoped for sym, rows in bulk.items() if rows):
+                    raise ValueError(f'snapshot includes {lane} rows outside its requested scope')
+            lane_counts[lane] = {'evaluated': ev_count, 'requested': requested}
 
         kv_counts = {'snapshot': 0, 'positioning': 0, 'external': 0, 'specialist': 0, 'visual': 0, 'later_observation': 0}
 
@@ -1174,6 +1182,7 @@ def export_evidence_snapshot_from_files(
     timestamps=None,
     artifact_lineage=None,
     extra_manifest=None,
+    lane_requested_symbols=None,
 ):
     """Export immutable snapshot STRICTLY from hash-verified frozen run CSVs (never reads mutable cache)."""
     default_src = (row_sources_meta or {}).get('default_source', 'unknown_frozen_csv') if isinstance(row_sources_meta, dict) else 'unknown_frozen_csv'
@@ -1208,6 +1217,7 @@ def export_evidence_snapshot_from_files(
         specialist_records=specialist_records, visual_records=visual_records,
         later_observations=later_observations, timestamps=timestamps,
         source_mode='frozen_run_inputs', artifact_lineage=artifact_lineage, extra_manifest=extra_manifest,
+        lane_requested_symbols=lane_requested_symbols,
     )
 
 

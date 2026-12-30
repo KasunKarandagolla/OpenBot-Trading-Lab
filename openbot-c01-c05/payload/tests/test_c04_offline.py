@@ -344,3 +344,25 @@ class RetentionTests(unittest.TestCase):
             self.assertTrue((out_dir/'c04_tool_trace.jsonl').is_file())
 
 if __name__=='__main__':unittest.main()
+
+
+def test_scenario_readiness_advertised_and_compile_incompatible_units_blocked():
+    from c04_tool_schema import schema_for
+
+    point = draft()
+    opportunity = point['opportunities'][0]
+    scenario = opportunity['scenarios'][0]
+    node = {'kind': 'metric', 'unit': 'bps', 'op': 'lte', 'value': 20,
+            'metric': {'id': 'book_cost', 'capability': 'l2.rt_slippage_bps', 'required': True,
+                       'symbol': 'EXAMPLEUSDT', 'lane': None, 'max_age_ms': 15000,
+                       'params': {'notional_usd': 350}}}
+    scenario['conditions'] = dict(opportunity['conditions'], readiness={
+        'kind': 'qualitative', 'id': 'depth_review', 'description': 'Qualified depth', 'evidence': node,
+    })
+    scenario['c05_obligation_bindings'] = [{'kind': 'readiness', 'condition_id': 'depth_review'}]
+    assert 'c05_obligation_bindings' in schema_for('validate_draft')['properties']['draft']['description']
+    contract = validate_draft(point, context())['opportunities'][0]['scenario_contracts'][0]
+    assert not any('uncallable readiness' in message for message in contract['contract_blockers'])
+    node['unit'] = 'price'
+    contract = validate_draft(point, context())['opportunities'][0]['scenario_contracts'][0]
+    assert any('expected a required observation in bps units' in message for message in contract['contract_blockers'])

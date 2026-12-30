@@ -440,6 +440,8 @@ def run_c01_routine_v2(
             except (TypeError, ValueError):
                 continue
         movers.sort(key=lambda x: (x[1], x[0]))
+        cohort = set(taxonomy['top50_cohort'])
+        cohort_movers = [row for row in movers if row[0] in cohort]
 
         universe_analysis = {
             'cutoff_ms': cutoff_ms, 'cutoff_utc': core.ms_iso_full(cutoff_ms),
@@ -457,8 +459,11 @@ def run_c01_routine_v2(
                 'n_expected': len(active_syms) * len(LANES),
             },
             'premium_summary': prem_sum,
-            'cohort_top10_movers_up': movers[-10:][::-1],
-            'cohort_top10_movers_down': movers[:10],
+            'active_scope_top10_movers_up': movers[-10:][::-1],
+            'active_scope_top10_movers_down': movers[:10],
+            'active_scope_movers_observed': len(movers),
+            'cohort_top10_movers_up': cohort_movers[-10:][::-1],
+            'cohort_top10_movers_down': cohort_movers[:10],
         }
         write_json(root / 'analysis' / 'universe_analysis.json', universe_analysis)
         write_json(root / 'analysis' / 'c01_digest.json', build_digest(universe_analysis, primary, broad, spot_sum, oi_summary, funding_summary_out, snaps['watermarks_utc']))
@@ -494,6 +499,7 @@ def run_c01_routine_v2(
             'active_symbols': active_syms,
             'universe_hash': taxonomy['universe_hash'],
             'klines_status': 'ok' if klines_ok else 'incomplete',
+            'daily_benchmark_symbols': [b for b in benchmarks if b in taxonomy['eligible_all']],
             'spot_status': srep['status'],
             'positioning_errors': pos_errors,
             'cache_sync_summary': sync_rep,

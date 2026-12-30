@@ -1104,6 +1104,13 @@ impl PluginDb {
         };
         let cutoff = min_ms.saturating_add(step_ms);
         let tx = self.conn.transaction()?;
+        // Record only actual evicted receipt extents and commit with the data and indexes.
+        tx.execute(
+            "INSERT OR IGNORE INTO gaps(shard, lane, start_ms, end_ms, reason, detail, recorded_ms, resolved)
+             SELECT DISTINCT shard, lane, start_ms, end_ms, 'expired_local', ?3, ?4, 0
+             FROM receipts WHERE lane=?1 AND start_ms < ?2",
+            params![lane, cutoff as i64, reason, now_ms as i64],
+        )?;
         let rows_del = if lane == "flow" {
             tx.execute("DELETE FROM flow_rows WHERE start_ms < ?1", params![cutoff as i64])?
         } else {
@@ -1121,12 +1128,12 @@ impl PluginDb {
              VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
             params![now_ms as i64, lane, reason, rows_del as i64, rec_del as i64, cutoff as i64],
         )?;
-        if rows_del > 0 {
-            tx.execute(
-                "INSERT OR IGNORE INTO gaps(shard, lane, start_ms, end_ms, reason, detail, recorded_ms, resolved)
-                 VALUES(0, ?1, ?2, ?3, 'expired_local', ?4, ?5, 0)",
-                params![lane, min_ms as i64, cutoff as i64, reason, now_ms as i64],
-            )?;
+        tx.execute(
+            "DELETE FROM coverage_intervals WHERE lane=?1 AND start_ms < ?2",
+            params![lane, cutoff as i64],
+        )?;
+        if lane == "daily" {
+            tx.execute("DELETE FROM daily_lineage WHERE day_ms < ?1", params![cutoff as i64])?;
         }
         tx.commit()?;
         Ok(rows_del as u64)
@@ -1966,6 +1973,43 @@ mod daily_quarantine_tests {
         assert_eq!(unresolved(&db)?, 3, "actual uncovered minutes remain unresolved");
         drop(db);
         std::fs::remove_file(path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn disk_prune_keeps_receipt_metadata_atomic_and_shard_scoped() -> Result<()> {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
+        let dir = std::env::temp_dir().join(format!("jackal-prune-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let mut db = PluginDb::open_writer(&dir.join("collector.sqlite3"))?;
+        let boot = "0000000001a2a128dcf600000374dd66";
+        let start = 20 * DAY_MS;
+        let end = start + 5 * MINUTE_MS;
+        let (header, body) = make_flow_segment_gz(1, boot, start, 0, 10, 20)?;
+        db.ingest_segment(&header, &body, None, end + 1000)?;
+        db.conn.execute_batch(
+            "CREATE TRIGGER stop_prune BEFORE DELETE ON coverage_intervals
+             BEGIN SELECT RAISE(ABORT, 'interrupted prune'); END;",
+        )?;
+        let count = |db: &PluginDb, sql: &str| -> Result<i64> {
+            Ok(db.conn.query_row(sql, [], |row| row.get(0))?)
+        };
+        assert!(db.prune_oldest_batch("flow", DAY_MS, end + 2000, "disk_pressure").is_err());
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM receipts")?, 1);
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM flow_rows")?, 1);
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM gaps")?, 0);
+        db.conn.execute_batch("DROP TRIGGER stop_prune")?;
+        assert_eq!(db.prune_oldest_batch("flow", DAY_MS, end + 3000, "disk_pressure")?, 1);
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM receipts")?, 0);
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM coverage_intervals")?, 0);
+        let gap: (u8, u64, u64) = db.conn.query_row(
+            "SELECT shard,start_ms,end_ms FROM gaps WHERE reason='expired_local'",
+            [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        assert_eq!(gap, (1, start, end));
+        assert_eq!(db.integrity_check()?, "ok");
+        drop(db);
+        std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
 

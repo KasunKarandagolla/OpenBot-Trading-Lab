@@ -561,6 +561,20 @@ class Finding3To6IntegrationRegressionTests(unittest.TestCase):
             )
             self.assertEqual(m_nc['evidence_snapshot']['source_mode'], 'frozen_run_inputs')
 
+            # The current freeze path uses the declared daily benchmark subset,
+            # even when one of the requested daily files is absent.
+            proof = mc.export_evidence_snapshot_from_files(
+                root / 'scoped_out', 'scoped-run', ['BTCUSDT', 'ETHUSDT', 'ALTUSDT'],
+                ('1d', '1h'), cutoff,
+                [{'symbol': 'BTCUSDT', 'lane': '1h', 'path': str(tampered_csv),
+                  'sha256': digest(tampered_csv), 'allowed_root': str((ev / 'klines').resolve())}],
+                lane_requested_symbols={'1d': ['BTCUSDT', 'ETHUSDT']},
+            )
+            self.assertEqual(proof['denominators']['per_lane'], {
+                '1d': {'requested': 2, 'evaluated': 0}, '1h': {'requested': 3, 'evaluated': 1},
+            })
+
+
 
 if __name__ == '__main__':
     unittest.main()

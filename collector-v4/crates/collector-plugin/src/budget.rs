@@ -252,13 +252,21 @@ pub fn try_reserve_shared(
     if raw_path.trim().is_empty() {
         return Ok(None);
     }
-    let local_snap = snapshot(collector_conn, policy, now_ms)?;
     let (soft, hard) = effective_limits(policy);
     let normal_limit = soft.min(hard.saturating_sub(policy.core_reserve_bytes));
-    let since = now_ms.saturating_sub(DAY_MS);
 
     let mut shared_conn = open_shared_ledger(Path::new(raw_path))?;
     let tx = shared_conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    // Reconciliation commits to the shared store only after journaling the transfer.
+    // Holding the shared lock first prevents a gap between the two reads.
+    let observed_ms = crate::sync::now_ms();
+    let accounting_ms = if observed_ms > now_ms && observed_ms - now_ms <= 1_000 {
+        observed_ms
+    } else {
+        now_ms
+    };
+    let since = now_ms.saturating_sub(DAY_MS);
+    let local_snap = snapshot(collector_conn, policy, accounting_ms)?;
     // Reclaim leaked/crashed reservations past TTL.
     tx.execute(
         "UPDATE budget_reservations SET status='expired', reconciled_ms=?1
@@ -273,7 +281,7 @@ pub fn try_reserve_shared(
         params![ret_cutoff as i64, now_ms as i64],
     )?;
 
-    let (non_collector, active_res, _) = query_shared_non_collector_and_active(&tx, since, now_ms)?;
+    let (non_collector, active_res, _) = query_shared_non_collector_and_active(&tx, since, accounting_ms)?;
     let used = local_snap
         .used_24h_bytes
         .saturating_add(non_collector)

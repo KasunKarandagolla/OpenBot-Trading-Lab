@@ -44,6 +44,7 @@ DEFAULT_CORE_RESERVE_BYTES = 15_000_000
 MAX_RETENTION_DAYS = 30
 DEFAULT_RESERVATION_TTL_MS = 120_000
 DEFAULT_COLLECTOR_STALE_MS = 180_000
+COLLECTOR_SNAPSHOT_MAX_ADVANCE_MS = 1_000
 
 _BUDGET_PRODUCERS = frozenset(('research_rest', 'c05_rest', 'c05_ws', 'collector', 'other'))
 _BUDGET_PRIORITIES = frozenset(('normal', 'critical', 'emergency'))
@@ -1249,11 +1250,18 @@ class DailyBandwidthLedger:
             }
         since = now_ms - window_ms
         try:
-            conn = sqlite3.connect(p.resolve().as_uri() + '?mode=ro', uri=True, timeout=5.0)
-            try:
-                conn.execute('PRAGMA query_only=ON')
-                conn.execute('PRAGMA busy_timeout=5000')
-                tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            with read_only(p) as conn:
+                tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                # The schema read pins the same SQLite view used below. The Collector
+                # can commit after the caller sampled its budget clock. Count those
+                # bytes when the local clock confirms them in this bounded read.
+                # Keep the original lower bound so admission never gains extra headroom.
+                observed_ms = time.time_ns() // 1_000_000
+                snapshot_ms = (
+                    observed_ms
+                    if 0 < observed_ms - now_ms <= COLLECTOR_SNAPSHOT_MAX_ADVANCE_MS
+                    else now_ms
+                )
                 if 'bandwidth_journal' not in tables:
                     return {
                         'ok': False, 'rx_bytes': None, 'tx_bytes': None, 'total_bytes': None,
@@ -1262,9 +1270,9 @@ class DailyBandwidthLedger:
                 row = conn.execute(
                     'SELECT COALESCE(SUM(tx_bytes),0), COALESCE(SUM(rx_bytes),0), '
                     'COALESCE(SUM(CASE WHEN succeeded=0 THEN tx_bytes+rx_bytes ELSE 0 END),0), '
-                    'MAX(ts_ms) '
+                    '(SELECT MAX(ts_ms) FROM bandwidth_journal) '
                     'FROM bandwidth_journal WHERE ts_ms BETWEEN ? AND ?',
-                    (since, now_ms),
+                    (since, snapshot_ms),
                 ).fetchone()
                 tx_b = max(0, int(row[0] or 0))
                 rx_b = max(0, int(row[1] or 0))
@@ -1279,7 +1287,14 @@ class DailyBandwidthLedger:
                     if r_max is not None:
                         latest_candidates.append(int(r_max))
                 latest_ms = max(latest_candidates) if latest_candidates else None
-                if latest_ms is None or not (0 <= now_ms - latest_ms <= stale_ms):
+                if latest_ms is not None and latest_ms > snapshot_ms:
+                    return {
+                        'ok': False, 'rx_bytes': rx_b, 'tx_bytes': tx_b,
+                        'total_bytes': rx_b + tx_b, 'failed_bytes': fail_b,
+                        'reason': 'collector_future_ingestion_clock',
+                        'latest_activity_ms': latest_ms,
+                    }
+                if latest_ms is None or snapshot_ms - latest_ms > stale_ms:
                     return {
                         'ok': False,
                         'rx_bytes': rx_b,
@@ -1298,8 +1313,6 @@ class DailyBandwidthLedger:
                     'reason': None,
                     'latest_activity_ms': latest_ms,
                 }
-            finally:
-                conn.close()
         except sqlite3.Error as exc:
             return {
                 'ok': False, 'rx_bytes': None, 'tx_bytes': None, 'total_bytes': None,
@@ -1487,12 +1500,6 @@ class DailyBandwidthLedger:
         eff_req_v4 = bool(require_collector) if require_collector is not None else (
             eff_v4_path is not None or v4_summary is not None
         )
-        v4_info = self._read_collector_24h(
-            eff_v4_path, now_ms=now, window_ms=DAY_MS, stale_ms=collector_stale_ms, v4_summary=v4_summary,
-        ) if (eff_req_v4 or eff_v4_path is not None or v4_summary is not None) else {
-            'ok': True, 'rx_bytes': 0, 'tx_bytes': 0, 'total_bytes': 0, 'failed_bytes': 0,
-            'reason': 'collector_not_required', 'latest_activity_ms': now,
-        }
         eff_peers = peer_ledger_paths if peer_ledger_paths is not None else self.peer_ledger_paths
         peer_info = self._read_peer_ledgers_24h(eff_peers, since_ms=since, now_ms=now) if eff_peers else {
             'events_bytes': 0, 'failed_bytes': 0, 'protocol_overhead_bytes': 0,
@@ -1512,6 +1519,15 @@ class DailyBandwidthLedger:
         conn = self._open()
         try:
             conn.execute('BEGIN IMMEDIATE')
+            # The Collector journals bytes before reconciling its shared reservation.
+            # Read after taking the shared writer lock so dispatch sees the charge,
+            # the reservation, or both, instead of missing a just-reconciled transfer.
+            v4_info = self._read_collector_24h(
+                eff_v4_path, now_ms=now, window_ms=DAY_MS, stale_ms=collector_stale_ms, v4_summary=v4_summary,
+            ) if (eff_req_v4 or eff_v4_path is not None or v4_summary is not None) else {
+                'ok': True, 'rx_bytes': 0, 'tx_bytes': 0, 'total_bytes': 0, 'failed_bytes': 0,
+                'reason': 'collector_not_required', 'latest_activity_ms': now,
+            }
             reclaimed = self.expire_stale_reservations(now_ms=now, conn=conn)
             if self._last_retention_prune_ms == 0 or (now - self._last_retention_prune_ms) >= 3_600_000:
                 self.prune_retention(now_ms=now, conn=conn)

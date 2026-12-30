@@ -374,9 +374,10 @@ class TestCollectorV4Adapter(unittest.TestCase):
                 conn.execute("INSERT INTO gaps VALUES (0,'profile',?,?,'server_unavailable',NULL,?,0)",
                              (base, end, end + 100))
 
-            card = self._profile_card(root, 'gap', [(0, 15, {})], setup=gap)
-            self.assertEqual(card['status'], 'insufficient')
-            self.assertIn('unresolved_shard_gaps', card['partial_reasons'])
+            card = self._profile_card(root, 'receipted_transport_gap', [(0, 15, {})], setup=gap)
+            self.assertEqual(card['status'], 'evaluated')
+            self.assertEqual(card['gaps_in_window'], 0)
+            self.assertEqual(card['verified_transport_gaps_in_window'], 1)
 
             def resolved_gap(conn, base, end):
                 gap(conn, base, end)
@@ -391,9 +392,10 @@ class TestCollectorV4Adapter(unittest.TestCase):
             self.assertIn('non_contiguous_windows', card['partial_reasons'])
 
     def test_multipart_profile_uses_each_part_at_its_available_time(self):
-        def other_partition(ingest_delay):
+        def other_partition(ingest_delay, revision=0):
             def setup(conn, base, end):
-                self._profile_fragment(conn, base, 15, expected_parts=2, part=1, ingest_delay=ingest_delay)
+                self._profile_fragment(conn, base, 15, expected_parts=2, part=1,
+                                       ingest_delay=ingest_delay, revision=revision)
                 conn.execute("UPDATE profile_rows SET symbol='ETHUSDT' WHERE part=1")
             return setup
 
@@ -406,6 +408,42 @@ class TestCollectorV4Adapter(unittest.TestCase):
             card = self._profile_card(root, 'future-part', requested, setup=other_partition(2_000))
             self.assertEqual(card['status'], 'insufficient')
             self.assertIn('multipart_incomplete', card['partial_reasons'])
+            card = self._profile_card(root, 'other-revision-part', requested, setup=other_partition(500, revision=1))
+            self.assertEqual(card['status'], 'insufficient')
+            self.assertIn('multipart_incomplete', card['partial_reasons'])
+
+    def test_receipted_flow_separates_transport_gaps_and_producer_quality(self):
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "collector_v4.sqlite3"
+            base = 1_797_998_400_000
+            end = base + 900_000
+            _create_v4_db(db, now_ms=end + 1_000)
+            with closing(sqlite3.connect(db)) as conn, conn:
+                conn.execute("UPDATE receipts SET quality_code=4 WHERE lane='flow'")
+                conn.execute("INSERT INTO gaps VALUES (0,'flow',?,?,'server_unavailable',NULL,?,0)",
+                             (base, end, end + 600))
+            reader = v4.open_v4(db)
+
+            def summarize():
+                return reader.summarize_window(scope=["BTCUSDT", "ETHUSDT"], lane="flow", start_ms=base,
+                                               end_ms=end, cutoff_ms=end - 1, now_ms=end + 1_000)
+
+            clean, missing = summarize()
+            self.assertEqual(clean['status'], 'evaluated')
+            self.assertEqual(clean['gaps_in_window'], 0)
+            self.assertEqual(clean['verified_transport_gaps_in_window'], 1)
+            self.assertIn('unresolved_shard_gaps', missing['partial_reasons'])
+            with closing(sqlite3.connect(db)) as conn, conn:
+                conn.execute("UPDATE flow_rows SET quality_code=4 WHERE symbol='BTCUSDT' AND start_ms=?", (base,))
+            partial, _ = summarize()
+            self.assertEqual(partial['status'], 'insufficient')
+            self.assertIn('degraded_row_quality', partial['partial_reasons'])
+            with closing(sqlite3.connect(db)) as conn, conn:
+                conn.execute("UPDATE flow_rows SET quality_code=1 WHERE symbol='BTCUSDT'")
+                conn.execute("UPDATE gaps SET reason='corrupt_rejected'")
+            corrupt, _ = summarize()
+            self.assertEqual(corrupt['status'], 'insufficient')
+            self.assertIn('unresolved_shard_gaps', corrupt['partial_reasons'])
 
     def test_short_lived_wal_allows_concurrent_writer_checkpoint(self):
         with tempfile.TemporaryDirectory() as td:

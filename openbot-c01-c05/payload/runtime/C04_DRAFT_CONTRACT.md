@@ -25,6 +25,30 @@
 
 Invalidation and expiry must be false and readiness true for structural readiness supported; unknown blocks it. No automatic professional disposition or execution authorization. Conditions are not scheduled tasks and no polling exists. Missing exact level/condition bindings, provider semantics or historical archive remain host-integration blockers.
 
+### C05 readiness declarations
+
+A scenario readiness `qualitative` node can include `evidence`. Use
+`{"kind":"all","conditions":[...]}` or `any` to describe required observations
+or alternatives. A leaf can be `{"kind":"entry_sequence"}` when the scenario
+declares that sequence. A metric leaf has `kind:"metric"`, `metric`, and
+`unit`. The metric supplies the C05 capability, a unique `id`, exact
+`symbol`, `lane` (null for a book), `params`, `max_age_ms`, and
+`required:true`. For a deterministic condition supply `op` and numeric
+`value`. For example, a round-trip book cost leaf uses
+`l2.rt_slippage_bps`, `unit:"bps"`, an exact `params.notional_usd`,
+and an authored `lt` or `lte` ceiling in bps. Set `recheck:true` only
+for deterministic native book comparisons that can be rerun at application
+and fill. Closed flow and profile metrics need a matching lane and
+`params.window_ms`. OI change needs the exact period and lookback.
+The validator reports unsupported capability, unit and scope before routing.
+
+The scenario's `c05_obligation_bindings` classifies each original
+`c05_obligations` item in order. Each entry supplies `kind` of
+`readiness` (with the declared `condition_id`), `entry_sequence`,
+`invalidation`, `expiry`, or `context`. Context is background only.
+An undeclared material obligation remains unresolved; preserve it as a
+watch until its source can supply a usable declaration.
+
 ### Prospective ordered entry confirmation
 
 When one closed event must follow another, add `entry_sequence` to the specific scenario. It contains `stages` and `completion_ttl_ms`. Each of the 2–8 ordered stages has a unique `id`, a typed `when` condition, and an integer `max_wait_ms`. Within a stage, use evidence-bound `price` conditions or `all`/`any` combinations of those conditions on the scenario symbol and one closed lane. Different stages may use different lanes. For a breakout and retest, a 1h close above qualified resistance may precede a 15m close inside the authored retest band, then another 15m close demonstrating renewed acceptance. Each stage needs a distinct, strictly later close. A direct breakout and a retest entry may be separate scenarios when the economics or confirmation differ.

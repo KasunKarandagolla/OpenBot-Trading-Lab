@@ -11,8 +11,7 @@ Matches `collector-v4/crates/collector-plugin/src/db.rs`, `sql_num.rs`, and
   `MAX_RECORD_LEVELS = 200_000`).
 - Revision selection: deduplicates immutable correction revisions by keeping the highest
   `revision` per `(shard, boot_id, symbol, start_ms, part)` (matching `db.rs:1368`).
-- Multipart completeness: inspects `receipts` `(MAX(expected_parts), COUNT(DISTINCT part))`
-  per `(shard, boot_id, start_ms)` and degrades effective quality to `partial` if incomplete.
+- Multipart completeness requires every part of one exact shard/boot/revision and interval.
 - Cross-boot overlap: detects multiple `boot_id`s covering the same `(symbol, start_ms)`,
   surfaces explicit overlap metadata, and deterministically selects one boot per window
   during aggregation so volume is never silently double-counted.
@@ -70,6 +69,7 @@ QUALITY_BY_CODE: dict[int, str] = {
 }
 
 _DEGRADED_QUALITIES = frozenset({"unknown", "partial", "missing", "stale", "evicted"})
+_TRANSPORT_GAP_REASONS = frozenset({"not_received", "budget_deferred", "server_unavailable", "evicted_mid_pack"})
 
 
 class CollectorV4Error(ValueError):
@@ -517,25 +517,11 @@ class CollectorV4Reader:
         lane: str,
         start_ms: int,
         end_ms: int,
-    ) -> tuple[dict[tuple[int, str, int], dict[str, Any]], dict[tuple[int, str, int, int, int], dict[str, Any]]]:
-        """Return (part_completeness_by_window, receipt_by_pk) for a lane window."""
+    ) -> dict[tuple[int, str, int, int, int], dict[str, Any]]:
+        """Return receipts by their physical primary key within the requested lane."""
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        part_map: dict[tuple[int, str, int], dict[str, Any]] = {}
         if "receipts" not in tables:
-            return part_map, {}
-        for sh, boot_b, s_ms, exp_parts, present_parts in conn.execute(
-            "SELECT shard, boot_id, start_ms, MAX(expected_parts), COUNT(DISTINCT part) "
-            "FROM receipts WHERE lane=? AND end_ms>? AND start_ms<? "
-            "GROUP BY shard, boot_id, start_ms",
-            (lane, start_ms, end_ms),
-        ):
-            exp = max(1, int(exp_parts))
-            pres = int(present_parts)
-            part_map[(int(sh), _boot_hex(boot_b), int(s_ms))] = {
-                "expected_parts": exp,
-                "present_parts": pres,
-                "multipart_complete": pres >= exp,
-            }
+            return {}
 
         receipt_map: dict[tuple[int, str, int, int, int], dict[str, Any]] = {}
         for sh, boot_b, s_ms, e_ms, part, rev, exp_parts, seg_id, sha_b, seal_ms, pub_ms, ing_ms, q_code, has_ot in conn.execute(
@@ -555,22 +541,25 @@ class CollectorV4Reader:
                 "receipt_quality": quality_from_code(int(q_code)),
                 "has_off_tick": bool(has_ot),
             }
-        return part_map, receipt_map
+        return receipt_map
 
     @staticmethod
-    def _profile_part_availability(receipts, decision_ms):
-        """Earliest verified local receipt for each part of an exact profile fragment."""
+    def _part_availability(receipts, decision_ms):
+        """Validate coherent local receipt sets as of the decision clock."""
         fragments = {}
-        for (shard, boot, start, part, _), receipt in receipts.items():
+        extents = {}
+        for (shard, boot, start, part, revision), receipt in receipts.items():
             end, expected = receipt["end_ms"], receipt["expected_parts"]
             seal, publish, ingest = (receipt[k] for k in ("seal_ms", "publish_ms", "ingest_ms"))
-            if not (len(boot) == 32 and 0 <= part < expected and end <= seal <= publish <= ingest <= decision_ms
+            if not (len(boot) == 32 and 0 <= part < expected and start < end <= seal <= publish <= ingest <= decision_ms
                     and receipt["segment_id"] and len(receipt["receipt_sha256"]) == 64
                     and receipt["receipt_quality"] != "quarantined"):
                 continue
-            parts = fragments.setdefault((shard, boot, start, end, expected), {})
-            parts[part] = min(parts.get(part, ingest), ingest)
-        return fragments
+            slot = (shard, boot, start, revision)
+            extents.setdefault(slot, set()).add((end, expected))
+            parts = fragments.setdefault((*slot, end, expected), {})
+            parts[part] = ingest
+        return {key: parts for key, parts in fragments.items() if len(extents[key[:4]]) == 1}
 
     @staticmethod
     def _daily_lineage_map(
@@ -611,7 +600,7 @@ class CollectorV4Reader:
         *,
         now_ms: int,
         lane: str,
-        part_info: dict[str, Any] | None = None,
+        receipt_parts: dict[int, int] | None = None,
         receipt_info: dict[str, Any] | None = None,
         daily_info: dict[str, Any] | None = None,
         cutoff_ms: int | None = None,
@@ -645,15 +634,10 @@ class CollectorV4Reader:
         end_ms = s_ms + iv_ms
         raw_quality = quality_from_code(int(quality_code))
 
-        # Multipart completeness propagation
-        if part_info is not None:
-            expected_parts = part_info["expected_parts"]
-            present_parts = part_info["present_parts"]
-            multipart_complete = bool(part_info["multipart_complete"])
-        else:
-            expected_parts = 1
-            present_parts = 1
-            multipart_complete = True
+        expected_parts = receipt_info["expected_parts"] if receipt_info else 0
+        present_parts = len(receipt_parts) if receipt_parts is not None else 0
+        receipt_verified = bool(receipt_info and receipt_parts and int(part) in receipt_parts)
+        multipart_complete = (receipt_verified and present_parts == expected_parts) if lane != "daily" else True
 
         # Effective quality degrades to partial when multipart is incomplete or receipt is degraded
         effective_quality = raw_quality
@@ -671,7 +655,9 @@ class CollectorV4Reader:
             "receipt_timestamps" if receipt_info and any(t is not None for t in (receipt_info.get("seal_ms"), receipt_info.get("publish_ms"), receipt_info.get("ingest_ms")))
             else ("daily_lineage_built_ms" if (daily_info and daily_info.get("built_ms") is not None) else "window_end_fallback_unverified")
         )
-        available_ms = max(ts_candidates) if ts_candidates else end_ms
+        available_ms = max(ts_candidates, default=end_ms)
+        if receipt_parts:
+            available_ms = max(available_ms, max(receipt_parts.values()))
         retrieved_after_cutoff = bool(cutoff_ms is not None and availability_known and available_ms > cutoff_ms)
 
         out = {
@@ -731,6 +717,8 @@ class CollectorV4Reader:
             "multipart_complete": multipart_complete,
             "segment_id": receipt_info["segment_id"] if receipt_info else None,
             "receipt_sha256": receipt_info["receipt_sha256"] if receipt_info else None,
+            "receipt_quality": receipt_info["receipt_quality"] if receipt_info else None,
+            "receipt_verified": receipt_verified,
             "daily_lineage": daily_info,
             "source_schema": "collector_v4",
         }
@@ -856,7 +844,7 @@ class CollectorV4Reader:
         )
         with self._connect() as conn:
             _, active_boot_by_shard, _ = self._active_manifests(conn)
-            part_map, receipt_map = self._receipt_metadata_map(conn, lane="flow", start_ms=start_ms, end_ms=end_ms)
+            receipt_map = self._receipt_metadata_map(conn, lane="flow", start_ms=start_ms, end_ms=end_ms)
             if sym_list:
                 ph = ",".join("?" for _ in sym_list)
                 raw_rows = conn.execute(
@@ -875,22 +863,23 @@ class CollectorV4Reader:
 
         scan_truncated = len(raw_rows) == sql_limit
         decoded: list[dict[str, Any]] = []
+        fragment_parts = self._part_availability(receipt_map, now)
+        future_rows = 0
         for r in raw_rows[:HARD_MAX_ROWS]:
             sh, boot_b, _, s_ms, part, rev = int(r[0]), r[1], r[2], int(r[3]), int(r[4]), int(r[5])
             b_hex = _boot_hex(boot_b)
             iv_ms = int(r[6])
             if cutoff_ms is not None and s_ms + iv_ms > cutoff_ms + 1:
                 continue
-            decoded.append(
-                self._decode_common_row(
-                    r,
-                    now_ms=now,
-                    lane="flow",
-                    part_info=part_map.get((sh, b_hex, s_ms)),
-                    receipt_info=receipt_map.get((sh, b_hex, s_ms, part, rev)),
-                    cutoff_ms=cutoff_ms,
-                )
+            receipt = receipt_map.get((sh, b_hex, s_ms, part, rev))
+            parts = fragment_parts.get((sh, b_hex, s_ms, rev, s_ms + iv_ms, receipt["expected_parts"])) if receipt else None
+            item = self._decode_common_row(
+                r, now_ms=now, lane="flow", receipt_parts=parts, receipt_info=receipt, cutoff_ms=cutoff_ms,
             )
+            if item["availability_known"] and item["available_ms"] > now:
+                future_rows += 1
+                continue
+            decoded.append(item)
 
         selected, superseded_dropped = self._select_highest_revisions(decoded)
         final_rows, cross_boot_overlap, overlap_boots, overlap_dropped = self._handle_cross_boot_overlap(
@@ -909,6 +898,7 @@ class CollectorV4Reader:
             "cross_boot_overlap": cross_boot_overlap,
             "overlapping_boot_ids": overlap_boots,
             "dropped_overlap_rows": overlap_dropped,
+            "future_receipt_rows_skipped": future_rows,
             "rows": final_rows,
             "checked_ms": now,
         }
@@ -956,7 +946,7 @@ class CollectorV4Reader:
         )
         with self._connect() as conn:
             _, active_boot_by_shard, _ = self._active_manifests(conn)
-            part_map, receipt_map = self._receipt_metadata_map(conn, lane=lane, start_ms=start_ms, end_ms=end_ms)
+            receipt_map = self._receipt_metadata_map(conn, lane=lane, start_ms=start_ms, end_ms=end_ms)
             daily_map = self._daily_lineage_map(conn, symbol=symbol, start_ms=start_ms, end_ms=end_ms) if lane == "daily" else {}
             if sym_list:
                 ph = ",".join("?" for _ in sym_list)
@@ -977,7 +967,8 @@ class CollectorV4Reader:
         scan_truncated = len(raw_rows) == sql_limit
         decoded: list[dict[str, Any]] = []
         future_rows = 0
-        fragment_parts = self._profile_part_availability(receipt_map, coverage_decision_ms) if verify_fragments else {}
+        receipt_decision_ms = coverage_decision_ms if verify_fragments else now
+        fragment_parts = self._part_availability(receipt_map, receipt_decision_ms)
         for r in raw_rows[:HARD_MAX_ROWS]:
             sh, boot_b, sym, s_ms, part, rev = int(r[0]), r[1], str(r[2]), int(r[3]), int(r[4]), int(r[5])
             b_hex = _boot_hex(boot_b)
@@ -988,32 +979,19 @@ class CollectorV4Reader:
             if not verify_fragments and cutoff_ms is not None and row_end > cutoff_ms + 1:
                 continue
             receipt = receipt_map.get((sh, b_hex, s_ms, part, rev)) if lane != "daily" else None
+            parts = fragment_parts.get((sh, b_hex, s_ms, rev, row_end, receipt["expected_parts"])) if receipt else None
             item = self._decode_common_row(
                 r[:30],
                 now_ms=now,
                 lane=lane,
-                part_info=part_map.get((sh, b_hex, s_ms)) if lane != "daily" and not verify_fragments else None,
+                receipt_parts=parts,
                 receipt_info=receipt,
                 daily_info=daily_map.get((sh, b_hex, sym, s_ms)) if lane == "daily" else None,
                 cutoff_ms=cutoff_ms,
             )
-            if verify_fragments:
-                if item["availability_known"] and item["available_ms"] > coverage_decision_ms:
-                    future_rows += 1
-                    continue
-                expected = receipt["expected_parts"] if receipt else 0
-                parts = fragment_parts.get((sh, b_hex, s_ms, row_end, expected), {})
-                item["profile_receipt_valid"] = bool(
-                    receipt and receipt["end_ms"] == row_end and part in parts
-                    and row_end <= receipt["seal_ms"] <= receipt["publish_ms"] <= receipt["ingest_ms"]
-                    and receipt["segment_id"] and len(receipt["receipt_sha256"]) == 64
-                )
-                item["expected_parts"] = expected
-                item["present_parts"] = len(parts)
-                item["multipart_complete"] = expected > 0 and len(parts) == expected
-                if parts:
-                    item["available_ms"] = max(item["available_ms"], max(parts.values()))
-                    item["retrieved_after_cutoff"] = cutoff_ms is not None and item["available_ms"] > cutoff_ms
+            if lane != "daily" and item["availability_known"] and item["available_ms"] > receipt_decision_ms:
+                future_rows += 1
+                continue
             prof_avail = bool(r[30])
             blob = r[31]
             item["profile_available"] = prof_avail
@@ -1135,11 +1113,16 @@ class CollectorV4Reader:
             if not rows:
                 reason = "no_retained_v4_records_for_window"
                 if res.get("future_receipt_rows_skipped"):
-                    reason = "profile_receipts_after_decision"
+                    reason = f"{lane}_receipts_after_decision"
                 elif owner_by_symbol and sym not in owner_by_symbol:
                     reason = "symbol_not_in_collector_manifest"
                 _owner = owner_by_symbol.get(sym) if owner_by_symbol else None
                 _oshard = _owner["shard"] if _owner else None
+                if reason == "no_retained_v4_records_for_window" and any(
+                    gap["shard"] == _oshard and gap["reason"] == "expired_local"
+                    for gap in unresolved_gaps
+                ):
+                    reason = "v4_records_evicted_locally"
                 cards.append({
                     "symbol": sym,
                     "status": "unavailable",
@@ -1211,7 +1194,25 @@ class CollectorV4Reader:
                     profile_cursor = end
                 windows_complete = windows_complete and profile_cursor == end_ms
             else:
-                windows_complete = sorted({r["start_ms"] for r in rows}) == list(range(start_ms, end_ms, step))
+                windows_complete = (
+                    [r["start_ms"] for r in rows] == list(range(start_ms, end_ms, step))
+                    and all(r["end_ms"] - r["start_ms"] == step for r in rows)
+                )
+                minutes_complete = minutes_complete and all(r["observed_minutes"] * MINUTE_MS == step for r in rows)
+
+            owner = owner_by_symbol.get(sym)
+            continuous_source = (len(shards_seen) == 1 and len(boots_seen) == 1 and not res["cross_boot_overlap"]
+                                 and (not owner or owner["shard"] == shards_seen[0]))
+            transport_proven = (
+                lane != "daily" and continuous_source and windows_complete and all_multipart_complete
+                and not res["truncated"] and all(r["receipt_verified"] and not r["physical_partition_conflict"] for r in rows)
+            )
+            # A stale transport flag is shard-wide diagnostics, not proof of
+            # missing source activity for a symbol with exact receipt coverage.
+            verified_transport_gaps = [
+                g for g in sh_gaps if transport_proven and g["reason"] in _TRANSPORT_GAP_REASONS
+            ]
+            sh_gaps = [g for g in sh_gaps if g not in verified_transport_gaps]
 
             partial_reasons: list[str] = []
             if "quarantined" in row_qualities:
@@ -1234,13 +1235,13 @@ class CollectorV4Reader:
                     partial_reasons.append("truncated_result")
                 if any(r.get("physical_partition_conflict") for r in rows):
                     partial_reasons.append("physical_partition_conflict")
+                if lane != "daily" and not all(r["receipt_verified"] for r in rows):
+                    partial_reasons.append("profile_receipt_unverified" if lane == "profile" else "receipt_unverified")
+                if lane == "flow" and not continuous_source:
+                    partial_reasons.append("flow_source_discontinuity")
                 if lane == "profile":
-                    owner = owner_by_symbol.get(sym)
-                    if (len(shards_seen) != 1 or len(boots_seen) != 1 or res["cross_boot_overlap"]
-                            or (owner and owner["shard"] != shards_seen[0])):
+                    if not continuous_source:
                         partial_reasons.append("profile_source_discontinuity")
-                    if not all(r.get("profile_receipt_valid") for r in rows):
-                        partial_reasons.append("profile_receipt_unverified")
                     if any(not r["start_ms"] <= r["open_ms"] <= r["close_ms"] < r["end_ms"] for r in rows):
                         partial_reasons.append("profile_event_outside_interval")
                     if any(not (r.get("profile_available") and r.get("levels_raw"))
@@ -1347,6 +1348,7 @@ class CollectorV4Reader:
                 "overlapping_boot_ids": res["overlapping_boot_ids"],
                 "superseded_revisions_dropped": res["superseded_revisions_dropped"],
                 "gaps_in_window": len(sh_gaps),
+                "verified_transport_gaps_in_window": len(verified_transport_gaps),
                 "first_recv_ms": min(first_recv_vals) if first_recv_vals else None,
                 "last_recv_ms": max(last_recv_vals) if last_recv_vals else None,
                 "receipt_ms": max(ingest_times) if lane != "daily" and all(type(t) is int for t in ingest_times) else None,
@@ -1361,6 +1363,7 @@ class CollectorV4Reader:
                 "availability_basis": (avail_bases[0] if len(avail_bases) == 1 else "mixed:" + ",".join(avail_bases)),
                 "coverage_intervals": [i for i in cov["intervals"] if i["shard"] in shards_seen],
                 "gaps": sh_gaps,
+                "verified_transport_gaps": verified_transport_gaps,
                 "shard_health": {str(s): cov["shard_health"][str(s)] for s in shards_seen if str(s) in cov["shard_health"]},
                 "source_reported_ms": m0["updated_ms"] if m0 else None,
                 "source_phase": (m0["body"].get("phase") if m0 else None),

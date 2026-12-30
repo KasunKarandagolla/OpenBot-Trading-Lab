@@ -7,6 +7,7 @@ import operator
 import statistics
 from bisect import bisect_right
 import c05_basis as basis
+import json
 from decimal import Decimal, localcontext
 
 import c03_math as cm
@@ -201,12 +202,12 @@ class View:
         a,b=Decimal(prev["value"]),Decimal(cur["value"]);x=Decimal(level)
         return a<=x<b if direction=="above" else a>=x>b
 
-def eval_expr(n,metrics,view,t,source_results=None):
+def eval_expr(n,metrics,view,t,source_results=None,*,trace=None):
     if n is None:return None
     k=n["kind"]
-    if k=="all":return tri_all(eval_expr(c,metrics,view,t,source_results) for c in n["children"])
-    if k=="any":return tri_any(eval_expr(c,metrics,view,t,source_results) for c in n["children"])
-    if k=="not":return tri_not(eval_expr(n["child"],metrics,view,t,source_results))
+    if k=="all":return tri_all(eval_expr(c,metrics,view,t,source_results,trace=trace) for c in n["children"])
+    if k=="any":return tri_any(eval_expr(c,metrics,view,t,source_results,trace=trace) for c in n["children"])
+    if k=="not":return tri_not(eval_expr(n["child"],metrics,view,t,source_results,trace=trace))
     if k=="after":return t>=n["at_ms"]
     if k=="source_condition":return (source_results or {}).get(n["group"])
     m=metrics[n["metric"]]
@@ -230,9 +231,20 @@ def eval_expr(n,metrics,view,t,source_results=None):
     v=view.metric(m,t)
     if v is None:return None
     x=Decimal(v["value"])
-    if k=="cmp":return OPS[n["op"]](x,Decimal(n["value"]))
-    if k=="between":return (x>=Decimal(n["low"]) if n["inclusive_low"] else x>Decimal(n["low"])) and (x<=Decimal(n["high"]) if n["inclusive_high"] else x<Decimal(n["high"]))
-    raise ValueError("invalid expression")
+    if k=="cmp":
+        result = OPS[n["op"]](x, Decimal(n["value"]))
+    elif k=="between":
+        result = ((x >= Decimal(n["low"]) if n["inclusive_low"] else x > Decimal(n["low"]))
+                  and (x <= Decimal(n["high"]) if n["inclusive_high"] else x < Decimal(n["high"])))
+    else:
+        raise ValueError("invalid expression")
+    if trace is not None and m['capability'] == 'bar.close':
+        trace.append({
+            'source': 'closed_bar', 'symbol': m['symbol'], 'lane': m['lane'],
+            'condition': json.dumps(n, separators=(',', ':')), 'result': result,
+            'close': v['value'], 'close_ms': v['event_ms'], 'available_ms': v.get('available_ms'),
+        })
+    return result
 
 def _source(n,view,t,cutoff,confirmations,*,potential=False,post_cutoff=True):
     k=n["kind"]

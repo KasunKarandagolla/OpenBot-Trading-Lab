@@ -229,7 +229,7 @@ def test_discovery_reports_effective_aligned_inputs_and_accepts_the_enriched_han
                 quality = 4 if symbol == 'ETHUSDT' and start == latest - 300_000 else 1
                 conn.execute("INSERT INTO flow_rows VALUES (0,?,?,?,0,0,300000,5,3,3,1,1,101000,101100,99900,100000,?,?,2000,1000,301000000,25,1,25,0,1,?,0,?,?)",
                              (boot, symbol, start, start, end-1, quality, start+10, end-5))
-        first = latest - 4 * hour - 900_000
+        first = latest - 4 * hour - 1_800_000
         for offset, duration in ((0, 3), (3, 4), (7, 3), (10, 4), (14, 1)):
             collector_fixture.TestCollectorV4Adapter._profile_fragment(conn, first + offset * 60_000,
                                                                        duration, price_scale=3)
@@ -237,9 +237,16 @@ def test_discovery_reports_effective_aligned_inputs_and_accepts_the_enriched_han
     research = Research(cfg)
     try:
         baseline = research.opportunity_discovery(preview_per_group=3)
-        assert baseline['enrichment_input_coverage']['1h'] == {
-            'flow': {'unrequested': 2}, 'profile': {'unrequested': 2}, 'oi': {'qualified': 1, 'expired': 1},
-        }
+        for lane in ('15m', '1h', '4h'):
+            assert baseline['enrichment_input_coverage'][lane]['flow'] == {'qualified': 1, 'partial': 1}
+        assert baseline['enrichment_input_coverage']['1h']['oi'] == {'qualified': 1, 'expired': 1}
+        assert baseline['enrichment_input_coverage']['1h']['profile'] == {'unavailable': 2}
+        assert baseline['enrichment_input_coverage']['4h']['profile'] == {'qualified': 1, 'unavailable': 1}
+        default_rows = {(row['symbol'], row['lane']): row for row in research.store.load(baseline['handle'])['rows']}
+        assert 'value_interaction' in default_rows['BTCUSDT', '4h']['nominations']
+        assert default_rows['BTCUSDT', '4h']['profile_evidence']['availability_ms'] < latest - 4 * hour
+        assert 'profile_vah' not in default_rows['ETHUSDT', '4h']['features']
+        assert research.opportunity_discovery(preview_per_group=0)['handle'] == baseline['handle']
         one_hour = research.collector_market(latest-hour, latest)['handle']
         four_hours = research.collector_market(latest-4*hour, latest)['handle']
         prof = research.collector_cards(['BTCUSDT'], 'profile', first, first+900_000)
@@ -249,12 +256,12 @@ def test_discovery_reports_effective_aligned_inputs_and_accepts_the_enriched_han
         for lane in ('1h', '4h'):
             coverage = enriched['enrichment_input_coverage'][lane]
             assert coverage['flow'] == {'qualified': 1, 'partial': 1}
-            assert coverage['profile'] == {'qualified': 1, 'unrequested': 1}
+            assert coverage['profile'] == {'qualified': 1, 'unavailable': 1}
         rows = {(row['symbol'], row['lane']): row for row in research.store.load(enriched['handle'])['rows']}
         long_lane = rows['BTCUSDT', '4h']
         assert long_lane['flow_evidence']['end_ms'] == latest
         assert long_lane['flow_evidence']['start_ms'] == latest - 4 * hour
-        assert long_lane['profile_evidence']['end_ms'] == latest - 4 * hour
+        assert long_lane['profile_evidence']['end_ms'] == latest - 4 * hour - 900_000
         assert long_lane['features']['oi_change_pct'] == pytest.approx(8.)
         assert {'value_interaction', 'flow_price_divergence', 'positioning_change'} <= set(long_lane['nominations'])
         assert 'flow_delta_fraction' not in rows['ETHUSDT', '1h']['features']

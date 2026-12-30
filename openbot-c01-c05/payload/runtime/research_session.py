@@ -26,12 +26,12 @@ import intelligence_state as ist
 import market_cache as mc
 from active_research_lock import acquire_lease, verify_lease, renew_lease, release_lease, inspect_lease
 
-VERSION='1.4.0-rc7-dev12'  # Runtime version
-RELEASE_ID='1.4.0-rc7-dev12'  # Upgraded C01-C05 Architecture D release identity
+VERSION='1.4.0-rc7-dev13'  # Runtime version
+RELEASE_ID='1.4.0-rc7-dev13'  # Upgraded C01-C05 Architecture D release identity
 _ROOT_DIR=Path(__file__).resolve().parents[1]
 # Immutable install nests runtime under <root>/releases/<version>; legacy layouts differ.
 _SETTINGS_ROOT=_ROOT_DIR.parent.parent if _ROOT_DIR.parent.name=='releases' else _ROOT_DIR
-DEFAULT_SETTINGS=_SETTINGS_ROOT/'settings.1.4.0-rc7-dev12.json'
+DEFAULT_SETTINGS=_SETTINGS_ROOT/'settings.1.4.0-rc7-dev13.json'
 RUN_RE=re.compile(r'^research-[0-9]{8}T[0-9]{6}Z-[a-f0-9]{8}$')
 
 def now_ms():return int(time.time()*1000)
@@ -937,6 +937,8 @@ def finish(s,run_id,partial=False,degraded=False,*,release_lease_on_finish=None,
                     contract_meta_map=contract_meta_map,
                     row_sources_meta=row_sources_meta,
                     eligible_count=acq_rep.get('eligible_coin_count',len(active_syms)),
+                    lane_requested_symbols={'1d': sorted(set(acq_rep['daily_benchmark_symbols']).intersection(active_syms))}
+                    if 'daily_benchmark_symbols' in acq_rep else None,
                     universe_hash=acq_rep.get('universe_hash'),
                     snapshots=snap_kv,positioning=pos_kv,external_records=ext_kv,
                     specialist_records=spec_kv,visual_records=vis_kv,later_observations=later_obs_kv,

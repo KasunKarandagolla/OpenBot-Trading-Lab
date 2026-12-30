@@ -656,3 +656,63 @@ def test_compound_failure_stale_collector_leak_ws_degrade_and_open_position_surv
     expired_cnt = conn.execute("SELECT COUNT(*) FROM budget_reservations WHERE status='expired'").fetchone()[0]
     conn.close()
     assert expired_cnt == 1
+
+def test_collector_budget_coherent_snapshot_keeps_concurrent_receipt_bytes(tmp_path, monkeypatch):
+    now = NOW_BASE
+    path = _create_collector_db(tmp_path / 'collector.sqlite3', now_ms=now)
+    # Simulate a committed writer between the caller's budget timestamp and reader snapshot.
+    with sqlite3.connect(path) as conn:
+        conn.execute('CREATE TABLE receipts (ingest_ms INTEGER NOT NULL)')
+        conn.execute('INSERT INTO receipts VALUES (?)', (now + 1,))
+        conn.executemany(
+            'INSERT INTO bandwidth_journal(ts_ms,shard,endpoint,tx_bytes,rx_bytes,succeeded) '
+            'VALUES (?,0,\'/v4/pull\',?,?,?)',
+            [(now - se.DAY_MS - 1, 0, 9000, True), (now - se.DAY_MS, 1, 2, True),
+             (now, 10, 20, True), (now + 1, 100, 200, False)],
+        )
+    monkeypatch.setattr(se.time, 'time_ns', lambda: (now + 1) * 1_000_000)
+
+    result = se.DailyBandwidthLedger._read_collector_24h(path, now_ms=now)
+
+    assert result['ok']
+    assert result['latest_activity_ms'] == now + 1
+    assert (result['tx_bytes'], result['rx_bytes'], result['failed_bytes']) == (111, 222, 300)
+
+
+@pytest.mark.parametrize('writer_ms,read_ms', [(5_000, 5_000), (1, -1), (1, 0)])
+def test_collector_budget_stays_unknown_with_unverified_future_clock(tmp_path, monkeypatch, writer_ms, read_ms):
+    now = NOW_BASE
+    path = _create_collector_db(
+        tmp_path / 'collector.sqlite3', now_ms=now, manifest_updated_ms=now - 1,
+        bw_rows=[(now + writer_ms, 0, '/v4/pull', 0, 200, True, 200, None)],
+    )
+    monkeypatch.setattr(se.time, 'time_ns', lambda: (now + read_ms) * 1_000_000)
+    result = se.DailyBandwidthLedger._read_collector_24h(path, now_ms=now)
+    assert not result['ok']
+    assert result['reason'] == 'collector_future_ingestion_clock'
+
+
+def test_collector_transfer_reconciled_before_shared_lock_cannot_disappear(tmp_path, monkeypatch):
+    now = NOW_BASE
+    collector = _create_collector_db(tmp_path / 'collector.sqlite3', now_ms=now)
+    ledger = se.DailyBandwidthLedger(tmp_path / 'shared.sqlite3', collector_v4_path=collector)
+    old = ledger.reserve_budget('collector', 119_000_000, now_ms=now - 1, require_collector=False)
+    original_open = ledger._open
+
+    def transfer_then_open():
+        monkeypatch.setattr(ledger, '_open', original_open)
+        with sqlite3.connect(collector) as conn:
+            conn.execute(
+                "INSERT INTO bandwidth_journal(ts_ms,shard,endpoint,tx_bytes,rx_bytes,succeeded) "
+                "VALUES (?,0,'/v4/pull',0,119000000,1)", (now,),
+            )
+        ledger.reconcile_reservation(old['reservation_id'], bytes_rx=119_000_000,
+                                     bytes_tx=0, now_ms=now, record_event=False)
+        return original_open()
+
+    monkeypatch.setattr(ledger, '_open', transfer_then_open)
+    # Do not trigger the injected writer while flushing unrelated buffer state.
+    monkeypatch.setattr(ledger, 'flush_buffered', lambda **_: None)
+    with pytest.raises(se.BudgetRestrictedError) as error:
+        ledger.reserve_budget('c05_rest', 2_000_000, now_ms=now)
+    assert error.value.reason == 'soft_budget_exceeded'

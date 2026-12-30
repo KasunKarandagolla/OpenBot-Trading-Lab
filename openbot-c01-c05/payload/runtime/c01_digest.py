@@ -17,7 +17,7 @@ def _round(obj):
 
 
 def build_digest(universe, primary, broad, spot, oi, funding, watermarks):
-    u = _pick(universe, ('cutoff_ms', 'cutoff_utc', 'eligible_count', 'coin_count', 'non_coin_symbols', 'rwa_symbols', 'cohort_count', 'coverage_summary', 'cohort_top10_movers_up', 'cohort_top10_movers_down'))
+    u = _pick(universe, ('cutoff_ms', 'cutoff_utc', 'eligible_count', 'coin_count', 'non_coin_symbols', 'rwa_symbols', 'cohort_count', 'coverage_summary', 'active_scope_movers_observed', 'active_scope_top10_movers_up', 'active_scope_top10_movers_down', 'cohort_top10_movers_up', 'cohort_top10_movers_down'))
     prem = universe.get('premium_summary', {})
     u['premium_summary'] = _pick(prem, ('status', 'n_valid', 'n_eligible', 'raw_funding_comparability', 'funding_info_intervals', 'basis_pct_quantiles', 'raw_funding_sign', 'timestamp_min_ms', 'timestamp_max_ms', 'missing_eligible', 'funding_info_errors'))
     u['premium_summary']['funding_by_interval'] = {k: _pick(v, ('n', 'comparable', 'raw_pct_quantiles', 'top5', 'bottom5')) for k, v in prem.get('funding_by_interval', {}).items()}

@@ -725,10 +725,10 @@ class ScenarioGCrossWorkstreamIntegrationTests(unittest.TestCase):
             # S4-08: Query window [2000, 4000) overlaps receipt [1000, 5000) -> MUST be found!
             conn = sqlite3.connect(str(dbp))
             try:
-                rmap, _ = cv4.CollectorV4Reader._receipt_metadata_map(conn, lane='benchmark', start_ms=2000, end_ms=4000)
+                rmap = cv4.CollectorV4Reader._receipt_metadata_map(conn, lane='benchmark', start_ms=2000, end_ms=4000)
             finally:
                 conn.close()
-            self.assertGreaterEqual(len(rmap), 1)
+            self.assertEqual(rmap[(0, '01020304', 1000, 0, 1)]['end_ms'], 5000)
 
             # S4-09: V4_CACHE_NAME defined at module top & validated by cache_path()
             self.assertEqual(cev.V4_CACHE_NAME, 'collector_v4.sqlite3')
@@ -786,10 +786,10 @@ class ScenarioGCrossWorkstreamIntegrationTests(unittest.TestCase):
             srv.server_close()
 
     def test_mcp_hides_basis_health_and_v4_primitives_disclosures(self):
-        # S1-04 & S2-03: basis_health hidden from tools/list, serverInfo.version == 1.4.0-rc7-dev12
+        # S1-04 & S2-03: basis_health hidden from tools/list, serverInfo.version == 1.4.0-rc7-dev13
         self.assertIn('basis_health', mcp.HIDDEN_COMPAT_TOOLS)
         mcp_src = (RUNTIME / 'c03_mcp.py').read_text(encoding='utf-8')
-        self.assertIn("'version':'1.4.0-rc7-dev12'", mcp_src)
+        self.assertIn("'version':'1.4.0-rc7-dev13'", mcp_src)
 
         # S2-02: developing_structure explicit insufficient when short, evaluated when >= 8 bars
         short_bars = [{'t': i * 60_000, 'o': 100.0, 'h': 101.0, 'l': 99.0, 'c': 100.5, 'v': 10.0} for i in range(4)]

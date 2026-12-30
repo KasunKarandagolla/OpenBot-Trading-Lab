@@ -16,7 +16,7 @@ from c03_sandbox import IsolatedRunner
 import c03_retained as retained
 import collector_evidence as collector
 
-VERSION='1.4.0-rc7-dev12'
+VERSION='1.4.0-rc7-dev13'
 OPERATIONS={n:getattr(core,n) for n in ('returns_at','efficiency_at','block_table','episode_metrics','range_at','rolling_range_percentile','atr_pct','vwap','vol_split')}
 OPERATIONS.update({n:getattr(cm,n) for n in ('wilder_atr','signed_efficiency','strict_swings_causal','frozen_range_chronology','lag_trained_residual_split','reference_distance')})
 OPERATIONS.update(range_at=cm.range_with_time,episode_metrics=cm.episode_with_time,pearson_corr_beta=cm.pearson_aligned,anchored_vwap=cm.anchored_vwap)
@@ -583,7 +583,7 @@ class Research:
         from c01_c02_context import discovery_scope
         from opportunity_discovery import (
             FAMILY_DIRECTIONS, LANES as discovery_lanes, aligned_relative_return, collector_window_facts,
-            investigation_preview, measure_lane, preview_symbol_comparisons, rank_population,
+            investigation_preview, measure_lane, number, preview_symbol_comparisons, rank_population,
         )
         from collections import Counter
 
@@ -608,7 +608,7 @@ class Research:
             for row in population_rows:
                 lane = row['lane']
                 counts[lane]['flow'][(row.get('flow_evidence') or {}).get(
-                    'input_status', 'unavailable' if lane == '15m' else 'unrequested',
+                    'input_status', 'unavailable' if self.collector_db else 'unrequested',
                 )] += 1
                 counts[lane]['profile'][(row.get('profile_evidence') or {}).get('input_status', 'unrequested')] += 1
                 counts[lane]['oi'][(row.get('positioning_evidence') or {}).get('input_status', 'unavailable')] += 1
@@ -617,21 +617,41 @@ class Research:
         cache = getattr(self, "_opportunity_scan", None)
         if cache is None or cache[0] != self._index_stamp:
             rows = []
-            end = ((self.cutoff + 1) // core.IV_MS["15m"]) * core.IV_MS["15m"]
+            # Take one cached, local snapshot of each aligned flow window and
+            # one earlier 15m profile reference for each price lane.
+            advanced = getattr(self, '_opportunity_advanced_inputs', None)
+            if advanced is None:
+                lanes, handles = {}, []
+                for lane in discovery_lanes:
+                    step = core.IV_MS[lane]
+                    end = ((self.cutoff + 1) // step) * step
+                    flow_cards, profile_cards = {}, {}
+                    if self.collector_db and symbols and end >= step:
+                        flow = self.collector_market(end - step, end, symbols)
+                        handles.append(flow['handle'])
+                        decision_ms = int(time.time() * 1000)
+                        flow_cards = {
+                            card['symbol']: window_facts(card, decision_ms)
+                            for card in self.store.load(flow['handle'])['rows']
+                            if card.get('start_ms') == end - step and card.get('end_ms') == end
+                        }
+                        profile_step = core.IV_MS['15m']
+                        profile_end = end - step - profile_step
+                        if profile_end >= profile_step:
+                            for offset in range(0, len(symbols), 16):
+                                profile = self.collector_cards(
+                                    symbols[offset:offset + 16], 'profile', profile_end - profile_step, profile_end,
+                                )
+                                handles.append(profile['handle'])
+                                decision_ms = int(time.time() * 1000)
+                                for card in self.store.load(profile['handle'])['rows']:
+                                    profile_cards[card['symbol']] = window_facts(card, decision_ms)
+                    lanes[lane] = (flow_cards, profile_cards)
+                advanced = self._opportunity_advanced_inputs = (lanes, handles)
+            lanes, handles = advanced
             decision_ms = int(time.time() * 1000)
-            broad_flow = getattr(self, '_opportunity_broad_flow', None)
-            if broad_flow is None:
-                flow_by_symbol, handles = {}, []
-                if self.collector_db and symbols and end >= core.IV_MS["15m"]:
-                    flow = self.collector_market(end - core.IV_MS["15m"], end, symbols)
-                    handles.append(flow["handle"])
-                    decision_ms = int(time.time() * 1000)
-                    flow_by_symbol = {r['symbol']: window_facts(r, decision_ms)
-                                      for r in self.store.load(flow['handle'])['rows']}
-                self._opportunity_broad_flow = (flow_by_symbol, handles)
-            else:
-                flow_by_symbol, handles = broad_flow
             for lane in discovery_lanes:
+                flow_by_symbol, profiles_by_symbol = lanes[lane]
                 benchmark = {}
                 if "BTCUSDT" in self.evidence.symbols:
                     source = self.get("BTCUSDT", lane)
@@ -670,7 +690,7 @@ class Research:
                                     row['positioning_evidence'] = {'input_status': 'partial', 'reason': 'insufficient aligned OI history'}
                             elif position.get('last_observation_ms') is not None and position['last_observation_ms'] < end_stamp - 1:
                                 row['positioning_evidence'] = {'input_status': 'expired', 'reason': 'OI history does not reach the price close'}
-                    if lane == "15m" and symbol in flow_by_symbol:
+                    if symbol in flow_by_symbol:
                         flow_facts = flow_by_symbol[symbol]
                         row["flow_evidence"] = flow_facts
                         if row["status"] == "evaluated" and flow_facts["status"] == "evaluated":
@@ -678,6 +698,26 @@ class Research:
                                 flow_delta_fraction=flow_facts.get("delta_fraction"),
                                 flow_return_pct=flow_facts.get("return_pct"),
                             )
+                    if symbol in profiles_by_symbol:
+                        profile = profiles_by_symbol[symbol]
+                        value = profile.get('value') or {}
+                        end = profile.get('end_ms')
+                        if (row['status'] == 'evaluated' and profile['status'] == 'evaluated'
+                                and type(end) is int and type(profile.get('availability_ms')) is int
+                                and end <= profile['availability_ms'] <= row['last_close_ms'] + 1 - core.IV_MS[lane]
+                                and all(number(value.get(field)) for field in ('vah', 'val'))
+                                and 0 < value['val'] < value['vah']):
+                            row['features'].update(profile_vah=value['vah'], profile_val=value['val'])
+                            row['profile_evidence'] = {key: profile.get(key) for key in (
+                                'start_ms', 'end_ms', 'availability_ms', 'proof_sha256',
+                            )}
+                            row['profile_evidence']['input_status'] = 'qualified'
+                        else:
+                            status = 'price_unavailable' if row['status'] != 'evaluated' else (
+                                'unavailable' if profile.get('input_status') == 'qualified'
+                                else profile.get('input_status', 'unavailable')
+                            )
+                            row['profile_evidence'] = {'input_status': status, 'reason': profile.get('reason')}
                     rows.append(row)
             population = rank_population(rows, eligible_symbols=symbols, lanes=discovery_lanes, cutoff_ms=self.cutoff)
             trace = {key: value for key, value in population.items() if key != "rows"}
@@ -687,7 +727,9 @@ class Research:
                 for symbol in symbols for lane in discovery_lanes
             )
             trace["qualified_price_rows"] = sum(r["status"]=="evaluated" for r in population["rows"])
-            trace["flow_exclusions"] = dict(Counter(f["reason"] for f in flow_by_symbol.values() if f["status"]!="evaluated"))
+            trace["flow_exclusions"] = dict(Counter(
+                f["reason"] for flow_cards, _ in lanes.values() for f in flow_cards.values() if f["status"] != "evaluated"
+            ))
             trace['enrichment_input_coverage'] = input_coverage(population['rows'])
             trace["liquidity_status"] = "unverified: request targeted displayed depth and economics before promotion"
             trace["model_evidence_status"] = "family preview delivered through this tool; model inspection and influence are not observed"
@@ -747,6 +789,9 @@ class Research:
                         enriched.append(row)
                         continue
                     row['features'] = dict(base['features'])
+                    if facts:
+                        row['features'].pop('profile_vah', None)
+                        row['features'].pop('profile_val', None)
                     if flow is not None:
                         for field in ('flow_delta_fraction', 'flow_return_pct'):
                             row['features'].pop(field, None)
@@ -761,7 +806,7 @@ class Research:
                         row['features'].update(profile_vah=value['vah'], profile_val=value['val'])
                         row['profile_evidence']={key:facts.get(key) for key in ('start_ms','end_ms','availability_ms','proof_sha256')}
                         row['profile_evidence']['input_status'] = 'qualified'
-                    elif profile_handle is not None:
+                    elif facts:
                         context = facts.get('input_status', 'unavailable')
                         if context == 'qualified':
                             context = 'expired' if type(end) is int and end < row['last_close_ms']-86_400_000 else 'unavailable'

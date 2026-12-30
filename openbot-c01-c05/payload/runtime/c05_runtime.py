@@ -5320,6 +5320,7 @@ class Tier1Worker:
         threshold: Optional[Any] = None,
         observed_value: Optional[Any] = None,
         metrics: Optional[Dict[str, Any]] = None,
+        closed_bar_checks: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """Build compact material transition evidence dict for atomic persistence in `transition_plan()`."""
         import c05_decision_evidence as _de
@@ -5328,6 +5329,14 @@ class Tier1Worker:
         ev_obs = (tk_eval or {}).get('observation_end_ms') or tk_ts.get('observation_end_ms')
         ev_avail = (tk_eval or {}).get('available_ms') or tk_ts.get('available_ms')
         ev_metrics = dict(metrics or {})
+        if closed_bar_checks:
+            ev_metrics['live_reference_price'] = price
+            tk_refs = [*closed_bar_checks, *tk_refs]
+            if len(closed_bar_checks) == 1:
+                check = closed_bar_checks[0]
+                ev_obs, ev_avail = check['close_ms'], check['available_ms']
+                price = float(check['close'])
+
         if rule is not None:
             ev_metrics['rule'] = rule
         if threshold is not None:
@@ -6163,7 +6172,8 @@ class Tier1Worker:
             # Respect closed-bar invalidation_expr semantics: when invalidation_expr is authored using
             # closed bar/math/V4 metrics (no live.*), NEVER let an intrabar spot wick bypass it!
             minv_expr = mplan.get('invalidation_expr')
-            minv_ast = engine.eval_expr(minv_expr, mmetrics, mview, now) if minv_expr else None
+            closed_bar_checks = []
+            minv_ast = engine.eval_expr(minv_expr, mmetrics, mview, now, trace=closed_bar_checks) if minv_expr else None
             minv_uses_closed_only = bool(
                 minv_expr is not None
                 and compiler._expr_uses_capability_prefix(minv_expr, mmetrics, ('bar.', 'math.', 'v4.'))
@@ -6183,8 +6193,9 @@ class Tier1Worker:
                 inv_rule = 'invalidation_expr' if minv_ast is True else ('hard_wick_invalidation_level' if minv_uses_closed_only else 'invalidation_level')
                 ev_minv = self._build_transition_evidence(
                     prec=mrec, now_ms=now, price=mprice, tk_eval=(mtk_eval if minv_px else None),
-                    rule=inv_rule, threshold=(float(eff_minv_px_lv) if minv_px and eff_minv_px_lv is not None else None),
-                    observed_value=(mprice if minv_px else True),
+                    rule=inv_rule, threshold=(float(eff_minv_px_lv) if minv_ast is not True and minv_px else None),
+                    observed_value=(True if minv_ast is True else mprice),
+                    closed_bar_checks=closed_bar_checks if minv_ast is True else None,
                 )
                 self.store.transition_plan(
                     mpid, 'INVALIDATED', expected_revision=mrec['plan_revision'],
@@ -6311,7 +6322,8 @@ class Tier1Worker:
                 and (price is not None or inv_uses_closed_only)
                 and all(mid in metrics_map for mid in ws1.expr_refs(inv_expr))
             )
-            inv_ast = engine.eval_expr(inv_expr, metrics_map, view, now) if can_eval_inv_ast else None
+            closed_bar_checks = []
+            inv_ast = engine.eval_expr(inv_expr, metrics_map, view, now, trace=closed_bar_checks) if can_eval_inv_ast else None
             eff_inv_px_lv = sat.get('hard_wick_invalidation_level') if inv_uses_closed_only else inv_lv
             inv_px = (
                 price is not None and eff_inv_px_lv is not None
@@ -6321,8 +6333,9 @@ class Tier1Worker:
                 inv_rule = 'invalidation_expr' if inv_ast is True else ('hard_wick_invalidation_level' if inv_uses_closed_only else 'invalidation_level')
                 ev_inv = self._build_transition_evidence(
                     prec=prec, now_ms=now, price=price, tk_eval=(tk_eval if inv_px else None),
-                    rule=inv_rule, threshold=(float(eff_inv_px_lv) if inv_px and eff_inv_px_lv is not None else None),
-                    observed_value=(price if inv_px else True),
+                    rule=inv_rule, threshold=(float(eff_inv_px_lv) if inv_ast is not True and inv_px else None),
+                    observed_value=(True if inv_ast is True else price),
+                    closed_bar_checks=closed_bar_checks if inv_ast is True else None,
                 )
                 self.store.transition_plan(
                     pid, 'INVALIDATED', expected_revision=prec['plan_revision'],

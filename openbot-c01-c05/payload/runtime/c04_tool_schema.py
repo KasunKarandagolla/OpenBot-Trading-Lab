@@ -51,6 +51,12 @@ def schema_for(method):
     for k,v in out['properties'].items():
         if k.endswith('_pct') or k=='pct':out['properties'][k]={**v,'description':'Percentage points: 0.12 means 0.12%, equivalent to 12 bps.'}
         elif k.endswith('_bps') or k=='bps':out['properties'][k]={**v,'description':'Basis points: 12 means 0.12%.'}
+    if method == 'validate_draft':
+        out['properties']['draft']['description'] = (
+            'C04_DRAFT_CONTRACT.md defines scenario conditions.readiness evidence trees '
+            'and c05_obligation_bindings. Declare required observations with exact capability, '
+            'metric scope, unit and comparator before requesting preparation.'
+        )
     if method in ('artifact','artifact_unqualified','evidence_status'):
         out['properties']['handle_id']={**out['properties']['handle_id'],'description':'Original 32-hex evidence handle. Legacy handle accepted as alias; do not supply conflicting values.'}
     if method in ('artifact','artifact_unqualified'):

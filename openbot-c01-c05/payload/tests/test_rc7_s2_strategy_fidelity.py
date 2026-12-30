@@ -1,6 +1,7 @@
 """Synthetic market evidence for RC7 C04-to-C05 ordered strategy confirmation."""
 
 from copy import deepcopy
+import json
 from pathlib import Path
 
 import pytest
@@ -300,3 +301,55 @@ def test_sequence_wake_review_survives_restart_and_expired_evidence_spends_no_bu
     )
     assert expired['status'] == 'obsolete_entry_sequence'
     assert 'budget_id' not in repeat and 'budget_id' not in expired
+
+
+def test_disjoint_historical_confirmation_can_precede_executable_retest(tmp_path):
+    handover = strategy()
+    sequence = handover['opportunities'][0]['scenarios'][0]['entry_sequence']
+    sequence['stages'][2]['when'] = {
+        'kind': 'all', 'conditions': [price('15m', 'gte', 100), price('15m', 'lt', 101)],
+    }
+    app = runtime.C05Runtime(tmp_path / 'shadow.sqlite3')
+    pid = accept(app, handover=handover)['plan_ids'][0]
+    ingest_bar(app, '1h', close_bar('1h', 60, 106))
+    ingest_bar(app, '15m', close_bar('15m', 75, 102))
+    ingest_bar(app, '15m', close_bar('15m', 90, 100.5))
+    tick(app, 91)
+    assert app.store.get_plan(pid)['state'] == 'SIM_ORDER_SUBMITTED'
+    assert app.store.get_open_position(pid) is None
+    ingest_bar(app, '1m', close_bar('1m', 93, 101.5))
+    tick(app, 93)
+    assert app.store.get_open_position(pid)['entry_avg_price'] == pytest.approx(102)
+
+
+def test_source_validator_rejects_empty_stage_but_preserves_alternatives():
+    sequence = entry_sequence()
+    simultaneous = {'kind': 'all', 'conditions': [price('15m', 'gte', 101), price('15m', 'lt', 101)]}
+    sequence['stages'][2]['when'] = simultaneous
+    with pytest.raises(ValueError, match='no price satisfies'):
+        conditions.validate_entry_sequence(sequence, SYMBOL)
+    sequence['stages'][2]['when'] = {'kind': 'any', 'conditions': [simultaneous, price('15m', 'eq', 101)]}
+    conditions.validate_entry_sequence(sequence, SYMBOL)
+    sequence['stages'][2]['max_wait_ms'] = 15 * MIN - 1
+    with pytest.raises(ValueError, match='cannot reach a strictly later close'):
+        conditions.validate_entry_sequence(sequence, SYMBOL)
+
+
+def test_invalidation_evidence_keeps_exact_closed_bar_and_separate_tick(tmp_path):
+    app = runtime.C05Runtime(tmp_path / 'shadow.sqlite3')
+    pid = accept(app)['plan_ids'][0]
+    bar = close_bar('1h', 60, 93)
+    ingest_bar(app, '1h', bar)
+    tick(app, 60)
+    assert app.store.get_plan(pid)['state'] == 'INVALIDATED'
+    evidence = app.store.list_decision_evidence(plan_id=pid)[-1]['payload']
+    check = next(ref for ref in evidence['source_refs'] if ref['source'] == 'closed_bar')
+    assert json.loads(check['condition']) == {
+        'kind': 'cmp', 'metric': 'invalidation_close', 'op': 'lt', 'value': '95',
+    }
+    assert check['result'] is True
+    assert (check['symbol'], check['lane'], float(check['close'])) == (SYMBOL, '1h', 93)
+    assert (check['close_ms'], check['available_ms']) == (bar['ct'], bar['available_ms'])
+    assert evidence['evidence_timestamps']['observation_end_ms'] == bar['ct']
+    assert evidence['metrics']['live_reference_price'] == 102
+    assert evidence['price_snapshot']['last'] == 102
