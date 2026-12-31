@@ -16,7 +16,7 @@ from c03_sandbox import IsolatedRunner
 import c03_retained as retained
 import collector_evidence as collector
 
-VERSION='1.4.0-rc7-dev14-c2.1'
+VERSION='1.4.0-rc7-dev14-c2.1-lc1'
 OPERATIONS={n:getattr(core,n) for n in ('returns_at','efficiency_at','block_table','episode_metrics','range_at','rolling_range_percentile','atr_pct','vwap','vol_split')}
 OPERATIONS.update({n:getattr(cm,n) for n in ('wilder_atr','signed_efficiency','strict_swings_causal','frozen_range_chronology','lag_trained_residual_split','reference_distance')})
 OPERATIONS.update(range_at=cm.range_with_time,episode_metrics=cm.episode_with_time,pearson_corr_beta=cm.pearson_aligned,anchored_vwap=cm.anchored_vwap)
@@ -72,6 +72,16 @@ class Research:
                 _v4p=_cb.get('db_path') or config.get('collector_v4_path') or config.get('collector_cache_path')
                 if _v4p:
                     self.collector_db=str(_v4p)
+        # Optional local SQLite WAL OI cache (WP4): never required, never blocks offline tests.
+        self.oi_cache=config.get('oi_cache')
+        _oi_p=config.get('oi_cache_path') or os.environ.get('JACKAL_OI_CACHE_DB')
+        self.oi_cache_path=str(_oi_p).strip() if _oi_p else None
+        if self.oi_cache is None and self.oi_cache_path:
+            try:
+                from oi_cache import OiCache
+                self.oi_cache=OiCache(self.oi_cache_path)
+            except Exception:
+                self.oi_cache=None
         if self.ledger is None and self.ledger_path:
             self.ledger=acq.SharedLedger(self.ledger_path,run_id=self.run_id,max_attempts=config.get('run_max_attempts'),caps=config.get('domain_caps'))
         self.position_entries={};self.position_manifest_sha=None
@@ -702,11 +712,30 @@ class Research:
                         profile = profiles_by_symbol[symbol]
                         value = profile.get('value') or {}
                         end = profile.get('end_ms')
-                        if (row['status'] == 'evaluated' and profile['status'] == 'evaluated'
-                                and type(end) is int and type(profile.get('availability_ms')) is int
-                                and end <= profile['availability_ms'] <= row['last_close_ms'] + 1 - core.IV_MS[lane]
-                                and all(number(value.get(field)) for field in ('vah', 'val'))
-                                and 0 < value['val'] < value['vah']):
+                        avail_ms = profile.get('availability_ms')
+                        pub_ms = profile.get('source_publication_ms')
+                        bar_start = row['last_close_ms'] + 1 - core.IV_MS[lane] if row.get('status') == 'evaluated' and type(row.get('last_close_ms')) is int else None
+                        eff_as_of_ms = self.cutoff if self.evidence.mode == 'strict_asof' else decision_ms
+                        reject_reason = None
+                        if row['status'] != 'evaluated':
+                            reject_reason = 'price_unavailable'
+                        elif profile.get('status') != 'evaluated':
+                            reject_reason = profile.get('reason') or 'profile_unqualified'
+                        elif type(end) is not int or type(avail_ms) is not int:
+                            reject_reason = 'missing_profile_timestamps'
+                        elif avail_ms < end:
+                            reject_reason = 'availability_before_profile_end'
+                        elif end > bar_start:
+                            reject_reason = 'profile_end_after_bar_start'
+                        elif self.evidence.mode in ('strict_asof', 'live_closed') and type(pub_ms) is int and pub_ms > eff_as_of_ms:
+                            reject_reason = 'publication_after_cutoff'
+                        elif self.evidence.mode in ('strict_asof', 'live_closed') and avail_ms > eff_as_of_ms:
+                            reject_reason = 'availability_after_cutoff'
+                        elif not all(number(value.get(field)) for field in ('vah', 'val')):
+                            reject_reason = 'missing_va_bounds'
+                        elif not (0 < value['val'] < value['vah']):
+                            reject_reason = 'degenerate_va_bounds'
+                        if reject_reason is None:
                             row['features'].update(profile_vah=value['vah'], profile_val=value['val'])
                             row['profile_evidence'] = {key: profile.get(key) for key in (
                                 'start_ms', 'end_ms', 'availability_ms', 'proof_sha256',
@@ -717,7 +746,7 @@ class Research:
                                 'unavailable' if profile.get('input_status') == 'qualified'
                                 else profile.get('input_status', 'unavailable')
                             )
-                            row['profile_evidence'] = {'input_status': status, 'reason': profile.get('reason')}
+                            row['profile_evidence'] = {'input_status': status, 'reason': reject_reason}
                     rows.append(row)
             population = rank_population(rows, eligible_symbols=symbols, lanes=discovery_lanes, cutoff_ms=self.cutoff)
             trace = {key: value for key, value in population.items() if key != "rows"}
@@ -799,18 +828,40 @@ class Research:
                             row['features'].update(flow_delta_fraction=flow.get('delta_fraction'),
                                                    flow_return_pct=flow.get('return_pct'))
                     end = facts.get('end_ms')
-                    if (facts.get('status')=='evaluated' and
-                            type(end) is int and
-                            row['last_close_ms']-86_400_000 <= end <= row['last_close_ms']+1-core.IV_MS[lane] and
-                            all(number(value.get(field)) for field in ('vah','val')) and 0 < value['val'] < value['vah']):
+                    avail_ms = facts.get('availability_ms')
+                    pub_ms = facts.get('source_publication_ms')
+                    bar_start = row['last_close_ms'] + 1 - core.IV_MS[lane]
+                    eff_as_of_ms = self.cutoff if self.evidence.mode == 'strict_asof' else int(time.time() * 1000)
+                    p_reject = None
+                    if not facts:
+                        p_reject = 'profile symbol not requested'
+                    elif facts.get('status') != 'evaluated':
+                        p_reject = facts.get('reason') or 'profile_unqualified'
+                    elif type(end) is not int:
+                        p_reject = 'missing_profile_timestamps'
+                    elif end < row['last_close_ms'] - 86_400_000:
+                        p_reject = 'profile_expired'
+                    elif end > bar_start:
+                        p_reject = 'profile_end_after_bar_start'
+                    elif type(avail_ms) is int and avail_ms < end:
+                        p_reject = 'availability_before_profile_end'
+                    elif self.evidence.mode in ('strict_asof', 'live_closed') and type(pub_ms) is int and pub_ms > eff_as_of_ms:
+                        p_reject = 'publication_after_cutoff'
+                    elif self.evidence.mode in ('strict_asof', 'live_closed') and type(avail_ms) is int and avail_ms > eff_as_of_ms:
+                        p_reject = 'availability_after_cutoff'
+                    elif not all(number(value.get(field)) for field in ('vah', 'val')):
+                        p_reject = 'missing_va_bounds'
+                    elif not (0 < value['val'] < value['vah']):
+                        p_reject = 'degenerate_va_bounds'
+                    if p_reject is None:
                         row['features'].update(profile_vah=value['vah'], profile_val=value['val'])
                         row['profile_evidence']={key:facts.get(key) for key in ('start_ms','end_ms','availability_ms','proof_sha256')}
                         row['profile_evidence']['input_status'] = 'qualified'
                     elif facts:
                         context = facts.get('input_status', 'unavailable')
                         if context == 'qualified':
-                            context = 'expired' if type(end) is int and end < row['last_close_ms']-86_400_000 else 'unavailable'
-                        reason = facts.get('reason') or ('profile symbol not requested' if not facts else 'profile not frozen before price bar or unusable value bounds')
+                            context = 'expired' if p_reject == 'profile_expired' else 'unavailable'
+                        reason = p_reject
                         row['profile_evidence'] = {'input_status': 'unrequested' if not facts else context, 'reason': reason}
                         if facts:
                             profile_exclusions[reason] += 1
@@ -1190,7 +1241,38 @@ class Research:
                 _start_ms=acq.positioning_watermark(old.get('rows') or [],kind) if old['status']=='evaluated' else None
                 _max_lim=acq.POSITIONING_ENDPOINTS[kind][2] or limit
                 _fetch_limit=min(limit+len(old.get('rows') or []),_max_lim) if _start_ms is not None else limit
+                if kind=='oi' and self.oi_cache is not None and not _fresh_at_target:
+                    try:
+                        _q_oi=self.oi_cache.query_history(
+                            symbol,period,as_of_ms=eff_cutoff,limit=limit,
+                            stale_after_ms=_step_ms,now_ms=eff_cutoff,
+                        )
+                        if _q_oi.get('status')=='ok' and len(_q_oi.get('rows') or ())>=limit:
+                            _crows=[
+                                {'symbol':r['symbol'],'sumOpenInterest':r['sumOpenInterest'],
+                                 'sumOpenInterestValue':r['sumOpenInterestValue'],'timestamp':r['timestamp'],
+                                 **({'CMCCirculatingSupply':r['CMCCirculatingSupply']} if r.get('CMCCirculatingSupply') is not None else {})}
+                                for r in _q_oi['rows']
+                            ]
+                            _crows=self._validate_position_rows(_crows,symbol,kind,period,cutoff_override=eff_cutoff) if as_of_ms is not None else self._validate_position_rows(_crows,symbol,kind,period)
+                            _avail_oi=max(int(r['available_ms']) for r in _q_oi['rows'])
+                            return dict(
+                                status='evaluated',kind=kind,symbol=symbol,period=period,
+                                source_file=str(self.oi_cache.db_path),sha256=None,
+                                available_ms=_avail_oi,cutoff_ms=eff_cutoff,rows=_crows,
+                                first_observation_ms=_crows[0]['timestamp'],last_observation_ms=_crows[-1]['timestamp'],
+                                acquired_response_sha256=None,snapshot_only=False,availability_known=True,
+                                retrieved_from_cache=True,
+                                after_anchor=any(r['timestamp']>self.cutoff for r in _crows) or _avail_oi>self.cutoff,
+                            )
+                    except Exception:
+                        pass
                 record=acq.positioning(self.native,symbol,kind,eff_cutoff,_fetch_limit,period,start_ms=_start_ms)
+                if kind=='oi' and self.oi_cache is not None and record.get('rows'):
+                    try:
+                        self.oi_cache.store_hist_rows(symbol,period,record['rows'],fetched_ms=record.get('retrieved_ms'))
+                    except Exception:
+                        pass
                 if not record['rows']:return dict(status='insufficient',reason='empty fetched history',rows=[])
                 rows=self._validate_position_rows(record['rows'],symbol,kind,period,cutoff_override=eff_cutoff) if as_of_ms is not None else self._validate_position_rows(record['rows'],symbol,kind,period)
                 # Do not replace deeper or contradictory retained evidence. Merge matching observations.

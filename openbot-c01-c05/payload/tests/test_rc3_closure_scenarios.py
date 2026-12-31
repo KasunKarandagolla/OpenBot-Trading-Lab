@@ -195,7 +195,7 @@ class TestPackage1OfflineRecovery(unittest.TestCase):
             # Mock CollectorV4Reader.query_profiles returning ONLY 1 single bar at minute 30!
             mock_reader = mock.MagicMock()
             mock_reader.query_profiles.return_value = {
-                'rows': [{'start_ms': v4_mid, 'end_ms': v4_mid + 59_999, 'open': 100.5, 'high': 100.8, 'low': 100.1, 'close': 100.4, 'buy': 2.5, 'sell': 2.5, 'quote': 500.0, 'quality': 'complete'}]
+                'rows': [{'start_ms': v4_mid, 'end_ms': v4_mid + 59_999, 'open': 100.5, 'high': 100.8, 'low': 100.1, 'close': 100.4, 'buy': 2.5, 'sell': 2.5, 'quote': 500.0, 'quality': 'complete', 'availability_known': True}]
             }
             with mock.patch('collector_v4.CollectorV4Reader', return_value=mock_reader):
                 bars_by_sym = hub.fetch_gap_bars(['BTCUSDT'], last_seen_ms=t0, now_ms=t_end)

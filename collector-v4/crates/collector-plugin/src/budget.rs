@@ -327,6 +327,46 @@ pub fn try_reserve_shared(
     }))
 }
 
+/// Reconcile a Collector reservation after `record_transfer()` has attempted to commit to `bandwidth_journal`.
+/// Sets `recorded_in_events=1` ONLY when `recorded_in_journal` is true so bytes are never lost or double-counted!
+#[allow(clippy::too_many_arguments)]
+pub fn reconcile_shared_detailed(
+    res: &SharedReservation,
+    tx_bytes: u64,
+    rx_bytes: u64,
+    succeeded: bool,
+    protocol_overhead_bytes: u64,
+    recorded_in_journal: bool,
+    note: Option<&str>,
+    now_ms: u64,
+) -> Result<()> {
+    let mut shared_conn = open_shared_ledger(Path::new(&res.ledger_path))?;
+    let tx = shared_conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let actual = tx_bytes.saturating_add(rx_bytes);
+    let failed = if succeeded { 0 } else { actual };
+    let note_val = note.unwrap_or("collector_plugin_v1");
+    tx.execute(
+        "UPDATE budget_reservations
+         SET status='reconciled', actual_bytes=?1, actual_rx_bytes=?2, actual_tx_bytes=?3,
+             failed_bytes=?4, protocol_overhead_bytes=?5, reconciled_ms=?6,
+             recorded_in_events=?7, note=?8
+         WHERE reservation_id=?9",
+        params![
+            actual as i64,
+            rx_bytes as i64,
+            tx_bytes as i64,
+            failed as i64,
+            protocol_overhead_bytes as i64,
+            now_ms as i64,
+            i64::from(recorded_in_journal),
+            note_val,
+            &res.reservation_id,
+        ],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
 /// Reconcile a Collector reservation after `record_transfer()` has committed to `bandwidth_journal`.
 /// Sets `recorded_in_events=1` so neither Rust nor Python double-counts Collector bytes!
 pub fn reconcile_shared(
@@ -336,26 +376,68 @@ pub fn reconcile_shared(
     succeeded: bool,
     now_ms: u64,
 ) -> Result<()> {
-    let mut shared_conn = open_shared_ledger(Path::new(&res.ledger_path))?;
-    let tx = shared_conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let actual = tx_bytes.saturating_add(rx_bytes);
-    let failed = if succeeded { 0 } else { actual };
-    tx.execute(
-        "UPDATE budget_reservations
-         SET status='reconciled', actual_bytes=?1, actual_rx_bytes=?2, actual_tx_bytes=?3,
-             failed_bytes=?4, reconciled_ms=?5, recorded_in_events=1
-         WHERE reservation_id=?6",
-        params![
-            actual as i64,
-            rx_bytes as i64,
-            tx_bytes as i64,
-            failed as i64,
-            now_ms as i64,
-            &res.reservation_id,
-        ],
+    reconcile_shared_detailed(res, tx_bytes, rx_bytes, succeeded, 0, true, None, now_ms)
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct ReservationSummary {
+    pub count: u64,
+    pub total_reserved_bytes: u64,
+    pub total_actual_bytes: u64,
+    pub active_reserved_bytes: u64,
+    pub active_count: u64,
+    pub expired_count: u64,
+    pub oversubscribed_count: u64,
+}
+
+pub fn reservation_summary(policy: &BandwidthPolicy, now_ms: u64) -> Result<ReservationSummary> {
+    let Some(ref raw_path) = policy.shared_budget_ledger_path else {
+        return Ok(ReservationSummary::default());
+    };
+    if raw_path.trim().is_empty() {
+        return Ok(ReservationSummary::default());
+    }
+    let shared_conn = open_shared_ledger(Path::new(raw_path))?;
+    let (cnt, sum_res, sum_act, act_res, act_cnt, exp_cnt, over_cnt): (
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+    ) = shared_conn.query_row(
+        "SELECT
+            COUNT(*),
+            COALESCE(SUM(reserved_bytes), 0),
+            COALESCE(SUM(COALESCE(actual_bytes, 0)), 0),
+            COALESCE(SUM(CASE WHEN status='active' AND expires_ms > ?1 THEN reserved_bytes ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN status='active' AND expires_ms > ?1 THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN status='expired' THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN actual_bytes IS NOT NULL AND actual_bytes > reserved_bytes THEN 1 ELSE 0 END), 0)
+         FROM budget_reservations",
+        params![now_ms as i64],
+        |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+            ))
+        },
     )?;
-    tx.commit()?;
-    Ok(())
+    Ok(ReservationSummary {
+        count: cnt.max(0) as u64,
+        total_reserved_bytes: sum_res.max(0) as u64,
+        total_actual_bytes: sum_act.max(0) as u64,
+        active_reserved_bytes: act_res.max(0) as u64,
+        active_count: act_cnt.max(0) as u64,
+        expired_count: exp_cnt.max(0) as u64,
+        oversubscribed_count: over_cnt.max(0) as u64,
+    })
 }
 
 /// Decide maximum payload bytes permissible for the next request.

@@ -1,0 +1,74 @@
+{
+  "fixture": "status_compat_v41",
+  "protocol_version": 4,
+  "compat_version": "4.1",
+  "description": "Golden contract for /v4/status ETag/304, gzip, and capability-gated ?compact=1 (F-16).",
+  "old_host_quirk": "DEV14 api.rs:119 checks exact path equality `path == \"/v4/status\"`; sending `?compact=1` unprobed returns 404.",
+  "legacy_status_200_example": {
+    "schema": "jackal-data-v4",
+    "boot_id": "0123456789abcdef0123456789abcdef",
+    "phase": "running",
+    "shard": 0,
+    "production_routable": false,
+    "server_ms": 1800000905100,
+    "reported_ms": 1800000904000,
+    "catalog_generation": 42,
+    "metadata_epoch": 1,
+    "assigned_symbols": ["ETHUSDT"],
+    "lane_horizons": [
+      {
+        "lane": "benchmark",
+        "oldest_ms": 1800000000000,
+        "newest_ms": 1800000840000
+      }
+    ]
+  },
+  "v41_status_200_advertising_capabilities": {
+    "schema": "jackal-data-v4",
+    "boot_id": "0123456789abcdef0123456789abcdef",
+    "phase": "running",
+    "shard": 0,
+    "production_routable": false,
+    "server_ms": 1800000905100,
+    "reported_ms": 1800000904000,
+    "catalog_generation": 42,
+    "metadata_epoch": 1,
+    "capabilities": ["compact_status"],
+    "status_compact_supported": true,
+    "etag_example": "\"s0-0123456789abcdef0123456789abcdef-g42-e1-running-normal\"",
+    "assigned_symbols": ["ETHUSDT"],
+    "lane_horizons": [
+      {
+        "lane": "benchmark",
+        "oldest_ms": 1800000000000,
+        "newest_ms": 1800000840000
+      }
+    ]
+  },
+  "v41_compact_status_200_example": {
+    "schema": "jackal-data-v4",
+    "boot_id": "0123456789abcdef0123456789abcdef",
+    "phase": "running",
+    "shard": 0,
+    "production_routable": false,
+    "server_ms": 1800000965100,
+    "reported_ms": 1800000964000,
+    "catalog_generation": 43,
+    "metadata_epoch": 1,
+    "host_state": "normal",
+    "available_boots": ["0123456789abcdef0123456789abcdef"],
+    "lane_horizons": [
+      {
+        "lane": "benchmark",
+        "oldest_ms": 1800000000000,
+        "newest_ms": 1800000900000
+      }
+    ]
+  },
+  "expected_304_behavior": {
+    "request_header": "If-None-Match",
+    "response_status": 304,
+    "body_bytes": 0,
+    "client_action": "Reuse cached_status_json; verify local staleness using now_ms - last_status_fetch_ms."
+  }
+}

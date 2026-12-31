@@ -70,6 +70,12 @@ pub fn status_report(db: &PluginDb, bw_policy: &BandwidthPolicy, now_ms: u64, ch
         .conn
         .query_row("SELECT value FROM meta WHERE key='clock_jump_detected'", [], |r| r.get(0))
         .ok();
+    let wal_checkpoint: Value = db
+        .conn
+        .query_row("SELECT value FROM meta WHERE key='wal_checkpoint_telemetry'", [], |r| r.get::<_, String>(0))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or(Value::Null);
 
     Ok(json!({
         "schema": "openbot-plugin-status-v1",
@@ -94,6 +100,7 @@ pub fn status_report(db: &PluginDb, bw_policy: &BandwidthPolicy, now_ms: u64, ch
         "budget_24h": bw,
         "manifests": manifests,
         "clock_jump_detected": clock_jump,
+        "wal_checkpoint": wal_checkpoint,
         "integrity_check": integrity,
         "production_routable": false,
     }))

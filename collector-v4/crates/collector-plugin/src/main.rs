@@ -118,6 +118,7 @@ fn main() -> Result<()> {
             let cfg_path = cli.config.ok_or_else(|| anyhow::anyhow!("--config required"))?;
             let cfg = PluginConfig::load(&cfg_path)?;
             let db_path = cli.db.unwrap_or_else(|| PathBuf::from(&cfg.db_path));
+            install_daemon_panic_hook(&db_path);
             let mut db = PluginDb::open_writer(&db_path)?;
             let mut engine = SyncEngine::new(cfg)?;
             let stop = Arc::new(AtomicBool::new(false));
@@ -178,10 +179,31 @@ fn main() -> Result<()> {
             let db_path = cli.db.unwrap_or_else(|| PathBuf::from(&cfg.db_path));
             let mut db = PluginDb::open_writer(&db_path)?;
             let pruned = db.run_retention(&cfg, override_ts.unwrap_or_else(now_ms))?;
+        let _ = db.checkpoint_with_telemetry(cfg.wal_checkpoint_bytes, true, override_ts.unwrap_or_else(now_ms));
             println!("{}", serde_json::json!({"pruned_rows": pruned, "disk": db.disk_stats().total_bytes}));
         }
     }
     Ok(())
+}
+
+fn install_daemon_panic_hook(db_path: &std::path::Path) {
+    let log_path = db_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.join("plugin_daemon_panic.log"))
+        .unwrap_or_else(|| PathBuf::from("plugin_daemon_panic.log"));
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+        {
+            use std::io::Write;
+            let _ = writeln!(f, "ts_ms={} pid={} panic={info}", now_ms(), std::process::id());
+        }
+        default_hook(info);
+    }));
 }
 
 fn resolve_db_path(config: Option<&std::path::Path>, db: Option<PathBuf>) -> Result<PathBuf> {

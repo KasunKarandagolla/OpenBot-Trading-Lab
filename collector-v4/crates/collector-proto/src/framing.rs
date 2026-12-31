@@ -233,10 +233,43 @@ pub fn read_frame<R: Read>(r: &mut R) -> Result<Option<(Obc4Frame, u64)>> {
     }
 }
 
+/// Read wrapper that counts every byte actually returned by the underlying reader,
+/// including partial reads preceding `Err` or mid-frame truncation.
+pub struct CountingReader<R> {
+    inner: R,
+    bytes_read: u64,
+}
+
+impl<R> CountingReader<R> {
+    pub fn new(inner: R) -> Self {
+        Self {
+            inner,
+            bytes_read: 0,
+        }
+    }
+
+    pub fn bytes_read(&self) -> u64 {
+        self.bytes_read
+    }
+
+    pub fn into_inner(self) -> R {
+        self.inner
+    }
+}
+
+impl<R: Read> Read for CountingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.bytes_read = self.bytes_read.saturating_add(n as u64);
+        Ok(n)
+    }
+}
+
 /// Read an entire `OBC4` pack stream, verifying that a terminal `SUMMARY` marker was
 /// received. Returns an error on mid-stream truncation while also returning every
 /// completely verified frame parsed before the interruption so callers can persist
 /// verified progress without rolling back complete segments.
+/// Counts every byte actually read from `r`, including bytes from truncated or corrupt frames.
 pub struct StreamReadOutcome {
     pub manifest: Option<V4ManifestFrame>,
     pub segments: Vec<(V4SegmentHeader, Vec<u8>)>,
@@ -247,6 +280,7 @@ pub struct StreamReadOutcome {
 }
 
 pub fn read_pack_stream<R: Read>(r: &mut R) -> StreamReadOutcome {
+    let mut counted = CountingReader::new(r);
     let mut out = StreamReadOutcome {
         manifest: None,
         segments: Vec::new(),
@@ -256,41 +290,39 @@ pub fn read_pack_stream<R: Read>(r: &mut R) -> StreamReadOutcome {
         stream_error: None,
     };
     loop {
-        match read_frame(r) {
+        match read_frame(&mut counted) {
             Ok(None) => {
                 if out.summary.is_none() {
                     out.stream_error = Some("missing terminal SUMMARY frame".into());
                 }
                 break;
             }
-            Ok(Some((frame, bytes))) => {
-                out.wire_bytes += bytes;
-                match frame {
-                    Obc4Frame::Manifest(m) => {
-                        if out.manifest.is_some() {
-                            out.stream_error = Some("duplicate MANIFEST frame".into());
-                            break;
-                        }
-                        out.manifest = Some(m);
-                    }
-                    Obc4Frame::Segment { header, gzip_bytes } => {
-                        out.segments.push((header, gzip_bytes));
-                    }
-                    Obc4Frame::Error(e) => {
-                        out.errors.push(e);
-                    }
-                    Obc4Frame::Summary(s) => {
-                        out.summary = Some(s);
+            Ok(Some((frame, _bytes))) => match frame {
+                Obc4Frame::Manifest(m) => {
+                    if out.manifest.is_some() {
+                        out.stream_error = Some("duplicate MANIFEST frame".into());
                         break;
                     }
+                    out.manifest = Some(m);
                 }
-            }
+                Obc4Frame::Segment { header, gzip_bytes } => {
+                    out.segments.push((header, gzip_bytes));
+                }
+                Obc4Frame::Error(e) => {
+                    out.errors.push(e);
+                }
+                Obc4Frame::Summary(s) => {
+                    out.summary = Some(s);
+                    break;
+                }
+            },
             Err(e) => {
                 out.stream_error = Some(format!("{e:#}"));
                 break;
             }
         }
     }
+    out.wire_bytes = counted.bytes_read();
     out
 }
 

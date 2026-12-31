@@ -1,0 +1,110 @@
+{
+  "fixture": "cursor_composite_v41",
+  "protocol_version": 4,
+  "compat_version": "4.1",
+  "description": "Golden vectors for F-04 (cursor == 0 deadline) and F-05 (mixed seg-* and minute-* pagination).",
+  "f05_mixed_prefix_plan_ascending": [
+    {
+      "id": "seg-1800000000000-1800000900000-0123456789abcdef0123456789abcdef-p00r00-000001-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.jsonl.gz",
+      "start_ms": 1800000000000,
+      "end_ms": 1800000900000,
+      "lane": "profile"
+    },
+    {
+      "id": "minute-1800000900000-0123456789abcdef0123456789abcdef-000002-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.jsonl.gz",
+      "start_ms": 1800000900000,
+      "end_ms": 1800000960000,
+      "lane": "profile"
+    }
+  ],
+  "cursor_after_page_1_v41": {
+    "catalog_generation": 42,
+    "range_index": 0,
+    "after_id": "seg-1800000000000-1800000900000-0123456789abcdef0123456789abcdef-p00r00-000001-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.jsonl.gz",
+    "after_start_ms": 1800000000000,
+    "newest_first": false
+  },
+  "cursor_after_page_1_legacy": {
+    "catalog_generation": 42,
+    "range_index": 0,
+    "after_id": "seg-1800000000000-1800000900000-0123456789abcdef0123456789abcdef-p00r00-000001-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.jsonl.gz",
+    "newest_first": false
+  },
+  "expected_old_host_bug_result_ids": [],
+  "expected_v41_page_2_result_ids": [
+    "minute-1800000900000-0123456789abcdef0123456789abcdef-000002-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.jsonl.gz"
+  ],
+  "f04_zero_segment_deadline_summary_old_host": {
+    "request_id": "p-1800000900000-1",
+    "shard": 0,
+    "catalog_generation": 42,
+    "segments_sent": 0,
+    "payload_bytes_sent": 0,
+    "frame_bytes_sent": 120,
+    "truncated": true,
+    "truncation_reason": "deadline",
+    "continuation": {
+      "catalog_generation": 42,
+      "range_index": 0,
+      "after_id": "seg-1800000000000-1800000900000-0123456789abcdef0123456789abcdef-p00r00-000001-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.jsonl.gz",
+      "newest_first": false
+    },
+    "ranges": [
+      {
+        "lane": "profile",
+        "start_ms": 1800000000000,
+        "end_ms": 1800000900000,
+        "status": "satisfied",
+        "matched_segments": 1,
+        "sent_segments": 0,
+        "evicted_before_fetch": 0,
+        "missing_intervals": [],
+        "evicted_reason": null,
+        "oldest_retained_ms": 1800000000000,
+        "newest_retained_ms": 1800000000000
+      }
+    ],
+    "server_ms": 1800000901000,
+    "host_state": "normal",
+    "retry_after_ms": null
+  },
+  "expected_local_handling_f04": {
+    "follow_continuation": false,
+    "effective_range_status": "partial",
+    "gap_reason": "not_received"
+  },
+  "f04_zero_segment_deadline_summary_v41_fixed": {
+    "request_id": "p-1800000900000-1",
+    "shard": 0,
+    "catalog_generation": 42,
+    "segments_sent": 0,
+    "payload_bytes_sent": 0,
+    "frame_bytes_sent": 120,
+    "truncated": true,
+    "truncation_reason": "deadline",
+    "continuation": null,
+    "ranges": [
+      {
+        "lane": "profile",
+        "start_ms": 1800000000000,
+        "end_ms": 1800000900000,
+        "status": "partial",
+        "matched_segments": 1,
+        "sent_segments": 0,
+        "evicted_before_fetch": 0,
+        "missing_intervals": [
+          {
+            "start_ms": 1800000000000,
+            "end_ms": 1800000900000
+          }
+        ],
+        "evicted_reason": "deadline",
+        "oldest_retained_ms": 1800000000000,
+        "newest_retained_ms": 1800000000000
+      }
+    ],
+    "server_ms": 1800000901000,
+    "host_state": "normal",
+    "retry_after_ms": null
+  }
+}

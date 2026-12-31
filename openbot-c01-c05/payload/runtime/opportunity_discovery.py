@@ -274,6 +274,7 @@ def collector_window_facts(card, *, mode=None, observation_cutoff_ms=None, decis
         "start_ms", "end_ms", "availability_ms", "retrieved_after_cutoff",
         "source_publication_ms", "receipt_ms", "retrieved_ms",
         "observed_minutes", "expected_minutes", "proof_sha256", "quality",
+        "shard", "partial_reasons", "gaps_in_window", "degraded_row_count",
     )}
     if (card.get("status") != "evaluated" or
             card.get("source_class") != "collector_v4_binance_usdm_aggtrade" or

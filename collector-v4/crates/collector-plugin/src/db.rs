@@ -23,6 +23,7 @@ use collector_proto::{
 };
 use fs2::FileExt;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -97,11 +98,33 @@ pub struct StoredRow {
     pub levels: Vec<PriceLevel>,
 }
 
+const CHECKPOINT_MAX_ATTEMPTS: u32 = 3;
+const CHECKPOINT_BACKOFF_MIN_MS: u64 = 5_000;
+const CHECKPOINT_BACKOFF_MAX_MS: u64 = 60_000;
+const DEFAULT_BUSY_TIMEOUT_MS: i64 = 5_000;
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct CheckpointTelemetry {
+    pub attempted: bool,
+    pub mode: String,
+    pub busy: bool,
+    pub log_frames: i64,
+    pub checkpointed_frames: i64,
+    pub wal_bytes_before: u64,
+    pub wal_bytes_after: u64,
+    pub attempts: u32,
+    pub consecutive_busy: u32,
+    pub ts_ms: u64,
+}
+
 pub struct PluginDb {
     pub conn: Connection,
     pub path: PathBuf,
     _writer_lock: Option<File>,
     pub orphan_temps_removed: u64,
+    pub last_checkpoint: Option<CheckpointTelemetry>,
+    consecutive_checkpoint_busy: u32,
+    next_checkpoint_eligible_ms: u64,
 }
 
 fn temp_suffix(name: &str) -> bool {
@@ -143,6 +166,9 @@ impl PluginDb {
             path: path.to_path_buf(),
             _writer_lock: Some(lock),
             orphan_temps_removed,
+            last_checkpoint: None,
+            consecutive_checkpoint_busy: 0,
+            next_checkpoint_eligible_ms: 0,
         })
     }
 
@@ -159,6 +185,9 @@ impl PluginDb {
             path: path.to_path_buf(),
             _writer_lock: None,
             orphan_temps_removed: 0,
+            last_checkpoint: None,
+            consecutive_checkpoint_busy: 0,
+            next_checkpoint_eligible_ms: 0,
         })
     }
 
@@ -211,7 +240,136 @@ impl PluginDb {
         }
     }
 
-    /// Checkpoint WAL safely without killing active readers; runs incremental vacuum if idle.
+    /// Run a single non-blocking WAL checkpoint step and return `(busy, log, checkpointed)`.
+    /// Temporarily lowers `busy_timeout` to `0` so a pinned read snapshot reports `busy=1`
+    /// immediately instead of stalling the writer for 5 seconds.
+    fn exec_wal_checkpoint(&self, mode: &str) -> Result<(bool, i64, i64)> {
+        let sql = match mode {
+            "TRUNCATE" => "PRAGMA wal_checkpoint(TRUNCATE)",
+            "PASSIVE" => "PRAGMA wal_checkpoint(PASSIVE)",
+            other => bail!("unsupported wal_checkpoint mode: {other}"),
+        };
+        let _ = self.conn.pragma_update(None, "busy_timeout", 0);
+        let res = self.conn.query_row(sql, [], |r| {
+            Ok((
+                r.get::<_, i64>(0)? != 0,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        });
+        let _ = self
+            .conn
+            .pragma_update(None, "busy_timeout", DEFAULT_BUSY_TIMEOUT_MS);
+        Ok(res?)
+    }
+
+    /// Checkpoint WAL safely without killing active readers, inspecting the real
+    /// `(busy, log, checkpointed)` tuple with bounded retry, exponential backoff when busy,
+    /// and persisted telemetry in `meta['wal_checkpoint_telemetry']`.
+    pub fn checkpoint_with_telemetry(
+        &mut self,
+        wal_limit_bytes: u64,
+        force_truncate: bool,
+        now_ms: u64,
+    ) -> Result<CheckpointTelemetry> {
+        let wal_bytes_before = fs::metadata(append_suffix(&self.path, "-wal"))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        if !force_truncate && wal_bytes_before < wal_limit_bytes {
+            return Ok(CheckpointTelemetry {
+                attempted: false,
+                mode: "none".into(),
+                wal_bytes_before,
+                wal_bytes_after: wal_bytes_before,
+                consecutive_busy: self.consecutive_checkpoint_busy,
+                ts_ms: now_ms,
+                ..Default::default()
+            });
+        }
+        if !force_truncate
+            && self.consecutive_checkpoint_busy > 0
+            && now_ms < self.next_checkpoint_eligible_ms
+        {
+            return Ok(CheckpointTelemetry {
+                attempted: false,
+                mode: "backoff".into(),
+                busy: true,
+                wal_bytes_before,
+                wal_bytes_after: wal_bytes_before,
+                consecutive_busy: self.consecutive_checkpoint_busy,
+                ts_ms: now_ms,
+                ..Default::default()
+            });
+        }
+
+        // Start with PASSIVE so frames up to any reader mark still checkpoint safely.
+        let mut mode = "PASSIVE";
+        let mut attempts = 1u32;
+        let (mut busy, mut log_frames, mut checkpointed_frames) =
+            self.exec_wal_checkpoint("PASSIVE")?;
+        let mut wal_bytes_after = fs::metadata(append_suffix(&self.path, "-wal"))
+            .map(|m| m.len())
+            .unwrap_or(0);
+
+        // Attempt bounded TRUNCATE only if PASSIVE made full progress or force_truncate is set.
+        if force_truncate || (!busy && log_frames >= 0 && checkpointed_frames == log_frames && wal_bytes_after >= wal_limit_bytes) {
+            mode = "TRUNCATE";
+            for attempt in 1..=CHECKPOINT_MAX_ATTEMPTS {
+                attempts = attempt;
+                let (b, l, c) = self.exec_wal_checkpoint("TRUNCATE")?;
+                busy = b;
+                log_frames = l;
+                checkpointed_frames = c;
+                if !busy {
+                    break;
+                }
+                if attempt < CHECKPOINT_MAX_ATTEMPTS {
+                    std::thread::sleep(std::time::Duration::from_millis(10 * u64::from(attempt)));
+                }
+            }
+            wal_bytes_after = fs::metadata(append_suffix(&self.path, "-wal"))
+                .map(|m| m.len())
+                .unwrap_or(0);
+        }
+
+        if busy {
+            self.consecutive_checkpoint_busy = self.consecutive_checkpoint_busy.saturating_add(1);
+            let exp = (self.consecutive_checkpoint_busy.saturating_sub(1)).min(4);
+            let delay = (CHECKPOINT_BACKOFF_MIN_MS.saturating_mul(1u64 << exp))
+                .min(CHECKPOINT_BACKOFF_MAX_MS);
+            self.next_checkpoint_eligible_ms = now_ms.saturating_add(delay);
+        } else {
+            self.consecutive_checkpoint_busy = 0;
+            self.next_checkpoint_eligible_ms = 0;
+            if wal_bytes_before >= wal_limit_bytes {
+                let _ = self.conn.execute_batch("PRAGMA incremental_vacuum(256);");
+            }
+        }
+
+        let tel = CheckpointTelemetry {
+            attempted: true,
+            mode: mode.into(),
+            busy,
+            log_frames,
+            checkpointed_frames,
+            wal_bytes_before,
+            wal_bytes_after,
+            attempts,
+            consecutive_busy: self.consecutive_checkpoint_busy,
+            ts_ms: now_ms,
+        };
+        if let Ok(json_str) = serde_json::to_string(&tel) {
+            let _ = self.conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES('wal_checkpoint_telemetry', ?1)",
+                params![json_str],
+            );
+        }
+        self.last_checkpoint = Some(tel.clone());
+        Ok(tel)
+    }
+
+    /// Checkpoint WAL safely without killing active readers; returns `Ok(true)` strictly when
+    /// checkpoint was attempted AND completed with `busy == 0` (never fakes success when pinned!).
     pub fn checkpoint_if_needed(&self, wal_limit_bytes: u64) -> Result<bool> {
         let wal_bytes = fs::metadata(append_suffix(&self.path, "-wal"))
             .map(|m| m.len())
@@ -219,9 +377,34 @@ impl PluginDb {
         if wal_bytes < wal_limit_bytes {
             return Ok(false);
         }
-        let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        let (busy, log_frames, checkpointed_frames) = self.exec_wal_checkpoint("PASSIVE")?;
+        if busy || log_frames < 0 || checkpointed_frames < log_frames {
+            return Ok(false);
+        }
+        let (t_busy, _, _) = self.exec_wal_checkpoint("TRUNCATE")?;
+        if t_busy {
+            return Ok(false);
+        }
         let _ = self.conn.execute_batch("PRAGMA incremental_vacuum(256);");
         Ok(true)
+    }
+
+    /// Produce an atomic consistent SQLite backup snapshot using `VACUUM INTO` (safe alongside
+    /// concurrent WAL readers and active writers; never raw-copies a live WAL file).
+    pub fn backup_to(&self, dest: &Path) -> Result<()> {
+        if let Some(parent) = dest.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let tmp = append_suffix(dest, ".v4tmp");
+        let _ = fs::remove_file(&tmp);
+        let escaped = tmp.to_string_lossy().replace('\'', "''");
+        self.conn
+            .execute_batch(&format!("VACUUM INTO '{escaped}';"))
+            .with_context(|| format!("VACUUM INTO {}", tmp.display()))?;
+        fs::rename(&tmp, dest).with_context(|| format!("rename backup to {}", dest.display()))?;
+        Ok(())
     }
 
     pub fn store_manifest(&self, manifest: &V4ManifestFrame, body_json: &str, now_ms: u64) -> Result<()> {
@@ -252,10 +435,9 @@ impl PluginDb {
         detail: Option<&str>,
         now_ms: u64,
     ) -> Result<()> {
-        // A pull summary can be processed after the profile frames that fill its gap.
-        let resolved = lane == "profile"
-            && matches!(reason, "not_received" | "budget_deferred" | "server_unavailable" | "evicted_mid_pack")
-            && profile_transport_covers(&self.conn, shard, start_ms as i64, end_ms as i64)?;
+        // A pull summary can be processed after the segments that fill its gap.
+        let resolved = matches!(reason, "not_received" | "budget_deferred" | "server_unavailable" | "evicted_mid_pack")
+            && lane_transport_covers(&self.conn, shard, lane, start_ms as i64, end_ms as i64)?;
         self.conn.execute(
             "INSERT OR IGNORE INTO gaps(shard, lane, start_ms, end_ms, reason, detail, recorded_ms, resolved)
              VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -290,6 +472,9 @@ impl PluginDb {
         Ok(out)
     }
 
+    /// Return missing half-open `[start_ms, end_ms)` sub-intervals inside `[start_ms, end_ms)`.
+    /// A window counts as covered ONLY when some single boot holds a complete multi-part receipt
+    /// chain (`0..expected_parts`) at the latest revision per part (incomplete splits stay missing!).
     pub fn missing_windows(
         &self,
         shard: u8,
@@ -297,13 +482,32 @@ impl PluginDb {
         start_ms: u64,
         end_ms: u64,
     ) -> Result<Vec<(u64, u64)>> {
+        if start_ms >= end_ms {
+            return Ok(Vec::new());
+        }
+        let cadence = collector_proto::lane_cadence_ms(lane).unwrap_or(MINUTE_MS);
+        let earliest = start_ms.saturating_sub(cadence) as i64;
         let mut stmt = self.conn.prepare(
-            "SELECT start_ms, end_ms FROM receipts
-             WHERE shard=?1 AND lane=?2 AND end_ms>?3 AND start_ms<?4
-             ORDER BY start_ms, end_ms",
+            "WITH candidates AS (
+                SELECT boot_id, start_ms, end_ms, part, expected_parts, revision,
+                       MAX(revision) OVER (PARTITION BY boot_id, start_ms, part) AS latest_rev
+                FROM receipts
+                WHERE shard=?1 AND lane=?2 AND start_ms<?4 AND start_ms>=?5
+            )
+            SELECT start_ms, MAX(end_ms)
+            FROM candidates
+            WHERE revision=latest_rev
+            GROUP BY boot_id, start_ms
+            HAVING MAX(end_ms)>?3
+               AND MIN(end_ms)=MAX(end_ms)
+               AND MIN(expected_parts)=MAX(expected_parts)
+               AND COUNT(DISTINCT part)=MAX(expected_parts)
+               AND MIN(part)=0
+               AND MAX(part)=MAX(expected_parts)-1
+            ORDER BY start_ms, MAX(end_ms)",
         )?;
         let rows = stmt.query_map(
-            params![shard as i64, lane, start_ms as i64, end_ms as i64],
+            params![shard as i64, lane, start_ms as i64, end_ms as i64, earliest],
             |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64)),
         )?;
         let mut covered = Vec::new();
@@ -581,6 +785,47 @@ impl PluginDb {
             ],
         )?;
 
+        // Derive coverage_intervals status across ALL latest-revision parts for this window
+        // so a clean part never overwrites a partial/incomplete sibling part!
+        let (cov_end_ms, cov_status): (i64, &str) = {
+            let mut st = tx.prepare(
+                "WITH latest AS (
+                    SELECT end_ms, part, expected_parts, quality_code, revision,
+                           MAX(revision) OVER (PARTITION BY part) AS max_rev
+                    FROM receipts
+                    WHERE shard=?1 AND lane=?2 AND boot_id=?3 AND start_ms=?4
+                )
+                SELECT MAX(end_ms),
+                       MIN(end_ms)=MAX(end_ms)
+                         AND MIN(expected_parts)=MAX(expected_parts)
+                         AND COUNT(DISTINCT part)=MAX(expected_parts)
+                         AND MIN(part)=0
+                         AND MAX(part)=MAX(expected_parts)-1,
+                       SUM(CASE WHEN quality_code IN (1, 2, 3, 9) THEN 0 ELSE 1 END)
+                FROM latest WHERE revision=max_rev",
+            )?;
+            st.query_row(
+                params![
+                    header.shard as i64,
+                    &header.lane,
+                    &boot_bytes,
+                    header.start_ms as i64
+                ],
+                |r| {
+                    let end: i64 = r.get(0)?;
+                    let parts_ok: bool = r.get(1)?;
+                    let non_ok_parts: i64 = r.get(2)?;
+                    Ok((
+                        end,
+                        if parts_ok && non_ok_parts == 0 {
+                            "covered"
+                        } else {
+                            "partial"
+                        },
+                    ))
+                },
+            )?
+        };
         tx.execute(
             "INSERT OR REPLACE INTO coverage_intervals(shard, lane, boot_id, start_ms, end_ms, status)
              VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
@@ -589,23 +834,15 @@ impl PluginDb {
                 &header.lane,
                 &boot_bytes,
                 header.start_ms as i64,
-                header.end_ms as i64,
-                if header.quality == QualityStatus::Partial { "partial" } else { "covered" }
+                cov_end_ms,
+                cov_status
             ],
         )?;
 
-        // Profile gaps can span several fragments. Reconcile only complete,
-        // same-boot transport coverage and leave source quality untouched.
-        if header.lane == "profile" {
-            resolve_profile_transport_gaps(&tx, header.shard, header.start_ms as i64, header.end_ms as i64)?;
-        } else {
-            tx.execute(
-                "UPDATE gaps SET resolved=1
-                 WHERE shard=?1 AND lane=?2 AND start_ms>=?3 AND end_ms<=?4
-                   AND reason IN ('not_received','budget_deferred','server_unavailable','evicted_mid_pack')",
-                params![header.shard, &header.lane, header.start_ms as i64, header.end_ms as i64],
-            )?;
-        }
+        // Reconcile transport gaps across ALL lanes only when a complete same-boot
+        // multi-part receipt chain covers the entire gap. Never forgive evicted_host,
+        // corrupt_rejected, boot_seam, expired_local, or source quality gaps.
+        resolve_transport_gaps(&tx, header.shard, &header.lane, header.start_ms as i64, header.end_ms as i64)?;
 
         // Increment monotonic DB generation.
         let next_gen = tx
@@ -1024,13 +1261,13 @@ impl PluginDb {
                         break;
                     }
                     total_deleted += n;
-                    let _ = self.checkpoint_if_needed(1)?;
                     disk = self.disk_stats();
                     guard += 1;
                 }
             }
         }
-        let _ = self.checkpoint_if_needed(cfg.wal_checkpoint_bytes);
+        // Single bounded checkpoint with backoff (no hot spin inside retention loop).
+        let _ = self.checkpoint_with_telemetry(cfg.wal_checkpoint_bytes, false, now_ms);
         Ok(total_deleted)
     }
 
@@ -1725,49 +1962,64 @@ fn init_schema(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn resolve_profile_transport_gaps(conn: &Connection, shard: u8, start_ms: i64, end_ms: i64) -> Result<()> {
+fn resolve_transport_gaps(
+    conn: &Connection,
+    shard: u8,
+    lane: &str,
+    start_ms: i64,
+    end_ms: i64,
+) -> Result<()> {
     let mut stmt = conn.prepare(
         "SELECT DISTINCT start_ms, end_ms FROM gaps
-         WHERE shard=?1 AND lane='profile' AND resolved=0 AND start_ms<?3 AND end_ms>?2
+         WHERE shard=?1 AND lane=?2 AND resolved=0 AND start_ms<?4 AND end_ms>?3
            AND reason IN ('not_received','budget_deferred','server_unavailable','evicted_mid_pack')",
     )?;
     let gaps = stmt
-        .query_map(params![shard, start_ms, end_ms], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .query_map(params![shard as i64, lane, start_ms, end_ms], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?
         .collect::<rusqlite::Result<Vec<(i64, i64)>>>()?;
-    for (start_ms, end_ms) in gaps {
-        if profile_transport_covers(conn, shard, start_ms, end_ms)? {
+    for (gs, ge) in gaps {
+        if lane_transport_covers(conn, shard, lane, gs, ge)? {
             conn.execute(
                 "UPDATE gaps SET resolved=1
-                 WHERE shard=?1 AND lane='profile' AND start_ms=?2 AND end_ms=?3
+                 WHERE shard=?1 AND lane=?2 AND start_ms=?3 AND end_ms=?4
                    AND reason IN ('not_received','budget_deferred','server_unavailable','evicted_mid_pack')",
-                params![shard, start_ms, end_ms],
+                params![shard as i64, lane, gs, ge],
             )?;
         }
     }
     Ok(())
 }
 
-fn profile_transport_covers(conn: &Connection, shard: u8, start_ms: i64, end_ms: i64) -> Result<bool> {
+fn lane_transport_covers(
+    conn: &Connection,
+    shard: u8,
+    lane: &str,
+    start_ms: i64,
+    end_ms: i64,
+) -> Result<bool> {
     if start_ms >= end_ms {
         return Ok(false);
     }
+    let cadence = collector_proto::lane_cadence_ms(lane).unwrap_or(MINUTE_MS) as i64;
     // Each receipt is committed after verification of its compressed segment.
-    // Group all parts at the latest revision and reject conflicting extents.
+    // Partition by `(boot_id, start_ms, part)` so a revision on part 0 never masks part 1.
     let mut stmt = conn.prepare(
         "WITH candidates AS (
             SELECT boot_id, start_ms, end_ms, part, expected_parts,
-                   MAX(revision) OVER (PARTITION BY boot_id, start_ms) AS latest, revision
-            FROM receipts WHERE shard=?1 AND lane='profile' AND start_ms<?3 AND start_ms>=?4
+                   MAX(revision) OVER (PARTITION BY boot_id, start_ms, part) AS latest, revision
+            FROM receipts WHERE shard=?1 AND lane=?2 AND start_ms<?4 AND start_ms>=?5
         )
         SELECT boot_id, start_ms, MAX(end_ms),
                MIN(end_ms)=MAX(end_ms) AND MIN(expected_parts)=MAX(expected_parts)
-               AND COUNT(*)=MAX(expected_parts) AND MIN(part)=0 AND MAX(part)=MAX(expected_parts)-1
+               AND COUNT(DISTINCT part)=MAX(expected_parts) AND MIN(part)=0 AND MAX(part)=MAX(expected_parts)-1
         FROM candidates WHERE revision=latest
-        GROUP BY boot_id, start_ms HAVING MAX(end_ms)>?2
+        GROUP BY boot_id, start_ms HAVING MAX(end_ms)>?3
         ORDER BY boot_id, start_ms",
     )?;
-    let earliest = start_ms.saturating_sub(15 * MINUTE_MS as i64);
-    let mut rows = stmt.query(params![shard, start_ms, end_ms, earliest])?;
+    let earliest = start_ms.saturating_sub(cadence);
+    let mut rows = stmt.query(params![shard as i64, lane, start_ms, end_ms, earliest])?;
     let mut boot = Vec::<u8>::new();
     let mut cursor = start_ms;
     let mut complete = true;

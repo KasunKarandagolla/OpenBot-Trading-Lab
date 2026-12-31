@@ -69,7 +69,7 @@ QUALITY_BY_CODE: dict[int, str] = {
 }
 
 _DEGRADED_QUALITIES = frozenset({"unknown", "partial", "missing", "stale", "evicted"})
-_TRANSPORT_GAP_REASONS = frozenset({"not_received", "budget_deferred", "server_unavailable", "evicted_mid_pack"})
+_TRANSPORT_GAP_REASONS = frozenset({"not_received", "budget_deferred", "server_unavailable", "evicted_mid_pack", "evicted_host"})
 
 
 class CollectorV4Error(ValueError):
@@ -232,24 +232,36 @@ def _boot_hex(val: Any) -> str:
 def _compute_profile_summary(levels: list[tuple[int, int, int, int]], va_pct: float = 0.70) -> dict[str, Any] | None:
     if not levels:
         return None
-    totals = [(p, b + s) for p, b, s, _ in levels]
+    totals = [(int(p), int(b) + int(s)) for p, b, s, _ in levels]
     grand = sum(v for _, v in totals)
     if grand <= 0:
         return None
+    pct_dec = Decimal(str(va_pct))
+    if not pct_dec.is_finite() or pct_dec <= 0 or pct_dec > 1:
+        raise CollectorV4Error(f"invalid value-area fraction: {va_pct!r}")
+    # Match canonical Rust collector-v4/src/lib.rs:971-1015 bit-for-bit:
+    # - POC tie-break: strictly greater -> lowest price wins.
+    # - Goal: exact integer ceiling (total * 70 + 99) // 100 (or exact rational
+    #   for non-70% callers) with zero float64 precision loss on u128 > 2^53.
+    # - Expansion tie-break: left_v >= right_v picks the lower price.
     poc_idx = max(range(len(totals)), key=lambda i: (totals[i][1], -totals[i][0]))
     poc_price = totals[poc_idx][0]
-    target = grand * va_pct
+    if pct_dec == Decimal("0.7") or pct_dec == Decimal("0.70"):
+        goal = (grand * 70 + 99) // 100
+    else:
+        num, den = pct_dec.as_integer_ratio()
+        goal = (grand * num + den - 1) // den
     acc = totals[poc_idx][1]
     lo = hi = poc_idx
-    while acc < target and (lo > 0 or hi < len(totals) - 1):
-        left_v = totals[lo - 1][1] if lo > 0 else -1
-        right_v = totals[hi + 1][1] if hi < len(totals) - 1 else -1
-        if right_v >= left_v and hi < len(totals) - 1:
-            hi += 1
-            acc += totals[hi][1]
-        elif lo > 0:
+    while acc < goal and (lo > 0 or hi + 1 < len(totals)):
+        left_v = totals[lo - 1][1] if lo > 0 else None
+        right_v = totals[hi + 1][1] if hi + 1 < len(totals) else None
+        if left_v is not None and (right_v is None or left_v >= right_v):
             lo -= 1
-            acc += totals[lo][1]
+            acc += left_v
+        elif right_v is not None:
+            hi += 1
+            acc += right_v
         else:
             break
     return {
@@ -1204,7 +1216,7 @@ class CollectorV4Reader:
             continuous_source = (len(shards_seen) == 1 and len(boots_seen) == 1 and not res["cross_boot_overlap"]
                                  and (not owner or owner["shard"] == shards_seen[0]))
             transport_proven = (
-                lane != "daily" and continuous_source and windows_complete and all_multipart_complete
+                lane != "daily" and continuous_source and windows_complete and minutes_complete and all_multipart_complete
                 and not res["truncated"] and all(r["receipt_verified"] and not r["physical_partition_conflict"] for r in rows)
             )
             # A stale transport flag is shard-wide diagnostics, not proof of
@@ -1369,7 +1381,11 @@ class CollectorV4Reader:
                 "source_phase": (m0["body"].get("phase") if m0 else None),
                 "source_class": "collector_v4_binance_usdm_aggtrade",
                 "proof_rows": len(lineage),
-                "proof_sha256": hashlib.sha256(json.dumps(lineage, separators=(",", ":")).encode()).hexdigest(),
+                "proof_version": "v2_symbol_bound",
+                "proof_legacy_sha256": hashlib.sha256(json.dumps(lineage, separators=(",", ":")).encode()).hexdigest(),
+                "proof_sha256": hashlib.sha256(
+                    json.dumps({"v": 2, "symbol": sym, "lane": lane, "lineage": lineage}, separators=(",", ":")).encode()
+                ).hexdigest(),
                 "proof_note": (
                     "V4 daily derived lineage digests; source segments may have aged out"
                     if lane == "daily"

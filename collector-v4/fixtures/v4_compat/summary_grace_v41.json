@@ -1,0 +1,115 @@
+{
+  "fixture": "summary_grace_v41",
+  "protocol_version": 4,
+  "compat_version": "4.1",
+  "description": "Golden expectations for F-20 (terminal SUMMARY grace) and F-23 (effective_range_status downgrade).",
+  "truncated_pack_with_satisfied_range_outcome": {
+    "stream_ok": false,
+    "stream_error": "missing terminal SUMMARY frame",
+    "summary": {
+      "request_id": "p-1800000900000-2",
+      "shard": 0,
+      "catalog_generation": 42,
+      "segments_sent": 1,
+      "payload_bytes_sent": 1000,
+      "frame_bytes_sent": 1200,
+      "truncated": true,
+      "truncation_reason": "deadline",
+      "continuation": null,
+      "ranges": [
+        {
+          "lane": "flow",
+          "start_ms": 1800000000000,
+          "end_ms": 1800000600000,
+          "status": "satisfied",
+          "matched_segments": 2,
+          "sent_segments": 1,
+          "evicted_before_fetch": 0,
+          "missing_intervals": [],
+          "evicted_reason": null,
+          "oldest_retained_ms": 1800000000000,
+          "newest_retained_ms": 1800000300000
+        }
+      ],
+      "server_ms": 1800000905000,
+      "host_state": "normal",
+      "retry_after_ms": null
+    },
+    "expected_effective_status": "partial"
+  },
+  "complete_pack_with_grace_summary": {
+    "stream_ok": true,
+    "stream_error": null,
+    "summary": {
+      "request_id": "p-1800000900000-3",
+      "shard": 0,
+      "catalog_generation": 42,
+      "segments_sent": 1,
+      "payload_bytes_sent": 1000,
+      "frame_bytes_sent": 1250,
+      "truncated": true,
+      "truncation_reason": "deadline_grace",
+      "continuation": {
+        "catalog_generation": 42,
+        "range_index": 0,
+        "after_id": "seg-1800000000000-1800000300000-0123456789abcdef0123456789abcdef-p00r00-000001-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.jsonl.gz",
+        "after_start_ms": 1800000000000,
+        "newest_first": false
+      },
+      "ranges": [
+        {
+          "lane": "flow",
+          "start_ms": 1800000000000,
+          "end_ms": 1800000600000,
+          "status": "satisfied",
+          "matched_segments": 2,
+          "sent_segments": 1,
+          "evicted_before_fetch": 0,
+          "missing_intervals": [],
+          "evicted_reason": null,
+          "oldest_retained_ms": 1800000000000,
+          "newest_retained_ms": 1800000300000
+        }
+      ],
+      "server_ms": 1800000906000,
+      "host_state": "normal",
+      "retry_after_ms": null
+    },
+    "expected_effective_status": "partial",
+    "expected_page_2_needed": true
+  },
+  "satisfied_complete_range": {
+    "stream_ok": true,
+    "stream_error": null,
+    "summary": {
+      "request_id": "p-1800000900000-4",
+      "shard": 0,
+      "catalog_generation": 42,
+      "segments_sent": 1,
+      "payload_bytes_sent": 1000,
+      "frame_bytes_sent": 1250,
+      "truncated": false,
+      "truncation_reason": null,
+      "continuation": null,
+      "ranges": [
+        {
+          "lane": "flow",
+          "start_ms": 1800000000000,
+          "end_ms": 1800000300000,
+          "status": "satisfied",
+          "matched_segments": 1,
+          "sent_segments": 1,
+          "evicted_before_fetch": 0,
+          "missing_intervals": [],
+          "evicted_reason": null,
+          "oldest_retained_ms": 1800000000000,
+          "newest_retained_ms": 1800000000000
+        }
+      ],
+      "server_ms": 1800000907000,
+      "host_state": "normal",
+      "retry_after_ms": null
+    },
+    "expected_effective_status": "satisfied"
+  }
+}

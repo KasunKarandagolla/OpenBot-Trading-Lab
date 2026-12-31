@@ -74,13 +74,116 @@ DEFAULT_DOMAIN_WINDOWS = {
     'binance_spot_weight': 60,
 }
 DEFAULT_DOMAIN_CAPS = {
-    'binance_fapi_weight': 1200,
-    'binance_fapi_funding_5m': 350,
-    'binance_futures_data': 600,
+    'binance_fapi_weight': 1200,  # conservative cap under official 2400 weight/1m IP limit
+    'binance_fapi_funding_5m': 350,  # conservative cap under official 500/5m (limit<=200); limit>200 uses unit=5 (<=70/5m < 100/5m)
+    'binance_futures_data': 600,  # conservative cap under official 1000 req/5m IP limit
     'binance_spot_weight': 2000,
     'basis_mcp': 15,
     'web_search': 15,
 }
+
+# Verified 2026-12-31 directly from official Binance USD-M Futures OpenAPI schema.yaml:
+# https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/rest-api/1.0.0/schema.yaml
+BINANCE_VERIFIED_SPECS_2026_12_31 = {
+    'retrieved_date': '2026-12-31',
+    'source_url': 'https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/rest-api/1.0.0/schema.yaml',
+    'endpoints': {
+        '/fapi/v1/openInterest': {
+            'method': 'GET', 'ip_weight': 1, 'rate_limit_bucket': '2400_weight_per_1m_ip',
+            'symbol_required': True, 'retention': 'live_snapshot_only',
+            'timestamp_semantics': 'exchange_transaction_time_ms', 'requires_api_key': False,
+        },
+        '/futures/data/openInterestHist': {
+            'method': 'GET', 'ip_weight': 0, 'rate_limit_bucket': '1000_req_per_5m_ip',
+            'symbol_required': True, 'max_limit': 500, 'retention': 'latest_1_month_approx_30d',
+            'periods': ('5m', '15m', '30m', '1h', '2h', '4h', '6h', '12h', '1d'),
+            'timestamp_semantics': 'period_end', 'omits_zero_trade_periods': True,
+            'requires_api_key': False,
+        },
+        '/fapi/v1/fundingRate': {
+            'method': 'GET', 'ip_weight': 0,
+            'rate_limit_bucket': 'limit<=200: 500_per_5m_ip shared with fundingInfo; limit>200: 100_per_5m_ip',
+            'max_limit': 1000, 'default_limit': 100, 'requires_api_key': False,
+        },
+        '/fapi/v1/fundingInfo': {
+            'method': 'GET', 'ip_weight': 0,
+            'rate_limit_bucket': '500_per_5m_ip shared with fundingRate (limit<=200)',
+            'requires_api_key': False,
+        },
+        '/fapi/v1/premiumIndex': {
+            'method': 'GET', 'ip_weight': '1_with_symbol_10_without_symbol',
+            'rate_limit_bucket': '2400_weight_per_1m_ip', 'requires_api_key': False,
+        },
+        '/fapi/v1/exchangeInfo': {
+            'method': 'GET', 'ip_weight': 1, 'rate_limit_bucket': '2400_weight_per_1m_ip',
+            'requires_api_key': False,
+        },
+        '/futures/data/globalLongShortAccountRatio': {
+            'method': 'GET', 'ip_weight': 0, 'rate_limit_bucket': '1000_req_per_5m_ip',
+            'max_limit': 500, 'retention': 'latest_30_days',
+            'timestamp_semantics': 'period_end', 'requires_api_key': False,
+        },
+        '/futures/data/topLongShortPositionRatio': {
+            'method': 'GET', 'ip_weight': 0, 'rate_limit_bucket': '1000_req_per_5m_ip',
+            'max_limit': 500, 'retention': 'latest_30_days',
+            'timestamp_semantics': 'period_end', 'requires_api_key': True,
+            'auth_note': 'X-MBX-APIKEY required per 2026-12-31 official schema.yaml; not configured in public-only acquisition',
+        },
+        '/futures/data/takerlongshortRatio': {
+            'method': 'GET', 'ip_weight': 0, 'rate_limit_bucket': '1000_req_per_5m_ip',
+            'max_limit': 500, 'retention': 'latest_30_days',
+            'timestamp_semantics': 'period_start', 'requires_api_key': False,
+        },
+    },
+}
+
+FUTURES_DATA_TIMESTAMP_CONVENTION = {
+    'oi': 'period_end',
+    'global_account_ls': 'period_end',
+    'top_pos_ls': 'period_end',
+    'taker_ls': 'period_start',
+    '/futures/data/openInterestHist': 'period_end',
+    '/futures/data/globalLongShortAccountRatio': 'period_end',
+    '/futures/data/topLongShortPositionRatio': 'period_end',
+    '/futures/data/takerlongshortRatio': 'period_start',
+}
+
+_PERIOD_TO_MS = {
+    '5m': 300_000, '15m': 900_000, '30m': 1_800_000, '1h': 3_600_000,
+    '2h': 7_200_000, '4h': 14_400_000, '6h': 21_600_000, '12h': 43_200_000, '1d': 86_400_000,
+}
+
+
+def canonicalize_futures_data_row(row, kind_or_path, period):
+    """Return a non-mutating copy annotated with explicit bar_start_ms / bar_end_ms.
+
+    Verified 2026-12-31: openInterestHist, globalLongShortAccountRatio, and
+    topLongShortPositionRatio stamp period END; takerlongshortRatio stamps period START.
+    """
+    conv = FUTURES_DATA_TIMESTAMP_CONVENTION.get(kind_or_path)
+    step = _PERIOD_TO_MS.get(period)
+    if conv is None or step is None:
+        raise ValueError(f'unsupported futures/data kind or period: {kind_or_path!r}, {period!r}')
+    ts = row.get('timestamp')
+    if type(ts) is not int or ts <= 0:
+        raise ValueError(f'invalid futures/data timestamp: {ts!r}')
+    if conv == 'period_end':
+        bar_end_ms = ts
+        bar_start_ms = ts - step
+    else:
+        bar_start_ms = ts
+        bar_end_ms = ts + step
+    out = dict(row)
+    out['raw_timestamp_ms'] = ts
+    out['timestamp_convention'] = conv
+    out['bar_start_ms'] = bar_start_ms
+    out['bar_end_ms'] = bar_end_ms
+    return out
+
+
+def normalize_futures_data_timestamps(rows, kind_or_path, period):
+    """Normalize a sequence of /futures/data/* rows to explicit bar_start_ms / bar_end_ms."""
+    return [canonicalize_futures_data_row(r, kind_or_path, period) for r in (rows or ())]
 
 
 def valid_symbol(s):
@@ -97,7 +200,16 @@ def request_weight(path, params):
             raise ValueError('kline limit')
         return 1 if n < 100 else 2 if n < 500 else 5 if n <= 1000 else 10
     if path == '/fapi/v1/exchangeInfo':
-        return 40
+        return 1
+    if path in (
+        '/fapi/v1/fundingInfo',
+        '/fapi/v1/fundingRate',
+        '/futures/data/openInterestHist',
+        '/futures/data/takerlongshortRatio',
+        '/futures/data/globalLongShortAccountRatio',
+        '/futures/data/topLongShortPositionRatio',
+    ):
+        return 0
     if path == '/fapi/v1/ticker/24hr':
         return 1 if 'symbol' in params else 40
     if path == '/fapi/v1/ticker/bookTicker':
@@ -1194,7 +1306,13 @@ class PooledPublicTransport:
             raise ValueError('invalid symbol')
         base = BINANCE_SPOT_BASE if domain == 'binance_spot_weight' else acquire.BINANCE_FAPI_BASE
         pacer = self.pacers[domain]
-        unit = 1 if domain in ('binance_fapi_funding_5m', 'binance_futures_data') else w
+        if path == '/fapi/v1/fundingRate':
+            lim = int((params or {}).get('limit', 100) or 100)
+            unit = 5 if lim > 200 else 1  # official rule: >200 -> 100/5m vs <=200 -> 500/5m
+        elif domain in ('binance_fapi_funding_5m', 'binance_futures_data'):
+            unit = 1
+        else:
+            unit = w
         rid = pacer.reserve(unit, path)
         fapi_rid = None
         denied = False
@@ -1211,8 +1329,8 @@ class PooledPublicTransport:
         shared_tx = None
         shared_rx = None
         try:
-            if domain == 'binance_fapi_funding_5m':
-                fapi_rid = self.pacers['binance_fapi_weight'].reserve(1, path, track_attempt=False)
+            if domain == 'binance_fapi_funding_5m' and w > 0:
+                fapi_rid = self.pacers['binance_fapi_weight'].reserve(w, path, track_attempt=False)
                 fapi_reserved = True
             if not hasattr(self.local, 'session'):
                 s = self.requests.Session()
@@ -1772,7 +1890,7 @@ def positioning_watermark(rows, kind):
     return max(stamps) if stamps else None
 
 
-def positioning(client, symbol, kind, cutoff_ms, limit=100, period=None, start_ms=None, *, clock_ms=None):
+def positioning(client, symbol, kind, cutoff_ms, limit=100, period=None, start_ms=None, *, clock_ms=None, oi_cache=None):
     """Explicit read-only positioning histories or live OI snapshot at cutoff."""
     bound_clock = clock_ms is not None
     if clock_ms is None:
@@ -1783,7 +1901,31 @@ def positioning(client, symbol, kind, cutoff_ms, limit=100, period=None, start_m
     if kind not in POSITIONING_ENDPOINTS:
         raise ValueError('unknown kind')
     path, key, max_lim, needs_period = POSITIONING_ENDPOINTS[kind]
+    spec = BINANCE_VERIFIED_SPECS_2026_12_31['endpoints'].get(path, {})
+    auth_req = bool(spec.get('requires_api_key'))
+    ts_conv = FUTURES_DATA_TIMESTAMP_CONVENTION.get(kind)
     if kind == 'oi_live':
+        if oi_cache is not None:
+            try:
+                with oi_cache._conn() as _conn:
+                    _lr = _conn.execute(
+                        "SELECT open_interest_dec, exchange_time_ms, fetched_ms FROM oi_live_snapshots WHERE symbol=?",
+                        (symbol,),
+                    ).fetchone()
+                _now_c = clock_ms()
+                if _lr is not None and 0 <= _now_c - int(_lr[2]) <= 30_000 and int(_lr[1]) <= cutoff_ms:
+                    from shared_evidence import timing as _timing
+                    _raw_c = {'symbol': symbol, 'openInterest': _lr[0], 'time': int(_lr[1])}
+                    return {
+                        'kind': kind, 'symbol': symbol, 'source': 'local_oi_cache_wal', 'path': path,
+                        'params': {'symbol': symbol}, 'retrieved_ms': int(_lr[2]), 'retrieved_from_cache': True,
+                        'cutoff_ms': cutoff_ms, 'auth_requirement': auth_req,
+                        'timing': _timing(int(_lr[1]), int(_lr[2]), decision_ms=cutoff_ms, now_ms=_now_c),
+                        'rows': [_raw_c], 'received': 1,
+                        'availability': 'instantaneous live OI snapshot from local cache; separate from closed anchor',
+                    }
+            except Exception:
+                pass
         raw = client.get(path, {'symbol': symbol}, tag=f'{kind}_{symbol}')
         if not isinstance(raw, dict) or raw.get('symbol', symbol) != symbol or type(raw.get('time')) is not int:
             raise ValueError('invalid oi_live response')
@@ -1791,9 +1933,15 @@ def positioning(client, symbol, kind, cutoff_ms, limit=100, period=None, start_m
         if callable(getattr(client, 'pop_cache_meta', None)):
             client.pop_cache_meta()  # oi_live is never deduped; drain for hygiene
         _retrieved = clock_ms()
+        if oi_cache is not None:
+            try:
+                oi_cache.store_live_snapshot(symbol, raw, fetched_ms=_retrieved)
+            except Exception:
+                pass
         return {
             'kind': kind, 'symbol': symbol, 'source': 'Binance USD-M public REST', 'path': path,
             'params': {'symbol': symbol}, 'retrieved_ms': _retrieved, 'retrieved_from_cache': False, 'cutoff_ms': cutoff_ms,
+            'auth_requirement': auth_req,
             'timing': _timing(raw['time'], _retrieved, decision_ms=cutoff_ms, now_ms=_retrieved),
             'rows': [raw], 'received': 1, 'availability': 'instantaneous live OI snapshot; separate from closed anchor',
         }
@@ -1805,6 +1953,40 @@ def positioning(client, symbol, kind, cutoff_ms, limit=100, period=None, start_m
             raise ValueError(f'{kind} requires valid period')
     elif period is not None:
         raise ValueError(f'{kind} does not take period')
+    if kind == 'oi' and oi_cache is not None:
+        try:
+            _step_c = _PERIOD_TO_MS[period]
+            _q = oi_cache.query_history(
+                symbol, period, as_of_ms=cutoff_ms, start_ms=start_ms, limit=limit,
+                stale_after_ms=_step_c, now_ms=cutoff_ms,
+            )
+            if _q.get('status') == 'ok' and len(_q.get('rows') or ()) >= min(limit, 1):
+                _crows = [
+                    {
+                        'symbol': r['symbol'],
+                        'sumOpenInterest': r['sumOpenInterest'],
+                        'sumOpenInterestValue': r['sumOpenInterestValue'],
+                        'timestamp': r['timestamp'],
+                        **({'CMCCirculatingSupply': r['CMCCirculatingSupply']} if r.get('CMCCirculatingSupply') is not None else {}),
+                    }
+                    for r in _q['rows']
+                ]
+                _avail_c = max(int(r['available_ms']) for r in _q['rows'])
+                _obs_c = max(int(r['timestamp']) for r in _q['rows'])
+                _now_c = clock_ms()
+                from shared_evidence import timing as _timing
+                return {
+                    'kind': kind, 'symbol': symbol, 'source': 'local_oi_cache_wal', 'path': path,
+                    'params': {'symbol': symbol, 'period': period, 'limit': limit, 'endTime': cutoff_ms, **({'startTime': start_ms} if start_ms is not None else {})},
+                    'retrieved_ms': _avail_c, 'retrieved_from_cache': True, 'cutoff_ms': cutoff_ms,
+                    'timestamp_convention': ts_conv, 'auth_requirement': auth_req,
+                    'canonical_rows': normalize_futures_data_timestamps(_crows, kind, period),
+                    'timing': _timing(_obs_c, _avail_c, decision_ms=cutoff_ms, now_ms=_now_c),
+                    'rows': _crows, 'received': len(_crows),
+                    'availability': 'point-in-time read from local OI SQLite WAL cache',
+                }
+        except Exception:
+            pass
     params = {'symbol': symbol, 'limit': limit, 'endTime': cutoff_ms}
     if needs_period:
         params['period'] = period
@@ -1829,14 +2011,23 @@ def positioning(client, symbol, kind, cutoff_ms, limit=100, period=None, start_m
         _retrieved = int(_cache_meta['retrieved_ms'])
     else:
         _retrieved = _now if bound_clock or _last_ret is None else int(_last_ret)
+    if kind == 'oi' and oi_cache is not None and rows and not _cache_meta:
+        try:
+            oi_cache.store_hist_rows(symbol, period, rows, fetched_ms=_retrieved)
+        except Exception:
+            pass
     _obs_end = max((int(r[key]) for r in rows), default=None)
-    return {
+    out = {
         'kind': kind, 'symbol': symbol, 'source': 'Binance USD-M public REST', 'path': path, 'params': params,
         'retrieved_ms': _retrieved, 'retrieved_from_cache': bool(_cache_meta), 'cutoff_ms': cutoff_ms,
+        'timestamp_convention': ts_conv, 'auth_requirement': auth_req,
         'timing': _timing(_obs_end, _retrieved, decision_ms=cutoff_ms, now_ms=_now),
         'rows': rows, 'received': len(raw),
         'availability': 'retrieved after/before cutoff as recorded; not proven historical as-of',
     }
+    if ts_conv is not None and period is not None:
+        out['canonical_rows'] = normalize_futures_data_timestamps(rows, kind, period)
+    return out
 
 
 def native_l2_depth_snapshot(client, symbol, *, limit=100, notionals_usd=(10000.0, 100000.0), operating_size_usd=None, cutoff_ms=None, clock=time.time):

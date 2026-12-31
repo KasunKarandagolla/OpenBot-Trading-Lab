@@ -4,6 +4,7 @@
 //! quote volumes and price units are validated with checked integer arithmetic.
 
 pub mod codec;
+pub mod compat;
 pub mod framing;
 
 use anyhow::{ensure, Context, Result};

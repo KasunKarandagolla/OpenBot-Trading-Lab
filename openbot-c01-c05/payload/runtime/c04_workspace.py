@@ -4,6 +4,7 @@ exposes only allowlisted methods. Agent cannot choose filesystem roots or clocks
 """
 import copy
 import json
+import os
 import re
 import time
 import uuid
@@ -136,7 +137,7 @@ def _compact_v4_card(card):
 
 
 class C04Workspace:
-    def __init__(self,case_root,*,run_id,cutoff_ms,handover_sha256,decision_ms,reader=None,snapshot=None,chart_dir=None,authorized_handles=(),direct_image_transport_verified=False,require_two_book=False,release_version=None,native_client=None,collector_v4_path=None,live_output_dir=None,live_clock=None,clock_mode=None,config_path=None,prior_revisions_by_id=None):
+    def __init__(self,case_root,*,run_id,cutoff_ms,handover_sha256,decision_ms,reader=None,snapshot=None,chart_dir=None,authorized_handles=(),direct_image_transport_verified=False,require_two_book=False,release_version=None,native_client=None,collector_v4_path=None,live_output_dir=None,live_clock=None,clock_mode=None,config_path=None,prior_revisions_by_id=None,oi_cache_path=None,oi_cache=None):
         if type(require_two_book) is not bool:raise ValueError('require_two_book must be boolean (owner-bound)')
         self.require_two_book=require_two_book;self.release_version=release_version
         self.prior_revisions_by_id=dict(prior_revisions_by_id) if prior_revisions_by_id else None
@@ -154,6 +155,15 @@ class C04Workspace:
         self.context=prepare(self.case_root,reader=reader,expected_run_id=run_id,expected_cutoff_ms=cutoff_ms,expected_handover_sha256=handover_sha256)
         self.native_client=native_client
         self.collector_v4_path=Path(collector_v4_path).resolve() if collector_v4_path is not None else None
+        self.oi_cache=oi_cache
+        _oi_p=oi_cache_path or os.environ.get('JACKAL_OI_CACHE_DB')
+        self.oi_cache_path=Path(_oi_p).resolve() if _oi_p else None
+        if self.oi_cache is None and self.oi_cache_path is not None:
+            try:
+                from oi_cache import OiCache
+                self.oi_cache=OiCache(self.oi_cache_path)
+            except Exception:
+                self.oi_cache=None
         self.live_clock=live_clock if callable(live_clock) else (lambda:int(time.time()*1000))
         self.live_output_dir=Path(live_output_dir).resolve() if live_output_dir is not None else None
         if self.live_output_dir is not None and (self.live_output_dir==self.case_root or self.case_root in self.live_output_dir.parents):
@@ -582,7 +592,7 @@ class C04Workspace:
             )
             period=a.get('period')
             lim=int(a.get('limit',48))
-            rec=_acq.positioning(self.native_client,sym,kind,eff_as_of,limit=lim,period=period,start_ms=a.get('start_ms'),clock_ms=self._now_ms)
+            rec=_acq.positioning(self.native_client,sym,kind,eff_as_of,limit=lim,period=period,start_ms=a.get('start_ms'),clock_ms=self._now_ms,oi_cache=self.oi_cache)
             obs_ms=(rec.get('timing') or {}).get('observation_end_ms') or rec.get('retrieved_ms') or self._now_ms()
             # Optionally pair indicative premiumIndex + fundingInfo cadence so _reconcile_funding succeeds directly.
             snap=None;settled=None
@@ -631,7 +641,7 @@ class C04Workspace:
             eff_as_of=self._eff_as_of(a.get('as_of_ms')) if explicit_as_of else (
                 max(self.effective_decision_ms, self._now_ms()) if self.clock_mode == 'live_advancing' else self.decision_ms
             )
-            cards=CollectorV4Reader(self.collector_v4_path).summarize_window(scope=syms,lane=lane,start_ms=int(a['start_ms']),end_ms=int(a['end_ms']),cutoff_ms=eff_as_of,detail=full_detail,now_ms=eff_as_of if lane=='profile' else None)
+            cards=[dict(c) for c in CollectorV4Reader(self.collector_v4_path).summarize_window(scope=syms,lane=lane,start_ms=int(a['start_ms']),end_ms=int(a['end_ms']),cutoff_ms=eff_as_of,detail=full_detail,now_ms=eff_as_of)]
             obs_ms=max((c.get('observation_end_ms') for c in cards if type(c.get('observation_end_ms')) is int),default=int(a['end_ms']))
             avails=[c.get('availability_ms') for c in cards if type(c.get('availability_ms')) is int]
             all_avail_known=bool(cards) and all(c.get('availability_known') is True and type(c.get('availability_ms')) is int for c in cards)
@@ -640,16 +650,46 @@ class C04Workspace:
             # decision must cover the actual local materialization of every card.
             retrieved = max((c['retrieved_ms'] for c in cards if type(c.get('retrieved_ms')) is int), default=avail_ms)
             avail_ms = max(avail_ms, retrieved)
-            all_ok=bool(cards) and all(c.get('status')=='evaluated' and c.get('quality') not in ('partial','missing','unknown','stale','evicted','unavailable') for c in cards)
+            _auth_qualities=('observed_contiguous','observed_contiguous_not_reconciled','complete','correction','verified_zero_trade')
+            # Compute isolated per-symbol eligibility so one partial/unverified symbol
+            # never conceals or taints another qualified symbol's metadata (F-24).
+            symbol_eligibility={}
+            qualified_symbols=[]
+            tainted_symbols=[]
+            for c in cards:
+                csym=str(c.get('symbol') or '')
+                c_ak=c.get('availability_known') is True and type(c.get('availability_ms')) is int
+                c_ok=c.get('status')=='evaluated' and c.get('quality') in _auth_qualities
+                c_ret=c.get('retrieved_ms') if type(c.get('retrieved_ms')) is int else c.get('availability_ms')
+                c_post=bool(c_ak and ((type(c_ret) is int and c_ret > eff_as_of) or c['availability_ms'] > eff_as_of))
+                if lane in ('profile','daily') and c_ok and c_ak and not c_post:
+                    sel='eligible_authoritative'
+                    if csym:
+                        qualified_symbols.append(csym)
+                elif c_post:
+                    sel='post_decision_unavailable'
+                    if csym:
+                        tainted_symbols.append(csym)
+                else:
+                    sel='collector_supporting_only'
+                    if csym and not (c_ok and c_ak):
+                        tainted_symbols.append(csym)
+                c['per_symbol_eligibility']=sel
+                if csym:
+                    symbol_eligibility[csym]=sel
+            all_ok=bool(cards) and all(c.get('status')=='evaluated' and c.get('quality') in _auth_qualities for c in cards)
             is_auth=(lane in ('profile','daily') and all_ok and all_avail_known)
-            obj,entry,tinfo=self._register_live_artifact(cards,'collector_cards',lane=lane,observed_ms=obs_ms,available_ms=avail_ms,authoritative=is_auth,extra_prov={'start_ms':int(a['start_ms']),'end_ms':int(a['end_ms']),'as_of_ms':eff_as_of,'source_class':'collector_v4_wal','availability_known':all_avail_known},allow_clock_advance=(not explicit_as_of))
+            obj,entry,tinfo=self._register_live_artifact(cards,'collector_cards',lane=lane,observed_ms=obs_ms,available_ms=avail_ms,authoritative=is_auth,extra_prov={'start_ms':int(a['start_ms']),'end_ms':int(a['end_ms']),'as_of_ms':eff_as_of,'source_class':'collector_v4_wal','availability_known':all_avail_known,'symbol_eligibility':symbol_eligibility,'qualified_symbols':qualified_symbols,'tainted_symbols':tainted_symbols},allow_clock_advance=(not explicit_as_of))
             if full_detail:
                 preview=[{k:v for k,v in c.items() if k not in ('levels','cvd','proof','proof_first','proof_last')} for c in cards[:16]]
-                return {'handle':obj['handle'],'eligibility':entry['eligibility'],'coverage':obj['coverage'],'timing':tinfo,'detail':'full','preview':preview}
+                return {'handle':obj['handle'],'eligibility':entry['eligibility'],'symbol_eligibility':symbol_eligibility,'qualified_symbols':qualified_symbols,'tainted_symbols':tainted_symbols,'coverage':obj['coverage'],'timing':tinfo,'detail':'full','preview':preview}
             preview=[_compact_v4_card(c) for c in cards[:16]]
             return {
                 'handle':obj['handle'],
                 'eligibility':entry['eligibility'],
+                'symbol_eligibility':symbol_eligibility,
+                'qualified_symbols':qualified_symbols,
+                'tainted_symbols':tainted_symbols,
                 'coverage':obj['coverage'],
                 'timing':tinfo,
                 'detail':'compact',

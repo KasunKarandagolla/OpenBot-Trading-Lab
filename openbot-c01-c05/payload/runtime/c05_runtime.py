@@ -33,6 +33,7 @@ import copy
 import hashlib
 import json
 import math
+import os
 import threading
 import time
 import uuid
@@ -77,6 +78,8 @@ class SharedEvidenceHub:
         bandwidth_ledger_path: Optional[Any] = None,
         funding_info_cache_path: Optional[Any] = None,
         market_cache_path: Optional[Any] = None,
+        oi_cache_path: Optional[Any] = None,
+        oi_cache: Optional[Any] = None,
         run_id: Optional[str] = None,
     ):
         self.collector_v4_path = Path(collector_v4_path).resolve() if collector_v4_path else None
@@ -86,6 +89,15 @@ class SharedEvidenceHub:
             (self.bandwidth_ledger_path.parent / 'funding_info_cache.json') if self.bandwidth_ledger_path else None
         )
         self.market_cache_path = Path(market_cache_path).resolve() if market_cache_path else None
+        self.oi_cache = oi_cache
+        _oi_p = oi_cache_path or os.environ.get('JACKAL_OI_CACHE_DB')
+        self.oi_cache_path = Path(_oi_p).resolve() if _oi_p else None
+        if self.oi_cache is None and self.oi_cache_path is not None:
+            try:
+                from oi_cache import OiCache
+                self.oi_cache = OiCache(self.oi_cache_path)
+            except Exception:
+                self.oi_cache = None
         self.run_id = run_id
         self._bw_ledger = se.DailyBandwidthLedger(self.bandwidth_ledger_path) if self.bandwidth_ledger_path else None
         self._lock = threading.RLock()
@@ -800,17 +812,20 @@ class SharedEvidenceHub:
                         if v4_lane == 'benchmark'
                         else reader.query_flow(symbol=sym, start_ms=last_seen_ms, end_ms=now_ms, cutoff_ms=now_ms, deduplicate_boots=True, now_ms=now_ms)
                     )
+                    _qualified_v4_qualities = ('observed_contiguous', 'complete', 'correction', 'verified_zero_trade')
                     bars = [
                         {
                             't': int(r['start_ms']), 'ct': int(r['end_ms']),
                             'interval_ms': int(r['end_ms']) - int(r['start_ms']),
                             'o': float(r['open']), 'h': float(r['high']), 'l': float(r['low']), 'c': float(r['close']),
                             'v': float(r['buy']) + float(r['sell']), 'qv': float(r['quote']),
-                            'closed': True, 'quality': str(r.get('quality') or 'complete'),
+                            'closed': True, 'quality': str(r['quality']),
                             'source': f'collector_v4_{v4_lane}',
                         }
                         for r in (res.get('rows') or ())
-                        if r.get('quality') not in ('missing', 'unavailable', 'quarantined', 'incomplete', 'partial')
+                        if r.get('quality') in _qualified_v4_qualities
+                        and r.get('availability_known') is True
+                        and r.get('multipart_complete', True) is True
                         and int(r['end_ms']) <= now_ms
                     ]
                     v4_bars_by_sym[sym] = bars
@@ -1660,15 +1675,38 @@ class SharedEvidenceHub:
 
     def poll_native_oi(self, symbols: Iterable[str], *, now_ms: Optional[int] = None, priority: str = 'normal') -> Dict[str, Any]:
         """Selective `/fapi/v1/openInterest` snapshot polling ONLY for strategies requesting OI."""
-        if self.native_client is None:
+        if self.native_client is None and self.oi_cache is None:
             return {'ok': False, 'reason': 'native_client_not_configured', 'updated': [], 'errors': []}
         updated, errors = [], []
         for sym in sorted({str(s) for s in symbols if s}):
             try:
+                eff_now = store_mod._now_ms() if now_ms is None else int(now_ms)
+                if self.oi_cache is not None:
+                    try:
+                        _lr = self.oi_cache.get_live_snapshot(sym, max_age_ms=30_000, as_of_ms=eff_now)
+                        if _lr is not None:
+                            self.ingest_oi_snapshot(
+                                sym,
+                                open_interest_qty=float(_lr['open_interest_dec']),
+                                observation_ms=int(_lr['exchange_time_ms']),
+                                available_ms=int(_lr['fetched_ms']),
+                            )
+                            updated.append(sym)
+                            continue
+                    except Exception:
+                        pass
+                if self.native_client is None:
+                    errors.append({'symbol': sym, 'endpoint': '/fapi/v1/openInterest', 'error': 'native_client_not_configured'})
+                    continue
                 raw = self._native_get('/fapi/v1/openInterest', {'symbol': sym}, tag=f'c05_oi_{sym}', priority=priority)
                 avail = store_mod._now_ms() if now_ms is None else int(now_ms)
                 obs = int(raw['time']) if type(raw.get('time')) is int and raw['time'] > 0 else avail
                 self.ingest_oi_snapshot(sym, open_interest_qty=float(raw['openInterest']), observation_ms=obs, available_ms=avail)
+                if self.oi_cache is not None:
+                    try:
+                        self.oi_cache.store_live_snapshot(sym, {'symbol': sym, 'openInterest': str(raw['openInterest']), 'time': obs}, fetched_ms=avail)
+                    except Exception:
+                        pass
                 updated.append(sym)
             except Exception as exc:
                 errors.append({'symbol': sym, 'endpoint': '/fapi/v1/openInterest', 'error': str(exc)[:160]})
@@ -1677,18 +1715,42 @@ class SharedEvidenceHub:
 
     def poll_native_oi_hist(self, symbol: str, lane: str, *, limit: int = 30, now_ms: Optional[int] = None, priority: str = 'normal') -> Dict[str, Any]:
         """Selective `/futures/data/openInterestHist` acquisition ONLY for strategies declaring `math.oi_change_fraction`."""
+        eff_now = store_mod._now_ms() if now_ms is None else int(now_ms)
+        req_lim = min(500, max(2, int(limit)))
+        if self.oi_cache is not None:
+            try:
+                _q = self.oi_cache.query_history(str(symbol), str(lane), as_of_ms=eff_now, limit=req_lim, now_ms=eff_now)
+                if _q.get('status') == 'ok' and len(_q.get('rows') or ()) >= req_lim:
+                    cnt_c = 0
+                    for row in _q['rows']:
+                        self.ingest_oi_period(
+                            symbol, lane,
+                            timestamp_ms=int(row['bar_end_ms']),
+                            sum_open_interest=float(row['sumOpenInterest']),
+                            sum_open_interest_value=(float(row['sumOpenInterestValue']) if row.get('sumOpenInterestValue') is not None else None),
+                            available_ms=int(row['available_ms']),
+                        )
+                        cnt_c += 1
+                    return {'ok': True, 'symbol': symbol, 'lane': lane, 'count': cnt_c, 'from_cache': True}
+            except Exception:
+                pass
         if self.native_client is None:
             return {'ok': False, 'reason': 'native_client_not_configured', 'count': 0}
         try:
             raw = self._native_get(
                 '/futures/data/openInterestHist',
-                {'symbol': str(symbol), 'period': str(lane), 'limit': min(500, max(2, int(limit)))},
+                {'symbol': str(symbol), 'period': str(lane), 'limit': req_lim},
                 tag=f'c05_oih_{symbol}_{lane}',
                 priority=priority,
             )
             avail = store_mod._now_ms() if now_ms is None else int(now_ms)
             cnt = 0
             if isinstance(raw, list):
+                if self.oi_cache is not None:
+                    try:
+                        self.oi_cache.store_hist_rows(str(symbol), str(lane), raw, fetched_ms=avail)
+                    except Exception:
+                        pass
                 for row in raw:
                     if not isinstance(row, dict) or row.get('timestamp') is None or row.get('sumOpenInterest') is None:
                         continue
@@ -1701,7 +1763,7 @@ class SharedEvidenceHub:
                     )
                     cnt += 1
             self._sync_native_bandwidth(ts_ms=avail, note=f'c05_rest_oih_{lane}')
-            return {'ok': True, 'symbol': symbol, 'lane': lane, 'count': cnt}
+            return {'ok': True, 'symbol': symbol, 'lane': lane, 'count': cnt, 'from_cache': False}
         except Exception as exc:
             return {'ok': False, 'symbol': symbol, 'lane': lane, 'error': str(exc)[:160]}
 

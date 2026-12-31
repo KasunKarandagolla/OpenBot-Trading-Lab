@@ -13,6 +13,7 @@ Fixes Finding 06:
 """
 from __future__ import annotations
 
+from decimal import Decimal
 import math
 import statistics as st
 
@@ -1587,31 +1588,45 @@ def v4_composite_auction(profiles, *, value_area_pct: float = 0.70, mode=None,
     comp_profile = None
     comp_lvns = None
     if comp_levels:
-        totals = [(p, b + s) for p, b, s, _ in comp_levels]
-        grand = sum(v for _, v in totals)
+        totals = [(p, Decimal(str(b)) + Decimal(str(s))) for p, b, s, _ in comp_levels]
+        grand = sum((v for _, v in totals), Decimal(0))
         if grand > 0:
+            pct_dec = Decimal(str(value_area_pct))
+            if not pct_dec.is_finite() or pct_dec <= 0 or pct_dec > 1:
+                raise ValueError(f'invalid value_area_pct: {value_area_pct!r}')
             poc_i = max(range(len(totals)), key=lambda i: (totals[i][1], -totals[i][0]))
-            target = grand * float(value_area_pct)
+            # Match canonical Rust collector-v4/src/lib.rs:971-1015:
+            # exact integer ceiling when volumes are integral (zero float64 loss)
+            # and lower-tie expansion (left_v >= right_v picks lower price).
+            if all(v == int(v) for _, v in totals):
+                grand_i = int(grand)
+                if pct_dec == Decimal('0.7') or pct_dec == Decimal('0.70'):
+                    target = Decimal((grand_i * 70 + 99) // 100)
+                else:
+                    num, den = pct_dec.as_integer_ratio()
+                    target = Decimal((grand_i * num + den - 1) // den)
+            else:
+                target = grand * pct_dec
             acc_v = totals[poc_i][1]
             lo_i = hi_i = poc_i
-            while acc_v < target and (lo_i > 0 or hi_i < len(totals) - 1):
-                lv = totals[lo_i - 1][1] if lo_i > 0 else -1.0
-                rv = totals[hi_i + 1][1] if hi_i < len(totals) - 1 else -1.0
-                if rv >= lv and hi_i < len(totals) - 1:
-                    hi_i += 1
-                    acc_v += totals[hi_i][1]
-                elif lo_i > 0:
+            while acc_v < target and (lo_i > 0 or hi_i + 1 < len(totals)):
+                lv = totals[lo_i - 1][1] if lo_i > 0 else None
+                rv = totals[hi_i + 1][1] if hi_i + 1 < len(totals) else None
+                if lv is not None and (rv is None or lv >= rv):
                     lo_i -= 1
-                    acc_v += totals[lo_i][1]
+                    acc_v += lv
+                elif rv is not None:
+                    hi_i += 1
+                    acc_v += rv
                 else:
                     break
-            mean_v = grand / len(totals)
-            hvns = [round(p, 10) for p, v in totals if v >= 1.5 * mean_v][:8]
+            mean_v = grand / Decimal(len(totals))
+            hvns = [round(p, 10) for p, v in totals if v >= Decimal('1.5') * mean_v][:8]
             comp_profile = {
                 'poc': totals[poc_i][0],
                 'vah': totals[hi_i][0],
                 'val': totals[lo_i][0],
-                'value_area_pct_actual': round(acc_v / grand, 6),
+                'value_area_pct_actual': round(float(acc_v / grand), 6),
                 'level_count': len(totals),
                 'hvns': hvns,
             }
