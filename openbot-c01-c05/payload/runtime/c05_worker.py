@@ -1744,6 +1744,7 @@ class C05WorkerLoop:
         *,
         c05_inbox_dir: Optional[Any] = None,
         compiler_fn: Optional[Callable[[Dict[str, Any]], List[Dict[str, Any]]]] = None,
+        targeted_c04_refresh_fn: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
         enable_public_network: bool = False,
         enable_ws: bool = False,
         v4_refresh_interval_s: float = 60.0,
@@ -1770,6 +1771,7 @@ class C05WorkerLoop:
         self.runtime = runtime
         self.c05_inbox_dir = Path(c05_inbox_dir).resolve() if c05_inbox_dir else None
         self.compiler_fn = compiler_fn
+        self.targeted_c04_refresh_fn = targeted_c04_refresh_fn
         self.enable_public_network = bool(enable_public_network)
         self.enable_ws = bool(enable_ws and enable_public_network)
         self.v4_refresh_interval_s = float(v4_refresh_interval_s)
@@ -2853,6 +2855,7 @@ class C05WorkerLoop:
                         compiler_fn=lambda b: [item for o in b['opportunities'] for item in by_oid.get(o['opportunity_id'], [])],
                         existing_plan_ids=existing_ids,
                         c05_decision_ms=int(pkt['c05_decision_ms']),
+                        require_authoritative_capacity=True,
                     )
                     compiled_accepted.extend(res_b['accepted_plans'])
                     compiled_rejected.extend(res_b['rejected_plans'])
@@ -3241,6 +3244,16 @@ class C05WorkerLoop:
                     out_t3['freshness_diagnostics'] = persisted_fdiag
             return out_t3
 
+        if kind == 'c04_targeted_refresh':
+            return self._apply_targeted_c04_refresh_result(
+                req=req,
+                out=response,
+                claim_epoch=int(req.get('claim_epoch') or 0),
+                claimant=claimant_arg or req.get('claimant'),
+                now_ms=now,
+                trusted_internal_override=trusted_internal_override,
+            )
+
         raise C05StateError(f'unhandled request kind: {kind}')
 
     def _process_submitted_responses(self, now_ms: int, *, live_clock: bool = False) -> List[Dict[str, Any]]:
@@ -3458,6 +3471,156 @@ class C05WorkerLoop:
             self._prune_bg_futures_locked()
             return sorted(k for k, f in self._bg_futures.items() if not f.done())
 
+    def _validate_post_refresh_state(
+        self,
+        *,
+        req: Dict[str, Any],
+        out: Any,
+        claim_epoch: int,
+        claimant: Optional[str],
+        now_ms: int,
+        trusted_internal_override: bool = False,
+    ) -> Dict[str, Any]:
+        """FIX03: Re-validate claim ownership/epoch, plan revision/expiry/cancellation/invalidation,
+        evidence freshness, economic relevance, portfolio capacity, and execution_authorized=False
+        AFTER targeted C04 research completes and BEFORE handover ingestion."""
+        rid = req['request_id']
+        pid = req.get('plan_id')
+        pkt = req.get('packet') or {}
+
+        # 1. Request validity, claim ownership & claim epoch fencing
+        chk = self.runtime.store.verify_active_claim(
+            rid,
+            expected_claim_epoch=claim_epoch,
+            expected_claimant=claimant,
+            now_ms=now_ms,
+            trusted_internal_override=trusted_internal_override,
+        )
+        if not chk.get('ok'):
+            return {'ok': False, 'status': 'rejected', 'reason': f"stale_claim:{chk.get('status')}", 'claim_valid': False}
+
+        # 2. Original plan still exists, has not expired, cancelled, or superseded, and revision matches
+        prec = self.runtime.store.get_plan(pid) if pid else None
+        if prec is None:
+            return {'ok': False, 'status': 'rejected', 'reason': 'plan_missing_after_refresh', 'claim_valid': True}
+        plan_obj = prec.get('plan') or {}
+        if prec['state'] != 'MONITOR_ONLY':
+            return {'ok': False, 'status': 'rejected', 'reason': f"plan_state_changed:{prec['state']}", 'claim_valid': True}
+        if int(prec.get('plan_revision') or 0) != int(pkt.get('plan_revision') or 0):
+            return {'ok': False, 'status': 'rejected', 'reason': 'plan_revision_changed_during_refresh', 'claim_valid': True}
+        expiry_ms = (plan_obj.get('clocks') or {}).get('entry_expiry_ts')
+        if type(expiry_ms) is int and now_ms >= expiry_ms:
+            return {'ok': False, 'status': 'rejected', 'reason': 'plan_expired_during_refresh', 'claim_valid': True}
+
+        # 3. Structural invalidation re-check against current hub state
+        sym = prec.get('symbol') or plan_obj.get('symbol') or ''
+        tk = self.runtime.hub.latest_tick(sym) if sym else None
+        sat = plan_obj.get('stops_and_targets') or {}
+        inv_expr = plan_obj.get('invalidation_expr')
+        metrics_map = {m['id']: m for m in (plan_obj.get('metrics') or ()) if isinstance(m, dict) and 'id' in m}
+        mview = rt_mod.V2MetricView(self.runtime.hub)
+        if inv_expr is not None and all(mid in metrics_map for mid in rt_mod.ws1.expr_refs(inv_expr)):
+            if rt_mod.engine.eval_expr(inv_expr, metrics_map, mview, now_ms) is True:
+                return {'ok': False, 'status': 'rejected', 'reason': 'plan_invalidated_during_refresh', 'claim_valid': True}
+        inv_lv = sat.get('invalidation_level')
+        if tk is not None and tk.get('last') is not None and inv_lv is not None and prec.get('direction') in ('long', 'short'):
+            px = float(tk['last'])
+            crossed = (px <= float(inv_lv)) if prec['direction'] == 'long' else (px >= float(inv_lv))
+            if crossed:
+                return {'ok': False, 'status': 'rejected', 'reason': 'plan_invalidated_during_refresh', 'claim_valid': True}
+
+        # 4. Output shape, explicit rejection/unavailable evidence, and execution_authorized=False
+        if not isinstance(out, dict):
+            return {'ok': False, 'status': 'rejected', 'reason': 'invalid_refresh_output', 'claim_valid': True}
+        if out.get('status') in ('rejected', 'unavailable_evidence'):
+            return {'ok': False, 'status': 'rejected', 'reason': str(out.get('reason') or out.get('status')), 'claim_valid': True}
+        if out.get('economically_viable') is False:
+            return {'ok': False, 'status': 'rejected', 'reason': str(out.get('reason') or 'economically_unsuitable'), 'claim_valid': True}
+
+        handover = out.get('handover')
+        if not isinstance(handover, dict):
+            return {'ok': False, 'status': 'rejected', 'reason': 'missing_valid_handover', 'claim_valid': True}
+        if handover.get('execution_authorized') is not False:
+            return {'ok': False, 'status': 'rejected', 'reason': 'execution_authorized_violation', 'claim_valid': True}
+
+        # 5. Evidence freshness check
+        max_ev_age_ms = int(pkt.get('max_evidence_age_ms') or 900_000)
+        ho_dec_ms = handover.get('decision_ms')
+        if type(ho_dec_ms) is int and (now_ms - ho_dec_ms) > max_ev_age_ms:
+            return {'ok': False, 'status': 'rejected', 'reason': 'stale_refresh_evidence', 'claim_valid': True}
+        ho_cut_ms = handover.get('source_cutoff_ms')
+        if type(ho_cut_ms) is int and (now_ms - ho_cut_ms) > max_ev_age_ms:
+            return {'ok': False, 'status': 'rejected', 'reason': 'stale_refresh_evidence', 'claim_valid': True}
+
+        # 6. Current portfolio & cluster capacity check
+        if self.runtime.portfolio is not None:
+            cap_now = self.runtime.portfolio.risk_capacity_summary()
+            rem_port = float(cap_now.get('remaining_portfolio_risk_usd') or 0.0)
+            if rem_port <= 0.0:
+                return {'ok': False, 'status': 'rejected', 'reason': 'portfolio_capacity_exhausted_during_refresh', 'claim_valid': True}
+            cl_id = prec.get('cluster_id') or (plan_obj.get('cluster_ids') or [None])[0]
+            if cl_id:
+                cl_ent = (cap_now.get('cluster_risk') or {}).get(cl_id)
+                if isinstance(cl_ent, dict) and float(cl_ent.get('remaining_risk_usd') or 0.0) <= 0.0:
+                    return {'ok': False, 'status': 'rejected', 'reason': 'cluster_capacity_exhausted_during_refresh', 'claim_valid': True}
+
+        return {'ok': True, 'handover': handover, 'claim_valid': True}
+
+    def _apply_targeted_c04_refresh_result(
+        self,
+        *,
+        req: Dict[str, Any],
+        out: Any,
+        claim_epoch: int,
+        claimant: Optional[str],
+        now_ms: int,
+        trusted_internal_override: bool = False,
+    ) -> Dict[str, Any]:
+        rid = req['request_id']
+        pid = req.get('plan_id')
+        post_chk = self._validate_post_refresh_state(
+            req=req, out=out, claim_epoch=claim_epoch, claimant=claimant,
+            now_ms=now_ms, trusted_internal_override=trusted_internal_override,
+        )
+        if not post_chk.get('ok'):
+            reason_r = str(post_chk.get('reason') or 'rejected')
+            if post_chk.get('claim_valid'):
+                try:
+                    self.runtime.store.complete_host_request(
+                        rid, response={'status': 'rejected', 'reason': reason_r}, expected_claim_epoch=claim_epoch, ts_ms=now_ms,
+                    )
+                except Exception:
+                    pass
+                if pid:
+                    self.runtime.store.record_targeted_c04_refresh_outcome(pid, f'rejected:{reason_r}')
+            return {'request_id': rid, 'plan_id': pid, 'status': 'rejected', 'reason': reason_r, 'execution_authorized': False}
+
+        handover = post_chk['handover']
+        if not callable(self.compiler_fn):
+            try:
+                self.runtime.store.complete_host_request(
+                    rid, response={'status': 'rejected', 'reason': 'missing_compiler_fn'}, expected_claim_epoch=claim_epoch, ts_ms=now_ms,
+                )
+            except Exception:
+                pass
+            if pid:
+                self.runtime.store.record_targeted_c04_refresh_outcome(pid, 'rejected:missing_compiler_fn')
+            return {'request_id': rid, 'plan_id': pid, 'status': 'rejected', 'reason': 'missing_compiler_fn', 'execution_authorized': False}
+
+        ing = self.runtime.ingest_handover(
+            handover,
+            compiler_fn=self.compiler_fn,
+            c05_decision_ms=max(now_ms, int(handover.get('decision_ms') or now_ms)),
+            ts_ms=now_ms,
+        )
+        st_out = 'updated_shadow_plan' if ing.get('status') == 'consumed' else f"compile_rejected:{ing.get('status')}"
+        self.runtime.store.complete_host_request(
+            rid, response={'status': st_out, 'ingest': ing}, expected_claim_epoch=claim_epoch, ts_ms=now_ms,
+        )
+        if pid:
+            self.runtime.store.record_targeted_c04_refresh_outcome(pid, st_out)
+        return {'request_id': rid, 'plan_id': pid, 'status': st_out, 'ingest': ing, 'execution_authorized': False}
+
     def process_targeted_c04_refreshes(
         self,
         refresh_runner_fn,
@@ -3468,9 +3631,10 @@ class C05WorkerLoop:
         """Claim and execute pending durable c04_targeted_refresh requests end-to-end.
 
         Re-verifies plan state & revision at dispatch time, executes fresh targeted
-        C04 evaluation (allow_recursive=False, execution_authorized=False), compiles
-        and risk-validates the handover via runtime.ingest_handover, and records the
-        durable outcome (updated shadow plan or justified rejection).
+        C04 evaluation (allow_recursive=False, execution_authorized=False), re-validates
+        claim/revision/expiry/invalidation/freshness/capacity post-research (FIX03),
+        compiles and risk-validates the handover via runtime.ingest_handover, and records
+        the durable outcome (updated shadow plan or justified rejection).
         """
         now = store_mod._now_ms() if now_ms is None else int(now_ms)
         cl_id = claimant or self.agent_id or 'c05-worker-refresh'
@@ -3502,39 +3666,20 @@ class C05WorkerLoop:
                 results.append({'request_id': rid, 'plan_id': pid, 'status': 'obsolete_plan_changed', 'execution_authorized': False})
                 continue
             try:
-                out = refresh_runner_fn(dict(pkt, allow_recursive=False, execution_authorized=False))
+                out = refresh_runner_fn(dict(pkt, request_id=rid, claim_epoch=cl['claim_epoch'], allow_recursive=False, execution_authorized=False))
             except Exception as exc:
                 self.runtime.store.complete_host_request(
                     rid, response={'status': 'refresh_error', 'error': str(exc)}, expected_claim_epoch=cl['claim_epoch'], ts_ms=now,
                 )
-                self.runtime.store.record_targeted_c04_refresh_outcome(pid, f'refresh_error:{type(exc).__name__}')
+                if pid:
+                    self.runtime.store.record_targeted_c04_refresh_outcome(pid, f'refresh_error:{type(exc).__name__}')
                 results.append({'request_id': rid, 'plan_id': pid, 'status': 'refresh_error', 'error': str(exc), 'execution_authorized': False})
                 continue
-            if not isinstance(out, dict) or out.get('status') in ('rejected', 'unavailable_evidence'):
-                reason_r = (out.get('reason') if isinstance(out, dict) else 'invalid_refresh_output') or 'rejected'
-                self.runtime.store.complete_host_request(
-                    rid, response={'status': 'rejected', 'reason': reason_r}, expected_claim_epoch=cl['claim_epoch'], ts_ms=now,
-                )
-                self.runtime.store.record_targeted_c04_refresh_outcome(pid, f'rejected:{reason_r}')
-                results.append({'request_id': rid, 'plan_id': pid, 'status': 'rejected', 'reason': reason_r, 'execution_authorized': False})
-                continue
-            handover = out.get('handover')
-            if isinstance(handover, dict) and handover.get('execution_authorized') is False and callable(self.compiler_fn):
-                ing = self.runtime.ingest_handover(
-                    handover, compiler_fn=self.compiler_fn, c05_decision_ms=max(now, int(handover.get('decision_ms') or now)), ts_ms=now,
-                )
-                st_out = 'updated_shadow_plan' if ing.get('status') == 'consumed' else f"compile_rejected:{ing.get('status')}"
-                self.runtime.store.complete_host_request(
-                    rid, response={'status': st_out, 'ingest': ing}, expected_claim_epoch=cl['claim_epoch'], ts_ms=now,
-                )
-                self.runtime.store.record_targeted_c04_refresh_outcome(pid, st_out)
-                results.append({'request_id': rid, 'plan_id': pid, 'status': st_out, 'ingest': ing, 'execution_authorized': False})
-            else:
-                self.runtime.store.complete_host_request(
-                    rid, response={'status': 'rejected', 'reason': 'missing_valid_handover_or_compiler'}, expected_claim_epoch=cl['claim_epoch'], ts_ms=now,
-                )
-                self.runtime.store.record_targeted_c04_refresh_outcome(pid, 'rejected:missing_valid_handover_or_compiler')
-                results.append({'request_id': rid, 'plan_id': pid, 'status': 'rejected', 'reason': 'missing_valid_handover_or_compiler', 'execution_authorized': False})
+            comp_now = int(out.get('completed_ms')) if isinstance(out, dict) and type(out.get('completed_ms')) is int else (now if now_ms is not None else store_mod._now_ms())
+            res_item = self._apply_targeted_c04_refresh_result(
+                req=req, out=out, claim_epoch=int(cl['claim_epoch']), claimant=cl_id, now_ms=comp_now,
+            )
+            results.append(res_item)
         return results
 
     def _scan_inbox(self, now_ms: int) -> List[Dict[str, Any]]:
@@ -4932,10 +5077,22 @@ class C05WorkerLoop:
                     )
 
         # 5. Dispatch any Tier 3 wakes non-blockingly (background thread OR durable host_requests queue)
+        # FIX01: Material developments on watch-only MONITOR_ONLY plans (without executable scenario)
+        # automatically enqueue a bounded, durable targeted C04 refresh rather than spamming Tier 3.
         now_post = store_mod._now_ms() if fixed_now is None else fixed_now
         dispatched_wakes = []
         for wk in t1.get('wake_candidates') or ():
             pid = wk['plan_id']
+            if wk.get('from_state') == 'MONITOR_ONLY' and wk.get('reason') in ('monitor_only_entry_sequence_completed', 'monitor_only_promotion_review'):
+                enq_ref = self.runtime.tier3.request_targeted_c04_refresh_for_plan(
+                    pid,
+                    reason=str(wk['reason']),
+                    now_ms=now_post,
+                    extra_context={'episode_key': wk.get('episode_key'), 'trigger': wk.get('reason')},
+                )
+                if enq_ref.get('reason') != 'executable_scenario_already_present':
+                    dispatched_wakes.append({'plan_id': pid, 'mode': 'targeted_c04_refresh', **enq_ref})
+                    continue
             if callable(self.runtime.tier3.tier3_llm_fn):
                 ok = self._dispatch_bg(
                     f'tier3:{pid}',
@@ -4950,6 +5107,14 @@ class C05WorkerLoop:
                     now_ms=(None if fixed_now is None else now_post),
                 )
                 dispatched_wakes.append({'plan_id': pid, 'mode': 'host_queue', **enq})
+
+        # 5b. FIX01: Automatically process pending targeted C04 refreshes when a runner callback is configured
+        targeted_c04_refreshes: List[Dict[str, Any]] = []
+        if callable(self.targeted_c04_refresh_fn):
+            targeted_c04_refreshes = self.process_targeted_c04_refreshes(
+                self.targeted_c04_refresh_fn,
+                now_ms=(None if fixed_now is None else now_post),
+            )
 
         # 6. Check automatic BTC/ETH shock detection
         shock = self._check_benchmark_shock(now_post)
@@ -5074,6 +5239,7 @@ class C05WorkerLoop:
             'acquisition': acq_info,
             'tier1_actions': t1_actions,
             'dispatched_wakes': dispatched_wakes,
+            'targeted_c04_refreshes': targeted_c04_refreshes,
             'shock_event': shock,
             'inbox_events': inbox_events,
             'offline_recovery': recovery_res,
@@ -5366,6 +5532,16 @@ def render_host_prompt(req: Dict[str, Any]) -> str:
             f"{cap_card}\n\n"
             f"REQUEST_ID: {req['request_id']}\n"
             f"INPUT_PACKET_JSON:\n{json.dumps(compact_pkt, separators=(',', ':'), ensure_ascii=False)}"
+        )
+    if kind == 'c04_targeted_refresh':
+        return (
+            "You are performing a targeted single-symbol C04 refresh (`execution_authorized=false`, `allow_recursive=false`).\n"
+            "Do NOT trigger a full C01-C05 universe scan. Acquire fresh evidence for the target symbol only, evaluate remaining "
+            "economic opportunity and execution costs honestly, and return ONLY a single valid JSON object: "
+            '`{"status": "ok", "handover": <openbot-c05-wp2-handover-v1 with execution_authorized=false>}` OR '
+            '`{"status": "rejected"|"unavailable_evidence", "reason": str}`.\n\n'
+            f"REQUEST_ID: {req['request_id']}\n"
+            f"INPUT_PACKET_JSON:\n{json.dumps(pkt, separators=(',', ':'), ensure_ascii=False)}"
         )
     if kind == 'tier2_shock':
         return (

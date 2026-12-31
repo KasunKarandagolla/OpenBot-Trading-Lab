@@ -7186,6 +7186,7 @@ class C05Runtime:
                 batch, compiler_fn=compiler_fn, repair_fn=repair_fn,
                 eligible_handles=eligible_handles, existing_plan_ids=existing_ids,
                 c05_decision_ms=c05_decision_ms,
+                require_authoritative_capacity=True,
             )
             all_accepted.extend(res['accepted_plans'])
             all_rejected.extend(res['rejected_plans'])

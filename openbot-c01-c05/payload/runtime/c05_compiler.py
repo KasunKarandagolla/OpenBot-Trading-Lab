@@ -838,10 +838,20 @@ def _condition_signature(node, metrics=None, *, allow_stronger=False):
             return None
         members = frozenset(member for child in children for member in (child[1] if child[0] == kind else (child,)))
         return next(iter(members)) if len(members) == 1 else (kind, members)
+    params_raw = {}
     if metrics is None and kind == 'price':
         # C04 live_snapshot is not bound to a specific C05 quote basis.
         capability = 'bar.close' if node.get('observation_type') == 'closed_bar' else None
         symbol, lane, age, level = (node.get(k) for k in ('symbol', 'lane', 'max_age_ms', 'level'))
+    elif metrics is None and kind in ('cmp', 'metric'):
+        m_spec = node.get('metric') if isinstance(node.get('metric'), dict) else node
+        capability = m_spec.get('capability')
+        symbol = m_spec.get('symbol')
+        lane = m_spec.get('lane')
+        age = m_spec.get('max_age_ms') if m_spec.get('max_age_ms') is not None else node.get('max_age_ms')
+        level = node.get('value') if node.get('value') is not None else node.get('level')
+        if isinstance(m_spec.get('params'), dict):
+            params_raw = m_spec['params']
     elif metrics is not None and kind == 'cmp':
         metric_id = node.get('metric')
         m = metrics.get(metric_id, {}) if isinstance(metric_id, str) else {}
@@ -849,6 +859,8 @@ def _condition_signature(node, metrics=None, *, allow_stronger=False):
             return None
         capability, symbol, lane, age = (m.get(k) for k in ('capability', 'symbol', 'lane', 'max_age_ms'))
         level = node.get('value')
+        if isinstance(m.get('params'), dict):
+            params_raw = m['params']
     else:
         return None
     op = node.get('op')
@@ -868,9 +880,20 @@ def _condition_signature(node, metrics=None, *, allow_stronger=False):
     if not val.is_finite():
         return None
     sig_kind = 'price' if capability == 'bar.close' else 'numeric'
+
+    def _norm_param_val(v):
+        if isinstance(v, bool):
+            return str(v).lower()
+        if isinstance(v, (int, float)):
+            try:
+                return format(Decimal(str(v)).normalize(), 'f')
+            except (InvalidOperation, ValueError):
+                return str(v)
+        return str(v)
+
     params_sig = (
-        tuple(sorted((str(k), str(v)) for k, v in (m.get('params') or {}).items()))
-        if (metrics is not None and kind == 'cmp' and isinstance(m.get('params'), dict) and m.get('params'))
+        tuple(sorted((str(k), _norm_param_val(v)) for k, v in params_raw.items()))
+        if params_raw
         else ()
     )
     return (sig_kind, capability, symbol, lane, age, op, val, params_sig)
@@ -1034,6 +1057,15 @@ DEFAULT_MAX_PORTFOLIO_RISK_USD = 1000.0
 DEFAULT_MAX_CLUSTER_RISK_USD = 500.0
 
 
+def _has_authoritative_capacity(cap_info: Any) -> bool:
+    if not isinstance(cap_info, dict) or not cap_info:
+        return False
+    return any(
+        sem._num(cap_info.get(k)) is not None
+        for k in ('remaining_portfolio_risk_usd', 'available_portfolio_risk_usd', 'active_portfolio_risk_usd', 'committed_portfolio_risk_usd')
+    )
+
+
 def derive_risk_bounded_size(
     plan: dict,
     *,
@@ -1043,14 +1075,17 @@ def derive_risk_bounded_size(
     entry_price: float | None = None,
     entry_role: str = 'taker',
     expected_book_notional_usd: float | None = None,
-    min_viable_notional_usd: float = 0.0,
+    min_viable_notional_usd: float | None = None,
     max_portfolio_risk_usd: float = DEFAULT_MAX_PORTFOLIO_RISK_USD,
     max_cluster_risk_usd: float = DEFAULT_MAX_CLUSTER_RISK_USD,
 ) -> dict:
     """Derive actual risk-bounded position notional and recompute modeled exposure.
 
-    Never mutates max_dollar_risk_usd metadata without resizing reference_notional_usd
-    and recalculating modeled loss via c05_semantics.compute_modeled_loss_usd.
+    Enforces authoritative capacity (never assumes full capacity when capacity info
+    is missing), uses defensible executable entry assumptions (adverse region boundary
+    rather than optimistic midpoint), never mutates max_dollar_risk_usd metadata
+    without resizing reference_notional_usd, and recalculates modeled loss via
+    c05_semantics.compute_modeled_loss_usd.
     """
     if not isinstance(plan, dict):
         return {'ok': False, 'reason': 'invalid_plan'}
@@ -1058,28 +1093,46 @@ def derive_risk_bounded_size(
     if not isinstance(sc, dict):
         return {'ok': False, 'reason': 'missing_sizing_and_costs'}
 
-    cap_info = portfolio_risk_capacity or {}
+    if not _has_authoritative_capacity(portfolio_risk_capacity):
+        return {'ok': False, 'reason': 'missing_authoritative_capacity'}
+
+    cap_info = portfolio_risk_capacity
+    eff_max_port = min(float(max_portfolio_risk_usd), float(sem._num(cap_info.get('max_portfolio_risk_usd')) or max_portfolio_risk_usd))
+    eff_max_cl = min(float(max_cluster_risk_usd), float(sem._num(cap_info.get('max_cluster_risk_usd')) or max_cluster_risk_usd))
+
     rem_port = sem._num(cap_info.get('remaining_portfolio_risk_usd'))
     if rem_port is None:
-        committed_port = sem._num(cap_info.get('committed_portfolio_risk_usd')) or 0.0
-        rem_port = max(0.0, float(max_portfolio_risk_usd) - committed_port)
+        rem_port = sem._num(cap_info.get('available_portfolio_risk_usd'))
+    if rem_port is None:
+        active_port = sem._num(cap_info.get('active_portfolio_risk_usd'))
+        if active_port is None:
+            active_port = sem._num(cap_info.get('committed_portfolio_risk_usd')) or 0.0
+        rem_port = max(0.0, eff_max_port - active_port)
 
+    cl_key = cluster_id or (plan.get('cluster_ids')[0] if isinstance(plan.get('cluster_ids'), list) and plan.get('cluster_ids') else None) or plan.get('cluster_id') or ''
     rem_cl = sem._num(cap_info.get('remaining_cluster_risk_usd'))
     if rem_cl is None:
-        clusters = cap_info.get('clusters') or {}
-        cl_key = cluster_id or plan.get('cluster_id') or ''
-        cl_entry = clusters.get(cl_key) if isinstance(clusters, dict) else None
-        if isinstance(cl_entry, dict) and sem._num(cl_entry.get('remaining_cluster_risk_usd')) is not None:
-            rem_cl = float(cl_entry['remaining_cluster_risk_usd'])
-        elif isinstance(cl_entry, dict) and sem._num(cl_entry.get('committed_risk_usd')) is not None:
-            rem_cl = max(0.0, float(max_cluster_risk_usd) - float(cl_entry['committed_risk_usd']))
-        else:
-            rem_cl = float(max_cluster_risk_usd)
+        cl_map = cap_info.get('cluster_risk') if isinstance(cap_info.get('cluster_risk'), dict) else (cap_info.get('clusters') if isinstance(cap_info.get('clusters'), dict) else {})
+        cl_entry = cl_map.get(cl_key) if cl_key and isinstance(cl_map, dict) else None
+        if isinstance(cl_entry, dict):
+            rem_cl = sem._num(cl_entry.get('remaining_risk_usd'))
+            if rem_cl is None:
+                rem_cl = sem._num(cl_entry.get('available_risk_usd'))
+            if rem_cl is None:
+                rem_cl = sem._num(cl_entry.get('remaining_cluster_risk_usd'))
+            if rem_cl is None:
+                act_cl = sem._num(cl_entry.get('active_risk_usd'))
+                if act_cl is None:
+                    act_cl = sem._num(cl_entry.get('committed_risk_usd'))
+                if act_cl is not None:
+                    rem_cl = max(0.0, eff_max_cl - act_cl)
+        if rem_cl is None:
+            rem_cl = eff_max_cl
 
     requested_risk = sem._num(sc.get('max_dollar_risk_usd'))
     if requested_risk is None:
         requested_risk = sem._num(sc.get('max_loss_usd'))
-    permissible_risk = min(float(max_portfolio_risk_usd), float(max_cluster_risk_usd), rem_port, rem_cl)
+    permissible_risk = min(eff_max_port, eff_max_cl, rem_port, rem_cl)
     if requested_risk is not None and requested_risk > 0:
         permissible_risk = min(permissible_risk, requested_risk)
 
@@ -1091,16 +1144,33 @@ def derive_risk_bounded_size(
             'remaining_cluster_risk_usd': rem_cl,
         }
 
-    # Resolve reference entry price
+    # Resolve defensible executable reference entry price (prefer explicit limit/entry/trigger;
+    # for entry_region use adverse executable edge: high for long, low for short, never optimistic midpoint)
     ref_entry = entry_price
     if ref_entry is None:
-        et = plan.get('entry_and_triggers') or {}
-        ref_entry = sem._num(et.get('limit_price')) or sem._num(et.get('reference_price')) or sem._num(et.get('entry_price'))
+        ep = plan.get('entry_policy') if isinstance(plan.get('entry_policy'), dict) else {}
+        et = plan.get('entry_and_triggers') if isinstance(plan.get('entry_and_triggers'), dict) else {}
+        ref_entry = (
+            sem._num(ep.get('limit_price'))
+            or sem._num(et.get('limit_price'))
+            or sem._num(et.get('reference_price'))
+            or sem._num(et.get('entry_price'))
+            or sem._num(ep.get('stop_trigger_price'))
+        )
         if ref_entry is None:
-            reg = et.get('entry_region') or {}
-            lo, hi = sem._num(reg.get('low')), sem._num(reg.get('high'))
-            if lo is not None and hi is not None:
-                ref_entry = (lo + hi) / 2.0
+            rlo, rhi = sem._num(ep.get('region_low')), sem._num(ep.get('region_high'))
+            if rlo is not None and rhi is not None:
+                ref_entry = max(rlo, rhi) if direction == 'long' else min(rlo, rhi)
+        if ref_entry is None:
+            reg = ep.get('entry_region') or et.get('entry_region') or {}
+            if isinstance(reg, dict):
+                lo, hi = sem._num(reg.get('low')), sem._num(reg.get('high'))
+                if lo is not None and hi is not None:
+                    ref_entry = hi if direction == 'long' else lo
+            elif isinstance(reg, (list, tuple)) and len(reg) == 2:
+                lo, hi = sem._num(reg[0]), sem._num(reg[1])
+                if lo is not None and hi is not None:
+                    ref_entry = max(lo, hi) if direction == 'long' else min(lo, hi)
     if ref_entry is None or ref_entry <= 0:
         return {'ok': False, 'reason': 'missing_reference_entry_price'}
 
@@ -1115,6 +1185,12 @@ def derive_risk_bounded_size(
     if orig_notional is None or orig_notional <= 0:
         return {'ok': False, 'reason': 'missing_reference_notional_usd'}
 
+    eff_min_notional = (
+        float(min_viable_notional_usd)
+        if min_viable_notional_usd is not None
+        else float(sem._num(sc.get('min_viable_notional_usd')) or DEFAULT_CONFIG['min_notional_usd'])
+    )
+
     max_notional_from_risk = permissible_risk / loss_frac
     bound_notional = min(orig_notional, max_notional_from_risk)
     bound_reason = 'unchanged'
@@ -1123,16 +1199,18 @@ def derive_risk_bounded_size(
 
     # Never scale above observed book depth (no linear slippage extrapolation upward)
     book_cap = sem._num(expected_book_notional_usd)
+    if book_cap is None:
+        book_cap = sem._num(sc.get('observed_book_notional_usd'))
     if book_cap is not None and book_cap > 0 and bound_notional > book_cap:
         bound_notional = book_cap
         bound_reason = 'book_depth_capped'
 
-    if bound_notional <= 0 or (min_viable_notional_usd > 0 and bound_notional < min_viable_notional_usd):
+    if bound_notional <= 0 or (eff_min_notional > 0 and bound_notional < eff_min_notional):
         return {
             'ok': False,
             'reason': 'below_min_viable_notional',
             'derived_notional_usd': round(bound_notional, 6),
-            'min_viable_notional_usd': float(min_viable_notional_usd),
+            'min_viable_notional_usd': float(eff_min_notional),
         }
 
     final_ml = sem.compute_modeled_loss_usd(
@@ -1142,24 +1220,50 @@ def derive_risk_bounded_size(
     if final_loss_usd is None or final_loss_usd > permissible_risk + 1e-6:
         return {'ok': False, 'reason': 'modeled_exposure_exceeds_permissible_risk', 'modeled_loss': final_ml}
 
+    # Final economic feasibility check at executable entry (ensure positive net R after fees/slippage/funding)
+    sat = plan.get('stops_and_targets') if isinstance(plan.get('stops_and_targets'), dict) else {}
+    dest = sem._num(sat.get('primary_destination'))
+    if dest is None and isinstance(sat.get('target_levels'), list) and sat['target_levels']:
+        dest = sem._num(sat['target_levels'][-1])
+    if dest is not None and dest > 0:
+        gross_reward_frac = ((dest - ref_entry) / ref_entry) if direction == 'long' else ((ref_entry - dest) / ref_entry)
+        cost_frac = sem._num(final_ml.get('cost_frac')) or 0.0
+        net_reward_frac = gross_reward_frac - cost_frac
+        net_r = (net_reward_frac / loss_frac) if loss_frac > 0 else 0.0
+        min_r = sem._num(sc.get('min_net_r'))
+        if min_r is None:
+            ep_d = plan.get('entry_policy') if isinstance(plan.get('entry_policy'), dict) else {}
+            min_r = sem._num(ep_d.get('min_remaining_r_ratio'))
+        if net_reward_frac <= 0 or (min_r is not None and net_r < float(min_r)):
+            return {
+                'ok': False,
+                'reason': 'economically_unsuitable_after_resize',
+                'derived_notional_usd': round(bound_notional, 6),
+                'modeled_loss_usd': round(final_loss_usd, 6),
+                'net_r': round(net_r, 4),
+            }
+
     resized = (bound_notional < orig_notional - 1e-9)
     if resized:
         sc['unclamped_reference_notional_usd'] = orig_notional
         if requested_risk is not None:
             sc['unclamped_max_dollar_risk_usd'] = requested_risk
-    sc['reference_notional_usd'] = round(bound_notional, 6)
-    sc['max_dollar_risk_usd'] = round(final_loss_usd, 6)
+        sc['reference_notional_usd'] = round(bound_notional, 6)
+        sc['max_dollar_risk_usd'] = round(final_loss_usd, 6)
+    elif requested_risk is None or requested_risk > permissible_risk + 1e-6:
+        sc['max_dollar_risk_usd'] = round(final_loss_usd, 6)
     sc['risk_sizing_bound_reason'] = bound_reason
-    sc['max_portfolio_risk_usd'] = float(max_portfolio_risk_usd)
-    sc['max_cluster_risk_usd'] = float(max_cluster_risk_usd)
+    sc['max_portfolio_risk_usd'] = float(eff_max_port)
+    sc['max_cluster_risk_usd'] = float(eff_max_cl)
     return {
         'ok': True,
         'resized': resized,
         'reason': bound_reason,
         'reference_notional_usd': sc['reference_notional_usd'],
-        'modeled_loss_usd': sc['max_dollar_risk_usd'],
+        'modeled_loss_usd': round(final_loss_usd, 6),
         'permissible_risk_usd': round(permissible_risk, 6),
         'loss_frac': loss_frac,
+        'reference_entry_price': ref_entry,
     }
 
 
@@ -1525,6 +1629,7 @@ def compile_batch(
     eligible_handles: Optional[Iterable[str]] = None,
     existing_plan_ids: Optional[Iterable[str]] = None,
     c05_decision_ms: Optional[int] = None,
+    require_authoritative_capacity: bool = False,
 ) -> Dict[str, Any]:
     """Run an LLM compiler callback on one batch and validate each plan individually.
 
@@ -1571,24 +1676,97 @@ def compile_batch(
         ed = (sc or {}).get('direction') or opp.get('direction') or prop.get('direction')
         return ed if ed in ('long', 'short') else None
 
+    raw_cap = (batch.get('shared_context') or {}).get('portfolio_risk_capacity')
+    running_cap = copy.deepcopy(raw_cap) if isinstance(raw_cap, dict) else None
+    seen_conflict_groups: Dict[str, Dict[str, Any]] = {}
+
+    def _apply_authoritative_sizing(plan_obj: Dict[str, Any], exp_dir: Optional[str]) -> List[Dict[str, str]]:
+        if not isinstance(plan_obj, dict) or plan_obj.get('disposition') != 'prepare':
+            return []
+        sc_obj = plan_obj.get('sizing_and_costs')
+        if not isinstance(sc_obj, dict):
+            return []
+        req_risk = sem._num(sc_obj.get('max_dollar_risk_usd')) or 0.0
+        has_cap = _has_authoritative_capacity(running_cap)
+        if not has_cap:
+            if require_authoritative_capacity or isinstance(raw_cap, dict) or req_risk > DEFAULT_MAX_CLUSTER_RISK_USD:
+                return [{'path': 'sizing_and_costs', 'message': 'missing_authoritative_capacity'}]
+            return []
+        sat_obj = plan_obj.get('stops_and_targets') or {}
+        if sem._num(sat_obj.get('stop_level')) is None:
+            return []
+        cl_ids = plan_obj.get('cluster_ids')
+        cl_id = (cl_ids[0] if isinstance(cl_ids, list) and cl_ids else None) or plan_obj.get('cluster_id')
+        ot = str(sc_obj.get('order_type') or 'limit').lower()
+        e_role = 'maker' if ot in ('limit', 'post_only') else 'taker'
+        cap_for_plan = running_cap
+        cg = plan_obj.get('conflict_group')
+        if isinstance(cg, str) and cg.strip() and cg.strip() in seen_conflict_groups:
+            cap_for_plan = seen_conflict_groups[cg.strip()]
+        sz_res = derive_risk_bounded_size(
+            plan_obj,
+            direction=exp_dir or plan_obj.get('direction') or 'long',
+            portfolio_risk_capacity=cap_for_plan,
+            cluster_id=cl_id,
+            entry_role=e_role,
+            expected_book_notional_usd=sem._num(sc_obj.get('observed_book_notional_usd')),
+            min_viable_notional_usd=float(cfg['min_notional_usd']),
+        )
+        if not sz_res.get('ok'):
+            return [{'path': 'sizing_and_costs', 'message': str(sz_res.get('reason') or 'risk_sizing_rejected')}]
+        return []
+
+    def _deduct_running_capacity(plan_obj: Dict[str, Any]) -> None:
+        if not _has_authoritative_capacity(running_cap) or plan_obj.get('disposition') != 'prepare':
+            return
+        cg = plan_obj.get('conflict_group')
+        if isinstance(cg, str) and cg.strip():
+            if cg.strip() in seen_conflict_groups:
+                return
+            seen_conflict_groups[cg.strip()] = copy.deepcopy(running_cap)
+        used = sem._num((plan_obj.get('sizing_and_costs') or {}).get('max_dollar_risk_usd')) or 0.0
+        if used <= 0:
+            return
+        # Pre-entry ARMED plans on distinct clusters compete at entry via try_reserve_for_entry;
+        # within-batch running deduction tracks shared explicit cluster capacity (e.g., ZEC+DASH).
+        cl_ids = plan_obj.get('cluster_ids')
+        cl_id = (cl_ids[0] if isinstance(cl_ids, list) and cl_ids else None) or plan_obj.get('cluster_id')
+        orig_cl_map = (raw_cap.get('cluster_risk') or {}) if isinstance(raw_cap, dict) else {}
+        if cl_id and cl_id in orig_cl_map:
+            cl_map = running_cap.setdefault('cluster_risk', {})
+            max_cl = float(sem._num(running_cap.get('max_cluster_risk_usd')) or DEFAULT_MAX_CLUSTER_RISK_USD)
+            ent = cl_map.setdefault(cl_id, {'active_risk_usd': 0.0, 'remaining_risk_usd': max_cl, 'available_risk_usd': max_cl})
+            ent['active_risk_usd'] = round(float(ent.get('active_risk_usd') or 0.0) + used, 6)
+            rem_c = sem._num(ent.get('remaining_risk_usd'))
+            if rem_c is None:
+                rem_c = max(0.0, max_cl - ent['active_risk_usd'])
+            else:
+                rem_c = max(0.0, rem_c - used)
+            ent['remaining_risk_usd'] = round(rem_c, 6)
+            ent['available_risk_usd'] = ent['remaining_risk_usd']
+
     for prop in proposals:
         cur = copy.deepcopy(prop)
         opp_match = opp_by_id.get(cur.get('opportunity_id')) if isinstance(cur, dict) else None
         cur = _inherit_strategy_source(cur, opp_match, batch['shared_context'])
-        res = validate_plan_v2(cur, bundle_id=bundle_id, decision_ms=decision_ms, config=cfg, direction=_expected_dir(cur))
+        exp_dir = _expected_dir(cur)
+        sz_errs = _apply_authoritative_sizing(cur, exp_dir)
+        res = validate_plan_v2(cur, bundle_id=bundle_id, decision_ms=decision_ms, config=cfg, direction=exp_dir)
         b_errs = _binding_errors(cur, opp_by_id, elig_set)
         fid = check_c04_semantic_fidelity(cur, opp_match)
-        all_errs = list(res['errors']) + b_errs + list(fid['errors'])
+        all_errs = list(res['errors']) + sz_errs + b_errs + list(fid['errors'])
         attempt = 0
         while all_errs and callable(repair_fn) and attempt < max_repairs:
             attempt += 1
             cur = copy.deepcopy(repair_fn(cur, all_errs, copy.deepcopy(batch)))
             opp_match = opp_by_id.get(cur.get('opportunity_id')) if isinstance(cur, dict) else None
             cur = _inherit_strategy_source(cur, opp_match, batch['shared_context'])
-            res = validate_plan_v2(cur, bundle_id=bundle_id, decision_ms=decision_ms, config=cfg, direction=_expected_dir(cur))
+            exp_dir = _expected_dir(cur)
+            sz_errs = _apply_authoritative_sizing(cur, exp_dir)
+            res = validate_plan_v2(cur, bundle_id=bundle_id, decision_ms=decision_ms, config=cfg, direction=exp_dir)
             b_errs = _binding_errors(cur, opp_by_id, elig_set)
             fid = check_c04_semantic_fidelity(cur, opp_match)
-            all_errs = list(res['errors']) + b_errs + list(fid['errors'])
+            all_errs = list(res['errors']) + sz_errs + b_errs + list(fid['errors'])
         pid = res.get('plan_id')
         if pid in seen:
             skipped_duplicates.append(pid)
@@ -1605,6 +1783,7 @@ def compile_batch(
             all_warns = list(res.get('warnings') or ()) + list(fid.get('warnings') or ())
             if all_warns:
                 plan_out['compiler_warnings'] = all_warns
+            _deduct_running_capacity(plan_out)
             accepted.append(plan_out)
         else:
             rejected.append({'plan_id': pid, 'opportunity_id': (cur or {}).get('opportunity_id'), 'errors': all_errs, 'repair_attempts': attempt})
