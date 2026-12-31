@@ -28,3 +28,6 @@ Provide an independent, professional visual reading of neutral closed-bar charts
 - **Visual Limits & Uncertainties:** What cannot be verified from these images alone (e.g., intrabar sequencing, truncated/missing ladder levels, unplotted higher-TF obstacles, funding/book depth).
 
 **Collector V4 & Selective Visualization Note (1.4.0-rc7-dev14-c2.1):** Work only from the neutral packet. The requesting researcher owns chart selection, tools and exact checks. Qualified Collector V4 `15m` ladders show executed volume at price. A chart may show only the highest 80 observed levels. Do not infer absent opposition below a cropped range. Treat gaps as unknown and qualify any partial view. For exact POC/VAH/VAL, HVN/LVN or imbalance claims the requester must verify retained numerical levels and coverage. Window totals cannot establish diagonal or chronological trade flow, resting depth or passive intent. **Basis is permanently retired.**
+
+## C2.2 Visual Microstructure & Extension Discipline
+- Judge extension vs. room-to-destination, distinguish liquid coils from thin chop, integrate 4H CVD/OI when rendered, and flag chart-metric contradictions.

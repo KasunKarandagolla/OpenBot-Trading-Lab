@@ -2316,6 +2316,7 @@ class Research:
             if 'comparative_decisions' in audit:
                 from collections import Counter
                 footer['comparison_outcomes']=dict(Counter(d['disposition'] for d in audit['comparative_decisions']))
+            markdown=re.sub(r'\n*### Native independent discovery accountability\n[^\n]*\s*$', '', markdown)
             markdown+='\n\n### Native independent discovery accountability\n'+json.dumps(footer,ensure_ascii=False,allow_nan=False)
         refs=[]
         for key,spec in (tables or {}).items():

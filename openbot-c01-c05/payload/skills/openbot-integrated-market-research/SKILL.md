@@ -53,3 +53,7 @@ $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 '@ | & $py $cli --config $cfg call context --args-stdin
 ```
 Always pass JSON arguments containing `$` notionals (such as `$100k`) using `--args-file` or single-quoted `@' ... '@` here-strings piped to `--args-stdin` so PowerShell never strips `$100k`.
+
+## C2.2 Operational Intelligence Upgrade
+- Surface `early_breakout` and liquid `pre_expansion_pressure` setups early; screen out thin-book chop before C04 handover.
+- Default to a single efficient pass, reuse loaded evidence unless verification or contradiction requires rereading, and run `c03_tool.py schema-summary` if exact CLI arguments are needed.

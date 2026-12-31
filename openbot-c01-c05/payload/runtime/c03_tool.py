@@ -15,6 +15,7 @@ def main():
     p.add_argument('--config', required=True)
     sub = p.add_subparsers(dest='cmd', required=True)
     sub.add_parser('list-tools')
+    sub.add_parser('schema-summary')
     call_p = sub.add_parser('call')
     call_p.add_argument('tool')
     group=call_p.add_mutually_exclusive_group()
@@ -33,6 +34,18 @@ def main():
             cfg = {}  # Static catalogue queries have no bound optional worker.
         enabled = IsolatedRunner(cfg.get('isolated_image_id'), cfg.get('isolated_worker_qualified', False)).available
         print(json.dumps(advertised_tools(novel_python_enabled=enabled), indent=2))
+        return
+
+    if a.cmd == 'schema-summary':
+        tools = advertised_tools(novel_python_enabled=False)
+        parts = []
+        for t in tools:
+            sc = t.get('input_schema') or {}
+            req = list(sc.get('required') or [])
+            opt = [k for k in (sc.get('properties') or {}) if k not in req]
+            sig = ','.join(req + [f'{k}?' for k in opt[:3]])
+            parts.append(f"{t['name']}({sig})")
+        print('C03 CLI: ' + '; '.join(parts))
         return
 
     if a.args_stdin:

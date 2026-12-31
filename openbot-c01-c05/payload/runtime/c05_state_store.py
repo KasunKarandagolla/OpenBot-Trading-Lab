@@ -2598,6 +2598,7 @@ class C05StateStore:
         staleness_snapshot: Optional[Dict[str, Any]] = None,
         deadline_ms: Optional[int] = None,
         ts_ms: Optional[int] = None,
+        coalesce_expired_window_ms: int = 0,
     ) -> Dict[str, Any]:
         """Durably enqueue an OpenBot host LLM request without blocking Tier 1.
 
@@ -2615,6 +2616,13 @@ class C05StateStore:
                 ).fetchone()
                 if dup is not None:
                     return {'enqueued': False, 'duplicate': True, 'request': self._row_to_host_request(dup)}
+                if coalesce_expired_window_ms > 0 and kind == 'tier3_consult' and priority != 'P0':
+                    recent_exp = conn.execute(
+                        "SELECT * FROM host_requests WHERE kind=? AND plan_id=? AND status='expired' AND completed_ms >= ? ORDER BY completed_ms DESC LIMIT 1",
+                        (kind, plan_id, now - int(coalesce_expired_window_ms)),
+                    ).fetchone()
+                    if recent_exp is not None:
+                        return {'enqueued': False, 'duplicate': False, 'coalesced_recent_expiry': True, 'request': self._row_to_host_request(recent_exp)}
             elif bundle_id is not None:
                 dup = conn.execute(
                     "SELECT * FROM host_requests WHERE kind=? AND bundle_id=? AND status IN ('pending','claimed','response_queued') LIMIT 1",

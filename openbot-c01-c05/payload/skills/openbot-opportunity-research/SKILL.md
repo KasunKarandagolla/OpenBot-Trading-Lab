@@ -42,3 +42,7 @@ $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 {}
 '@ | & $py $cli --config $cfg call context --args-stdin
 ```
+
+## C2.2 Operational Intelligence Upgrade
+- Check `net_r_at_trigger` and `overshoot_adjusted_net_r` (`closed_bar` stops) as analytical aids; avoid late chases and fragmented micro-sizing.
+- Prefer `c04_tool.py batch`, compact `context`, and artifact reuse (rereading only on verification, context loss, or contradiction). Use `c04_tool.py schema-summary` for exact CLI arguments.

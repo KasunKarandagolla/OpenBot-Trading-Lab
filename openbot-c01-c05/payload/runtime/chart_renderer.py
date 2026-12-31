@@ -137,7 +137,11 @@ def render_market_chart(
     if vwap_window is None:
         vwap_window = None if tf == '1d' else 32
     if include_cvd is None:
-        include_cvd = tf in ('1h', '15m')
+        has_taker = any(
+            isinstance(b, dict) and (b.get('tq') is not None or (b.get('tb') is not None and b.get('v') is not None))
+            for b in bars
+        )
+        include_cvd = tf in ('1h', '15m') or (tf == '4h' and has_taker)
 
     # G1 guard on VP rendering
     vp_render = False
@@ -270,9 +274,10 @@ def render_market_chart(
             step = 10
             for sx in range(int(x0), int(x1), step * 2):
                 draw.line([(sx, yy), (min(int(x1), sx + step), yy)], fill=col, width=1)
-            if all(abs(yy - uy) >= 12 for uy in used_y):
-                draw.text((x0 + 8, max(py0 + 2, yy - 12)), f'{lbl}: {_fmt_price(float(val))}', fill=col, font=f_tick)
-                used_y.append(yy)
+            ly = max(py0 + 2, min(py1 - 14, yy - 12))
+            if all(abs(ly - uy) >= 12 for uy in used_y):
+                draw.text((x0 + 8, ly), f'{lbl}: {_fmt_price(float(val))}', fill=col, font=f_tick)
+                used_y.append(ly)
             rendered_approx_overlays.append({'key': key, 'label': lbl, 'price': float(val)})
 
     _draw_y_ticks(draw, x1, py0, py1, pmin, pmax, f_tick, n_ticks=5)

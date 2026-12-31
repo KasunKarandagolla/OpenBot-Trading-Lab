@@ -64,3 +64,9 @@ Identify what changed since the last valid decision. A false condition and an un
 
 ## 6. Idempotency & Continuity
 - Handover intake is keyed by `bundle_id` and plans by `sha256(bundle_id, opportunity_id, scenario_id)`. Legacy WP1 `openbot-c05-plan-v1` fixtures remain readable and validated by `c05_schema.py` / `c05_replay.py` without modification.
+
+## C2.2 Deterministic Tier 1 Gates & Event-Driven Monitoring
+- Express numerical readiness checks (flow delta, slippage, spread, OI change, volume/range ratios) as deterministic Tier 1 predicates whenever fully expressible and backed by fresh qualified evidence.
+- Default `MONITOR_ONLY` plans to event-driven `reassess_on_material_change_only` while preserving explicit scheduled catalyst, expiry, safety, and genuinely time-dependent reassessments.
+- For `MONITOR_ONLY` watch-only wakes lacking an executable scenario when conditions turn actionable, use bounded non-recursive targeted C04 refresh (`execution_authorized=false`, cooldown/max-refresh enforced).
+- Preserve `$1,000` portfolio and `$500` cluster risk caps strictly; smaller notional than verified book depth is permitted, scaling above verified book depth is prohibited.

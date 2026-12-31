@@ -95,7 +95,7 @@ class FrozenSnapshot:
         if lane not in ('1h','4h'): return None,None
         row=self.db.execute("SELECT payload_json FROM kv_evidence WHERE kind='positioning' AND key=?",(f'oihist_{symbol}_{lane}',)).fetchone()
         if not row: return None,None
-        obj=json.loads(row[0]); items=obj.get('data') if isinstance(obj,dict) else None
+        obj=json.loads(row[0]); items=obj if isinstance(obj,list) else (obj.get('data') if isinstance(obj,dict) else None)
         if not isinstance(items,list) or not items: return None,None
         series=[{'ts':int(it['timestamp']),'qty':float(it['sumOpenInterest'])} for it in items if isinstance(it,dict) and type(it.get('timestamp')) is int and it['timestamp']<=self.cutoff and it.get('sumOpenInterest') is not None]
         if len(series)<2: return None,None

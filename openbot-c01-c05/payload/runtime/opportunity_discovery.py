@@ -12,6 +12,8 @@ LANES = ("15m", "1h", "4h")
 SCHEMA = "openbot-opportunity-discovery-v1"
 FAMILY_INPUTS = {
     "breakout_acceptance": ("price", "reference_high", "reference_low", "atr", "closes_above", "closes_below"),
+    "early_breakout": ("price", "reference_high", "reference_low", "atr", "closes_above", "closes_below"),
+    "pre_expansion_pressure": ("price", "reference_high", "reference_low", "atr", "range_ratio", "prior_range_ratio", "volume_ratio"),
     "trend_continuation": ("return_pct", "efficiency"),
     "compression_release": ("range_ratio", "prior_range_ratio", "return_pct", "volume_ratio"),
     "failed_breakout": ("failed_high", "failed_low", "price", "atr", "reference_high", "reference_low"),
@@ -95,6 +97,21 @@ def _nomination(family, f):
                 return 1 - up, "long", "near frozen resistance, acceptance unconfirmed"
             if down < up and down <= 0.5:
                 return 1 - down, "short", "near frozen support, acceptance unconfirmed"
+    if family == "early_breakout":
+        if 1 <= f["closes_above"] <= 2 and f["price"] > f["reference_high"]:
+            displacement = ratio(f["price"] - f["reference_high"], f["atr"])
+            return 1.0 + min(displacement or 0, 2) / 4, "long", "early breakout: 1-2 closes above frozen resistance"
+        if 1 <= f["closes_below"] <= 2 and f["price"] < f["reference_low"]:
+            displacement = ratio(f["reference_low"] - f["price"], f["atr"])
+            return 1.0 + min(displacement or 0, 2) / 4, "short", "early breakout: 1-2 closes below frozen support"
+    if family == "pre_expansion_pressure":
+        if f["range_ratio"] <= 0.90 and f["prior_range_ratio"] <= 0.85 and f["atr"] > 0 and f["reference_low"] < f["price"] < f["reference_high"]:
+            up = (f["reference_high"] - f["price"]) / f["atr"]
+            down = (f["price"] - f["reference_low"]) / f["atr"]
+            if up < down and up <= 0.5:
+                return max(0.01, (1.0 - up) * (1.0 - min(f["range_ratio"], 0.99))), "long", "compressed pre-expansion pressure near resistance; verify 24h liquidity"
+            if down < up and down <= 0.5:
+                return max(0.01, (1.0 - down) * (1.0 - min(f["range_ratio"], 0.99))), "short", "compressed pre-expansion pressure near support; verify 24h liquidity"
     if family == "trend_continuation":
         efficiency = f["efficiency"]
         if abs(efficiency) >= 0.55 and efficiency * f["return_pct"] > 0:
@@ -199,6 +216,18 @@ def rank_population(rows, *, eligible_symbols, lanes, cutoff_ms):
             if finding is not None:
                 strength, direction, reason = finding
                 item = {"strength": strength, "direction": direction, "reason": reason}
+                if family == "breakout_acceptance":
+                    closes = features.get("closes_above", 0) if direction == "long" else features.get("closes_below", 0)
+                    item["lifecycle_stage"] = (
+                        "pre_expansion" if closes == 0 else
+                        "early" if closes <= 2 else
+                        "developing" if closes <= 5 else
+                        "mature"
+                    )
+                elif family == "early_breakout":
+                    item["lifecycle_stage"] = "early"
+                elif family == "pre_expansion_pressure":
+                    item["lifecycle_stage"] = "pre_expansion"
                 nominations[family] = item
                 matches.setdefault((lane, family, direction), []).append((s, item))
                 counts["nominated"] += 1

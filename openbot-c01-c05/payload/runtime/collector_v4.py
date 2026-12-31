@@ -558,14 +558,22 @@ class CollectorV4Reader:
         return receipt_map
 
     @staticmethod
-    def _part_availability(receipts, decision_ms):
-        """Validate coherent local receipt sets as of the decision clock."""
+    def _part_availability(receipts, decision_ms, *, max_future_end_skew_ms: int = 300_000):
+        """Validate coherent local receipt sets as of the decision clock.
+
+        Separates producer-clock monotonicity (start < end <= seal <= publish) from
+        local-clock availability (ingest <= decision_ms) so modest cross-host NTP
+        skew between the hosted Collector and local host does not discard valid
+        ingested windows while still strictly preventing look-ahead.
+        """
         fragments = {}
         extents = {}
         for (shard, boot, start, part, revision), receipt in receipts.items():
             end, expected = receipt["end_ms"], receipt["expected_parts"]
             seal, publish, ingest = (receipt[k] for k in ("seal_ms", "publish_ms", "ingest_ms"))
-            if not (len(boot) == 32 and 0 <= part < expected and start < end <= seal <= publish <= ingest <= decision_ms
+            producer_monotonic = (start < end <= seal <= publish)
+            local_available = (ingest <= decision_ms and end <= decision_ms + max_future_end_skew_ms)
+            if not (len(boot) == 32 and 0 <= part < expected and producer_monotonic and local_available
                     and receipt["segment_id"] and len(receipt["receipt_sha256"]) == 64
                     and receipt["receipt_quality"] != "quarantined"):
                 continue
@@ -665,11 +673,19 @@ class CollectorV4Reader:
         ingest_ms = receipt_info["ingest_ms"] if receipt_info else (daily_info["built_ms"] if daily_info else None)
         ts_candidates = [t for t in (seal_ms, publish_ms, ingest_ms) if t is not None]
         availability_known = bool(ts_candidates)
-        availability_basis = (
-            "receipt_timestamps" if receipt_info and any(t is not None for t in (receipt_info.get("seal_ms"), receipt_info.get("publish_ms"), receipt_info.get("ingest_ms")))
-            else ("daily_lineage_built_ms" if (daily_info and daily_info.get("built_ms") is not None) else "window_end_fallback_unverified")
-        )
-        available_ms = max(ts_candidates, default=end_ms)
+        clock_skew_ms = (publish_ms - ingest_ms) if (publish_ms is not None and ingest_ms is not None) else None
+        if ingest_ms is not None:
+            available_ms = ingest_ms
+            availability_basis = (
+                "local_ingest_ms" if receipt_info and receipt_info.get("ingest_ms") is not None
+                else "daily_lineage_built_ms"
+            )
+        else:
+            available_ms = max(ts_candidates, default=end_ms)
+            availability_basis = (
+                "receipt_timestamps" if receipt_info and any(t is not None for t in (receipt_info.get("seal_ms"), receipt_info.get("publish_ms")))
+                else ("daily_lineage_built_ms" if (daily_info and daily_info.get("built_ms") is not None) else "window_end_fallback_unverified")
+            )
         if receipt_parts:
             available_ms = max(available_ms, max(receipt_parts.values()))
         retrieved_after_cutoff = bool(cutoff_ms is not None and availability_known and available_ms > cutoff_ms)
@@ -721,6 +737,7 @@ class CollectorV4Reader:
             "seal_ms": seal_ms,
             "publish_ms": publish_ms,
             "ingest_ms": ingest_ms,
+            "clock_skew_ms": clock_skew_ms,
             "available_ms": available_ms,
             "availability_known": availability_known,
             "availability_basis": availability_basis,
@@ -1323,6 +1340,11 @@ class CollectorV4Reader:
             retrieved_after = any(r["retrieved_after_cutoff"] for r in rows)
             ingest_times = [r["ingest_ms"] for r in rows]
             publish_times = [r["publish_ms"] for r in rows]
+            skew_vals = [r["clock_skew_ms"] for r in rows if r.get("clock_skew_ms") is not None]
+            clock_skew_summary = (
+                {"min_ms": min(skew_vals), "max_ms": max(skew_vals), "samples": len(skew_vals)}
+                if skew_vals else None
+            )
             sh0 = shards_seen[0]
             m0 = manifest_by_shard.get(sh0)
 
@@ -1367,6 +1389,7 @@ class CollectorV4Reader:
                 "last_recv_ms": max(last_recv_vals) if last_recv_vals else None,
                 "receipt_ms": max(ingest_times) if lane != "daily" and all(type(t) is int for t in ingest_times) else None,
                 "source_publication_ms": max(publish_times) if all(type(t) is int for t in publish_times) else None,
+                "clock_skew_summary": clock_skew_summary,
                 # Freshness is evaluated at the cutoff. The local query has
                 # a separate materialization time for strict decision replay.
                 "retrieved_ms": self._materialization_clock_ms(),

@@ -2146,15 +2146,19 @@ def unified_resource_summary(
                 tr = str(d.get('transport') or 'unknown')
                 rx = int(d['bytes_rx']) if d.get('bytes_rx') is not None else 0
                 tx = int(d['bytes_tx']) if d.get('bytes_tx') is not None else None
+                oh = int(d['protocol_overhead_bytes']) if d.get('protocol_overhead_bytes') is not None else 0
+                wire_rx = rx + oh
                 comp = str(d.get('component') or ('c05_ws' if tr == 'ws' else (d.get('run_id') or src)))
                 sym = d.get('symbol')
                 ep = d.get('endpoint')
 
-                st_slot = by_source_transport.setdefault(f'{src}:{tr}', {'events': 0, 'rx_bytes': 0, 'tx_bytes': None})
+                st_slot = by_source_transport.setdefault(f'{src}:{tr}', {'events': 0, 'rx_bytes': 0, 'wire_bytes_rx': 0, 'tx_bytes': None, 'wire_bytes_tx': None})
                 st_slot['events'] += 1
                 st_slot['rx_bytes'] += rx
+                st_slot['wire_bytes_rx'] += wire_rx
                 if tx is not None:
                     st_slot['tx_bytes'] = (st_slot['tx_bytes'] or 0) + tx
+                    st_slot['wire_bytes_tx'] = (st_slot['wire_bytes_tx'] or 0) + tx
 
                 c_slot = by_component.setdefault(comp, {'events': 0, 'rx_bytes': 0, 'tx_bytes': None})
                 c_slot['events'] += 1

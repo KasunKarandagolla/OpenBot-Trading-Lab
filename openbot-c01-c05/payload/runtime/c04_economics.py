@@ -656,6 +656,55 @@ def _evaluate_single_scenario(sc):
         for tmeta, leg in zip(target_items, sem_econ['legs']):
             target_scenarios.append({**tmeta, **leg})
 
+    # WP03: Analytical overshoot-adjusted net_r for closed_bar invalidations and trigger-consistent net_r
+    invalidation_mechanism = str(sc.get('invalidation_mechanism') or 'stop_order').strip().lower()
+    expected_exit = stop_level
+    overshoot_adjusted_net_r = None
+    if invalidation_mechanism == 'closed_bar' and sc.get('invalidation_atr') is not None:
+        inv_atr = number(sc['invalidation_atr'], 'invalidation_atr', positive=True)
+        overshoot_mult = float(sc.get('overshoot_atr_multiplier', 0.5))
+        if direction == 'long':
+            expected_exit = max(1e-12, stop_level - overshoot_mult * inv_atr)
+        else:
+            expected_exit = stop_level + overshoot_mult * inv_atr
+        if sem_econ and target_prices:
+            ov_econ = sem.scenario_economics(
+                direction=direction,
+                entry=intended_entry,
+                stop=expected_exit,
+                targets_=target_prices,
+                allocations=allocs,
+                notional_usd=notional_usd,
+                entry_role=entry_role,
+                exit_role=exit_role,
+                maker_bps=maker_bps,
+                taker_bps=taker_bps,
+                slippage_bps=slip_one_way_bps,
+                funding_bps=funding_bps if funding_bps is not None else 0.0,
+                after_partial_stop=after_partial_stop,
+            )
+            overshoot_adjusted_net_r = ov_econ.get('net_r')
+
+    net_r_at_trigger = None
+    if sc.get('trigger_price') is not None and sem_econ and target_prices:
+        trig_px = number(sc['trigger_price'], 'trigger_price', positive=True)
+        tr_econ = sem.scenario_economics(
+            direction=direction,
+            entry=trig_px,
+            stop=stop_level,
+            targets_=target_prices,
+            allocations=allocs,
+            notional_usd=notional_usd,
+            entry_role=entry_role,
+            exit_role=exit_role,
+            maker_bps=maker_bps,
+            taker_bps=taker_bps,
+            slippage_bps=slip_one_way_bps,
+            funding_bps=funding_bps if funding_bps is not None else 0.0,
+            after_partial_stop=after_partial_stop,
+        )
+        net_r_at_trigger = tr_econ.get('net_r')
+
     result = {
         'id': sid,
         'symbol': symbol,
@@ -667,6 +716,10 @@ def _evaluate_single_scenario(sc):
         'analytical_invalidation': invalidation,
         'executable_stop': stop_level,
         'stop_source': stop_source,
+        'invalidation_mechanism': invalidation_mechanism,
+        'expected_exit': expected_exit,
+        'overshoot_adjusted_net_r': overshoot_adjusted_net_r,
+        'net_r_at_trigger': net_r_at_trigger,
         'destination': destination,
         'geometry': geom,
         'settlements': settlements_info,

@@ -1056,6 +1056,14 @@ class BinanceBookTickerWS:
                 'socket_connected': bool(self._channels['public']['connected'] or self._channels['market']['connected']),
                 'public_connected': bool(self._channels['public']['connected']),
                 'market_connected': bool(self._channels['market']['connected']),
+                'public_state': (
+                    'connected' if self._channels['public']['connected']
+                    else ('idle_no_desired_streams' if not self._channels['public'].get('desired_streams') else 'disconnected')
+                ),
+                'market_state': (
+                    'connected' if self._channels['market']['connected']
+                    else ('idle_no_desired_streams' if not self._channels['market'].get('desired_streams') else 'disconnected')
+                ),
                 'silent_streams': sorted(set(silent_streams)),
                 'silent_symbol_streams': sorted(set(silent_symbol_streams)),
                 'last_stream_frame_ms': dict(self._last_stream_frame_ms),
@@ -2601,6 +2609,7 @@ class C05WorkerLoop:
                 kind='tier3_consult', plan_id=plan_id, budget_id=prep['budget_id'], priority=prep['priority'],
                 staleness_snapshot=prep['snapshot'], packet=prep['packet'],
                 deadline_ms=prep['snapshot']['deadline_ms'], ts_ms=prep['dispatched_ms'],
+                coalesce_expired_window_ms=(0 if prep['priority'] == 'P0' else 1_800_000),
             )
             if not enq['enqueued']:
                 # Belt-and-suspenders fallback if another writer raced outside this connection
@@ -2763,9 +2772,11 @@ class C05WorkerLoop:
         actual_usd_u = u.get('actual_usd')
         has_measured_usage = any(x is not None for x in (prompt_tok, comp_tok, u.get('actual_tokens'), actual_usd_u))
         usage_basis_eff = 'measured_host' if has_measured_usage else 'estimated_unmeasured_host'
+        est_prompt_tok = max(1, in_bytes // 4) if not has_measured_usage else None
+        est_comp_tok = max(1, out_bytes // 4) if not has_measured_usage else None
         usage_source_eff = (
             (host_meta or {}).get('usage_source')
-            or ('measured_host_usage_file' if has_measured_usage else 'unavailable_from_openbot_host')
+            or ('measured_host_usage_file' if has_measured_usage else 'byte_estimate_fallback')
         )
         dedup_llm_key = f"llm:{request_id}:e{int(req.get('claim_epoch') or 0)}"
         usage_provenance = {
@@ -2774,6 +2785,8 @@ class C05WorkerLoop:
             'provider_tokens_measured': bool(prompt_tok is not None or comp_tok is not None or u.get('actual_tokens') is not None),
             'input_bytes': in_bytes,
             'output_bytes': out_bytes,
+            'estimated_prompt_tokens': est_prompt_tok,
+            'estimated_completion_tokens': est_comp_tok,
         }
 
         # WP6 6.05/6.10: Consistent consultation latency breakdown & request provenance
@@ -3468,9 +3481,34 @@ class C05WorkerLoop:
                 continue
             if callable(self.compiler_fn):
                 def _run_bg_compile(_ho=ho, _now=now_ms, _bid=bid):
+                    _t0 = time.monotonic()
                     res = self.runtime.ingest_handover(
                         _ho, compiler_fn=self.compiler_fn, c05_decision_ms=max(_now, int(_ho['decision_ms'])), ts_ms=_now,
                     )
+                    try:
+                        _in_b = len(json.dumps(_ho, separators=(',', ':'), ensure_ascii=False).encode('utf-8'))
+                        _out_b = len(json.dumps(res, separators=(',', ':'), ensure_ascii=False).encode('utf-8'))
+                        self.runtime.store.record_llm_telemetry(
+                            kind='c05_compile',
+                            dedup_key=f'compile:{_bid}:{_now}',
+                            model='local_deterministic_compiler',
+                            input_bytes=_in_b,
+                            output_bytes=_out_b,
+                            latency_ms=round((time.monotonic() - _t0) * 1000.0, 2),
+                            status=str(res.get('status') or 'completed'),
+                            usage_basis='estimated_unmeasured_host',
+                            usage_provenance={
+                                'usage_basis': 'local_deterministic_compiler',
+                                'usage_source': 'byte_estimate_fallback',
+                                'provider_tokens_measured': False,
+                                'estimated_prompt_tokens': max(1, _in_b // 4),
+                                'estimated_completion_tokens': max(1, _out_b // 4),
+                                'bundle_id': _bid,
+                            },
+                            ts_ms=_now,
+                        )
+                    except Exception:
+                        pass
                     if res.get('status') not in ('consumed', 'duplicate_ignored'):
                         self.runtime.store.record_handover_failure(
                             _bid, c04_run_id=_ho.get('c04_run_id', 'unknown'),

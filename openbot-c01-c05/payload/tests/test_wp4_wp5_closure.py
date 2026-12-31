@@ -598,7 +598,7 @@ class TestWP4OiCacheAndIntegration(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             step = oic.PERIOD_MS["15m"]
-            now = (1_798_688_000_000 // step) * step
+            now = (DECISION // step) * step
             tx_calls = []
 
             def fake_tx(path, params):

@@ -50,3 +50,8 @@ These protect measurement integrity; they never prescribe which structures deser
 
 ## Native collector information (RC3)
 Read COLLECTOR_GUIDE.md. Collector and native Binance candles are same-venue evidence, not independent confirmation. Executed volume units, observed window completeness, exact aggregation and independent reconciliation are separate. Preserve base/quote units and lane boundaries; no fabricated historical focus, no mixing boots or profile methods. A collector-supported derivative stays diagnostic. Unmeasured non-cohort OI/correlation remains unavailable; overlapping windows and same-venue aggregates are not independent votes.
+
+## C2.2 Professional Trading Doctrine & Cognitive Discipline
+- **Anticipate, don't chase**: Favor liquid `early_breakout` and `pre_expansion_pressure` setups over late extended moves; verify 24h liquidity so thin-book chop never floods C04.
+- **Trigger-consistent economics**: Inspect `net_r_at_trigger` and `overshoot_adjusted_net_r` (`closed_bar` stops) as analytical aids, never rigid bans or trade quotas.
+- **Conviction & discipline**: Concentrate risk within `$500` cluster / `$1,000` portfolio caps; test thesis falsification; default to a single pass and reuse frozen artifacts unless verification, context loss, or contradiction justifies rereading.

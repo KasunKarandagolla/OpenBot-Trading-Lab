@@ -593,15 +593,51 @@ def summarize_tool_trace(trace_path):
     }
 
 
+
+def build_c04_schema_summary() -> str:
+    """Generate a compact, version-aligned C04 CLI argument summary from live TOOL_SPECS/SCHEMAS."""
+    parts = []
+    for name, _desc in TOOL_SPECS:
+        sc = schema_for(name) or {}
+        req = list(sc.get('required') or [])
+        opt = [k for k in (sc.get('properties') or {}) if k not in req]
+        sig = ','.join(req + [f'{k}?' for k in opt[:3]])
+        parts.append(f'{name}({sig})')
+    return 'C04 CLI: ' + '; '.join(parts)
+
+
+_WS_PREPARE_CACHE_DIR_NAME = 'c04_workspace_index_cache'
+
+
+def _workspace_index_cache_key(cfg: dict) -> str | None:
+    case_root = cfg.get('case_root')
+    if not case_root:
+        return None
+    cr = Path(case_root)
+    ho = cr / 'c03_handover.json'
+    if not ho.is_file():
+        return None
+    st = ho.stat()
+    raw = f"{cr.resolve()}|{cfg.get('run_id')}|{cfg.get('cutoff_ms')}|{cfg.get('handover_sha256')}|{cfg.get('decision_ms')}|{st.st_mtime_ns}|{st.st_size}"
+    return hashlib.sha256(raw.encode('utf-8')).hexdigest()[:24]
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--config', required=True)
     sub = p.add_subparsers(dest='cmd', required=True)
     sub.add_parser('list-tools')
+    sub.add_parser('schema-summary')
+    bp = sub.add_parser('batch')
+    bgrp = bp.add_mutually_exclusive_group()
+    bgrp.add_argument('--args-json')
+    bgrp.add_argument('--args-file')
+    bgrp.add_argument('--args-stdin', action='store_true')
     for subcmd in ('call', 'write-bundle'):
         cp = sub.add_parser(subcmd)
         if subcmd == 'call':
             cp.add_argument('tool')
+            cp.add_argument('--force-full', action='store_true')
+            cp.add_argument('--dedup-receipt', action='store_true')
         else:
             cp.add_argument('--bundle-name', default='c04_offline_bundle')
         grp = cp.add_mutually_exclusive_group()
@@ -617,6 +653,10 @@ def main(argv=None):
         print(dump([{'name': n, 'description': d, 'input_schema':schema_for(n)} for n, d in TOOL_SPECS]), end='')
         return
 
+    if a.cmd == 'schema-summary':
+        print(build_c04_schema_summary())
+        return
+
     cfg_path = str(Path(a.config).resolve())
     cfg = read_json(cfg_path)
     if isinstance(cfg, dict):
@@ -625,10 +665,42 @@ def main(argv=None):
     t0 = time.monotonic()
     tool_label = a.tool if a.cmd == 'call' else 'write-bundle'
     cache_key = None
-    if a.cmd == 'call' and not (a.tool == 'capabilities' and cfg.get('shadow_capacity_db')):
+    if a.cmd == 'batch':
+        calls = args.get('calls') if isinstance(args, dict) else None
+        if not isinstance(calls, list) or not (1 <= len(calls) <= 64):
+            p.error('batch requires {"calls": [...]} with 1 to 64 call objects')
+        ws, snap = _build_workspace(cfg)
+        try:
+            results = []
+            for item in calls:
+                tname = item.get('tool')
+                targs = item.get('args') or {}
+                res = ws.dispatch(tname, targs)
+                if tname == 'capabilities':
+                    res['portfolio_risk_capacity'] = _shadow_capacity(cfg)
+                results.append({'tool': tname, 'result': res})
+            out_text = dump({'schema': 'openbot-c04-batch-v1', 'count': len(results), 'results': results})
+            print(out_text, end='' if out_text.endswith('\n') else '\n')
+            return
+        finally:
+            if snap is not None:
+                snap.close()
+
+    if a.cmd == 'call' and not getattr(a, 'force_full', False) and not (a.tool == 'capabilities' and cfg.get('shadow_capacity_db')):
         cache_key, cached_text = _read_cache_lookup(cfg, a.tool, args)
         if cached_text is not None:
             elapsed_ms = round((time.monotonic() - t0) * 1000, 2)
+            if getattr(a, 'dedup_receipt', False):
+                receipt = dump({
+                    'unchanged': True,
+                    'tool': a.tool,
+                    'cached_bytes': len(cached_text.encode('utf-8')),
+                    'sha256': hashlib.sha256(cached_text.encode('utf-8')).hexdigest(),
+                    'note': 'Identical read already cached; pass --force-full to re-emit full payload.',
+                })
+                _append_trace(cfg, tool_label, False, None, elapsed_ms, len(receipt.encode('utf-8')), args, cache_hit=True)
+                print(receipt, end='' if receipt.endswith('\n') else '\n')
+                return
             _append_trace(cfg, tool_label, False, None, elapsed_ms, len(cached_text.encode('utf-8')), args, cache_hit=True)
             print(cached_text, end='' if cached_text.endswith('\n') else '\n')
             return

@@ -453,6 +453,15 @@ def export_diagnostic_bundle(
         _stage('resources/unified_bandwidth.json', _redact_json_bytes(
             unified, literals, indent=2, include_measured_token_counts=True,
         ), priority=1)
+        _stage('resources/bandwidth_telemetry_summary.json', _redact_json_bytes(
+            {
+                'schema': 'openbot-bandwidth-telemetry-summary-v1',
+                'read_only': True,
+                'ledger_reset': False,
+                'unified_resource_summary': unified,
+            },
+            literals, indent=2, include_measured_token_counts=True,
+        ), priority=1)
 
     # --- 3. Research (C01-C03) & C04 Diagnostic Summaries + Spans ---
     if runs_dir is not None and Path(runs_dir).is_dir():
@@ -604,4 +613,26 @@ def export_diagnostic_bundle(
         'secret_scan_passed': True,
         'crc_verified': True,
         'execution_authorized': False,
+    }
+
+
+def collect_skill_footprint(skills_root) -> dict:
+    """Measure byte sizes and rough token estimates of installed skills and runtime guidance files."""
+    root = Path(skills_root)
+    if not root.exists():
+        return {'schema': 'openbot-skill-footprint-v1', 'status': 'missing', 'files': {}, 'total_bytes': 0}
+    files = {}
+    total = 0
+    for p in sorted(root.rglob('*.md')):
+        rel = str(p.relative_to(root)).replace('\\', '/')
+        sz = p.stat().st_size
+        files[rel] = {'bytes': sz, 'approx_tokens': max(1, sz // 4)}
+        total += sz
+    return {
+        'schema': 'openbot-skill-footprint-v1',
+        'status': 'measured',
+        'file_count': len(files),
+        'total_bytes': total,
+        'approx_total_tokens': max(1, total // 4) if total else 0,
+        'files': files,
     }

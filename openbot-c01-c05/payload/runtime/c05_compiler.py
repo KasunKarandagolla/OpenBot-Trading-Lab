@@ -852,17 +852,23 @@ def _condition_signature(node, metrics=None, *, allow_stronger=False):
     else:
         return None
     op = node.get('op')
-    if (capability != 'bar.close' or not isinstance(symbol, str)
+    numeric_caps = {
+        'bar.close', 'v4.flow_delta_fraction', 'l2.rt_slippage_bps', 'l2.spread_bps',
+        'live.spread_bps', 'snapshot.oi_change_pct', 'snapshot.funding_rate',
+        'bar.volume_ratio', 'bar.range_ratio',
+    }
+    if (capability not in numeric_caps or not isinstance(symbol, str)
             or (lane is not None and not isinstance(lane, str)) or type(age) is not int or age <= 0
             or op not in ('gt', 'gte', 'lt', 'lte', 'eq')):
         return None
     try:
-        price = Decimal(str(level))
+        val = Decimal(str(level))
     except (InvalidOperation, ValueError):
         return None
-    if not price.is_finite():
+    if not val.is_finite():
         return None
-    return ('price', capability, symbol, lane, age, op, price)
+    sig_kind = 'price' if capability == 'bar.close' else 'numeric'
+    return (sig_kind, capability, symbol, lane, age, op, val)
 
 
 def _signature_includes_closed_boundary(signature, closed):
@@ -1013,10 +1019,37 @@ def _source_evidence_errors(plan, metrics, source, *, opening):
             params = definition['params']
             expected = sem._num(params.get('notional_usd', params.get('notional_quote')))
             actual = sem._num((plan.get('sizing_and_costs') or {}).get('reference_notional_usd'))
-            if expected is None or actual != expected:
+            if expected is None or actual is None or actual <= 0 or actual > expected:
                 errors.append({'path': 'sizing_and_costs.reference_notional_usd',
-                               'message': f'{metric_id}: intended size must match authoritative book evidence size'})
+                               'message': f'{metric_id}: intended size ({actual}) cannot exceed authoritative book evidence size ({expected})'})
     return errors
+
+
+DEFAULT_MAX_PORTFOLIO_RISK_USD = 1000.0
+DEFAULT_MAX_CLUSTER_RISK_USD = 500.0
+
+
+def clamp_plan_cluster_risk(
+    plan: dict,
+    *,
+    max_portfolio_risk_usd: float = DEFAULT_MAX_PORTFOLIO_RISK_USD,
+    max_cluster_risk_usd: float = DEFAULT_MAX_CLUSTER_RISK_USD,
+) -> dict:
+    """Clamp per-plan risk metadata to non-negotiable portfolio ($1,000) and cluster ($500) caps."""
+    if not isinstance(plan, dict):
+        return plan
+    sc = plan.get('sizing_and_costs')
+    if not isinstance(sc, dict):
+        return plan
+    cap = min(float(max_portfolio_risk_usd), float(max_cluster_risk_usd))
+    raw_risk = sem._num(sc.get('max_loss_usd'))
+    if raw_risk is not None and raw_risk > cap:
+        sc['max_loss_usd_unclamped'] = raw_risk
+        sc['max_loss_usd'] = cap
+        sc['cluster_risk_clamped'] = True
+    sc.setdefault('max_portfolio_risk_usd', float(max_portfolio_risk_usd))
+    sc.setdefault('max_cluster_risk_usd', float(max_cluster_risk_usd))
+    return plan
 
 
 def _readiness_signature(node, confirmed_source_ids):

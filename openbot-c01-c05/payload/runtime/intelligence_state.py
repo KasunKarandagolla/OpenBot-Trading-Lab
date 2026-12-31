@@ -440,7 +440,11 @@ def _collect_handover_handles(handover):
     return roots
 
 
-VALID_HYPOTHESIS_DISPOSITIONS = frozenset(('retained', 'advanced', 'superseded', 'declined', 'invalidated'))
+VALID_HYPOTHESIS_DISPOSITIONS = frozenset(('retained', 'advanced', 'superseded', 'declined', 'invalidated', 'cancelled', 'expired_entry'))
+TERMINAL_PRIOR_STATUSES = frozenset((
+    'invalidated', 'expired', 'expired_entry', 'cancelled', 'cancelled_missed_move',
+    'closed', 'sim_closed', 'declined', 'superseded',
+))
 
 
 def reconcile_hypothesis_lineage(candidate_state, handover=None, prior_state=None, *, strict=False):
@@ -487,7 +491,7 @@ def reconcile_hypothesis_lineage(candidate_state, handover=None, prior_state=Non
         for ph in (prior_state.get('hypotheses') or []):
             if not isinstance(ph, dict):
                 continue
-            if ph.get('status') in ('invalidated', 'expired', 'closed', 'declined', 'superseded'):
+            if str(ph.get('status') or '').strip().lower() in TERMINAL_PRIOR_STATUSES:
                 continue
             sym = str(ph.get('symbol') or '').strip().upper()
             if sym and sym not in hyp_syms and sym not in disp_by_sym:

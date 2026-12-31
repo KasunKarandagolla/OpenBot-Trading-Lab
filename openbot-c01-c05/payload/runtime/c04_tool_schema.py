@@ -10,7 +10,7 @@ H={'handle_id':S}; P={'symbol':S,'fields':{'type':'array','items':S},'full':B}
 WINDOW={'symbol':S,'lane':{'type':'string','enum':['15m','1h','4h','1d']},'bars':I}
 G={'direction':{'enum':['long','short']},'entry_low':N,'entry_high':N,'invalidation':N}
 SCHEMAS={
- 'capabilities':spec(),'context':spec(),'candidate':spec({'opportunity_id':S}), 'report':spec({'name':S}),
+ 'capabilities':spec(),'context':spec({},{'compact':B}),'candidate':spec({'opportunity_id':S}), 'report':spec({'name':S}),
  'evidence_status':spec(H),'artifact':spec(H,P),'artifact_unqualified':spec(H,P),
  'geometry':spec({**G,'references':{'type':'array','items':{'type':'object','required':['id','level'],'properties':{'id':S,'level':N},'additionalProperties':True}}}), 'carry':spec({'direction':G['direction'],'rate_pct':N,'cadence_hours':N,'settlements':I}),
  'settlements':spec({'horizon_ms':I,'cadence_hours':N}),

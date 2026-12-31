@@ -481,7 +481,19 @@ class C04Workspace:
         def require(*names):
             if set(a)!=set(names):raise ValueError(f'expected arguments {names}')
         if method=='capabilities':require();return self.capabilities()
-        if method=='context':require();return copy.deepcopy(self.context)
+        if method=='context':
+            if a.get('compact'):
+                ctx = self.context
+                return {
+                    'run_id': ctx.get('run_id'),
+                    'cutoff_ms': ctx.get('cutoff_ms'),
+                    'handover_sha256': ctx.get('handover_sha256'),
+                    'candidate_ids': [c.get('opportunity_id') for c in (ctx.get('candidates') or []) if isinstance(c, dict)],
+                    'available_reports': sorted(k for k, v in (ctx.get('reports') or {}).items() if isinstance(v, dict) and v.get('available')),
+                    'evidence_handle_count': len(ctx.get('evidence_status') or {}),
+                    'compact': True,
+                }
+            return copy.deepcopy(self.context)
         if method=='candidate':
             require('opportunity_id')
             if sha256(_case_path(self.case_root,'c03_handover.json'))!=self.context['handover_sha256']:raise ValueError('bound handover changed')

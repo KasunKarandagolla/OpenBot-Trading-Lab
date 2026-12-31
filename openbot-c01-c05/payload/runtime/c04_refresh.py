@@ -529,3 +529,45 @@ def plan_scoped_book_refresh(current_state, *, target_book, c01_regime_changed=F
         'overwrite_opposing_book': False,
         'conceal_published_decision_age': False,
     }
+
+
+def request_targeted_c04_refresh(
+    *,
+    plan_id: str,
+    symbol: str,
+    plan_state: str,
+    has_executable_scenario: bool,
+    reason: str,
+    now_ms: int,
+    prior_refresh_count: int = 0,
+    last_refresh_ms: int | None = None,
+    cooldown_ms: int = 900_000,
+    max_refresh_count: int = 3,
+    ttl_ms: int = 3_600_000,
+    allow_recursive: bool = False,
+) -> dict:
+    """Build a bounded, idempotent targeted C04 refresh request for MONITOR_ONLY plans."""
+    if allow_recursive:
+        raise ValueError('recursive C04 refresh is prohibited')
+    if plan_state != 'MONITOR_ONLY':
+        return {'accepted': False, 'reason': 'plan_not_monitor_only', 'execution_authorized': False}
+    if has_executable_scenario:
+        return {'accepted': False, 'reason': 'executable_scenario_already_present', 'execution_authorized': False}
+    if prior_refresh_count >= max_refresh_count:
+        return {'accepted': False, 'reason': 'max_refresh_count_reached', 'prior_refresh_count': prior_refresh_count, 'execution_authorized': False}
+    if last_refresh_ms is not None and (now_ms - last_refresh_ms) < cooldown_ms:
+        return {'accepted': False, 'reason': 'refresh_cooldown_active', 'retry_after_ms': last_refresh_ms + cooldown_ms, 'execution_authorized': False}
+    return {
+        'accepted': True,
+        'schema': 'openbot-targeted-c04-refresh-v1',
+        'plan_id': plan_id,
+        'symbol': symbol,
+        'reason': reason,
+        'requested_ms': int(now_ms),
+        'expires_ms': int(now_ms + ttl_ms),
+        'refresh_attempt': int(prior_refresh_count + 1),
+        'max_refresh_count': int(max_refresh_count),
+        'cooldown_ms': int(cooldown_ms),
+        'allow_recursive': False,
+        'execution_authorized': False,
+    }

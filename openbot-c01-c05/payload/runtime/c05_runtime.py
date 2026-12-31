@@ -3977,11 +3977,14 @@ class Tier3ConsultationManager:
         elif isinstance(explicit_delta, (int, float)) and not isinstance(explicit_delta, bool) and int(explicit_delta) > 0:
             next_ts = now_ms + int(explicit_delta)
             basis = 'llm_scheduled_delta'
+        elif is_mon:
+            # WP04: Event-driven default for MONITOR_ONLY when no explicit timer is requested
+            mat_only = True
+            basis = 'monitor_only_material_change_default'
+            next_ts = None
         else:
             if is_open:
                 delay_ms = min(3_600_000, max(900_000, cooldown if cooldown > 0 else 900_000))
-            elif is_mon:
-                delay_ms = min(7_200_000, max(1_800_000, cooldown if cooldown > 0 else 1_800_000))
             else:
                 delay_ms = min(5_400_000, max(900_000, cooldown if cooldown > 0 else 1_800_000))
             next_ts = now_ms + delay_ms
@@ -4364,6 +4367,34 @@ class Tier3ConsultationManager:
             return {'status': 'relevance_reevaluate', 'hard_reasons': [], 'relevance_reasons': rel_reasons}
         return {'status': 'valid', 'hard_reasons': [], 'relevance_reasons': []}
 
+    def request_targeted_c04_refresh_for_plan(
+        self,
+        plan_id: str,
+        *,
+        reason: str,
+        now_ms: Optional[int] = None,
+        prior_refresh_count: int = 0,
+        last_refresh_ms: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Request a bounded, non-recursive targeted C04 refresh for a MONITOR_ONLY plan."""
+        import c04_refresh as c04_ref_mod
+        now = store_mod._now_ms() if now_ms is None else int(now_ms)
+        prec = self.store.get_plan(plan_id)
+        if prec is None:
+            raise C05StateError(f'unknown plan_id: {plan_id}')
+        plan = prec.get('plan') or {}
+        has_exec = bool((plan.get('entry_and_triggers') or {}).get('entry_price') or (plan.get('entry_and_triggers') or {}).get('trigger_price'))
+        return c04_ref_mod.request_targeted_c04_refresh(
+            plan_id=plan_id,
+            symbol=prec.get('symbol') or plan.get('symbol') or '',
+            plan_state=prec['state'],
+            has_executable_scenario=has_exec,
+            reason=reason,
+            now_ms=now,
+            prior_refresh_count=prior_refresh_count,
+            last_refresh_ms=last_refresh_ms,
+        )
+
     def apply_response(
         self,
         plan_id: str,
@@ -4380,11 +4411,20 @@ class Tier3ConsultationManager:
         prec = self.store.get_plan(plan_id)
         if prec is None:
             raise C05StateError(f'unknown plan_id: {plan_id}')
+        action = response.get('action')
         v = self.validate_6_fields(prec, snapshot, current_price=current_price, data_freshness_ok=data_freshness_ok, now_ms=now)
         if v['status'] != 'valid':
-            return {'applied': False, 'validation': v, 'execution_authorized': False}
-
-        action = response.get('action')
+            # WP04: Non-mutating 'continue' on non-open watch/monitor plans is exempt from price_moved_outside_band when no hard invalidation exists
+            if (
+                action == 'continue'
+                and prec['state'] not in OPEN_POSITION_STATES
+                and v.get('status') == 'relevance_reevaluate'
+                and not v.get('hard_reasons')
+                and v.get('relevance_reasons') == ['price_moved_outside_band']
+            ):
+                v = {'status': 'valid', 'hard_reasons': [], 'relevance_reasons': [], 'exempted_continue_band': True}
+            else:
+                return {'applied': False, 'validation': v, 'execution_authorized': False}
         allowed = {'continue', 'confirm_qualitative', 'revise_plan', 'promote_monitor_only', 'suspend', 'resume', 'cancel', 'shadow_manage_action', 'request_evidence', 'fork_new_plan'}
         if action not in allowed:
             raise C05StateError(f'unsupported Tier 3 action: {action!r}')
@@ -4396,6 +4436,7 @@ class Tier3ConsultationManager:
                 'action': 'continue',
                 'plan_revision': prec['plan_revision'],
                 'reassessment_schedule': sched,
+                'validation': v,
                 'execution_authorized': False,
             }
         if action == 'confirm_qualitative':
