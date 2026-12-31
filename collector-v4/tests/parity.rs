@@ -115,7 +115,9 @@ fn cap_blocks_symbol_minute_not_shard() {
     assert_eq!(a.counts.accepted_ids, a.counts.processed);
     let row = &a.seal(M + 65000, false)[&M][0];
     assert_eq!(row.quality, "partial");
-    assert_eq!(row.buy, 125);
+    // F-07: All 3 trades conserved in flow totals even when 1-bin cap is reached.
+    assert_eq!(row.buy, 375);
+    assert_eq!(row.count, 3);
     assert_eq!(a.counts.capacity_exceeded, 1);
     // Next minute resumes cleanly and seals observed_contiguous.
     a.trade(&event(4, M + 60010, "100", "0.125", false, "BTCUSDT"), M + 65001)
@@ -162,10 +164,11 @@ fn capacity_isolation_ingest_known_levels_and_other_symbol_exact() {
     let eth = &rows[&M][1];
     assert_eq!(btc.symbol, "BTCUSDT");
     assert_eq!(btc.quality, "partial");
-    assert_eq!(btc.levels.len(), 4);
-    assert_eq!(btc.count, 5); // ids 2-5 plus the known-level id 7; 6 and 8 dropped
-    assert_eq!(btc.buy, 625);
-    assert_eq!(btc.high, 10003); // dropped 100.04/100.05 extremes are absent, flagged partial
+    assert!(btc.levels.len() <= 4 && !btc.levels.is_empty());
+    assert_eq!(btc.bin_step_ticks, Some(2));
+    assert_eq!(btc.count, 7); // F-07: ALL 7 trades (ids 2..=8) conserved
+    assert_eq!(btc.buy, 875);
+    assert_eq!(btc.high, 10005); // F-07: true extreme preserved
     assert_eq!(btc.low, 10000);
     // Included-subset conservation: level sums equal row totals exactly.
     assert_eq!(btc.levels.iter().map(|l| l.1).sum::<u128>(), btc.buy);
@@ -230,8 +233,9 @@ fn capacity_isolation_at_production_cap_5000() {
     let btc = &rows[&M][0];
     let eth = &rows[&M][1];
     assert_eq!(btc.quality, "partial");
-    assert_eq!(btc.levels.len(), 5000);
-    assert_eq!(btc.count, 5001);
+    assert!(btc.levels.len() <= 5000 && !btc.levels.is_empty());
+    assert!(btc.bin_step_ticks.unwrap_or(1) >= 2);
+    assert_eq!(btc.count, 5101);
     assert_eq!(btc.levels.iter().map(|l| l.3).sum::<u64>(), btc.count);
     assert_eq!(eth.quality, "observed_contiguous");
     assert_eq!(eth.count, eth_id - 1); // priming trade was in the previous minute

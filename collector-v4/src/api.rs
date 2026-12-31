@@ -54,6 +54,7 @@ pub fn authorized(req: &Request, token: &str) -> bool {
         })
 }
 
+#[derive(Clone)]
 pub struct Gateway {
     pub root: PathBuf,
     pub token: String,
@@ -62,7 +63,9 @@ pub struct Gateway {
     pub catalog: CatalogHandle,
     pub counters: Arc<ApiCounters>,
     pub stream_active: Arc<AtomicBool>,
-    last: Option<Instant>,
+    last_status: Arc<std::sync::Mutex<Option<Instant>>>,
+    last_pull: Arc<std::sync::Mutex<Option<Instant>>>,
+    last_other: Arc<std::sync::Mutex<Option<Instant>>>,
 }
 
 impl Gateway {
@@ -94,11 +97,13 @@ impl Gateway {
             catalog,
             counters,
             stream_active: Arc::new(AtomicBool::new(false)),
-            last: None,
+            last_status: Arc::new(std::sync::Mutex::new(None)),
+            last_pull: Arc::new(std::sync::Mutex::new(None)),
+            last_other: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
-    pub fn handle(&mut self, mut req: Request, state: &State) {
+    pub fn handle(&self, mut req: Request, state: &State) {
         self.counters.requests_total.fetch_add(1, Ordering::Relaxed);
         if !self.enabled || !authorized(&req, &self.token) {
             self.counters.errors_other.fetch_add(1, Ordering::Relaxed);
@@ -111,21 +116,34 @@ impl Gateway {
             reply(req, 400, json!({"error":"path"}));
             return;
         }
-        if self.last.is_some_and(|x| x.elapsed() < Duration::from_millis(200)) {
-            self.counters.errors_429.fetch_add(1, Ordering::Relaxed);
-            reply_with_retry(req, 429, json!({"error":"slow_down"}), Some(1));
-            return;
+        let is_v4_status = (path == "/v4/status" || path == "/v4/status?compact=1")
+            && req.method() == &tiny_http::Method::Get;
+        let is_v4_pull = path == "/v4/pull" && req.method() == &tiny_http::Method::Post;
+        let (bucket, min_gap) = if is_v4_status {
+            (&self.last_status, Duration::from_millis(100))
+        } else if is_v4_pull {
+            (&self.last_pull, Duration::from_millis(150))
+        } else {
+            (&self.last_other, Duration::from_millis(200))
+        };
+        {
+            let mut guard = bucket.lock().unwrap();
+            if guard.is_some_and(|x| x.elapsed() < min_gap) {
+                self.counters.errors_429.fetch_add(1, Ordering::Relaxed);
+                reply_with_retry(req, 429, json!({"error":"slow_down"}), Some(1));
+                return;
+            }
+            *guard = Some(Instant::now());
         }
-        self.last = Some(Instant::now());
 
-        if path == "/v4/status" && req.method() == &tiny_http::Method::Get {
+        if is_v4_status {
             self.counters.v4_status_requests.fetch_add(1, Ordering::Relaxed);
-            let body = v4_api::build_v4_status(state, &self.catalog, &self.counters);
-            reply(req, 200, body);
+            let compact = path == "/v4/status?compact=1";
+            v4_api::handle_v4_status(req, state, &self.catalog, &self.counters, compact);
             return;
         }
 
-        if path == "/v4/pull" && req.method() == &tiny_http::Method::Post {
+        if is_v4_pull {
             self.counters.v4_pull_requests.fetch_add(1, Ordering::Relaxed);
             v4_api::handle_v4_pull(
                 req,
@@ -393,7 +411,7 @@ mod tests {
         let server = Server::http(("127.0.0.1", 0)).unwrap();
         let addr = server.server_addr().to_ip().unwrap();
         let token = "test-token-012345678901234567890123";
-        let mut gw = Gateway::new(root.clone(), token.into(), focus.clone(), true);
+        let gw = Gateway::new(root.clone(), token.into(), focus.clone(), true);
         let worker = std::thread::spawn(move || {
             for _ in 0..7 {
                 gw.handle(server.recv().unwrap(), &state);
@@ -461,5 +479,195 @@ mod tests {
         assert!(focus.lock().unwrap().contains_key("ALTUSDT"));
         worker.join().unwrap();
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn v41_status_etag_304_gzip_compact_and_f04_f05_pull_interop() {
+        use collector_proto::compat::{read_pack_stream_v41, PullRequestV41};
+        use collector_proto::{PullRange, PullTier};
+        use flate2::read::GzDecoder;
+        use std::io::Read;
+        use tiny_http::Server;
+
+        let root = std::env::temp_dir().join(format!("jackal-v41-api-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let boot = "a".repeat(32);
+        let focus: Focus = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let cat: CatalogHandle = Arc::new(std::sync::Mutex::new(Default::default()));
+        let mut store = crate::tier::TierStore::new_with_catalog(
+            root.clone(),
+            boot.clone(),
+            focus.clone(),
+            cat.clone(),
+        )
+        .unwrap();
+        // Write 2 profile windows so we can test pagination & ETag
+        let m0 = 1_800_000_000_000u64;
+        let row0 = jackal_collector::Row {
+            symbol: "BTCUSDT".into(),
+            minute_ms: m0,
+            price_scale: 2,
+            qty_scale: 3,
+            tick_units: 10,
+            open: 10000,
+            high: 10100,
+            low: 9900,
+            close: 10050,
+            open_ms: m0,
+            close_ms: m0 + 50_000,
+            buy: 1000,
+            sell: 500,
+            quote: 15_000_000,
+            count: 2,
+            first_id: 1,
+            last_id: 2,
+            quality: "observed_contiguous".into(),
+            levels: vec![(9900, 0, 500, 1), (10100, 1000, 0, 1)],
+            order_tick_units: Some(10),
+            off_order_tick_count: 0,
+            metadata_epoch: 1,
+            first_recv_ms: Some(m0 + 100),
+            last_recv_ms: Some(m0 + 50_100),
+            verified_zero_activity: false,
+            bin_step_ticks: None,
+        };
+        store.write(m0, &[row0], m0 + 65_000).unwrap();
+        store.tick(m0 + 900_000 + 10_000, false).unwrap();
+
+        let state: State = Arc::new(std::sync::Mutex::new(json!({
+            "boot_id": boot,
+            "phase": "running",
+            "shard": 0,
+            "universe_sha256": "u",
+            "shard_sha256": "s",
+            "assigned_symbols": ["BTCUSDT", "ETHUSDT"],
+            "quarantine_records": [],
+            "universe_count": 2,
+            "assigned_count": 2,
+            "coverage_limit": 0,
+            "reported_ms": now(),
+        })));
+        let token = "t".repeat(40);
+        let gw = Gateway::new_v4(
+            root.clone(),
+            token.clone(),
+            focus.clone(),
+            true,
+            cat.clone(),
+            ApiCounters::new(),
+        );
+        let server = Server::http(("127.0.0.1", 0)).unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        let st_bg = state.clone();
+        let srv_handle = std::thread::spawn(move || {
+            for _ in 0..7 {
+                if let Ok(Some(req)) = server.recv_timeout(Duration::from_secs(5)) {
+                    gw.handle(req, &st_bg);
+                }
+            }
+        });
+        let client = reqwest::Client::new();
+        let base = format!("http://{addr}");
+
+        // 1. Full /v4/status with gzip + ETag
+        let r1 = client
+            .get(format!("{base}/v4/status"))
+            .header("Authorization", format!("Bearer {token}"))
+            .header("Accept-Encoding", "gzip")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), 200);
+        assert_eq!(r1.headers().get("content-encoding").unwrap(), "gzip");
+        let etag = r1.headers().get("etag").unwrap().to_str().unwrap().to_owned();
+        let gz_bytes = r1.bytes().await.unwrap();
+        let mut dec = GzDecoder::new(&gz_bytes[..]);
+        let mut json_str = String::new();
+        dec.read_to_string(&mut json_str).unwrap();
+        let body: Value = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(body["status_compact_supported"], true);
+        assert!(body["assigned_symbols"].is_array());
+
+        // 2. Conditional GET with matching ETag returns 304 Not Modified (empty body)
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let r2 = client
+            .get(format!("{base}/v4/status"))
+            .header("Authorization", format!("Bearer {token}"))
+            .header("If-None-Match", &etag)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), 304);
+        assert!(r2.bytes().await.unwrap().is_empty());
+
+        // 3. Compact status omits assigned_symbols & quarantine_records
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let r3 = client
+            .get(format!("{base}/v4/status?compact=1"))
+            .header("Authorization", format!("Bearer {token}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r3.status(), 200);
+        let cbody: Value = r3.json().await.unwrap();
+        assert!(cbody.get("assigned_symbols").is_none());
+        assert!(cbody.get("quarantine_records").is_none());
+        assert_eq!(cbody["status_compact_supported"], true);
+
+        // 4. Separate rate-limit buckets: immediate POST /v4/pull right after GET /v4/status does NOT 429 (F-19)
+        let pull_req = PullRequestV41 {
+            schema_version: 1,
+            shard: 0,
+            request_id: "f04-zero-dl".into(),
+            max_payload_bytes: 2 * 1024 * 1024,
+            max_segments: 10,
+            max_duration_ms: 5_000,
+            tier: PullTier::Backfill,
+            include_prior_boots: true,
+            ranges: vec![PullRange {
+                lane: "profile".into(),
+                start_ms: m0,
+                end_ms: m0 + 900_000,
+                boot_id: None,
+                newest_first: false,
+            }],
+            exclude_ids: vec![],
+            continuation: None,
+        };
+        let r4 = client
+            .post(format!("{base}/v4/pull"))
+            .header("Authorization", format!("Bearer {token}"))
+            .json(&pull_req)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r4.status(), 200);
+        let pack = r4.bytes().await.unwrap();
+        let decoded = read_pack_stream_v41(&mut std::io::Cursor::new(pack.as_ref()), None);
+        assert!(decoded.stream_error.is_none());
+        let s = decoded.summary.expect("summary frame");
+        assert_eq!(s.segments_sent, 1);
+        assert!(!s.truncated);
+
+        // 5. Normal pull delivers the segment with V4.1 header
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        let mut pull_ok = pull_req.clone();
+        pull_ok.request_id = "f04-retry".into();
+        pull_ok.max_duration_ms = 5_000;
+        let r5 = client
+            .post(format!("{base}/v4/pull"))
+            .header("Authorization", format!("Bearer {token}"))
+            .json(&pull_ok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r5.status(), 200);
+        let pack5 = r5.bytes().await.unwrap();
+        let dec5 = read_pack_stream_v41(&mut std::io::Cursor::new(pack5.as_ref()), None);
+        assert!(dec5.stream_error.is_none());
+        assert_eq!(dec5.segments.len(), 1);
+
+        let _ = srv_handle.join();
+        let _ = fs::remove_dir_all(root);
     }
 }

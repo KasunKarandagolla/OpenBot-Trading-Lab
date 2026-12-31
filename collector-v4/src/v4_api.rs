@@ -15,11 +15,15 @@ use crate::{
     State,
 };
 use collector_proto::{
+    compat::{PullCursorV41, PullRequestV41, V4SegmentHeaderV41, V4SummaryFrameV41},
     framing::{encode_prefix, FrameType},
-    HostPressureState, PullCursor, PullRequest, PullTier, RangeOutcome, RangeStatus, TimeInterval,
-    V4ErrorFrame, V4ManifestFrame, V4SegmentHeader, V4SummaryFrame, CONTENT_TYPE_OBC4,
-    FRAME_VERSION, MAX_SEGMENT_COMPRESSED_BYTES, SCHEMA_MANIFEST_V4,
+    parse_segment_id, HostPressureState, PullTier, RangeOutcome, RangeStatus, TimeInterval,
+    V4ErrorFrame, V4ManifestFrame, CONTENT_TYPE_OBC4, FRAME_VERSION,
+    MAX_SEGMENT_COMPRESSED_BYTES, SCHEMA_MANIFEST_V4,
 };
+use flate2::{write::GzEncoder, Compression};
+use sha2::{Digest, Sha256};
+use std::io::Write;
 use serde_json::{json, Value};
 use std::{
     collections::HashSet,
@@ -34,14 +38,44 @@ use std::{
 };
 use tiny_http::{Header, Request, Response, StatusCode};
 
+#[allow(dead_code)]
 pub fn build_v4_status(
     state: &State,
     catalog: &CatalogHandle,
     counters: &Arc<ApiCounters>,
 ) -> Value {
+    build_v4_status_inner(state, catalog, counters, false).0
+}
+
+fn build_v4_status_inner(
+    state: &State,
+    catalog: &CatalogHandle,
+    counters: &Arc<ApiCounters>,
+    compact: bool,
+) -> (Value, String) {
     let snap = state.lock().unwrap().clone();
     let cat = catalog.lock().unwrap().clone();
-    json!({
+
+    let mut hasher = Sha256::new();
+    hasher.update(serde_json::to_vec(&cat.horizons).unwrap_or_default());
+    hasher.update(serde_json::to_vec(&snap["assigned_symbols"]).unwrap_or_default());
+    hasher.update(serde_json::to_vec(&snap["quarantine_records"]).unwrap_or_default());
+    let digest_hex = format!("{:x}", hasher.finalize());
+    let short_digest = &digest_hex[..12];
+    let shard = snap["shard"].as_u64().unwrap_or(0);
+    let boot_id = snap["boot_id"].as_str().unwrap_or("");
+    let phase = snap["phase"].as_str().unwrap_or("unknown");
+    let host_state_str = serde_json::to_string(&cat.host_state)
+        .unwrap_or_else(|_| "\"normal\"".into())
+        .trim_matches('"')
+        .to_owned();
+    let mode_tag = if compact { "c" } else { "f" };
+    let etag = format!(
+        "\"s{shard}-{boot_id}-g{}-e{}-{phase}-{host_state_str}-{mode_tag}-{short_digest}\"",
+        cat.catalog_generation, cat.metadata_epoch
+    );
+
+    let mut body = json!({
         "schema": SCHEMA_MANIFEST_V4,
         "boot_id": snap["boot_id"],
         "phase": snap["phase"],
@@ -50,7 +84,6 @@ pub fn build_v4_status(
         "shard_sha256": snap["shard_sha256"],
         "universe_count": snap["universe_count"],
         "assigned_count": snap["assigned_count"],
-        "assigned_symbols": snap["assigned_symbols"],
         "coverage_limit": snap["coverage_limit"],
         "metadata_epoch": cat.metadata_epoch,
         "catalog_generation": cat.catalog_generation,
@@ -61,7 +94,6 @@ pub fn build_v4_status(
         "server_ms": now(),
         "events": snap["events"],
         "quarantined_count": snap["quarantined_count"],
-        "quarantine_records": snap["quarantine_records"],
         "active_bins": snap["active_bins"],
         "peak_bins": snap["peak_bins"],
         "latency_p95_upper_ms": snap["latency_p95_upper_ms"],
@@ -76,8 +108,67 @@ pub fn build_v4_status(
         "qualification_degraded": snap["qualification_degraded"],
         "halt_reason": snap["halt_reason"],
         "restart_count": snap["restart_count"],
+        "capabilities": ["compact_status"],
+        "status_compact_supported": true,
         "production_routable": false,
-    })
+    });
+    if !compact {
+        body["assigned_symbols"] = snap["assigned_symbols"].clone();
+        body["quarantine_records"] = snap["quarantine_records"].clone();
+    }
+    (body, etag)
+}
+
+pub fn handle_v4_status(
+    req: Request,
+    state: &State,
+    catalog: &CatalogHandle,
+    counters: &Arc<ApiCounters>,
+    compact: bool,
+) {
+    let (body, etag) = build_v4_status_inner(state, catalog, counters, compact);
+    let if_none_match = req
+        .headers()
+        .iter()
+        .find(|h| h.field.equiv("If-None-Match"))
+        .map(|h| h.value.as_str().trim().to_owned());
+    if if_none_match.as_deref() == Some(etag.as_str()) {
+        let mut r = Response::empty(StatusCode(304));
+        r.add_header(Header::from_bytes("ETag", etag.as_bytes()).unwrap());
+        r.add_header(Header::from_bytes("Cache-Control", "no-store").unwrap());
+        r.add_header(Header::from_bytes("Vary", "Accept-Encoding").unwrap());
+        let _ = req.respond(r);
+        return;
+    }
+    let accepts_gzip = req.headers().iter().any(|h| {
+        h.field.equiv("Accept-Encoding")
+            && h.value
+                .as_str()
+                .split(',')
+                .any(|tok| tok.trim().split(';').next().unwrap_or("").eq_ignore_ascii_case("gzip"))
+    });
+    let json_bytes = body.to_string().into_bytes();
+    if accepts_gzip {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::new(6));
+        if enc.write_all(&json_bytes).is_ok() {
+            if let Ok(gz) = enc.finish() {
+                let mut r = Response::from_data(gz).with_status_code(StatusCode(200));
+                r.add_header(Header::from_bytes("Content-Type", "application/json").unwrap());
+                r.add_header(Header::from_bytes("Content-Encoding", "gzip").unwrap());
+                r.add_header(Header::from_bytes("ETag", etag.as_bytes()).unwrap());
+                r.add_header(Header::from_bytes("Cache-Control", "no-store").unwrap());
+                r.add_header(Header::from_bytes("Vary", "Accept-Encoding").unwrap());
+                let _ = req.respond(r);
+                return;
+            }
+        }
+    }
+    let mut r = Response::from_data(json_bytes).with_status_code(StatusCode(200));
+    r.add_header(Header::from_bytes("Content-Type", "application/json").unwrap());
+    r.add_header(Header::from_bytes("ETag", etag.as_bytes()).unwrap());
+    r.add_header(Header::from_bytes("Cache-Control", "no-store").unwrap());
+    r.add_header(Header::from_bytes("Vary", "Accept-Encoding").unwrap());
+    let _ = req.respond(r);
 }
 
 pub fn handle_v4_pull(
@@ -100,7 +191,7 @@ pub fn handle_v4_pull(
         reply(req, 400, json!({"error":"pull_body_read"}));
         return;
     }
-    let pull: PullRequest = match serde_json::from_slice(&body) {
+    let pull: PullRequestV41 = match serde_json::from_slice(&body) {
         Ok(p) => p,
         Err(e) => {
             counters.errors_other.fetch_add(1, Ordering::Relaxed);
@@ -164,6 +255,10 @@ pub fn handle_v4_pull(
         .map(|c| c.range_index)
         .unwrap_or(0);
     let cont_after = pull.continuation.as_ref().map(|c| c.after_id.as_str());
+    let cont_after_start_ms = pull
+        .continuation
+        .as_ref()
+        .and_then(|c| c.after_start_ms.or_else(|| parse_segment_id(&c.after_id).map(|p| p.start_ms)));
 
     for (ri, r) in pull.ranges.iter().enumerate() {
         let horizon = cat.horizons.iter().find(|h| h.lane == r.lane);
@@ -239,10 +334,25 @@ pub fn handle_v4_pull(
 
         let matched_count = matched.len() as u32;
         if ri >= start_range {
-            for e in matched {
-                if ri == start_range {
+            let exact_idx = if ri == start_range {
+                cont_after.and_then(|after| matched.iter().position(|e| e.id == after).map(|p| p + 1))
+            } else {
+                Some(0)
+            };
+            if let Some(idx) = exact_idx {
+                for e in matched.into_iter().skip(idx) {
+                    plan.push((ri, r.newest_first, e));
+                }
+            } else if cont_after.is_some() {
+                for e in matched {
                     if let Some(after) = cont_after {
-                        let skip = if r.newest_first {
+                        let skip = if let Some(ams) = cont_after_start_ms {
+                            if r.newest_first {
+                                (e.start_ms, e.id.as_str()) >= (ams, after)
+                            } else {
+                                (e.start_ms, e.id.as_str()) <= (ams, after)
+                            }
+                        } else if r.newest_first {
                             e.id.as_str() >= after
                         } else {
                             e.id.as_str() <= after
@@ -251,8 +361,12 @@ pub fn handle_v4_pull(
                             continue;
                         }
                     }
+                    plan.push((ri, r.newest_first, e));
                 }
-                plan.push((ri, r.newest_first, e));
+            } else {
+                for e in matched {
+                    plan.push((ri, r.newest_first, e));
+                }
             }
         }
 
@@ -361,6 +475,8 @@ struct Obc4StreamReader {
     max_payload_bytes: u64,
     max_segments: u32,
     deadline: Instant,
+    grace_deadline: Instant,
+    original_continuation: Option<PullCursorV41>,
     plan: Vec<(usize, bool, CatalogEntry)>,
     cursor: usize,
     outcomes: Vec<RangeOutcome>,
@@ -369,7 +485,7 @@ struct Obc4StreamReader {
     frame_bytes_sent: u64,
     truncated: bool,
     truncation_reason: Option<String>,
-    continuation: Option<PullCursor>,
+    continuation: Option<PullCursorV41>,
     phase: StreamPhase,
     next_after_bytes: Option<StreamPhase>,
     counters: Arc<ApiCounters>,
@@ -381,7 +497,7 @@ impl Obc4StreamReader {
     fn new(
         root: PathBuf,
         shard: u8,
-        pull: PullRequest,
+        pull: PullRequestV41,
         catalog_generation: u64,
         host_state: HostPressureState,
         manifest: V4ManifestFrame,
@@ -406,6 +522,8 @@ impl Obc4StreamReader {
             max_payload_bytes: pull.max_payload_bytes,
             max_segments: pull.max_segments,
             deadline: Instant::now() + Duration::from_millis(pull.max_duration_ms),
+            grace_deadline: Instant::now() + Duration::from_millis(pull.max_duration_ms.saturating_add(1_500)),
+            original_continuation: pull.continuation,
             plan,
             cursor: 0,
             outcomes,
@@ -446,23 +564,22 @@ impl Obc4StreamReader {
                 if Instant::now() >= self.deadline {
                     self.counters.stream_timeouts.fetch_add(1, Ordering::Relaxed);
                     self.truncated = true;
-                    self.truncation_reason = Some("deadline".into());
-                    let (ri, nf, ref entry) = self.plan[self.cursor];
+                    self.truncation_reason = Some(if self.segments_sent > 0 {
+                        "deadline_grace".into()
+                    } else {
+                        "deadline".into()
+                    });
                     if self.cursor > 0 {
                         let prev = &self.plan[self.cursor - 1];
-                        self.continuation = Some(PullCursor {
+                        self.continuation = Some(PullCursorV41 {
                             catalog_generation: self.catalog_generation,
                             range_index: prev.0,
                             after_id: prev.2.id.clone(),
                             newest_first: prev.1,
+                            after_start_ms: Some(prev.2.start_ms),
                         });
                     } else {
-                        self.continuation = Some(PullCursor {
-                            catalog_generation: self.catalog_generation,
-                            range_index: ri,
-                            after_id: entry.id.clone(),
-                            newest_first: nf,
-                        });
+                        self.continuation = self.original_continuation.clone();
                     }
                     self.phase = StreamPhase::EmitSummary;
                     return;
@@ -472,11 +589,12 @@ impl Obc4StreamReader {
                     self.truncation_reason = Some("pack_segments".into());
                     if self.cursor > 0 {
                         let prev = &self.plan[self.cursor - 1];
-                        self.continuation = Some(PullCursor {
+                        self.continuation = Some(PullCursorV41 {
                             catalog_generation: self.catalog_generation,
                             range_index: prev.0,
                             after_id: prev.2.id.clone(),
                             newest_first: prev.1,
+                            after_start_ms: Some(prev.2.start_ms),
                         });
                     }
                     self.phase = StreamPhase::EmitSummary;
@@ -491,11 +609,12 @@ impl Obc4StreamReader {
                     self.truncated = true;
                     self.truncation_reason = Some("pack_bytes".into());
                     let prev = &self.plan[self.cursor - 1];
-                    self.continuation = Some(PullCursor {
+                    self.continuation = Some(PullCursorV41 {
                         catalog_generation: self.catalog_generation,
                         range_index: prev.0,
                         after_id: prev.2.id.clone(),
                         newest_first: prev.1,
+                        after_start_ms: Some(prev.2.start_ms),
                     });
                     self.phase = StreamPhase::EmitSummary;
                     return;
@@ -543,7 +662,7 @@ impl Obc4StreamReader {
                     });
                     return;
                 }
-                let header = V4SegmentHeader {
+                let header = V4SegmentHeaderV41 {
                     id: entry.id,
                     shard: self.shard,
                     boot_id: entry.boot_id,
@@ -566,7 +685,8 @@ impl Obc4StreamReader {
                     publish_ms: now(),
                     quality: entry.quality,
                     has_off_tick_prices: entry.has_off_tick_prices,
-                    supersedes_sha256: None,
+                    supersedes_sha256: entry.supersedes_sha256,
+                    bin_step_ticks: entry.bin_step_ticks,
                 };
                 let hdr_bytes = serde_json::to_vec(&header).unwrap_or_default();
                 let Ok(prefix) = encode_prefix(FrameType::Segment, hdr_bytes.len(), len) else {
@@ -589,7 +709,7 @@ impl Obc4StreamReader {
                 });
             }
             StreamPhase::EmitSummary => {
-                let summary = V4SummaryFrame {
+                let summary = V4SummaryFrameV41 {
                     request_id: self.request_id.clone(),
                     shard: self.shard,
                     catalog_generation: self.catalog_generation,
@@ -651,9 +771,9 @@ impl Read for Obc4StreamReader {
                         self.phase = StreamPhase::NextItem;
                         continue;
                     }
-                    if Instant::now() >= self.deadline {
+                    if Instant::now() >= self.grace_deadline {
                         self.counters.stream_timeouts.fetch_add(1, Ordering::Relaxed);
-                        return Err(io::Error::new(io::ErrorKind::TimedOut, "pack deadline exceeded"));
+                        return Err(io::Error::new(io::ErrorKind::TimedOut, "pack grace deadline exceeded"));
                     }
                     let max_read = dst.len().min(64 * 1024).min(*remaining as usize);
                     let n = file.read(&mut dst[..max_read])?;

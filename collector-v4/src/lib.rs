@@ -257,6 +257,8 @@ pub struct Row {
     pub last_recv_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub verified_zero_activity: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bin_step_ticks: Option<u64>,
 }
 
 struct Bucket {
@@ -277,6 +279,8 @@ struct Bucket {
     last_id: u64,
     metadata_epoch: u32,
     partial: bool,
+    bin_step_ticks: u64,
+    profile_dropped: bool,
     levels: BTreeMap<u64, Level>,
 }
 
@@ -526,7 +530,11 @@ impl Accumulator {
             minute_ms: minute,
             price_scale: spec.price_scale,
             qty_scale: spec.qty_scale,
-            tick_units: spec.tick_units,
+            tick_units: if b.bin_step_ticks > 1 && !b.profile_dropped {
+                spec.tick_units.saturating_mul(b.bin_step_ticks)
+            } else {
+                spec.tick_units
+            },
             open: b.open,
             high: b.high,
             low: b.low,
@@ -559,6 +567,11 @@ impl Accumulator {
                 None
             },
             verified_zero_activity: false,
+            bin_step_ticks: if b.bin_step_ticks > 1 && !b.profile_dropped {
+                Some(b.bin_step_ticks)
+            } else {
+                None
+            },
         }
     }
 
@@ -678,26 +691,6 @@ impl Accumulator {
             self.partial_symbol(i);
             return Ok(());
         }
-        // Capacity-isolated symbol-minute: trades at NEW price levels are
-        // dropped for this minute only (bucket already marked partial), but
-        // trades at already-known levels need no new bin and are accepted
-        // exactly via the normal path below. Unparseable prices fall through
-        // so the usual SymbolFault quarantine handling still applies.
-        if self.symbols[i].capacity_blocked_minute == Some(minute) {
-            let price_scale = self.specs[i].price_scale;
-            let known_level = units(t.price, price_scale).is_ok_and(|p| {
-                self.active
-                    .get(&(i, minute))
-                    .is_some_and(|b| b.levels.contains_key(&p))
-            });
-            if !known_level && units(t.price, price_scale).is_ok() {
-                self.symbols[i].last_id = Some(t.id);
-                self.symbols[i].last_seen_ms = Some(recv);
-                self.counts.accepted_ids += 1;
-                self.counts.processed += 1;
-                return Ok(());
-            }
-        }
         if self.symbols[i]
             .capacity_blocked_minute
             .is_some_and(|m| minute > m)
@@ -755,50 +748,95 @@ impl Accumulator {
             last_id: t.id,
             metadata_epoch: spec.metadata_epoch,
             partial,
+            bin_step_ticks: 1,
+            profile_dropped: false,
             levels: BTreeMap::new(),
         });
         if gap {
             b.partial = true;
         }
-        let new = !b.levels.contains_key(&p);
-        if new && (b.levels.len() >= self.per_symbol_cap || self.bins >= self.global_cap) {
-            self.counts.capacity_exceeded += 1;
-            b.partial = true;
-            self.symbols[i].capacity_blocked_minute = Some(minute);
-            self.symbols[i].last_id = Some(t.id);
-            self.symbols[i].last_seen_ms = Some(recv);
-            self.counts.accepted_ids += 1;
-            self.counts.processed += 1;
-            eprintln!(
-                "capacity_exceeded symbol={} minute_ms={} levels={} bins={} trade_id={}",
-                spec.symbol,
-                minute,
-                b.levels.len(),
-                self.bins,
-                t.id
-            );
-            return Ok(());
-        }
-        let prev = b.levels.get(&p).copied().unwrap_or_default();
-        let (buy, sell, level_buy, level_sell) = if t.buyer_maker {
-            (b.buy, add(b.sell, q)?, prev.buy, add(prev.sell, q)?)
+        // Compute exact flow totals first so OHLC/buy/sell/quote/count are ALWAYS conserved (F-07).
+        let (buy, sell) = if t.buyer_maker {
+            (b.buy, add(b.sell, q)?)
         } else {
-            (add(b.buy, q)?, b.sell, add(prev.buy, q)?, prev.sell)
+            (add(b.buy, q)?, b.sell)
         };
         let quote = add(b.quote, trade_quote)?;
         let count = b.count.checked_add(1).context("count overflow")?;
-        let level_count = prev.count.checked_add(1).context("level count overflow")?;
-        b.levels.insert(
-            p,
-            Level {
-                buy: level_buy,
-                sell: level_sell,
-                count: level_count,
-            },
-        );
-        if new {
-            self.bins += 1;
-            self.peak_bins = self.peak_bins.max(self.bins);
+
+        if !b.profile_dropped {
+            let mut step = spec.tick_units.saturating_mul(b.bin_step_ticks).max(1);
+            let mut lp = if b.bin_step_ticks > 1 { (p / step) * step } else { p };
+            let mut new_level = !b.levels.contains_key(&lp);
+            if new_level && (b.levels.len() >= self.per_symbol_cap || self.bins >= self.global_cap) {
+                if self.symbols[i].capacity_blocked_minute != Some(minute) {
+                    self.counts.capacity_exceeded += 1;
+                    self.symbols[i].capacity_blocked_minute = Some(minute);
+                    eprintln!(
+                        "capacity_exceeded symbol={} minute_ms={} levels={} bins={} trade_id={}",
+                        spec.symbol, minute, b.levels.len(), self.bins, t.id
+                    );
+                }
+                b.partial = true;
+                // Attempt deterministic mass-conserving coarsening before dropping profile levels.
+                let mut coarsened_ok = false;
+                let mut next_factor = b.bin_step_ticks;
+                for _ in 0..16 {
+                    let Some(doubled) = next_factor.checked_mul(2) else { break };
+                    let Some(next_step) = spec.tick_units.checked_mul(doubled) else { break };
+                    if next_step == 0 { break; }
+                    let mut rebucketed: BTreeMap<u64, Level> = BTreeMap::new();
+                    for (&old_p, &lvl) in &b.levels {
+                        let cp = (old_p / next_step) * next_step;
+                        let e = rebucketed.entry(cp).or_default();
+                        e.buy = e.buy.saturating_add(lvl.buy);
+                        e.sell = e.sell.saturating_add(lvl.sell);
+                        e.count = e.count.saturating_add(lvl.count);
+                    }
+                    let cp_in = (p / next_step) * next_step;
+                    let extra = usize::from(!rebucketed.contains_key(&cp_in));
+                    let new_global = self.bins - b.levels.len() + rebucketed.len() + extra;
+                    if rebucketed.len() + extra <= self.per_symbol_cap && new_global <= self.global_cap {
+                        self.bins = self.bins - b.levels.len() + rebucketed.len();
+                        b.levels = rebucketed;
+                        b.bin_step_ticks = doubled;
+                        step = next_step;
+                        lp = cp_in;
+                        new_level = extra == 1;
+                        coarsened_ok = true;
+                        break;
+                    }
+                    next_factor = doubled;
+                }
+                if !coarsened_ok {
+                    // Preserve 100% of OHLC/buy/sell/quote/count; drop only profile levels.
+                    self.bins -= b.levels.len();
+                    b.levels.clear();
+                    b.profile_dropped = true;
+                }
+            }
+            if !b.profile_dropped {
+                let _ = step;
+                let prev = b.levels.get(&lp).copied().unwrap_or_default();
+                let (level_buy, level_sell) = if t.buyer_maker {
+                    (prev.buy, add(prev.sell, q)?)
+                } else {
+                    (add(prev.buy, q)?, prev.sell)
+                };
+                let level_count = prev.count.checked_add(1).context("level count overflow")?;
+                b.levels.insert(
+                    lp,
+                    Level {
+                        buy: level_buy,
+                        sell: level_sell,
+                        count: level_count,
+                    },
+                );
+                if new_level {
+                    self.bins += 1;
+                    self.peak_bins = self.peak_bins.max(self.bins);
+                }
+            }
         }
         b.buy = buy;
         b.sell = sell;
@@ -922,6 +960,7 @@ impl Accumulator {
                                 first_recv_ms: Some(stamp),
                                 last_recv_ms: Some(stamp),
                                 verified_zero_activity: true,
+                                bin_step_ticks: None,
                             });
                         }
                     }

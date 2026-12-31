@@ -100,10 +100,34 @@ impl Agg {
         ensure!(
             r.symbol == row.symbol
                 && r.price_scale == row.price_scale
-                && r.qty_scale == row.qty_scale
-                && r.tick_units == row.tick_units,
+                && r.qty_scale == row.qty_scale,
             "mixed grid"
         );
+        // Allow coarsened minute rows (higher tick_units multiple of base tick) to merge cleanly (F-07).
+        if r.tick_units != row.tick_units {
+            let max_t = r.tick_units.max(row.tick_units);
+            let min_t = r.tick_units.min(row.tick_units);
+            ensure!(min_t > 0 && max_t % min_t == 0, "mixed grid");
+            if profile && r.tick_units < max_t && !self.levels.is_empty() {
+                let mut rebucketed: BTreeMap<u64, (u128, u128, u64)> = BTreeMap::new();
+                for (&old_p, &(b, s, n)) in &self.levels {
+                    let cp = (old_p / max_t) * max_t;
+                    let e = rebucketed.entry(cp).or_default();
+                    e.0 = e.0.saturating_add(b);
+                    e.1 = e.1.saturating_add(s);
+                    e.2 = e.2.saturating_add(n);
+                }
+                *bins = bins.saturating_sub(self.levels.len()) + rebucketed.len();
+                self.levels = rebucketed;
+            }
+            let base = r.tick_units / r.bin_step_ticks.unwrap_or(1).max(1);
+            r.tick_units = max_t;
+            let new_step = (max_t / base.max(1)).max(1);
+            if new_step > 1 {
+                r.bin_step_ticks = Some(new_step);
+                r.quality = "partial".into();
+            }
+        }
         ensure!(
             row.minute_ms >= r.minute_ms
                 && row.minute_ms < r.minute_ms + self.r.interval_ms
@@ -171,24 +195,72 @@ impl Agg {
         self.last_minute = row.minute_ms;
         self.r.observed_minutes += 1;
         if profile && self.r.profile_available {
-            let extra = row
-                .levels
-                .iter()
-                .filter(|(p, _, _, _)| !self.levels.contains_key(p))
-                .count();
+            let mut cur_tick = r.tick_units.max(1);
+            let mut step_factor = r.bin_step_ticks.unwrap_or(1).max(1);
+            let base_tick = (cur_tick / step_factor).max(1);
             let cap = if is_benchmark(&row.symbol) {
                 BENCH_PROFILE_BINS
             } else {
                 PROFILE_BINS
             };
+            // Quantize incoming levels to current tick grid if already coarsened.
+            let mut extra = row
+                .levels
+                .iter()
+                .map(|&(p, _, _, _)| if step_factor > 1 { (p / cur_tick) * cur_tick } else { p })
+                .filter(|p| !self.levels.contains_key(p))
+                .collect::<std::collections::HashSet<_>>()
+                .len();
+
             if self.levels.len() + extra > SYMBOL_BINS || *bins + extra > cap {
-                *bins -= self.levels.len();
-                self.levels.clear();
-                self.r.profile_available = false;
-                return Ok(false);
+                // Attempt deterministic mass-conserving coarsening before discarding 15m profile (F-07).
+                let mut coarsened_ok = false;
+                let mut next_factor = step_factor;
+                for _ in 0..16 {
+                    let Some(doubled) = next_factor.checked_mul(2) else { break };
+                    let Some(next_tick) = base_tick.checked_mul(doubled) else { break };
+                    if next_tick == 0 { break; }
+                    let mut rebucketed: BTreeMap<u64, (u128, u128, u64)> = BTreeMap::new();
+                    for (&old_p, &(b, s, n)) in &self.levels {
+                        let cp = (old_p / next_tick) * next_tick;
+                        let e = rebucketed.entry(cp).or_default();
+                        e.0 = e.0.saturating_add(b);
+                        e.1 = e.1.saturating_add(s);
+                        e.2 = e.2.saturating_add(n);
+                    }
+                    let mut in_new = std::collections::HashSet::new();
+                    for &(p, _, _, _) in &row.levels {
+                        let cp = (p / next_tick) * next_tick;
+                        if !rebucketed.contains_key(&cp) {
+                            in_new.insert(cp);
+                        }
+                    }
+                    let new_sym_len = rebucketed.len() + in_new.len();
+                    let new_global = bins.saturating_sub(self.levels.len()) + new_sym_len;
+                    if new_sym_len <= SYMBOL_BINS && new_global <= cap {
+                        *bins = bins.saturating_sub(self.levels.len()) + rebucketed.len();
+                        self.levels = rebucketed;
+                        cur_tick = next_tick;
+                        step_factor = doubled;
+                        r.tick_units = next_tick;
+                        r.bin_step_ticks = Some(doubled);
+                        r.quality = "partial".into();
+                        extra = in_new.len();
+                        coarsened_ok = true;
+                        break;
+                    }
+                    next_factor = doubled;
+                }
+                if !coarsened_ok {
+                    *bins = bins.saturating_sub(self.levels.len());
+                    self.levels.clear();
+                    self.r.profile_available = false;
+                    return Ok(false);
+                }
             }
             for &(p, b, s, n) in &row.levels {
-                let l = self.levels.entry(p).or_default();
+                let qp = if step_factor > 1 { (p / cur_tick) * cur_tick } else { p };
+                let l = self.levels.entry(qp).or_default();
                 l.0 = l.0.checked_add(b).context("level buy overflow")?;
                 l.1 = l.1.checked_add(s).context("level sell overflow")?;
                 l.2 = l.2.checked_add(n).context("level count overflow")?;
@@ -235,6 +307,8 @@ pub struct TierStore {
     benchmark_bins: usize,
     peak_bins: usize,
     profile_drops: u64,
+    recent_profile_drops: u64,
+    profile_coarsened_windows: u64,
     profile_splits: u64,
     partition_splits: u64,
     focus: Focus,
@@ -319,6 +393,8 @@ impl TierStore {
             benchmark_bins: 0,
             peak_bins: 0,
             profile_drops: 0,
+            recent_profile_drops: 0,
+            profile_coarsened_windows: 0,
             profile_splits: 0,
             partition_splits: 0,
             focus,
@@ -361,7 +437,7 @@ impl TierStore {
         let degraded = mem_ratio >= 0.78
             || total_disk >= 570 * MIB
             || min_free < 175 * MIB
-            || self.profile_drops > 0;
+            || self.recent_profile_drops > 0;
         let constrained = mem_ratio >= 0.68
             || total_disk >= 480 * MIB
             || min_free < 200 * MIB;
@@ -480,6 +556,8 @@ impl TierStore {
             quality,
             has_off_tick_prices,
             use_v4_name,
+            supersedes_sha256: None,
+            bin_step_ticks: records.iter().filter_map(|r| r.row.bin_step_ticks).max(),
         };
         match self.lanes[lane].write_records_with_meta(start, &records, levels, stamp, meta) {
             Ok(_) => Ok(()),
@@ -515,7 +593,7 @@ impl TierStore {
                 end > start && end <= start / (15 * MINUTE) * (15 * MINUTE) + 15 * MINUTE,
                 "profile fragment bounds"
             );
-            let rows = std::mem::take(&mut self.profile)
+            let rows: Vec<_> = std::mem::take(&mut self.profile)
                 .into_values()
                     .map(|mut a| {
                     a.r.interval_ms = end - start;
@@ -527,6 +605,12 @@ impl TierStore {
                     a.finish(bins)
                 })
                 .collect();
+            let had_drop = rows.iter().any(|r| !r.profile_available && !r.row.verified_zero_activity);
+            let coarsened = rows.iter().filter(|r| r.row.bin_step_ticks.is_some_and(|k| k > 1)).count() as u64;
+            self.profile_coarsened_windows = self.profile_coarsened_windows.saturating_add(coarsened);
+            if !had_drop {
+                self.recent_profile_drops = 0;
+            }
             self.commit(1, start, rows, stamp)?;
         }
         Ok(())
@@ -545,9 +629,8 @@ impl TierStore {
                 .iter()
                 .filter(|(p, _, _, _)| prior.is_none_or(|a| !a.levels.contains_key(p)))
                 .count();
-            if prior.map_or(0, |a| a.levels.len()) + extra > SYMBOL_BINS {
-                return true;
-            }
+            // Single-symbol overflow is handled in-place via mass-conserving coarsening (F-07);
+            // only trigger a shard-wide profile split if global bin cap would be breached.
             if is_benchmark(&r.symbol) {
                 benchmark += extra;
             } else {
@@ -613,6 +696,7 @@ impl TierStore {
                 .add(r, bins, true)?
             {
                 self.profile_drops += 1;
+                self.recent_profile_drops += 1;
             }
         }
         self.peak_bins = self.peak_bins.max(self.bins + self.benchmark_bins);
@@ -652,6 +736,16 @@ impl TierStore {
     }
 
     pub fn trim(&mut self, stamp: u64) -> Result<()> {
+        let total_disk: u64 = self
+            .lanes
+            .iter()
+            .map(|j| j.stats.bytes + j.stats.unmanaged_bytes)
+            .sum();
+        // Prioritize evicting redundant 1m benchmark before flow/profile when approaching 600 MiB (F-09).
+        if total_disk >= 540 * MIB {
+            let target_bench = (CAPS[2] / 2).max(16 * MIB);
+            let _ = self.lanes[2].trim_to_cap(stamp, target_bench);
+        }
         for j in &mut self.lanes {
             j.trim(stamp, 0)?;
         }
@@ -669,6 +763,8 @@ impl TierStore {
             "benchmark_profile_bins": self.benchmark_bins,
             "profile_peak_bins": self.peak_bins,
             "profile_capacity_drops": self.profile_drops,
+            "recent_profile_drops": self.recent_profile_drops,
+            "profile_coarsened_windows": self.profile_coarsened_windows,
             "profile_pressure_splits": self.profile_splits,
             "partition_splits": self.partition_splits,
             "capacity_evictions": self.lanes.iter().map(|j| j.stats.capacity_evictions).sum::<u64>(),
@@ -678,7 +774,7 @@ impl TierStore {
     }
 
     pub fn degraded(&self) -> bool {
-        self.profile_drops > 0
+        self.recent_profile_drops > 0
             || self
                 .lanes
                 .iter()
@@ -733,6 +829,7 @@ mod tests {
             first_recv_ms: None,
             last_recv_ms: None,
             verified_zero_activity: false,
+            bin_step_ticks: None,
         }
     }
 
@@ -820,15 +917,27 @@ mod tests {
 
     #[test]
     fn profile_capacity_is_explicit_and_flow_survives() {
+        // F-07: Single-symbol >SYMBOL_BINS coarsens deterministically with exact mass conservation.
         let r = fixture("ALTUSDT", START, 1, SYMBOL_BINS + 1);
         let mut a = Agg::new(&r, START, 15 * MINUTE, true);
         let mut bins = 0;
-        assert!(!a.add(&r, &mut bins, true).unwrap());
-        assert_eq!(bins, 0);
+        assert!(a.add(&r, &mut bins, true).unwrap());
+        assert!(bins > 0 && bins <= SYMBOL_BINS);
         let out = a.finish(&mut bins);
-        assert!(!out.profile_available);
+        assert!(out.profile_available);
+        assert_eq!(out.row.quality, "partial");
+        assert!(out.row.bin_step_ticks.unwrap_or(1) >= 2);
         assert_eq!(out.row.buy, r.buy);
-        assert!(out.row.levels.is_empty());
+        assert_eq!(out.row.levels.iter().map(|l| l.1).sum::<u128>(), r.buy);
+        assert!(out.row.levels.iter().all(|l| l.0 % out.row.tick_units == 0));
+        // When global cap is already exhausted, profile falls back cleanly while flow survives.
+        let mut a2 = Agg::new(&r, START, 15 * MINUTE, true);
+        let mut full_bins = PROFILE_BINS;
+        assert!(!a2.add(&r, &mut full_bins, true).unwrap());
+        let out2 = a2.finish(&mut full_bins);
+        assert!(!out2.profile_available);
+        assert_eq!(out2.row.buy, r.buy);
+        assert!(out2.row.levels.is_empty());
     }
 
     #[test]
@@ -967,5 +1076,31 @@ mod tests {
         assert!(s["total_bytes"].as_u64().unwrap() <= 600 * MIB);
         drop(t);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn f06_pressure_recovers_after_clean_window_preserving_lifetime_drops() {
+        let root = std::env::temp_dir().join(format!("jackal-f06-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let focus: Focus = Arc::new(Mutex::new(HashMap::new()));
+        let mut store = TierStore::new(root.clone(), "a".repeat(32), focus).unwrap();
+        store.profile_drops = 1;
+        store.recent_profile_drops = 1;
+        store.update_pressure(Some(32 * MIB), Some(256 * MIB));
+        assert_eq!(store.host_state(), HostPressureState::Degraded);
+        // Clean 15m window clears recent_profile_drops while keeping lifetime profile_drops == 1
+        let r = fixture("BTCUSDT", START, 1, 5);
+        store.write(START, &[r], START + 65_000).unwrap();
+        store.tick(START + 15 * MINUTE + 10_000, false).unwrap();
+        assert_eq!(store.profile_drops, 1);
+        assert_eq!(store.recent_profile_drops, 0);
+        // 3 clean pressure ticks recover Degraded -> Recovery -> Normal
+        store.update_pressure(Some(32 * MIB), Some(256 * MIB));
+        assert_eq!(store.host_state(), HostPressureState::Recovery);
+        store.update_pressure(Some(32 * MIB), Some(256 * MIB));
+        store.update_pressure(Some(32 * MIB), Some(256 * MIB));
+        assert_eq!(store.host_state(), HostPressureState::Normal);
+        assert!(!store.degraded());
+        let _ = fs::remove_dir_all(root);
     }
 }

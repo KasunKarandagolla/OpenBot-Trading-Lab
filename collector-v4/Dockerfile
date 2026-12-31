@@ -12,6 +12,6 @@ WORKDIR /app
 RUN mkdir -p /data && chown 65534:65534 /data
 COPY --from=builder /build/target/release/jackal-collector /app/jackal-collector
 USER 65534:65534
-ENV PORT=8080 DATA_DIR=/data SEAL_WORKER=inline
+ENV PORT=8080 DATA_DIR=/data SEAL_WORKER=threaded SEAL_GZIP_LEVEL=6
 EXPOSE 8080
 CMD ["/app/jackal-collector"]

@@ -76,12 +76,12 @@ fn ws_denied(e: &WsError) -> bool {
 }
 
 pub fn safe_equal(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b) {
-        diff |= *x ^ *y;
+    let max_len = a.len().max(b.len());
+    let mut diff = (a.len() ^ b.len()) as u64;
+    for i in 0..max_len {
+        let xa = if i < a.len() { a[i] } else { 0 };
+        let xb = if i < b.len() { b[i] } else { 0 };
+        diff |= (xa ^ xb) as u64;
     }
     diff == 0
 }
@@ -98,14 +98,17 @@ fn generate_boot_id() -> String {
     format!("{val:032x}")
 }
 
+const MAX_HTTP_WORKERS: usize = 4;
+
 fn start_http(
     state: State,
     stop: Stop,
     token: String,
     port: u16,
-    mut gateway: api::Gateway,
+    gateway: api::Gateway,
 ) -> Result<()> {
     let server = Server::http(("0.0.0.0", port)).map_err(|e| anyhow::anyhow!("HTTP bind: {e}"))?;
+    let active_workers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     std::thread::spawn(move || {
         let expected = format!("Bearer {token}");
         let mut last_status: Option<Instant> = None;
@@ -117,15 +120,59 @@ fn start_http(
             };
             let url = req.url().to_owned();
             if url.starts_with("/v1/") || url.starts_with("/v4/") {
-                gateway.handle(req, &state);
+                let prev = active_workers.fetch_add(1, Ordering::AcqRel);
+                if prev >= MAX_HTTP_WORKERS {
+                    active_workers.fetch_sub(1, Ordering::Release);
+                    api::reply_with_retry(req, 503, json!({"error":"http_busy"}), Some(1));
+                    continue;
+                }
+                let gw = gateway.clone();
+                let st = state.clone();
+                let aw = active_workers.clone();
+                std::thread::spawn(move || {
+                    gw.handle(req, &st);
+                    aw.fetch_sub(1, Ordering::Release);
+                });
                 continue;
             }
             let (status, body) = if req.method() != &tiny_http::Method::Get {
                 (405, "{}".into())
-            } else if url == "/health" {
+            } else if url == "/health" || url == "/livez" {
+                let snap = state.lock().unwrap().clone();
+                let phase = snap["phase"].as_str().unwrap_or("unknown");
+                let halt = snap["halt_reason"].as_str();
+                let fatal = phase == "halted" || halt.is_some();
+                let code = if fatal { 503 } else { 200 };
                 (
-                    200,
-                    "{\"process\":\"alive\",\"schema\":\"jackal-rust-capacity-v4\",\"production_routable\":false}".into(),
+                    code,
+                    json!({
+                        "process": if fatal { "halted" } else { "alive" },
+                        "phase": phase,
+                        "halt_reason": halt,
+                        "schema": "jackal-rust-capacity-v4",
+                        "production_routable": false
+                    })
+                    .to_string(),
+                )
+            } else if url == "/readyz" {
+                let snap = state.lock().unwrap().clone();
+                let phase = snap["phase"].as_str().unwrap_or("unknown");
+                let halt = snap["halt_reason"].as_str();
+                let reported_ms = snap["reported_ms"].as_u64().unwrap_or(0);
+                let age_ms = now().saturating_sub(reported_ms);
+                let ready = phase == "running" && halt.is_none() && (reported_ms == 0 || age_ms <= 90_000);
+                let code = if ready { 200 } else { 503 };
+                (
+                    code,
+                    json!({
+                        "ready": ready,
+                        "phase": phase,
+                        "halt_reason": halt,
+                        "report_age_ms": age_ms,
+                        "schema": "jackal-rust-capacity-v4",
+                        "production_routable": false
+                    })
+                    .to_string(),
                 )
             } else if url == "/status" {
                 let allowed = !token.is_empty()
@@ -187,11 +234,15 @@ impl Settings {
         let limit = env::var("SYMBOL_LIMIT")
             .unwrap_or_else(|_| "0".into())
             .parse()?;
-        ensure!(
-            !env::var("STATUS_TOKEN").unwrap_or_default().is_empty(),
-            "STATUS_TOKEN required"
-        );
-        let seal_worker_threaded = env::var("SEAL_WORKER").as_deref() == Ok("threaded");
+        let token = env::var("STATUS_TOKEN").unwrap_or_default();
+        ensure!(!token.is_empty(), "STATUS_TOKEN required");
+        if token.len() < 32 {
+            if env::var("STRICT_TOKEN_LEN").as_deref() == Ok("1") {
+                bail!("STATUS_TOKEN must be >= 32 bytes when STRICT_TOKEN_LEN=1");
+            }
+            eprintln!("security_warning: STATUS_TOKEN length {} < 32 bytes; rotate to >=32-byte secret", token.len());
+        }
+        let seal_worker_threaded = env::var("SEAL_WORKER").as_deref() != Ok("inline");
         Ok(Self {
             start,
             end,
@@ -461,7 +512,7 @@ async fn run(
 
     let (seal_tx, seal_handle) = if settings.seal_worker_threaded {
         let mut worker_journal = journal_opt.take().unwrap();
-        let (tx, rx) = std::sync::mpsc::sync_channel::<SealJob>(64);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<SealJob>(16);
         let q_bytes = queued_bytes.clone();
         let c_ref = counters.clone();
         let j_stat = last_journal_status.clone();
@@ -607,6 +658,9 @@ async fn run(
                 tokio::select! {
                     biased;
                     _ = throttle_ticker.tick() => {
+                        if let Some(err) = seal_err.lock().unwrap().clone() {
+                            bail!("{err}");
+                        }
                         let ts = now();
                         let sealed = acc.seal(ts, false);
                         if let Some(j) = journal_opt.as_mut() {
@@ -673,26 +727,31 @@ async fn run(
                         match msg {
                             Message::Text(text) => {
                                 let recv = now();
-                                let envelope: Envelope =
-                                    serde_json::from_str(text.as_str()).context("stream schema")?;
-                                if let Some(t) = envelope.data {
-                                    if ack {
-                                        acc.ingest(&t, recv)?;
-                                    } else {
-                                        acc.counts.pre_ack_frames += 1;
+                                match serde_json::from_str::<Envelope>(text.as_str()) {
+                                    Ok(envelope) => {
+                                        if let Some(t) = envelope.data {
+                                            if ack {
+                                                acc.ingest(&t, recv)?;
+                                            } else {
+                                                acc.counts.pre_ack_frames += 1;
+                                            }
+                                        } else if let Ok(v) = serde_json::from_str::<Value>(text.as_str()) {
+                                            if v.get("id").and_then(Value::as_u64) == Some(1)
+                                                && v.get("result") == Some(&Value::Null)
+                                                && !ack
+                                            {
+                                                ack = true;
+                                                acc.connected(recv);
+                                                delay = 1;
+                                                merge(&state, json!({"phase":"running"}));
+                                            } else {
+                                                eprintln!("ws_ignored_control_frame");
+                                            }
+                                        }
                                     }
-                                } else {
-                                    let v: Value = serde_json::from_str(text.as_str())?;
-                                    ensure!(
-                                        v.get("id").and_then(Value::as_u64) == Some(1)
-                                            && v.get("result") == Some(&Value::Null),
-                                        "unexpected subscription response"
-                                    );
-                                    ensure!(!ack, "duplicate acknowledgement");
-                                    ack = true;
-                                    acc.connected(recv);
-                                    delay = 1;
-                                    merge(&state, json!({"phase":"running"}));
+                                    Err(e) => {
+                                        eprintln!("ws_malformed_frame_skipped: {e}");
+                                    }
                                 }
                             }
                             Message::Ping(_) => {
@@ -702,7 +761,7 @@ async fn run(
                             }
                             Message::Pong(_) => {}
                             Message::Close(_) => break,
-                            _ => bail!("unexpected non-text frame"),
+                            _ => { eprintln!("ws_non_text_frame_skipped"); }
                         }
                     }
                 }
@@ -711,6 +770,8 @@ async fn run(
             acc.disconnected_at(now());
             merge(&state, json!({"phase":"reconnecting"}));
             let _ = timeout(Duration::from_secs(1), ws.close(None)).await;
+            let jitter_ms = (now().wrapping_add((settings.shard as u64) * 317)) % 500;
+            sleep(Duration::from_millis(jitter_ms)).await;
             for _ in 0..delay {
                 if now() >= settings.end || stop.load(Ordering::Relaxed) {
                     break 'outer;

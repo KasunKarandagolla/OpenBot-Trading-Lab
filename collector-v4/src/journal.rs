@@ -15,7 +15,7 @@ use collector_proto::{
 use flate2::{write::GzEncoder, Compression};
 #[cfg(test)]
 use jackal_collector::Row;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -58,6 +58,38 @@ pub struct CatalogEntry {
     pub quality: QualityStatus,
     pub has_off_tick_prices: bool,
     pub is_v4_name: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersedes_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bin_step_ticks: Option<u64>,
+}
+
+const INDEX_FILE: &str = "journal_index.jsonl";
+const INDEX_TMP_FILE: &str = "journal_index.jsonl.tmp";
+const INDEX_COMPACT_BYTES: u64 = 512 * 1024;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct IndexRecord {
+    id: String,
+    expected_parts: u16,
+    row_count: u32,
+    metadata_epoch: u32,
+    quality: QualityStatus,
+    has_off_tick_prices: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    supersedes_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bin_step_ticks: Option<u64>,
+    seal_ms: u64,
+}
+
+fn configured_gzip_compression() -> Compression {
+    let level = std::env::var("SEAL_GZIP_LEVEL")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(6)
+        .clamp(1, 9);
+    Compression::new(level)
 }
 
 #[derive(Clone, Default, Serialize)]
@@ -96,6 +128,8 @@ pub struct CommitMeta {
     pub quality: QualityStatus,
     pub has_off_tick_prices: bool,
     pub use_v4_name: bool,
+    pub supersedes_sha256: Option<String>,
+    pub bin_step_ticks: Option<u64>,
 }
 
 fn segment_time(name: &str) -> Option<u64> {
@@ -276,6 +310,23 @@ impl Journal {
         let mut total_bytes = 0u64;
         let mut unmanaged_bytes = 0u64;
         let mut prior_boot = 0u64;
+        let index_tmp_path = root.join(INDEX_TMP_FILE);
+        if index_tmp_path.exists() {
+            let _ = fs::remove_file(&index_tmp_path);
+            stats.orphan_temps_removed += 1;
+        }
+        let mut sidecar_map: std::collections::HashMap<String, IndexRecord> = std::collections::HashMap::new();
+        let index_path = root.join(INDEX_FILE);
+        if let Ok(raw) = fs::read_to_string(&index_path) {
+            for line in raw.lines() {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                if let Ok(rec) = serde_json::from_str::<IndexRecord>(line) {
+                    sidecar_map.insert(rec.id.clone(), rec);
+                }
+            }
+        }
         for e in fs::read_dir(&root)? {
             let e = e?;
             let name = e.file_name();
@@ -306,6 +357,7 @@ impl Journal {
                     .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                     .map(|d| d.as_millis() as u64)
                     .unwrap_or(end_ms);
+                let sc = sidecar_map.get(name_str);
                 let entry = CatalogEntry {
                     id: name_str.to_owned(),
                     lane: lane.clone(),
@@ -313,17 +365,19 @@ impl Journal {
                     start_ms: parsed.start_ms,
                     end_ms,
                     part: parsed.part,
-                    expected_parts: parsed.part + 1,
+                    expected_parts: sc.map(|r| r.expected_parts).unwrap_or(parsed.part + 1).max(parsed.part + 1),
                     revision: parsed.revision,
                     seq: parsed.seq,
                     sha256: parsed.sha256,
                     bytes: len,
-                    row_count: 0, // populated lazily on demand for recovered prior-boot files
-                    seal_ms,
-                    metadata_epoch: 0,
-                    quality: QualityStatus::Unknown,
-                    has_off_tick_prices: false,
+                    row_count: sc.map(|r| r.row_count).unwrap_or(0),
+                    seal_ms: sc.map(|r| r.seal_ms).unwrap_or(seal_ms),
+                    metadata_epoch: sc.map(|r| r.metadata_epoch).unwrap_or(0),
+                    quality: sc.map(|r| r.quality).unwrap_or(QualityStatus::Unknown),
+                    has_off_tick_prices: sc.map(|r| r.has_off_tick_prices).unwrap_or(false),
                     is_v4_name: parsed.is_v4_name,
+                    supersedes_sha256: sc.and_then(|r| r.supersedes_sha256.clone()),
+                    bin_step_ticks: sc.and_then(|r| r.bin_step_ticks),
                 };
                 index.insert((parsed.start_ms, name_str.to_owned()), entry);
             } else if let Some((ms, legacy_boot, seq)) = parse_legacy_disk_segment(name_str) {
@@ -350,6 +404,8 @@ impl Journal {
                     quality: QualityStatus::Unknown,
                     has_off_tick_prices: false,
                     is_v4_name: false,
+                    supersedes_sha256: None,
+                    bin_step_ticks: None,
                 };
                 index.insert((ms, name_str.to_owned()), entry);
             } else {
@@ -430,6 +486,14 @@ impl Journal {
         Ok(())
     }
 
+    pub fn trim_to_cap(&mut self, stamp: u64, target_cap: u64) -> Result<()> {
+        let saved = self.cap;
+        self.cap = target_cap.min(saved).max(1);
+        let res = self.trim(stamp, 0);
+        self.cap = saved;
+        res
+    }
+
     pub fn trim(&mut self, stamp: u64, incoming: u64) -> Result<()> {
         ensure!(incoming <= self.cap, "reservation exceeds storage ceiling");
         self.rescan_unmanaged()?;
@@ -485,9 +549,17 @@ impl Journal {
         for k in to_remove {
             self.index.remove(&k);
         }
-        if removed > 0 {
+        if removed > 0
+            || fs::metadata(self.root.join(INDEX_FILE))
+                .map(|m| m.len() > INDEX_COMPACT_BYTES)
+                .unwrap_or(false)
+        {
+            self.compact_index()?;
             sync_dir(&self.root)?;
-            self.stats.catalog_generation += 1;
+            self.rescan_unmanaged()?;
+            if removed > 0 {
+                self.stats.catalog_generation += 1;
+            }
         }
         self.stats.bytes = total;
         self.stats.retained_segments = self.index.len() as u64;
@@ -527,6 +599,8 @@ impl Journal {
             quality: QualityStatus::ObservedContiguous,
             has_off_tick_prices: false,
             use_v4_name: false,
+            supersedes_sha256: None,
+            bin_step_ticks: None,
         };
         self.write_records_with_meta(minute, rows, levels, stamp, meta)
     }
@@ -560,7 +634,7 @@ impl Journal {
         };
         let temp = self.root.join(temp_name);
         ensure!(!legacy_path.exists() && !temp.exists(), "segment conflict");
-        self.trim(stamp, reserve)?;
+        self.trim(stamp, reserve.saturating_add(4096).min(self.cap))?;
 
         let result = (|| -> Result<CatalogEntry> {
             let f = OpenOptions::new().write(true).create_new(true).open(&temp)?;
@@ -573,7 +647,7 @@ impl Journal {
                         hasher: Sha256::new(),
                         written: 0,
                     },
-                    Compression::fast(),
+                    configured_gzip_compression(),
                 ),
             );
             for row in rows {
@@ -637,7 +711,11 @@ impl Journal {
                 quality: meta.quality,
                 has_off_tick_prices: meta.has_off_tick_prices,
                 is_v4_name: meta.use_v4_name,
+                supersedes_sha256: meta.supersedes_sha256.clone(),
+                bin_step_ticks: meta.bin_step_ticks,
             };
+            self.append_index_record(&entry)?;
+            self.rescan_unmanaged()?;
             self.index.insert((minute, id), entry.clone());
             self.stats.written = seq;
             self.stats.bytes += size;
@@ -659,6 +737,63 @@ impl Journal {
             let _ = fs::remove_file(&temp);
         }
         result
+    }
+
+    #[allow(dead_code)]
+    fn append_index_record(&self, entry: &CatalogEntry) -> Result<()> {
+        let rec = IndexRecord {
+            id: entry.id.clone(),
+            expected_parts: entry.expected_parts,
+            row_count: entry.row_count,
+            metadata_epoch: entry.metadata_epoch,
+            quality: entry.quality,
+            has_off_tick_prices: entry.has_off_tick_prices,
+            supersedes_sha256: entry.supersedes_sha256.clone(),
+            bin_step_ticks: entry.bin_step_ticks,
+            seal_ms: entry.seal_ms,
+        };
+        let mut f = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.root.join(INDEX_FILE))?;
+        serde_json::to_writer(&mut f, &rec)?;
+        f.write_all(b"\n")?;
+        f.sync_all()?;
+        Ok(())
+    }
+
+    fn compact_index(&self) -> Result<()> {
+        let tmp = self.root.join(INDEX_TMP_FILE);
+        let dst = self.root.join(INDEX_FILE);
+        let f = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp)?;
+        let mut out = BufWriter::with_capacity(16 * 1024, f);
+        for entry in self.index.values() {
+            if entry.sha256.is_empty() {
+                continue;
+            }
+            let rec = IndexRecord {
+                id: entry.id.clone(),
+                expected_parts: entry.expected_parts,
+                row_count: entry.row_count,
+                metadata_epoch: entry.metadata_epoch,
+                quality: entry.quality,
+                has_off_tick_prices: entry.has_off_tick_prices,
+                supersedes_sha256: entry.supersedes_sha256.clone(),
+                bin_step_ticks: entry.bin_step_ticks,
+                seal_ms: entry.seal_ms,
+            };
+            serde_json::to_writer(&mut out, &rec)?;
+            out.write_all(b"\n")?;
+        }
+        let f = out.into_inner().map_err(|e| e.into_error())?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp, &dst)?;
+        Ok(())
     }
 
     #[allow(dead_code)]
@@ -823,6 +958,7 @@ mod tests {
             first_recv_ms: None,
             last_recv_ms: None,
             verified_zero_activity: false,
+            bin_step_ticks: None,
         }
     }
 
@@ -1029,5 +1165,68 @@ mod tests {
         );
         drop(j);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn f17_sidecar_index_preserves_metadata_and_tolerates_corrupt_tail() {
+        let root = root_for("f17-sidecar");
+        let boot1 = "1".repeat(32);
+        let boot2 = "2".repeat(32);
+        let m = 1_800_000_000_000u64;
+        let seg_id = {
+            let mut j = Journal::new_with_lane(
+                root.clone(),
+                "profile".into(),
+                900_000,
+                boot1.clone(),
+                64 * 1024 * 1024,
+                0,
+                86_400_000,
+            )
+            .unwrap();
+            let rows = vec![fixture_row(0, m, 1), fixture_row(1, m, 2)];
+            let meta = CommitMeta {
+                end_ms: m + 900_000,
+                part: 0,
+                expected_parts: 3,
+                revision: 1,
+                row_count: 2,
+                metadata_epoch: 7,
+                quality: QualityStatus::Partial,
+                has_off_tick_prices: true,
+                use_v4_name: true,
+                supersedes_sha256: Some("a".repeat(64)),
+                bin_step_ticks: Some(4),
+            };
+            let entry = j.write_records_with_meta(m, &rows, 4, m + 905_000, meta).unwrap();
+            entry.id
+        };
+        // Append a corrupt/truncated tail line to journal_index.jsonl to simulate mid-write crash
+        {
+            let mut f = OpenOptions::new()
+                .append(true)
+                .open(root.join(INDEX_FILE))
+                .unwrap();
+            f.write_all(b"{\"id\":\"truncated-crash-line").unwrap();
+        }
+        let j2 = Journal::new_with_lane(
+            root.clone(),
+            "profile".into(),
+            900_000,
+            boot2,
+            64 * 1024 * 1024,
+            0,
+            86_400_000,
+        )
+        .unwrap();
+        let recovered = j2.entry_by_id(&seg_id).expect("recovered segment");
+        assert_eq!(recovered.expected_parts, 3);
+        assert_eq!(recovered.row_count, 2);
+        assert_eq!(recovered.metadata_epoch, 7);
+        assert_eq!(recovered.quality, QualityStatus::Partial);
+        assert!(recovered.has_off_tick_prices);
+        assert_eq!(recovered.supersedes_sha256.as_deref(), Some("a".repeat(64).as_str()));
+        assert_eq!(recovered.bin_step_ticks, Some(4));
+        let _ = fs::remove_dir_all(root);
     }
 }
