@@ -1888,6 +1888,11 @@ class C05WorkerLoop:
         self._last_premium_index_ms: int = 0
         self._last_premium_index_attempt_ms: int = 0
         self._last_rest_fallback_ms: Dict[str, int] = {}
+        self._last_l2_attempt_ms: Dict[str, int] = {}
+        self._near_sequence_depth = set()
+        self._last_wake_diagnostic = {}
+        self._rest_since_health = {}
+        self._last_rest_health_ms = 0
         self._acq_backoff: Dict[str, Dict[str, int]] = {}
         self._last_shock_ms: int = 0
         self._last_ws_reconnect_seen: int = 0
@@ -2574,6 +2579,19 @@ class C05WorkerLoop:
                             next_retry_ms=prep.get('next_retry_ms'),
                             recovery_action=prep.get('recovery_action'),
                         )
+                elif st_p == 'readiness_evidence_pending':
+                    sequence = prep.get('entry_sequence_status') or {}
+                    observations = {key: value['observations'] for key, value in prep['requirements'].items()
+                                    if 'observations' in value}
+                    fingerprint = (episode_key, sequence, observations)
+                    if self._last_wake_diagnostic.get(plan_id) != fingerprint:
+                        self._last_wake_diagnostic[plan_id] = fingerprint
+                        if self.logger is not None:
+                            record = self.runtime.store.get_plan(plan_id) or {}
+                            self.logger.info('wake_evidence_pending', plan_id=plan_id,
+                                             plan_revision=record.get('plan_revision'), episode_key=episode_key,
+                                             sequence=sequence, observations=observations,
+                                             capacity=self.runtime.portfolio.risk_capacity_summary())
                 elif st_p == 'throttled':
                     self._lifecycle_counters['consults_throttled'] += 1
                 elif st_p in ('skipped_terminal_or_missing', 'obsolete_entry_expired'):
@@ -3349,6 +3367,45 @@ class C05WorkerLoop:
         done_keys = [k for k, f in self._bg_futures.items() if f.done()]
         for k in done_keys:
             self._bg_futures.pop(k, None)
+
+    def _depth_poll_schedule(self, symbols, plans_by_symbol, *, open_symbols, now):
+        """Pace speculative watches while an authored closed sequence is incomplete."""
+        due = []
+        dispositions = {}
+        near = set()
+        for symbol in symbols:
+            plans = plans_by_symbol.get(symbol, {})
+            last = self._last_l2_refresh_ms.get(symbol, 0)
+            tier = 2
+            for record in plans.values():
+                plan = record['plan']
+                sequence = self.runtime.hub.entry_sequence_status(plan, now)
+                if sequence is None or sequence['satisfied'] or record['state'] != 'MONITOR_ONLY':
+                    tier = 0
+                    break
+                stages = plan['strategy_source']['entry_sequence']['stages']
+                stage = next(stage for stage in stages if stage['id'] == sequence['awaiting_stage'])
+                lane = rt_mod.sequence_stage_lane(stage['when'])
+                bar = self.runtime.hub.latest_bar(record['symbol'], lane, closed_only=True)
+                if bar and last < max(bar['ct'], bar['available_ms']) <= now:
+                    tier = 1
+                tick = self.runtime.hub.latest_tick(record['symbol']) or {}
+                target = stage['when'].get('level')
+                if (type(target) in (int, float) and target > 0 and tick.get('last')
+                        and abs(tick['last'] - target) / target <= 0.004):
+                    key = (symbol, record['plan_id'], record.get('plan_revision'), stage['id'])
+                    near.add(key)
+                    if key not in self._near_sequence_depth:
+                        tier = min(tier, 1)
+            if symbol in open_symbols or not plans:
+                tier = 0
+            interval = self.l2_refresh_interval_s if tier < 2 else max(300.0, self.l2_refresh_interval_s)
+            if last and now - last < interval * 1000:
+                dispositions[symbol] = 'paced_waiting_for_sequence' if tier == 2 else 'recent_refresh'
+                continue
+            due.append((tier, self._last_l2_attempt_ms.get(symbol, 0), symbol))
+        self._near_sequence_depth = near
+        return sorted(due), dispositions
 
     def _dispatch_bg(self, key: str, fn: Callable[[], Dict[str, Any]]) -> bool:
         with self._bg_lock:
@@ -4512,7 +4569,15 @@ class C05WorkerLoop:
                 if any(lv > 0 and abs(opx - lv) / lv * 10_000.0 <= 40.0 for lv in levels_check):
                     open_pos_near_exit.add(osym_p)
 
-            for s in sorted(crit_syms):
+            depth_plans = deps.get('l2_plans') or {}
+            due_depth, depth_dispositions = self._depth_poll_schedule(
+                crit_syms, depth_plans, open_symbols=open_pos_syms | working_order_syms, now=now,
+            )
+            speculative_used = False
+            for depth_tier, _, s in due_depth:
+                if depth_tier == 2 and (speculative_used or normal_budget_low):
+                    depth_dispositions[s] = 'normal_budget_preserved' if normal_budget_low else 'speculative_fair_queue'
+                    continue
                 if s in open_pos_stop_triggered and s not in explicit_l2_syms:
                     # Stop is already crossed: let Tier 1 fetch on-demand critical L2 for the exit directly!
                     continue
@@ -4529,7 +4594,10 @@ class C05WorkerLoop:
                     l2k = f'l2:{s}'
                     if not self._acq_can_attempt(l2k, now):
                         acq_info['backoff_skipped'].append(l2k)
+                        depth_dispositions[s] = 'bounded_retry_backoff'
                         continue
+                    self._last_l2_attempt_ms[s] = now
+                    speculative_used |= depth_tier == 2
                     req_lim = int(l2_req_limits.get(s) or 50)
                     book = self.runtime.hub.fetch_native_l2(s, limit=req_lim, now_ms=poll_now_arg, priority=prio_l2)
                     # RC6-V08: Bounded selective deeper escalation (50 -> 100 -> 500) ONLY for a symbol whose
@@ -4549,10 +4617,13 @@ class C05WorkerLoop:
                         except Exception:
                             pass
                     ok_l2 = book is not None
+                    depth_dispositions[s] = 'received' if ok_l2 else 'unavailable_or_denied'
                     self._acq_record_attempt(l2k, now, ok=ok_l2, base_backoff_ms=15_000, max_backoff_ms=300_000)
                     if ok_l2:
                         self._last_l2_refresh_ms[s] = now
                         acq_info['l2_refreshed'].append(s)
+
+            acq_info['depth_dispositions'] = depth_dispositions
 
             # RC6-V02 + WP6: Log acquisition_budget_degraded on state transitions and periodic summary
             # (NEVER repeating unchanged warnings every 1.5s tick!).
@@ -4850,6 +4921,28 @@ class C05WorkerLoop:
                     needs_thread_rotation=bool((self.runtime.store.get_c05_thread_state() or {}).get('needs_thread_rotation')),
                     rotation_overdue_turns=int((self.runtime.store.get_c05_thread_state() or {}).get('rotation_overdue_turns') or 0),
                 )
+        if self.logger is not None:
+            for action in t1.get('sequence_diagnostics', ()):
+                self.logger.info('monitor_sequence_observed', **action)
+        rest_admissions = self.runtime.hub.drain_rest_admissions()
+        depth_plans = deps.get('l2_plans') or {}
+        active_by_symbol = {}
+        if rest_admissions:
+            for record in self.runtime.store.list_plans(states=rt_mod.ACTIVE_PRE_ENTRY_STATES | rt_mod.OPEN_POSITION_STATES):
+                active_by_symbol.setdefault(record['symbol'], []).append(record['plan_id'])
+        for item in rest_admissions:
+            scope = depth_plans if item['endpoint'] == '/fapi/v1/depth' else active_by_symbol
+            item['shared_plan_ids'] = sorted(scope.get(item['symbol']) or active_by_symbol.get(item['symbol'], ()))
+        acq_info['rest_admissions'] = rest_admissions
+        if self.logger is not None:
+            for item in rest_admissions:
+                key = (item['endpoint'], item['symbol'], item['priority'], item['outcome'], tuple(item['shared_plan_ids']))
+                total = self._rest_since_health.setdefault(key, {**item, 'count': 0})
+                total['count'] += item['count']
+            if self._rest_since_health and now_eval - self._last_rest_health_ms >= self.health_log_interval_s * 1000:
+                self.logger.info('rest_admissions', evaluation_ms=now_eval, endpoints=list(self._rest_since_health.values()))
+                self._rest_since_health.clear()
+                self._last_rest_health_ms = now_eval
         summary = {
             'now_ms': now_eval,
             'cycle_started_ms': now_start,
@@ -4895,6 +4988,11 @@ class C05WorkerLoop:
         self.runtime.store.set_meta('worker_lifecycle_heartbeat', {
             'pid': os.getpid(), 'status': 'running', 'started_ms': start_now_ms,
             'ts_ms': start_now_ms, 'ws_enabled': self.enable_ws,
+        }, ts_ms=start_now_ms)
+        self.runtime.store.set_meta('shadow_capacity_policy', {
+            'max_portfolio_risk_usd': self.runtime.portfolio.max_portfolio_risk_usd,
+            'max_cluster_risk_usd': self.runtime.portfolio.max_cluster_risk_usd,
+            'pid': os.getpid(),
         }, ts_ms=start_now_ms)
         # WP3.3 / WP5 5.07: Drain valid orphaned response_queued items BEFORE expiring stale host requests!
         try:

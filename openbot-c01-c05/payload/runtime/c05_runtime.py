@@ -46,6 +46,7 @@ import c05_engine as engine
 import c05_schema as ws1
 import c05_semantics as sem
 import c05_shadow as shadow_mod
+from comp01_core import BudgetExhausted
 import c05_state_store as store_mod
 import shared_evidence as se
 from c05_state_store import (
@@ -183,18 +184,36 @@ class SharedEvidenceHub:
         if self.native_client is None:
             raise RuntimeError('native_client_not_configured')
         gate = getattr(self, 'application_budget_gate', None)
-        if gate is not None:
-            gate(path, priority, now_ms=ts_ms if ts_ms is not None else int(time.time() * 1000))
+        outcome = 'denied_before_client'
         prev_ts = getattr(self._transfer_ctx, 'ts_ms', None)
-        if ts_ms is not None:
-            self._transfer_ctx.ts_ms = int(ts_ms)
         try:
+            if gate is not None:
+                gate(path, priority, now_ms=ts_ms if ts_ms is not None else int(time.time() * 1000))
+            if ts_ms is not None:
+                self._transfer_ctx.ts_ms = int(ts_ms)
+            outcome = 'client_error'
             try:
-                return self.native_client.get(path, params or {}, tag=tag, priority=priority)
+                response = self.native_client.get(path, params or {}, tag=tag, priority=priority)
             except TypeError:
-                return self.native_client.get(path, params or {}, tag=tag)
+                response = self.native_client.get(path, params or {}, tag=tag)
+            outcome = 'client_returned'
+            return response
+        except BudgetExhausted:
+            outcome = 'budget_denied'
+            raise
         finally:
             self._transfer_ctx.ts_ms = prev_ts
+            key = (path, (params or {}).get('symbol'), priority, outcome)
+            with self._lock:
+                counts = self.__dict__.setdefault('_rest_admissions', {})
+                counts[key] = counts.get(key, 0) + 1
+
+    def drain_rest_admissions(self) -> List[Dict[str, Any]]:
+        """Count client invocations separately from physical transfers."""
+        with self._lock:
+            counts = self.__dict__.pop('_rest_admissions', {})
+        return [dict(endpoint=path, symbol=symbol, priority=priority, outcome=outcome, count=count)
+                for (path, symbol, priority, outcome), count in counts.items()]
 
     def native_budget_status(self) -> Optional[Dict[str, Any]]:
         if self.native_client is None:
@@ -282,6 +301,7 @@ class SharedEvidenceHub:
         l2_marketable_syms: set = set()
         l2_depth_limits: Dict[str, int] = {}
         l2_required_notionals: Dict[str, float] = {}
+        l2_plans = {}
         v4_reqs: Dict[str, set] = {}
         v4_win_reqs: Dict[str, set] = {}
         monitor_only_syms: set = set()
@@ -440,6 +460,7 @@ class SharedEvidenceHub:
                     oi_snap_syms.add(msym)
                 if cap in ('snapshot.depth_impact_bps', 'l2.rt_slippage_bps'):
                     l2_syms.add(msym)
+                    l2_plans.setdefault(msym, {})[p["plan_id"]] = p
                     l2_marketable_syms.add(msym)
                     dlim = params.get('depth_limit')
                     if isinstance(dlim, int) and not isinstance(dlim, bool) and dlim > 0:
@@ -505,6 +526,7 @@ class SharedEvidenceHub:
             'l2_marketable_symbols': sorted(l2_marketable_syms),
             'l2_depth_limits': l2_depth_limits,
             'l2_required_notionals': l2_required_notionals,
+            'l2_plans': l2_plans,
             'v4_requirements': {s: sorted(ls) for s, ls in v4_reqs.items()},
             'v4_window_requirements': {s: sorted(ws) for s, ws in v4_win_reqs.items()},
         }
@@ -4532,28 +4554,6 @@ class Tier3ConsultationManager:
                         'remaining_r_ratio': guard_p['remaining_r'],
                         'execution_authorized': False,
                     }
-            # Advisory portfolio + cluster headroom check (reservation occurs atomically at ENTRY_ELIGIBLE).
-            req_risk = float((merged_plan.get('sizing_and_costs') or {}).get('max_dollar_risk_usd') or 0.0)
-            child_cluster = (merged_plan.get('cluster_ids') or [None])[0] if isinstance(merged_plan.get('cluster_ids'), list) else merged_plan.get('cluster_id')
-            if self.portfolio is not None:
-                cap_sum = self.portfolio.risk_capacity_summary()
-                rem_port = cap_sum.get('remaining_portfolio_risk_usd')
-                if rem_port is not None and req_risk > float(rem_port) + 1e-6:
-                    return {
-                        'applied': False,
-                        'validation': {'status': 'portfolio_capacity_insufficient', 'requested_risk_usd': req_risk,
-                                       'remaining_usd': rem_port},
-                        'execution_authorized': False,
-                    }
-                if child_cluster and cap_sum.get('max_cluster_risk_usd') is not None:
-                    cl_rem = ((cap_sum.get('cluster_risk') or {}).get(child_cluster) or {}).get('remaining_risk_usd', cap_sum['max_cluster_risk_usd'])
-                    if req_risk > float(cl_rem) + 1e-6:
-                        return {
-                            'applied': False,
-                            'validation': {'status': 'cluster_capacity_insufficient', 'cluster_id': child_cluster,
-                                           'requested_risk_usd': req_risk, 'remaining_usd': cl_rem},
-                            'execution_authorized': False,
-                        }
             # RC5-F11: Single atomic transaction covers parent supersession, child creation,
             # promotion event, AND compact decision evidence (zero orphaned events on rollback!).
             promo_key = f"{merged_plan.get('opportunity_id', prec['symbol'])}:promo:{snapshot['plan_revision']}"
@@ -4561,6 +4561,35 @@ class Tier3ConsultationManager:
             reason = response.get('reason') or 'tier3_promote_monitor_only'
             ev_id = f'promo:{plan_id}:{new_pid}'
             with self.store._tx() as conn:
+                # Check capacity and conflicts inside the promotion transaction. Entry still reserves atomically.
+                req_risk = float((merged_plan.get('sizing_and_costs') or {}).get('max_dollar_risk_usd') or 0.0)
+                child_cluster = (merged_plan.get('cluster_ids') or [None])[0] if isinstance(merged_plan.get('cluster_ids'), list) else merged_plan.get('cluster_id')
+                if self.portfolio is not None:
+                    cap_sum = self.portfolio.risk_capacity_summary()
+                    conflict_group = merged_plan.get('conflict_group')
+                    if conflict_group and conflict_group in cap_sum['active_conflict_groups']:
+                        return {
+                            'applied': False,
+                            'validation': {'status': 'active_conflict_group', 'conflict_group': conflict_group},
+                            'execution_authorized': False,
+                        }
+                    rem_port = cap_sum.get('remaining_portfolio_risk_usd')
+                    if rem_port is not None and req_risk > float(rem_port) + 1e-6:
+                        return {
+                            'applied': False,
+                            'validation': {'status': 'portfolio_capacity_insufficient', 'requested_risk_usd': req_risk,
+                                           'remaining_usd': rem_port},
+                            'execution_authorized': False,
+                        }
+                    if child_cluster and cap_sum.get('max_cluster_risk_usd') is not None:
+                        cl_rem = ((cap_sum.get('cluster_risk') or {}).get(child_cluster) or {}).get('remaining_risk_usd', cap_sum['max_cluster_risk_usd'])
+                        if req_risk > float(cl_rem) + 1e-6:
+                            return {
+                                'applied': False,
+                                'validation': {'status': 'cluster_capacity_insufficient', 'cluster_id': child_cluster,
+                                               'requested_risk_usd': req_risk, 'remaining_usd': cl_rem},
+                                'execution_authorized': False,
+                            }
                 cur_row = conn.execute('SELECT * FROM plans WHERE plan_id=?', (plan_id,)).fetchone()
                 if cur_row is None or cur_row['state'] != 'MONITOR_ONLY' or int(cur_row['plan_revision']) != int(snapshot['plan_revision']):
                     return {
@@ -4896,7 +4925,9 @@ class Tier3ConsultationManager:
             plan_obj, (condition for condition, item in requirements.items() if item['status'] == 'available')
         ):
             return {'ready': False, 'status': 'readiness_evidence_pending', 'requirements': requirements,
-                    'diagnostics': compiler.readiness_diagnostics(plan_obj), 'execution_authorized': False}
+                    'diagnostics': compiler.readiness_diagnostics(plan_obj),
+                    'entry_sequence_status': self.hub.entry_sequence_status(plan_obj, now),
+                    'execution_authorized': False}
 
         resv = self.store.reserve_consultation_budget(
             priority=prio, plan_id=plan_id, est_tokens=est_tokens, est_usd=est_usd,
@@ -5620,6 +5651,7 @@ class Tier1Worker:
         now = store_mod._now_ms() if now_ms is None else int(now_ms)
         actions: List[Dict[str, Any]] = []
         wake_candidates: List[Dict[str, Any]] = []
+        sequence_diagnostics = []
         entry_eligible_batch: List[Tuple[Dict[str, Any], float, Optional[Dict[str, Any]]]] = []
 
         # 1. Process OPEN positions first (decision-critical safety priority!)
@@ -6218,6 +6250,22 @@ class Tier1Worker:
             if mconf_mode == 'advisory' and not mwakes.get('require_confirmation_true'):
                 mconf_gate_ok = True
             sequence_status = self.hub.entry_sequence_status(mplan, now)
+            if sequence_status:
+                source_stages = mplan['strategy_source']['entry_sequence']['stages']
+                stage_id = sequence_status.get('awaiting_stage') or source_stages[-1]['id']
+                stage = next(item for item in source_stages if item['id'] == stage_id)
+                lane = sequence_stage_lane(stage['when'])
+                bar = self.hub.latest_bar(mrec['symbol'], lane, closed_only=True)
+                previous = self.__dict__.setdefault('_sequence_audit', {})
+                stamp = (mrec['plan_revision'], stage_id, (bar or {}).get('ct'), (bar or {}).get('available_ms'),
+                         sequence_status['satisfied'], mconf_val)
+                if previous.get(mpid) != stamp and bar and bar['ct'] <= bar['available_ms'] <= now:
+                    previous[mpid] = stamp
+                    sequence_diagnostics.append({'plan_id': mpid, 'symbol': mrec['symbol'], 'plan_revision': mrec['plan_revision'],
+                                    'action': 'MONITOR_SEQUENCE_OBSERVED', 'stage': stage_id, 'lane': lane,
+                                    'close_ms': bar['ct'], 'available_ms': bar['available_ms'],
+                                    'sequence_satisfied': sequence_status['satisfied'], 'confirmation_state': mconf_val,
+                                    'wake_disposition': 'candidate' if sequence_status['satisfied'] and mconf_gate_ok else 'gate_pending'})
             if sequence_status and sequence_status['satisfied'] and mconf_gate_ok:
                 trig_fired = True
                 trigger_reason = 'entry_sequence_completed'
@@ -6944,7 +6992,8 @@ class Tier1Worker:
         unresolved_rec = self.store.get_meta('unresolved_recovery_intervals') or {}
         if not unresolved_rec:
             self.store.set_meta('last_seen_ms', now, ts_ms=now)
-        return {'now_ms': now, 'actions': actions, 'wake_candidates': wake_candidates, 'execution_authorized': False}
+        return {'now_ms': now, 'actions': actions, 'wake_candidates': wake_candidates, 'sequence_diagnostics': sequence_diagnostics,
+                'execution_authorized': False}
 
 
 class C05Runtime:

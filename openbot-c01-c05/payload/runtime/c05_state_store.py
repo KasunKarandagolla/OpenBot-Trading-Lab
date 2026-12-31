@@ -424,10 +424,15 @@ def compute_cumulative_lineage_risk(
 class C05StateStore:
     """Short-lived WAL SQLite store for Architecture D plans, positions, budget, and intake."""
 
-    def __init__(self, path: Any):
+    def __init__(self, path: Any, *, read_only: bool = False):
         self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
         self._tx_local = threading.local()
+        self._read_only = read_only
+        if read_only:
+            if not self.path.is_file():
+                raise FileNotFoundError(self.path)
+            return
+        self.path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(self.path), timeout=5.0)
         try:
             conn.execute('PRAGMA busy_timeout=5000;')
@@ -526,6 +531,8 @@ class C05StateStore:
         and commits all nested store calls atomically (or rolls back ALL of them
         on any failure/stale-claim rejection). Never held across network/LLM calls.
         """
+        if self._read_only:
+            raise C05StateError('read-only C05 store')
         active = getattr(self._tx_local, 'conn', None)
         if active is not None:
             depth = int(getattr(self._tx_local, 'depth', 1)) + 1
@@ -578,7 +585,8 @@ class C05StateStore:
         if active is not None:
             yield active
             return
-        conn = sqlite3.connect(str(self.path), timeout=5.0)
+        uri = self.path.resolve().as_uri() + '?mode=ro'
+        conn = sqlite3.connect(uri, uri=True, timeout=5.0)
         conn.row_factory = sqlite3.Row
         try:
             conn.execute('PRAGMA busy_timeout=5000;')

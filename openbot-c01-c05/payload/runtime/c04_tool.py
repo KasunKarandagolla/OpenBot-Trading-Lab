@@ -99,6 +99,32 @@ def _extract_prior_revisions_strict(reg_obj, source_label):
     return out
 
 
+def _shadow_capacity(cfg):
+    """Read current, worker-bound shadow capacity without a write or a market request."""
+    import sqlite3
+    from c05_state_store import C05StateStore
+
+    path = cfg.get('shadow_capacity_db')
+    now = time.time_ns() // 1_000_000
+    if not path or cfg.get('clock_mode') != 'live_advancing':
+        return {'status': 'unavailable', 'reason': 'no_owner_bound_live_capacity'}
+    try:
+        store = C05StateStore(path, read_only=True)
+        policy = store.get_meta('shadow_capacity_policy') or {}
+        heartbeat = store.get_meta('worker_lifecycle_heartbeat') or {}
+        ts = heartbeat.get('ts_ms')
+        if (heartbeat.get('status') != 'running' or type(ts) is not int
+                or not 0 <= now - ts <= 180_000 or heartbeat.get('pid') != policy.get('pid')):
+            return {'status': 'unavailable', 'reason': 'no_current_worker_policy'}
+        capacity = store.get_portfolio_risk_summary(
+            max_portfolio_risk_usd=policy['max_portfolio_risk_usd'],
+            max_cluster_risk_usd=policy['max_cluster_risk_usd'],
+        )
+    except (OSError, sqlite3.Error, ValueError, TypeError, KeyError):
+        return {'status': 'unavailable', 'reason': 'shadow_capacity_read_failed'}
+    return {'status': 'available', 'as_of_ms': now, 'scope': 'local_shadow_portfolio', **capacity}
+
+
 def _build_workspace(cfg, *, config_path=None):
     decision_ms = int(cfg['decision_ms'])
     reader = None
@@ -107,6 +133,7 @@ def _build_workspace(cfg, *, config_path=None):
     req_pin = bool(cfg.get('require_pinned_registry', False))
     if req_pin and (not pinned_src or not cfg.get('pinned_registry_sha256')):
         raise ValueError('production C04 config requires both pinned_registry_path and pinned_registry_sha256')
+    pinned_bytes = None
     if pinned_src:
         pp = Path(pinned_src)
         if not pp.is_file():
@@ -114,7 +141,8 @@ def _build_workspace(cfg, *, config_path=None):
         exp_sha = cfg.get('pinned_registry_sha256')
         if not exp_sha:
             raise ValueError('pinned_registry_sha256 required whenever pinned_registry_path is configured')
-        if hashlib.sha256(pp.read_bytes()).hexdigest() != exp_sha:
+        pinned_bytes = pp.read_bytes()
+        if hashlib.sha256(pinned_bytes).hexdigest() != exp_sha:
             raise ValueError(f'pinned registry digest mismatch: expected {exp_sha}')
         reg_src = pinned_src
     else:
@@ -126,7 +154,7 @@ def _build_workspace(cfg, *, config_path=None):
         if not reg_p.is_file():
             raise ValueError(f'unreadable_prior_state: registry_path not found: {reg_src}')
         try:
-            reg = read_json(reg_src)
+            reg = json.loads(pinned_bytes.decode('utf-8-sig')) if pinned_bytes is not None else read_json(reg_src)
         except Exception as exc:
             raise ValueError(f'corrupted_or_unreadable_prior_state ({reg_src}): {exc}') from exc
         exp_rev = cfg.get('base_state_revision')
@@ -597,7 +625,7 @@ def main(argv=None):
     t0 = time.monotonic()
     tool_label = a.tool if a.cmd == 'call' else 'write-bundle'
     cache_key = None
-    if a.cmd == 'call':
+    if a.cmd == 'call' and not (a.tool == 'capabilities' and cfg.get('shadow_capacity_db')):
         cache_key, cached_text = _read_cache_lookup(cfg, a.tool, args)
         if cached_text is not None:
             elapsed_ms = round((time.monotonic() - t0) * 1000, 2)
@@ -614,6 +642,8 @@ def main(argv=None):
         setup_ms = round((time.monotonic() - setup_started) * 1000, 2)
         if a.cmd == 'call':
             res = ws.dispatch(a.tool, args)
+            if a.tool == 'capabilities':
+                res['portfolio_risk_capacity'] = _shadow_capacity(cfg)
             out_text = res if isinstance(res, str) else dump(res)
             if cache_key is not None:
                 _read_cache_store(cfg, cache_key, a.tool, out_text)

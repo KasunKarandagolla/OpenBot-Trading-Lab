@@ -121,6 +121,7 @@ def prepare_c04_session(
     collector_v4_path=None,
     acquisition_ledger=None,
     market_researcher_identity='market_researcher',
+    shadow_capacity_db=None,
 ):
     """Prepare isolated owner-bound c04_config.json and compact C03->C04 handoff.
 
@@ -271,6 +272,8 @@ def prepare_c04_session(
         'lease_token': lease_token,
         'fencing_generation': fencing_gen,
     }
+    if shadow_capacity_db and eff_clock_mode == 'live_advancing':
+        c04_config['shadow_capacity_db'] = str(Path(shadow_capacity_db).resolve())
     config_path = c04_dir / 'c04_config.json'
     _write_json_atomic(config_path, c04_config)
 
@@ -1373,6 +1376,8 @@ def main(argv=None):
             live_native_enabled=live_native,
             collector_v4_path=v4_path,
             acquisition_ledger=acq_ledger,
+            shadow_capacity_db=(Path(runs_dir).resolve().parent / 'c05' / 'c05.sqlite3'
+                                if s and s.get('c05_shadow_enabled') is True and not a.offline else None),
         )
     elif a.cmd == 'render-c04-brief':
         print(render_c04_task_brief(a.handoff))
