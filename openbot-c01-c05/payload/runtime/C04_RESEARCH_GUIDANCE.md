@@ -20,10 +20,10 @@ Separate code-owned fatal blockers from agent-adjudicated analytical trade-offs:
 
 - **Deterministic Fatal Blockers (code-owned — fail closed):** Corrupt, lookahead, or unverified evidence; invalid price geometry; broken lineage or wrong `base_state_revision`; expired or latched-invalidated thesis; owner constraint breach; or downgrading a `specialist_required` gate to a native proxy.
 - **Professional Analytical Considerations (agent-adjudicated — never mechanical auto-rejects):**
-  - *Execution friction at liquidity-sensitive operating size:* Evaluate measured slippage (`native_l2_depth` curve across configured `[min, max]` reference notionals). Never auto-reject viable mid-caps solely from a single large notional snapshot when smaller operating sizes are clean.
+  - *Reference size.* Use qualified inherited `native_l2_depth` curves or authorized `live_l2_depth`. Compare measured sizes when they could change the ranking. One expensive large-size observation does not establish poor depth at every size.
   - *Room to first obstacle:* Weigh immediate room against risk distance, catalyst timing, and path quality—there is no rigid `<1.0R` code cutoff. Reconcile the first opposing reference (dynamic VWAP, V4 intraday `POC`/`VAH`/`VAL`/LVN, recent unconfirmed rejection extreme, local/HTF structure) rather than relying solely on distant destinations.
   - *Optional missing secondary telemetry:* Treat unacquired optional telemetry as explicit uncertainty (`unavailable`/`null`), not automatic disqualification.
-  - *Direct-acceptance vs. defended-retest triggers:* Break the default reflex of requiring "pullback retest + multi-hoop qualitative confirmation" on every setup. Allow clean **direct-acceptance / breakout** triggers when room ahead is wide, invalidation is crisp, and structure is not overextended; reserve defended-retest waits for genuinely extended or climactic price.
+  - *Route choice.* Compare direct acceptance, a defended return, continuation or passing when their consequences differ. Do not add a return to the origin by habit. Require evidence of renewal for an already extended move.
 
 ## Professional Economics & Adaptive Investigation
 
@@ -31,11 +31,29 @@ Select a defensible prospective participation region with a clear reason and con
 
 Align **prose disposition with structured preparation status**: `watch_only` / reserve / conditional ideas must never be described or silently promoted as identical executable trade plans.
 
-Use a scenario's `entry_sequence` when order matters, with evidence-bound levels, exact closed lanes and stage deadlines. Estimate reachable participation only after all required stages complete, evaluating actual entry policy, nearby obstacles, chase, fill uncertainty and friction. Earlier stage quotes are not executable payoff. A last-close band is not necessarily a fill band. Compare genuinely different feasible direct, retest or continuation routes under consistent assumptions; keep waiting only if its evidence value justifies lost room/time. Keep qualitative evidence and contextual assumptions explicit, and retain a watch when an essential confirmation cannot be captured faithfully.
+### Can this route still participate?
+
+Start at the last indispensable observation. Compare plausible routes against the same clock, costs, structural invalidation and nearest obstacle. An earlier wick inside the region cannot fill a later plan. A last-close band need not be a fill band. If a retest and rejection are followed by a proposed return to the original region, explain why that second return remains plausible and would preserve the rejection. If the move goes straight to the objective, label the missed path. If it returns through invalidation, the original path is over. Reassess alternatives when elapsed time changes the ranking. Retain all essential gates.
+
+### Reference economics before binding
+
+Use only authorized shadow feasibility data exposed by the bound tools. The bound capabilities response exposes portfolio_risk_capacity when available. Use its as-of time. Capacity is advisory. Compare modeled adverse loss at realistic participation prices, including fees, slippage and applicable carry, with supplied portfolio and cluster headroom and conflicts. A simple linear gross sensitivity is reference USD notional × absolute distance to the structural loss level / participation price. This is a screening estimate, never the official risk calculation. Distinguish a price-dependent fit from a clear mismatch across the region. Never pull a stop closer to fit.
+
+If constrained, compare a smaller supported reference using matching depth and recomputed costs before binding it. Never scale measured slippage linearly. Flag a known infeasible route in `limitations` and withhold the preparation request unless a valid alternative resolves it. If capacity or the loss level is unavailable, state the gap and leave final sizing and capacity to C05. Do not invent a field, read account state or assume unused capacity.
+
+### Readiness example
+
+A synthetic round-trip metric leaf inside a qualitative condition's `evidence`. Replace every illustrative value with supported scenario facts. Use only if mandatory. The comparison and unit sit beside `metric`.
+
+```json
+{"kind":"metric","metric":{"id":"cost","capability":"l2.rt_slippage_bps","symbol":"BTCUSDT","lane":null,"params":{"notional_usd":1000},"max_age_ms":15000,"required":true},"unit":"bps","op":"lte","value":8,"recheck":true}
+```
+
+For an essential ordered path, use `{"kind":"entry_sequence"}` alongside the metric in `all.conditions` when both are required. Keep `when` within each stage limited to 1–16 fresh bound closed price terms on one scenario-symbol lane. Each later stage needs a strictly later close. A single close uses a typed price condition. Cross-symbol invalidation stays separate. Keep genuine discretionary judgments explicit and pure context outside mandatory gates.
 
 Investigate adaptively: start from populated `candidate_dossiers` and qualified native/Collector pointers in `c04_handoff.json`; drill into raw artifacts for material gaps, anomalies or rival tests. Escalate to direct vision (`frozen_chart`, `frozen_microstructure`) or justified live post-cutoff checks when marginal decision value justifies cost, and stop when marginal value is small relative to opportunity decay. Reconcile material visual observations numerically (`exact_checks`). Keep archived specialist labels such as `complete_reconciled` and `near_reconciled` separate from V4 window qualification. Partial, timed-out and discrepant observations retain their limitations.
 
-- **Confirmation economics.** Compare the value of an extra discretionary check with delay, cost and remaining room to the first realistic obstacle. Do not infer a win/fill probability numerically without calibrated evidence. Where timing changes the conclusion, compare plausible routes under consistent assumptions, including abstention. Retain mandatory conditions and chase limits. A conditional retest must stand on its own evidence. Resting orders can go unfilled and displayed depth can change. Justify `priority_rank` against real alternatives. Use the active C04 skill for the supported `live_v4_primitives` operations. C03 alone can call `composite_auction`. A migration comparison cannot reconstruct a composite.
+- **Confirmation economics.** Keep a discretionary check only when its decision value justifies the delay. Never fabricate a numerical win or fill probability. Prioritize alternatives by remaining opportunity and realistic participation. The active skill lists the supported `live_v4_primitives`. C03 alone can call `composite_auction`. Migration cannot reconstruct a composite.
 
 ## Two-Book Structure, Temporal Wakes & Continuity
 
