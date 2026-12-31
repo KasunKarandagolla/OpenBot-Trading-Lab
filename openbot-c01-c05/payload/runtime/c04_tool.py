@@ -154,7 +154,7 @@ def _build_workspace(cfg, *, config_path=None):
         if not reg_p.is_file():
             raise ValueError(f'unreadable_prior_state: registry_path not found: {reg_src}')
         try:
-            reg = json.loads(pinned_bytes.decode('utf-8-sig')) if pinned_bytes is not None else read_json(reg_src)
+            reg = parse_json(pinned_bytes.decode('utf-8-sig')) if pinned_bytes is not None else read_json(reg_src)
         except Exception as exc:
             raise ValueError(f'corrupted_or_unreadable_prior_state ({reg_src}): {exc}') from exc
         exp_rev = cfg.get('base_state_revision')
