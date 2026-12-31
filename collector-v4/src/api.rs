@@ -571,7 +571,8 @@ mod tests {
             bin_step_ticks: None,
         };
         store.write(m0, &[row0], m0 + 65_000).unwrap();
-        store.tick(m0 + 900_000 + 10_000, false).unwrap();
+        let stamp = m0 + 900_000 + 10_000;
+        store.tick_at_source_time(stamp, stamp, false).unwrap();
 
         let state: State = Arc::new(std::sync::Mutex::new(json!({
             "boot_id": boot,
