@@ -15,5 +15,5 @@ Reason from verified C01 benchmark, auction, population, session, and catalyst c
 
 Before `attach`, write `research/C02_ANTICIPATION.json` (`schema: openbot-c02-anticipation-v1.0`, `source_run_id`, `cutoff_ms`, `context_digest_sha256`, `anticipation_status: populated|empty_unattractive|limited`, `lenses` with resolvable C01 JSON pointers, and `carryover_revalidations` accounting for every retained prior lens). Owner validates the JSON, stages `C02_ANTICIPATION.json` as the single canonical C02 input to C03, and renders `C02_OUTPUT.md` for owner inspection. C03 records lightweight lens dispositions (`investigated_supported`, `investigated_challenged`, `not_relevant`, `subsumed`, `deferred_evidence_unavailable`).
 
-## C2.2 Anticipatory & Queryable Hypothesis Discipline
-- Frame hypotheses with clear regime context, trigger/invalidation mechanics, and explicit uncertainty so C03 can test them directly.
+## C2.2 Queryable Hypothesis & Temporal Discipline
+- State regime, testable trigger/falsifier, time horizon, opportunity-decay risk, and explicit uncertainty so C03 can query and dispose each lens directly.

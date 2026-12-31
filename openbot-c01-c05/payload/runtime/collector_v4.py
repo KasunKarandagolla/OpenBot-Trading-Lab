@@ -558,13 +558,15 @@ class CollectorV4Reader:
         return receipt_map
 
     @staticmethod
-    def _part_availability(receipts, decision_ms, *, max_future_end_skew_ms: int = 300_000):
+    def _part_availability(receipts, decision_ms):
         """Validate coherent local receipt sets as of the decision clock.
 
-        Separates producer-clock monotonicity (start < end <= seal <= publish) from
-        local-clock availability (ingest <= decision_ms) so modest cross-host NTP
-        skew between the hosted Collector and local host does not discard valid
-        ingested windows while still strictly preventing look-ahead.
+        Strictly enforces three independent clock-domain invariants:
+        1. Producer-clock monotonicity: start < end <= seal <= publish
+        2. Strict event-time eligibility (zero future-event leakage): end <= decision_ms
+        3. Strict local availability (zero post-decision leakage): ingest <= decision_ms
+        Does not require publish <= ingest, tolerating cross-host NTP skew where
+        the hosted Collector clock is slightly ahead of the local ingest clock.
         """
         fragments = {}
         extents = {}
@@ -572,8 +574,10 @@ class CollectorV4Reader:
             end, expected = receipt["end_ms"], receipt["expected_parts"]
             seal, publish, ingest = (receipt[k] for k in ("seal_ms", "publish_ms", "ingest_ms"))
             producer_monotonic = (start < end <= seal <= publish)
-            local_available = (ingest <= decision_ms and end <= decision_ms + max_future_end_skew_ms)
-            if not (len(boot) == 32 and 0 <= part < expected and producer_monotonic and local_available
+            event_time_eligible = (end <= decision_ms)
+            local_available = (ingest <= decision_ms)
+            if not (len(boot) == 32 and 0 <= part < expected and producer_monotonic
+                    and event_time_eligible and local_available
                     and receipt["segment_id"] and len(receipt["receipt_sha256"]) == 64
                     and receipt["receipt_quality"] != "quarantined"):
                 continue
@@ -1341,8 +1345,25 @@ class CollectorV4Reader:
             ingest_times = [r["ingest_ms"] for r in rows]
             publish_times = [r["publish_ms"] for r in rows]
             skew_vals = [r["clock_skew_ms"] for r in rows if r.get("clock_skew_ms") is not None]
+            # Detect local clock rollback/discontinuity across monotonically increasing event starts on same shard/boot
+            rollback_detected = False
+            last_ingest_by_sb = {}
+            for r in sorted(rows, key=lambda x: (x["shard"], x["boot_id"], x["start_ms"])):
+                ing = r.get("ingest_ms")
+                if ing is None:
+                    continue
+                sb = (r["shard"], r["boot_id"])
+                prev_ing = last_ingest_by_sb.get(sb)
+                if prev_ing is not None and ing < prev_ing:
+                    rollback_detected = True
+                last_ingest_by_sb[sb] = ing
             clock_skew_summary = (
-                {"min_ms": min(skew_vals), "max_ms": max(skew_vals), "samples": len(skew_vals)}
+                {
+                    "min_ms": min(skew_vals),
+                    "max_ms": max(skew_vals),
+                    "samples": len(skew_vals),
+                    "local_clock_rollback_detected": rollback_detected,
+                }
                 if skew_vals else None
             )
             sh0 = shards_seen[0]

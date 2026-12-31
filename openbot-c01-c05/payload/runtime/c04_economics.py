@@ -686,6 +686,9 @@ def _evaluate_single_scenario(sc):
             overshoot_adjusted_net_r = ov_econ.get('net_r')
 
     net_r_at_trigger = None
+    expected_achievable_entry = None
+    net_r_at_achievable_entry = None
+    combined_adverse_net_r = None
     if sc.get('trigger_price') is not None and sem_econ and target_prices:
         trig_px = number(sc['trigger_price'], 'trigger_price', positive=True)
         tr_econ = sem.scenario_economics(
@@ -704,6 +707,45 @@ def _evaluate_single_scenario(sc):
             after_partial_stop=after_partial_stop,
         )
         net_r_at_trigger = tr_econ.get('net_r')
+        adverse_entry_bps = float(sc.get('post_trigger_adverse_bps', slip_one_way_bps or 0.0))
+        if sc.get('expected_achievable_entry') is not None:
+            expected_achievable_entry = number(sc['expected_achievable_entry'], 'expected_achievable_entry', positive=True)
+        else:
+            mult = (1.0 + adverse_entry_bps / 10_000.0) if direction == 'long' else max(1e-9, 1.0 - adverse_entry_bps / 10_000.0)
+            expected_achievable_entry = trig_px * mult
+        ach_econ = sem.scenario_economics(
+            direction=direction,
+            entry=expected_achievable_entry,
+            stop=stop_level,
+            targets_=target_prices,
+            allocations=allocs,
+            notional_usd=notional_usd,
+            entry_role=entry_role,
+            exit_role=exit_role,
+            maker_bps=maker_bps,
+            taker_bps=taker_bps,
+            slippage_bps=slip_one_way_bps,
+            funding_bps=funding_bps if funding_bps is not None else 0.0,
+            after_partial_stop=after_partial_stop,
+        )
+        net_r_at_achievable_entry = ach_econ.get('net_r')
+        if expected_exit != stop_level:
+            comb_econ = sem.scenario_economics(
+                direction=direction,
+                entry=expected_achievable_entry,
+                stop=expected_exit,
+                targets_=target_prices,
+                allocations=allocs,
+                notional_usd=notional_usd,
+                entry_role=entry_role,
+                exit_role=exit_role,
+                maker_bps=maker_bps,
+                taker_bps=taker_bps,
+                slippage_bps=slip_one_way_bps,
+                funding_bps=funding_bps if funding_bps is not None else 0.0,
+                after_partial_stop=after_partial_stop,
+            )
+            combined_adverse_net_r = comb_econ.get('net_r')
 
     result = {
         'id': sid,
@@ -720,6 +762,9 @@ def _evaluate_single_scenario(sc):
         'expected_exit': expected_exit,
         'overshoot_adjusted_net_r': overshoot_adjusted_net_r,
         'net_r_at_trigger': net_r_at_trigger,
+        'expected_achievable_entry': expected_achievable_entry,
+        'net_r_at_achievable_entry': net_r_at_achievable_entry,
+        'combined_adverse_net_r': combined_adverse_net_r,
         'destination': destination,
         'geometry': geom,
         'settlements': settlements_info,

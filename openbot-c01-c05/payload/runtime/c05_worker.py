@@ -2605,11 +2605,15 @@ class C05WorkerLoop:
                 elif st_p in ('skipped_terminal_or_missing', 'obsolete_entry_expired'):
                     self._lifecycle_counters['consults_obsolete'] += 1
                 return prep
+            pkt_enq = dict(prep['packet'] or {})
+            ckey = f"{pkt_enq.get('plan_revision')}|{reason}"
+            pkt_enq['_coalesce_key'] = ckey
             enq = self.runtime.store.enqueue_host_request(
                 kind='tier3_consult', plan_id=plan_id, budget_id=prep['budget_id'], priority=prep['priority'],
-                staleness_snapshot=prep['snapshot'], packet=prep['packet'],
+                staleness_snapshot=prep['snapshot'], packet=pkt_enq,
                 deadline_ms=prep['snapshot']['deadline_ms'], ts_ms=prep['dispatched_ms'],
                 coalesce_expired_window_ms=(0 if prep['priority'] == 'P0' else 1_800_000),
+                coalesce_key=ckey,
             )
             if not enq['enqueued']:
                 # Belt-and-suspenders fallback if another writer raced outside this connection
@@ -3453,6 +3457,85 @@ class C05WorkerLoop:
         with self._bg_lock:
             self._prune_bg_futures_locked()
             return sorted(k for k, f in self._bg_futures.items() if not f.done())
+
+    def process_targeted_c04_refreshes(
+        self,
+        refresh_runner_fn,
+        *,
+        now_ms: Optional[int] = None,
+        claimant: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Claim and execute pending durable c04_targeted_refresh requests end-to-end.
+
+        Re-verifies plan state & revision at dispatch time, executes fresh targeted
+        C04 evaluation (allow_recursive=False, execution_authorized=False), compiles
+        and risk-validates the handover via runtime.ingest_handover, and records the
+        durable outcome (updated shadow plan or justified rejection).
+        """
+        now = store_mod._now_ms() if now_ms is None else int(now_ms)
+        cl_id = claimant or self.agent_id or 'c05-worker-refresh'
+        results: List[Dict[str, Any]] = []
+        pending = [
+            r for r in self.runtime.store.list_host_requests(statuses=('pending',))
+            if r.get('kind') == 'c04_targeted_refresh'
+        ]
+        for req in pending:
+            rid = req['request_id']
+            pid = req.get('plan_id')
+            pkt = req.get('packet') or {}
+            if req.get('deadline_ms') is not None and now > int(req['deadline_ms']):
+                self.runtime.store.expire_stale_host_requests(now_ms=now)
+                if pid:
+                    self.runtime.store.record_targeted_c04_refresh_outcome(pid, 'expired')
+                results.append({'request_id': rid, 'plan_id': pid, 'status': 'expired', 'execution_authorized': False})
+                continue
+            cl = self.runtime.store.claim_host_request(rid, claimant=cl_id, ts_ms=now)
+            if cl is None:
+                continue
+            prec = self.runtime.store.get_plan(pid) if pid else None
+            if prec is None or prec['state'] != 'MONITOR_ONLY' or int(prec.get('plan_revision') or 0) != int(pkt.get('plan_revision') or 0):
+                self.runtime.store.complete_host_request(
+                    rid, response={'status': 'obsolete_plan_changed'}, expected_claim_epoch=cl['claim_epoch'], ts_ms=now,
+                )
+                if pid:
+                    self.runtime.store.record_targeted_c04_refresh_outcome(pid, 'obsolete_plan_changed')
+                results.append({'request_id': rid, 'plan_id': pid, 'status': 'obsolete_plan_changed', 'execution_authorized': False})
+                continue
+            try:
+                out = refresh_runner_fn(dict(pkt, allow_recursive=False, execution_authorized=False))
+            except Exception as exc:
+                self.runtime.store.complete_host_request(
+                    rid, response={'status': 'refresh_error', 'error': str(exc)}, expected_claim_epoch=cl['claim_epoch'], ts_ms=now,
+                )
+                self.runtime.store.record_targeted_c04_refresh_outcome(pid, f'refresh_error:{type(exc).__name__}')
+                results.append({'request_id': rid, 'plan_id': pid, 'status': 'refresh_error', 'error': str(exc), 'execution_authorized': False})
+                continue
+            if not isinstance(out, dict) or out.get('status') in ('rejected', 'unavailable_evidence'):
+                reason_r = (out.get('reason') if isinstance(out, dict) else 'invalid_refresh_output') or 'rejected'
+                self.runtime.store.complete_host_request(
+                    rid, response={'status': 'rejected', 'reason': reason_r}, expected_claim_epoch=cl['claim_epoch'], ts_ms=now,
+                )
+                self.runtime.store.record_targeted_c04_refresh_outcome(pid, f'rejected:{reason_r}')
+                results.append({'request_id': rid, 'plan_id': pid, 'status': 'rejected', 'reason': reason_r, 'execution_authorized': False})
+                continue
+            handover = out.get('handover')
+            if isinstance(handover, dict) and handover.get('execution_authorized') is False and callable(self.compiler_fn):
+                ing = self.runtime.ingest_handover(
+                    handover, compiler_fn=self.compiler_fn, c05_decision_ms=max(now, int(handover.get('decision_ms') or now)), ts_ms=now,
+                )
+                st_out = 'updated_shadow_plan' if ing.get('status') == 'consumed' else f"compile_rejected:{ing.get('status')}"
+                self.runtime.store.complete_host_request(
+                    rid, response={'status': st_out, 'ingest': ing}, expected_claim_epoch=cl['claim_epoch'], ts_ms=now,
+                )
+                self.runtime.store.record_targeted_c04_refresh_outcome(pid, st_out)
+                results.append({'request_id': rid, 'plan_id': pid, 'status': st_out, 'ingest': ing, 'execution_authorized': False})
+            else:
+                self.runtime.store.complete_host_request(
+                    rid, response={'status': 'rejected', 'reason': 'missing_valid_handover_or_compiler'}, expected_claim_epoch=cl['claim_epoch'], ts_ms=now,
+                )
+                self.runtime.store.record_targeted_c04_refresh_outcome(pid, 'rejected:missing_valid_handover_or_compiler')
+                results.append({'request_id': rid, 'plan_id': pid, 'status': 'rejected', 'reason': 'missing_valid_handover_or_compiler', 'execution_authorized': False})
+        return results
 
     def _scan_inbox(self, now_ms: int) -> List[Dict[str, Any]]:
         """Non-blocking scan of `c05_inbox_dir` for new authoritative C04->C05 handovers."""

@@ -606,20 +606,13 @@ def build_c04_schema_summary() -> str:
     return 'C04 CLI: ' + '; '.join(parts)
 
 
-_WS_PREPARE_CACHE_DIR_NAME = 'c04_workspace_index_cache'
-
-
-def _workspace_index_cache_key(cfg: dict) -> str | None:
-    case_root = cfg.get('case_root')
-    if not case_root:
-        return None
-    cr = Path(case_root)
-    ho = cr / 'c03_handover.json'
-    if not ho.is_file():
-        return None
-    st = ho.stat()
-    raw = f"{cr.resolve()}|{cfg.get('run_id')}|{cfg.get('cutoff_ms')}|{cfg.get('handover_sha256')}|{cfg.get('decision_ms')}|{st.st_mtime_ns}|{st.st_size}"
-    return hashlib.sha256(raw.encode('utf-8')).hexdigest()[:24]
+_BATCH_ALLOWED_READ_TOOLS = frozenset((
+    'capabilities', 'context', 'candidate', 'report', 'evidence_status',
+    'artifact', 'artifact_unqualified', 'geometry', 'carry', 'settlements',
+    'friction', 'adjusted', 'evaluate_scenarios_batch', 'bps_to_pct', 'pct_to_bps',
+    'count_claim', 'watermark', 'frozen_measures', 'frozen_microstructure',
+    'frozen_bars', 'frozen_measures_batch', 'handoff_freshness',
+))
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
@@ -673,12 +666,26 @@ def main(argv=None):
         try:
             results = []
             for item in calls:
-                tname = item.get('tool')
-                targs = item.get('args') or {}
-                res = ws.dispatch(tname, targs)
-                if tname == 'capabilities':
-                    res['portfolio_risk_capacity'] = _shadow_capacity(cfg)
-                results.append({'tool': tname, 'result': res})
+                t_call = time.monotonic()
+                tname = item.get('tool') if isinstance(item, dict) else None
+                targs = (item.get('args') or {}) if isinstance(item, dict) else {}
+                if not isinstance(tname, str) or tname not in _BATCH_ALLOWED_READ_TOOLS:
+                    err_msg = f'batch only permits read-only C04 tools; rejected {tname!r}'
+                    _append_trace(cfg, str(tname or 'unknown'), True, err_msg, round((time.monotonic() - t_call) * 1000, 2), 0, targs)
+                    results.append({'tool': tname, 'ok': False, 'error': err_msg})
+                    continue
+                try:
+                    if tname in ('artifact', 'artifact_unqualified'):
+                        validate_artifact_view(targs)
+                    res = ws.dispatch(tname, targs)
+                    if tname == 'capabilities':
+                        res['portfolio_risk_capacity'] = _shadow_capacity(cfg)
+                    res_bytes = len((res if isinstance(res, str) else dump(res)).encode('utf-8'))
+                    _append_trace(cfg, tname, False, None, round((time.monotonic() - t_call) * 1000, 2), res_bytes, targs)
+                    results.append({'tool': tname, 'ok': True, 'result': res})
+                except Exception as exc:
+                    _append_trace(cfg, tname, True, str(exc), round((time.monotonic() - t_call) * 1000, 2), 0, targs)
+                    results.append({'tool': tname, 'ok': False, 'error': str(exc)})
             out_text = dump({'schema': 'openbot-c04-batch-v1', 'count': len(results), 'results': results})
             print(out_text, end='' if out_text.endswith('\n') else '\n')
             return

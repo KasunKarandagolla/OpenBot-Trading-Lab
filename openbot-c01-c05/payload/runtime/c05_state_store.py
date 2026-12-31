@@ -279,6 +279,14 @@ CREATE TABLE IF NOT EXISTS consultation_budget (
 );
 CREATE INDEX IF NOT EXISTS idx_budget_ts ON consultation_budget(ts_ms, status);
 
+CREATE TABLE IF NOT EXISTS c04_refresh_attempts (
+    plan_id TEXT PRIMARY KEY,
+    attempt_count INTEGER NOT NULL DEFAULT 0,
+    last_requested_ms INTEGER,
+    last_request_id TEXT,
+    last_outcome TEXT
+);
+
 CREATE TABLE IF NOT EXISTS host_requests (
     request_id TEXT PRIMARY KEY,
     kind TEXT NOT NULL,
@@ -2586,6 +2594,109 @@ class C05StateStore:
             ).fetchone()
             return int(row[0] or 0) if row is not None else 0
 
+    def get_c04_refresh_attempts(self, plan_id: str) -> Dict[str, Any]:
+        with self._tx() as conn:
+            row = conn.execute("SELECT * FROM c04_refresh_attempts WHERE plan_id=?", (plan_id,)).fetchone()
+            if row is None:
+                return {'plan_id': plan_id, 'attempt_count': 0, 'last_requested_ms': None, 'last_request_id': None, 'last_outcome': None}
+            return dict(row)
+
+    def record_targeted_c04_refresh_outcome(self, plan_id: str, outcome: str) -> None:
+        with self._tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO c04_refresh_attempts (plan_id, attempt_count, last_outcome)
+                VALUES (?, 0, ?)
+                ON CONFLICT(plan_id) DO UPDATE SET last_outcome=excluded.last_outcome
+                """,
+                (plan_id, str(outcome)),
+            )
+
+    def enqueue_targeted_c04_refresh(
+        self,
+        plan_id: str,
+        *,
+        symbol: str,
+        plan_revision: int,
+        reason: str,
+        packet: Dict[str, Any],
+        now_ms: Optional[int] = None,
+        cooldown_ms: int = 900_000,
+        max_refresh_count: int = 3,
+        ttl_ms: int = 3_600_000,
+        allow_recursive: bool = False,
+    ) -> Dict[str, Any]:
+        """Atomically enforce persistent refresh limits/cooldown and enqueue a durable c04_targeted_refresh."""
+        if allow_recursive:
+            raise ValueError('recursive C04 refresh is prohibited')
+        now = _now_ms() if now_ms is None else int(now_ms)
+        with self._tx() as conn:
+            prow = conn.execute("SELECT * FROM plans WHERE plan_id=?", (plan_id,)).fetchone()
+            if prow is None:
+                return {'accepted': False, 'enqueued': False, 'reason': 'unknown_plan', 'execution_authorized': False}
+            if prow['state'] != 'MONITOR_ONLY':
+                return {'accepted': False, 'enqueued': False, 'reason': 'plan_not_monitor_only', 'execution_authorized': False}
+            dup = conn.execute(
+                "SELECT * FROM host_requests WHERE kind='c04_targeted_refresh' AND plan_id=? AND status IN ('pending','claimed','response_queued') LIMIT 1",
+                (plan_id,),
+            ).fetchone()
+            if dup is not None:
+                return {'accepted': False, 'enqueued': False, 'duplicate': True, 'reason': 'refresh_already_in_flight', 'request': self._row_to_host_request(dup), 'execution_authorized': False}
+            att = conn.execute("SELECT * FROM c04_refresh_attempts WHERE plan_id=?", (plan_id,)).fetchone()
+            prior_count = int(att['attempt_count']) if att is not None else 0
+            last_req_ms = int(att['last_requested_ms']) if (att is not None and att['last_requested_ms'] is not None) else None
+            if prior_count >= int(max_refresh_count):
+                return {'accepted': False, 'enqueued': False, 'reason': 'max_refresh_count_reached', 'prior_refresh_count': prior_count, 'execution_authorized': False}
+            if last_req_ms is not None and (now - last_req_ms) < int(cooldown_ms):
+                return {'accepted': False, 'enqueued': False, 'reason': 'refresh_cooldown_active', 'retry_after_ms': last_req_ms + int(cooldown_ms), 'execution_authorized': False}
+            req_id = f'hreq-{uuid.uuid4().hex[:16]}'
+            safe_pkt = dict(packet or {})
+            safe_pkt.update({
+                'schema': 'openbot-targeted-c04-refresh-v1',
+                'plan_id': plan_id,
+                'symbol': symbol,
+                'plan_revision': int(plan_revision),
+                'reason': reason,
+                'refresh_attempt': prior_count + 1,
+                'max_refresh_count': int(max_refresh_count),
+                'allow_recursive': False,
+                'execution_authorized': False,
+            })
+            deadline = now + int(ttl_ms)
+            conn.execute(
+                """
+                INSERT INTO host_requests (
+                    request_id, kind, plan_id, bundle_id, budget_id, priority, status,
+                    created_ms, claimed_ms, completed_ms, deadline_ms, claimant,
+                    claim_epoch, packet_json, staleness_snapshot_json, response_json, error
+                ) VALUES (?, 'c04_targeted_refresh', ?, NULL, NULL, 'P1', 'pending', ?, NULL, NULL, ?, NULL, 0, ?, NULL, NULL, NULL)
+                """,
+                (req_id, plan_id, now, deadline, json.dumps(safe_pkt, ensure_ascii=False, separators=(',', ':'))),
+            )
+            conn.execute(
+                """
+                INSERT INTO c04_refresh_attempts (plan_id, attempt_count, last_requested_ms, last_request_id, last_outcome)
+                VALUES (?, ?, ?, ?, 'enqueued')
+                ON CONFLICT(plan_id) DO UPDATE SET
+                    attempt_count=excluded.attempt_count,
+                    last_requested_ms=excluded.last_requested_ms,
+                    last_request_id=excluded.last_request_id,
+                    last_outcome='enqueued'
+                """,
+                (plan_id, prior_count + 1, now, req_id),
+            )
+            row = conn.execute("SELECT * FROM host_requests WHERE request_id=?", (req_id,)).fetchone()
+            return {
+                'accepted': True,
+                'enqueued': True,
+                'request_id': req_id,
+                'refresh_attempt': prior_count + 1,
+                'expires_ms': deadline,
+                'allow_recursive': False,
+                'execution_authorized': False,
+                'request': self._row_to_host_request(row),
+            }
+
     def enqueue_host_request(
         self,
         *,
@@ -2599,15 +2710,23 @@ class C05StateStore:
         deadline_ms: Optional[int] = None,
         ts_ms: Optional[int] = None,
         coalesce_expired_window_ms: int = 0,
+        coalesce_key: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Durably enqueue an OpenBot host LLM request without blocking Tier 1.
+        """Durably enqueue an OpenBot host request without blocking Tier 1.
 
         Deduplicates active pending/claimed requests for the same `(kind, plan_id)`
-        or `(kind, bundle_id)` so at most one individual consultation is in flight.
+        or `(kind, bundle_id)`, and coalesces recently expired non-P0 consultations
+        ONLY when the new request is event-equivalent (same plan_revision and reason,
+        and no urgency escalation).
         """
-        if kind not in ('c05_compile', 'tier2_shock', 'tier3_consult'):
+        if kind not in ('c05_compile', 'tier2_shock', 'tier3_consult', 'c04_targeted_refresh'):
             raise C05StateError(f'unsupported host request kind: {kind!r}')
         now = _now_ms() if ts_ms is None else int(ts_ms)
+        _prio_rank = {'P0': 0, 'P1': 1, 'P2': 2, 'P3': 3}
+        new_prio_rank = _prio_rank.get(str(priority), 2)
+        eff_ckey = coalesce_key
+        if eff_ckey is None and isinstance(packet, dict):
+            eff_ckey = f"{packet.get('plan_revision')}|{packet.get('reason') or packet.get('wake_reason') or ''}"
         with self._tx() as conn:
             if plan_id is not None:
                 dup = conn.execute(
@@ -2617,12 +2736,26 @@ class C05StateStore:
                 if dup is not None:
                     return {'enqueued': False, 'duplicate': True, 'request': self._row_to_host_request(dup)}
                 if coalesce_expired_window_ms > 0 and kind == 'tier3_consult' and priority != 'P0':
-                    recent_exp = conn.execute(
-                        "SELECT * FROM host_requests WHERE kind=? AND plan_id=? AND status='expired' AND completed_ms >= ? ORDER BY completed_ms DESC LIMIT 1",
+                    recent_rows = conn.execute(
+                        "SELECT * FROM host_requests WHERE kind=? AND plan_id=? AND status='expired' AND completed_ms >= ? ORDER BY completed_ms DESC LIMIT 5",
                         (kind, plan_id, now - int(coalesce_expired_window_ms)),
-                    ).fetchone()
-                    if recent_exp is not None:
-                        return {'enqueued': False, 'duplicate': False, 'coalesced_recent_expiry': True, 'request': self._row_to_host_request(recent_exp)}
+                    ).fetchall()
+                    for r_exp in recent_rows:
+                        prev_req = self._row_to_host_request(r_exp)
+                        prev_prio_rank = _prio_rank.get(str(prev_req.get('priority')), 2)
+                        # Urgency escalation (e.g., P2 -> P1) must NEVER be suppressed
+                        if new_prio_rank < prev_prio_rank:
+                            continue
+                        prev_pkt = prev_req.get('packet') or {}
+                        prev_ckey = prev_pkt.get('_coalesce_key') or f"{prev_pkt.get('plan_revision')}|{prev_pkt.get('reason') or prev_pkt.get('wake_reason') or ''}"
+                        if eff_ckey and prev_ckey == eff_ckey:
+                            return {
+                                'enqueued': False,
+                                'duplicate': False,
+                                'coalesced_recent_expiry': True,
+                                'coalesce_key': eff_ckey,
+                                'request': prev_req,
+                            }
             elif bundle_id is not None:
                 dup = conn.execute(
                     "SELECT * FROM host_requests WHERE kind=? AND bundle_id=? AND status IN ('pending','claimed','response_queued') LIMIT 1",

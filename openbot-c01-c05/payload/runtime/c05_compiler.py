@@ -868,13 +868,18 @@ def _condition_signature(node, metrics=None, *, allow_stronger=False):
     if not val.is_finite():
         return None
     sig_kind = 'price' if capability == 'bar.close' else 'numeric'
-    return (sig_kind, capability, symbol, lane, age, op, val)
+    params_sig = (
+        tuple(sorted((str(k), str(v)) for k, v in (m.get('params') or {}).items()))
+        if (metrics is not None and kind == 'cmp' and isinstance(m.get('params'), dict) and m.get('params'))
+        else ()
+    )
+    return (sig_kind, capability, symbol, lane, age, op, val, params_sig)
 
 
 def _signature_includes_closed_boundary(signature, closed):
     if signature[0] in ('all', 'any'):
         return any(_signature_includes_closed_boundary(child, closed) for child in signature[1])
-    _, cap, symbol, lane, _, op, level = signature
+    _, cap, symbol, lane, _, op, level, *_ = signature
     expected_ops = ('gt', 'gte') if closed.get('direction') == 'short' else ('lt', 'lte')
     return (cap == 'bar.close' and symbol == closed.get('symbol') and lane == closed.get('lane')
             and op in expected_ops and (closed.get('level') is None or level == Decimal(str(closed['level']))))
@@ -1029,27 +1034,133 @@ DEFAULT_MAX_PORTFOLIO_RISK_USD = 1000.0
 DEFAULT_MAX_CLUSTER_RISK_USD = 500.0
 
 
-def clamp_plan_cluster_risk(
+def derive_risk_bounded_size(
     plan: dict,
     *,
+    direction: str,
+    portfolio_risk_capacity: dict | None = None,
+    cluster_id: str | None = None,
+    entry_price: float | None = None,
+    entry_role: str = 'taker',
+    expected_book_notional_usd: float | None = None,
+    min_viable_notional_usd: float = 0.0,
     max_portfolio_risk_usd: float = DEFAULT_MAX_PORTFOLIO_RISK_USD,
     max_cluster_risk_usd: float = DEFAULT_MAX_CLUSTER_RISK_USD,
 ) -> dict:
-    """Clamp per-plan risk metadata to non-negotiable portfolio ($1,000) and cluster ($500) caps."""
+    """Derive actual risk-bounded position notional and recompute modeled exposure.
+
+    Never mutates max_dollar_risk_usd metadata without resizing reference_notional_usd
+    and recalculating modeled loss via c05_semantics.compute_modeled_loss_usd.
+    """
     if not isinstance(plan, dict):
-        return plan
+        return {'ok': False, 'reason': 'invalid_plan'}
     sc = plan.get('sizing_and_costs')
     if not isinstance(sc, dict):
-        return plan
-    cap = min(float(max_portfolio_risk_usd), float(max_cluster_risk_usd))
-    raw_risk = sem._num(sc.get('max_loss_usd'))
-    if raw_risk is not None and raw_risk > cap:
-        sc['max_loss_usd_unclamped'] = raw_risk
-        sc['max_loss_usd'] = cap
-        sc['cluster_risk_clamped'] = True
-    sc.setdefault('max_portfolio_risk_usd', float(max_portfolio_risk_usd))
-    sc.setdefault('max_cluster_risk_usd', float(max_cluster_risk_usd))
-    return plan
+        return {'ok': False, 'reason': 'missing_sizing_and_costs'}
+
+    cap_info = portfolio_risk_capacity or {}
+    rem_port = sem._num(cap_info.get('remaining_portfolio_risk_usd'))
+    if rem_port is None:
+        committed_port = sem._num(cap_info.get('committed_portfolio_risk_usd')) or 0.0
+        rem_port = max(0.0, float(max_portfolio_risk_usd) - committed_port)
+
+    rem_cl = sem._num(cap_info.get('remaining_cluster_risk_usd'))
+    if rem_cl is None:
+        clusters = cap_info.get('clusters') or {}
+        cl_key = cluster_id or plan.get('cluster_id') or ''
+        cl_entry = clusters.get(cl_key) if isinstance(clusters, dict) else None
+        if isinstance(cl_entry, dict) and sem._num(cl_entry.get('remaining_cluster_risk_usd')) is not None:
+            rem_cl = float(cl_entry['remaining_cluster_risk_usd'])
+        elif isinstance(cl_entry, dict) and sem._num(cl_entry.get('committed_risk_usd')) is not None:
+            rem_cl = max(0.0, float(max_cluster_risk_usd) - float(cl_entry['committed_risk_usd']))
+        else:
+            rem_cl = float(max_cluster_risk_usd)
+
+    requested_risk = sem._num(sc.get('max_dollar_risk_usd'))
+    if requested_risk is None:
+        requested_risk = sem._num(sc.get('max_loss_usd'))
+    permissible_risk = min(float(max_portfolio_risk_usd), float(max_cluster_risk_usd), rem_port, rem_cl)
+    if requested_risk is not None and requested_risk > 0:
+        permissible_risk = min(permissible_risk, requested_risk)
+
+    if permissible_risk <= 0:
+        return {
+            'ok': False,
+            'reason': 'insufficient_risk_capacity',
+            'remaining_portfolio_risk_usd': rem_port,
+            'remaining_cluster_risk_usd': rem_cl,
+        }
+
+    # Resolve reference entry price
+    ref_entry = entry_price
+    if ref_entry is None:
+        et = plan.get('entry_and_triggers') or {}
+        ref_entry = sem._num(et.get('limit_price')) or sem._num(et.get('reference_price')) or sem._num(et.get('entry_price'))
+        if ref_entry is None:
+            reg = et.get('entry_region') or {}
+            lo, hi = sem._num(reg.get('low')), sem._num(reg.get('high'))
+            if lo is not None and hi is not None:
+                ref_entry = (lo + hi) / 2.0
+    if ref_entry is None or ref_entry <= 0:
+        return {'ok': False, 'reason': 'missing_reference_entry_price'}
+
+    unit_ml = sem.compute_modeled_loss_usd(
+        plan, direction=direction, entry_price=ref_entry, notional_usd=1.0, entry_role=entry_role,
+    )
+    loss_frac = sem._num(unit_ml.get('loss_frac'))
+    if loss_frac is None or loss_frac <= 0:
+        return {'ok': False, 'reason': 'invalid_modeled_loss_fraction', 'modeled_loss': unit_ml}
+
+    orig_notional = sem._num(sc.get('reference_notional_usd'))
+    if orig_notional is None or orig_notional <= 0:
+        return {'ok': False, 'reason': 'missing_reference_notional_usd'}
+
+    max_notional_from_risk = permissible_risk / loss_frac
+    bound_notional = min(orig_notional, max_notional_from_risk)
+    bound_reason = 'unchanged'
+    if max_notional_from_risk < orig_notional:
+        bound_reason = 'risk_capacity_resized'
+
+    # Never scale above observed book depth (no linear slippage extrapolation upward)
+    book_cap = sem._num(expected_book_notional_usd)
+    if book_cap is not None and book_cap > 0 and bound_notional > book_cap:
+        bound_notional = book_cap
+        bound_reason = 'book_depth_capped'
+
+    if bound_notional <= 0 or (min_viable_notional_usd > 0 and bound_notional < min_viable_notional_usd):
+        return {
+            'ok': False,
+            'reason': 'below_min_viable_notional',
+            'derived_notional_usd': round(bound_notional, 6),
+            'min_viable_notional_usd': float(min_viable_notional_usd),
+        }
+
+    final_ml = sem.compute_modeled_loss_usd(
+        plan, direction=direction, entry_price=ref_entry, notional_usd=bound_notional, entry_role=entry_role,
+    )
+    final_loss_usd = sem._num(final_ml.get('loss_usd'))
+    if final_loss_usd is None or final_loss_usd > permissible_risk + 1e-6:
+        return {'ok': False, 'reason': 'modeled_exposure_exceeds_permissible_risk', 'modeled_loss': final_ml}
+
+    resized = (bound_notional < orig_notional - 1e-9)
+    if resized:
+        sc['unclamped_reference_notional_usd'] = orig_notional
+        if requested_risk is not None:
+            sc['unclamped_max_dollar_risk_usd'] = requested_risk
+    sc['reference_notional_usd'] = round(bound_notional, 6)
+    sc['max_dollar_risk_usd'] = round(final_loss_usd, 6)
+    sc['risk_sizing_bound_reason'] = bound_reason
+    sc['max_portfolio_risk_usd'] = float(max_portfolio_risk_usd)
+    sc['max_cluster_risk_usd'] = float(max_cluster_risk_usd)
+    return {
+        'ok': True,
+        'resized': resized,
+        'reason': bound_reason,
+        'reference_notional_usd': sc['reference_notional_usd'],
+        'modeled_loss_usd': sc['max_dollar_risk_usd'],
+        'permissible_risk_usd': round(permissible_risk, 6),
+        'loss_frac': loss_frac,
+    }
 
 
 def _readiness_signature(node, confirmed_source_ids):

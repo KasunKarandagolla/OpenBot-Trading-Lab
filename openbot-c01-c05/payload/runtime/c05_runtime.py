@@ -4373,26 +4373,38 @@ class Tier3ConsultationManager:
         *,
         reason: str,
         now_ms: Optional[int] = None,
-        prior_refresh_count: int = 0,
-        last_refresh_ms: Optional[int] = None,
+        cooldown_ms: int = 900_000,
+        max_refresh_count: int = 3,
+        ttl_ms: int = 3_600_000,
+        allow_recursive: bool = False,
+        extra_context: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """Request a bounded, non-recursive targeted C04 refresh for a MONITOR_ONLY plan."""
-        import c04_refresh as c04_ref_mod
+        """Persistently enqueue a bounded, non-recursive targeted C04 refresh for a MONITOR_ONLY plan."""
         now = store_mod._now_ms() if now_ms is None else int(now_ms)
         prec = self.store.get_plan(plan_id)
         if prec is None:
             raise C05StateError(f'unknown plan_id: {plan_id}')
         plan = prec.get('plan') or {}
-        has_exec = bool((plan.get('entry_and_triggers') or {}).get('entry_price') or (plan.get('entry_and_triggers') or {}).get('trigger_price'))
-        return c04_ref_mod.request_targeted_c04_refresh(
-            plan_id=plan_id,
+        et = plan.get('entry_and_triggers') or {}
+        has_exec = bool(
+            et.get('entry_price')
+            or et.get('trigger_price')
+            or et.get('limit_price')
+            or (isinstance(et.get('entry_region'), dict) and et['entry_region'].get('low') is not None and et['entry_region'].get('high') is not None and prec['state'] != 'MONITOR_ONLY')
+        )
+        if has_exec:
+            return {'accepted': False, 'enqueued': False, 'reason': 'executable_scenario_already_present', 'execution_authorized': False}
+        return self.store.enqueue_targeted_c04_refresh(
+            plan_id,
             symbol=prec.get('symbol') or plan.get('symbol') or '',
-            plan_state=prec['state'],
-            has_executable_scenario=has_exec,
+            plan_revision=int(prec.get('plan_revision') or 1),
             reason=reason,
+            packet={'context': extra_context or {}, 'plan_state': prec['state']},
             now_ms=now,
-            prior_refresh_count=prior_refresh_count,
-            last_refresh_ms=last_refresh_ms,
+            cooldown_ms=cooldown_ms,
+            max_refresh_count=max_refresh_count,
+            ttl_ms=ttl_ms,
+            allow_recursive=allow_recursive,
         )
 
     def apply_response(

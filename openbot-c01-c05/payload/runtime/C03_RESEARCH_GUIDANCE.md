@@ -56,6 +56,6 @@ Five concrete question-driven workflows:
 - If whole-window delta is positive but price levels show net sell imbalance, compare price response at value boundaries and displacement with a comparable window. Record the opposing observations, test the strongest rival reading, and state what would falsify it. Directional ownership is unknown from OI alone.
 - **Handover `v1.1` (`c03_handover.json`):** Give `priority` and `reserve` symmetric structure (`opportunity_id`, `symbol`, `horizon`, `thesis`, `conditional_direction`, `origin_and_stage`, `nearby_references`, `dependency_links`, `cluster_ids`, `liquidity_positioning_summary` with explicit statuses and never false zeros, `competing_interpretations`, `remaining_consequential_question`, `evidence_handles`, `reconsideration_conditions`, plus `controls` and `wider_evidence_index`). Preserve full priority hypothesis lineage in `intelligence_state_candidate.json` with explicit dispositions.
 
-## C2.2 Lifecycle-Aware Discovery & Liquidity Selectivity
-- Use `early_breakout`, `pre_expansion_pressure`, and `lifecycle_stage` (`pre_expansion`/`early`/`developing`/`mature`); verify 24h liquidity to filter thin-book chop before C04.
-- Default to a single pass, reuse loaded evidence unless contradiction/verification justifies rereading, and use `c03_tool.py schema-summary` for exact CLI args.
+## C2.2 Lifecycle-Neutral Discovery & Contextual Liquidity
+- Compare `early_breakout`, `pre_expansion_pressure` (compression proximity—confirm flow/vol/OI/RS before calling pressure), and `lifecycle_stage` (`pre_expansion`/`early`/`developing`/`mature`) alongside mature continuations/reversals on remaining room and execution feasibility. Judge liquidity by depth, spread, slippage at intended size, and horizon—not a fixed 24h turnover cutoff.
+- Single-pass default; run `c03_tool.py schema-summary` on repeated arg errors; reuse frozen evidence unless stale or contradicted.

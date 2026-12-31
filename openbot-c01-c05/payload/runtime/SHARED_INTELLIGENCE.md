@@ -51,7 +51,7 @@ These protect measurement integrity; they never prescribe which structures deser
 ## Native collector information (RC3)
 Read COLLECTOR_GUIDE.md. Collector and native Binance candles are same-venue evidence, not independent confirmation. Executed volume units, observed window completeness, exact aggregation and independent reconciliation are separate. Preserve base/quote units and lane boundaries; no fabricated historical focus, no mixing boots or profile methods. A collector-supported derivative stays diagnostic. Unmeasured non-cohort OI/correlation remains unavailable; overlapping windows and same-venue aggregates are not independent votes.
 
-## C2.2 Professional Trading Doctrine & Cognitive Discipline
-- **Anticipate, don't chase**: Favor liquid `early_breakout` and `pre_expansion_pressure` setups over late extended moves; verify 24h liquidity so thin-book chop never floods C04.
-- **Trigger-consistent economics**: Inspect `net_r_at_trigger` and `overshoot_adjusted_net_r` (`closed_bar` stops) as analytical aids, never rigid bans or trade quotas.
-- **Conviction & discipline**: Concentrate risk within `$500` cluster / `$1,000` portfolio caps; test thesis falsification; default to a single pass and reuse frozen artifacts unless verification, context loss, or contradiction justifies rereading.
+## C2.2 Trading Judgment & Metacognition
+- **Remaining achievable edge (lifecycle-neutral)**: Rank `pre_expansion`/`early`/`developing`/`mature` and reversals solely on remaining net room, executable depth/spread/slippage at intended size, structure, and horizon—never label pure compression as confirmed pressure or apply a universal 24h turnover cutoff.
+- **Trigger & risk**: Check `net_r_at_trigger`, `net_r_at_achievable_entry`, and `overshoot_adjusted_net_r` (`closed_bar`) as aids (no quotas/bans); keep risk within `$500` cluster / `$1,000` portfolio caps.
+- **Stop & self-correct**: Stop when marginal evidence will not change rank, timing, or feasibility; withhold/adapt unexecutable ideas early; after repeated schema errors inspect `schema-summary`; refresh stale critical inputs before concluding; reuse frozen artifacts on a single pass unless contradiction warrants rereading.

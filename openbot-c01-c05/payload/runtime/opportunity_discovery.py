@@ -109,9 +109,9 @@ def _nomination(family, f):
             up = (f["reference_high"] - f["price"]) / f["atr"]
             down = (f["price"] - f["reference_low"]) / f["atr"]
             if up < down and up <= 0.5:
-                return max(0.01, (1.0 - up) * (1.0 - min(f["range_ratio"], 0.99))), "long", "compressed pre-expansion pressure near resistance; verify 24h liquidity"
+                return max(0.01, (1.0 - up) * (1.0 - min(f["range_ratio"], 0.99))), "long", "compressed range near resistance; pressure unconfirmed without flow/volume/positioning"
             if down < up and down <= 0.5:
-                return max(0.01, (1.0 - down) * (1.0 - min(f["range_ratio"], 0.99))), "short", "compressed pre-expansion pressure near support; verify 24h liquidity"
+                return max(0.01, (1.0 - down) * (1.0 - min(f["range_ratio"], 0.99))), "short", "compressed range near support; pressure unconfirmed without flow/volume/positioning"
     if family == "trend_continuation":
         efficiency = f["efficiency"]
         if abs(efficiency) >= 0.55 and efficiency * f["return_pct"] > 0:
@@ -228,6 +228,13 @@ def rank_population(rows, *, eligible_symbols, lanes, cutoff_ms):
                     item["lifecycle_stage"] = "early"
                 elif family == "pre_expansion_pressure":
                     item["lifecycle_stage"] = "pre_expansion"
+                    sup = {
+                        k: features[k]
+                        for k in ("volume_ratio", "flow_delta_fraction", "oi_change_pct", "relative_pct")
+                        if number(features.get(k))
+                    }
+                    if sup:
+                        item["supporting_evidence"] = sup
                 nominations[family] = item
                 matches.setdefault((lane, family, direction), []).append((s, item))
                 counts["nominated"] += 1
