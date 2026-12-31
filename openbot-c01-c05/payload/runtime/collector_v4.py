@@ -29,7 +29,7 @@ import zlib
 from contextlib import contextmanager
 from decimal import Decimal, Context
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 SCHEMA_VERSION_V4 = "4"
 LEVEL_BLOB_MAGIC = 0x4C
@@ -284,11 +284,13 @@ class CollectorV4Reader:
         busy_timeout_ms: int = DEFAULT_BUSY_TIMEOUT_MS,
         max_rows: int = DEFAULT_MAX_ROWS,
         max_levels_per_row: int = DEFAULT_MAX_LEVELS_PER_ROW,
+        clock_ms: Callable[[], int] | None = None,
     ) -> None:
         self.db_path = Path(db_path).resolve()
         self.busy_timeout_ms = max(500, int(busy_timeout_ms))
         self.max_rows = min(max(1, int(max_rows)), HARD_MAX_ROWS)
         self.max_levels_per_row = min(max(1, int(max_levels_per_row)), MAX_RECORD_LEVELS)
+        self._materialization_clock_ms = clock_ms or (lambda: int(time.time() * 1000))
 
     def _bounded_limit(self, limit: int | None) -> int:
         if limit is None:
@@ -1365,7 +1367,9 @@ class CollectorV4Reader:
                 "last_recv_ms": max(last_recv_vals) if last_recv_vals else None,
                 "receipt_ms": max(ingest_times) if lane != "daily" and all(type(t) is int for t in ingest_times) else None,
                 "source_publication_ms": max(publish_times) if all(type(t) is int for t in publish_times) else None,
-                "retrieved_ms": int(time.time() * 1000),
+                # Freshness is evaluated at the cutoff. The local query has
+                # a separate materialization time for strict decision replay.
+                "retrieved_ms": self._materialization_clock_ms(),
                 "available_ms_max": avail_max if avail_known_all else None,
                 "retrieved_after_cutoff": retrieved_after,
                 "freshness_ms": freshness_min,

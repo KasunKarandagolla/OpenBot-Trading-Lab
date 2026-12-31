@@ -32,6 +32,36 @@ pub fn root() -> PathBuf {
         .join("jackal-market-v3")
 }
 
+/// Read a bounded request body under an absolute deadline. Per-read socket
+/// timeouts alone let a 1-byte-per-few-seconds trickle hold a worker slot
+/// for hours; the deadline is checked between chunks (10 s is far above
+/// any legitimate ≤32 KiB loopback/WAN body transfer).
+pub(crate) fn read_body_bounded(mut reader: impl Read, max: usize) -> std::io::Result<Vec<u8>> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut body = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        if Instant::now() >= deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "request body deadline exceeded",
+            ));
+        }
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&buf[..n]);
+        if body.len() > max {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "request body too large",
+            ));
+        }
+    }
+    Ok(body)
+}
+
 pub fn reply(req: Request, status: u16, value: Value) {
     reply_with_retry(req, status, value, None);
 }
@@ -127,7 +157,7 @@ impl Gateway {
             (&self.last_other, Duration::from_millis(200))
         };
         {
-            let mut guard = bucket.lock().unwrap();
+            let mut guard = crate::lock_unpoisoned(&bucket);
             if guard.is_some_and(|x| x.elapsed() < min_gap) {
                 self.counters.errors_429.fetch_add(1, Ordering::Relaxed);
                 reply_with_retry(req, 429, json!({"error":"slow_down"}), Some(1));
@@ -156,7 +186,7 @@ impl Gateway {
             return;
         }
 
-        let snap = state.lock().unwrap().clone();
+        let snap = crate::lock_unpoisoned(&state).clone();
         let boot = snap["boot_id"].as_str().unwrap_or("");
         if path == "/v1/manifest" && req.method() == &tiny_http::Method::Get {
             reply(
@@ -190,11 +220,13 @@ impl Gateway {
                 reply(req, 400, json!({"error":"body_bound"}));
                 return;
             }
-            let mut body = Vec::new();
-            if req.as_reader().take(4097).read_to_end(&mut body).is_err() || body.len() != len {
-                reply(req, 400, json!({"error":"body"}));
-                return;
-            }
+            let body = match read_body_bounded(req.as_reader(), 4096) {
+                Ok(b) if b.len() == len => b,
+                _ => {
+                    reply(req, 400, json!({"error":"body"}));
+                    return;
+                }
+            };
             let Ok(v) = serde_json::from_slice::<Value>(&body) else {
                 reply(req, 400, json!({"error":"json"}));
                 return;
@@ -215,7 +247,7 @@ impl Gateway {
             }
             let start = (now() / 60_000 + 1) * 60_000;
             let expires = start + ttl * 1000;
-            let mut f = self.focus.lock().unwrap();
+            let mut f = crate::lock_unpoisoned(&self.focus);
             f.clear();
             for s in ss {
                 f.insert(s.as_str().unwrap().to_owned(), (start, expires));
@@ -243,7 +275,7 @@ impl Gateway {
             // where Gateway was instantiated directly without TierStore.
             let mut entries = Vec::new();
             let cat_entries = {
-                let guard = self.catalog.lock().unwrap();
+                let guard = crate::lock_unpoisoned(&self.catalog);
                 guard.lanes.get(lane).cloned()
             };
             if let Some(list) = cat_entries {
@@ -349,6 +381,14 @@ impl Gateway {
             let hash = parsed.sha256;
             // Stream off the accept thread so `/health` and `/status` remain responsive.
             std::thread::spawn(move || {
+                // RAII: release the single-stream slot even on panic.
+                struct ClearOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+                impl Drop for ClearOnDrop {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::Release);
+                    }
+                }
+                let _guard = ClearOnDrop(flag);
                 let mut r = Response::new(StatusCode(200), vec![], f, Some(len as usize), None);
                 r.add_header(Header::from_bytes("Content-Type", "application/gzip").unwrap());
                 r.add_header(Header::from_bytes("X-Content-SHA256", hash).unwrap());
@@ -357,7 +397,6 @@ impl Gateway {
                     counters.v1_bytes_sent.fetch_add(len, Ordering::Relaxed);
                     counters.segments_served.fetch_add(1, Ordering::Relaxed);
                 }
-                flag.store(false, Ordering::Release);
             });
             return;
         }
@@ -476,7 +515,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.status().as_u16(), 200);
-        assert!(focus.lock().unwrap().contains_key("ALTUSDT"));
+        assert!(crate::lock_unpoisoned(&focus).contains_key("ALTUSDT"));
         worker.join().unwrap();
         fs::remove_dir_all(root).unwrap();
     }
@@ -560,7 +599,7 @@ mod tests {
         let addr = server.server_addr().to_ip().unwrap();
         let st_bg = state.clone();
         let srv_handle = std::thread::spawn(move || {
-            for _ in 0..7 {
+            for _ in 0..8 {
                 if let Ok(Some(req)) = server.recv_timeout(Duration::from_secs(5)) {
                     gw.handle(req, &st_bg);
                 }
@@ -666,6 +705,42 @@ mod tests {
         let dec5 = read_pack_stream_v41(&mut std::io::Cursor::new(pack5.as_ref()), None);
         assert!(dec5.stream_error.is_none());
         assert_eq!(dec5.segments.len(), 1);
+
+        // 6. Corrupt (truncated) segment: SUMMARY must report Partial, never
+        // a plan-time Satisfied (acceptance M2; old plugins trust it).
+        {
+            let seg_file = fs::read_dir(root.join("profile"))
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .find(|p| p.extension().is_some_and(|x| x == "gz"))
+                .expect("sealed segment file");
+            let len = fs::metadata(&seg_file).unwrap().len();
+            let f = std::fs::OpenOptions::new().write(true).open(&seg_file).unwrap();
+            f.set_len(len / 2).unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        let mut pull_bad = pull_req.clone();
+        pull_bad.request_id = "f04-corrupt".into();
+        let r6 = client
+            .post(format!("{base}/v4/pull"))
+            .header("Authorization", format!("Bearer {token}"))
+            .json(&pull_bad)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r6.status(), 200);
+        let pack6 = r6.bytes().await.unwrap();
+        let dec6 = read_pack_stream_v41(&mut std::io::Cursor::new(pack6.as_ref()), None);
+        let s6 = dec6.summary.expect("summary frame");
+        assert_eq!(s6.segments_sent, 0);
+        assert_eq!(s6.ranges.len(), 1);
+        assert_eq!(s6.ranges[0].evicted_before_fetch, 1);
+        let status_dbg = format!("{:?}", s6.ranges[0].status).to_lowercase();
+        assert!(
+            status_dbg.contains("partial"),
+            "corrupt segment must downgrade SUMMARY status, got {status_dbg}"
+        );
 
         let _ = srv_handle.join();
         let _ = fs::remove_dir_all(root);

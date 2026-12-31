@@ -53,8 +53,8 @@ fn build_v4_status_inner(
     counters: &Arc<ApiCounters>,
     compact: bool,
 ) -> (Value, String) {
-    let snap = state.lock().unwrap().clone();
-    let cat = catalog.lock().unwrap().clone();
+    let snap = crate::lock_unpoisoned(&state).clone();
+    let cat = crate::lock_unpoisoned(&catalog).clone();
 
     let mut hasher = Sha256::new();
     hasher.update(serde_json::to_vec(&cat.horizons).unwrap_or_default());
@@ -185,12 +185,14 @@ pub fn handle_v4_pull(
         reply(req, 400, json!({"error":"pull_body_bound"}));
         return;
     }
-    let mut body = Vec::with_capacity(len);
-    if req.as_reader().take(32 * 1024 + 1).read_to_end(&mut body).is_err() || body.len() != len {
-        counters.errors_other.fetch_add(1, Ordering::Relaxed);
-        reply(req, 400, json!({"error":"pull_body_read"}));
-        return;
-    }
+    let body = match crate::api::read_body_bounded(req.as_reader(), 32 * 1024) {
+        Ok(b) if b.len() == len => b,
+        _ => {
+            counters.errors_other.fetch_add(1, Ordering::Relaxed);
+            reply(req, 400, json!({"error":"pull_body_read"}));
+            return;
+        }
+    };
     let pull: PullRequestV41 = match serde_json::from_slice(&body) {
         Ok(p) => p,
         Err(e) => {
@@ -204,7 +206,7 @@ pub fn handle_v4_pull(
         reply(req, 400, json!({"error": format!("pull_invalid: {e}")}));
         return;
     }
-    let snap = state.lock().unwrap().clone();
+    let snap = crate::lock_unpoisoned(&state).clone();
     let shard = snap["shard"].as_u64().unwrap_or(0) as u8;
     if pull.shard != shard {
         counters.errors_other.fetch_add(1, Ordering::Relaxed);
@@ -220,7 +222,7 @@ pub fn handle_v4_pull(
         return;
     }
 
-    let cat = catalog.lock().unwrap().clone();
+    let cat = crate::lock_unpoisoned(&catalog).clone();
     let current_boot = snap["boot_id"].as_str().unwrap_or("").to_owned();
     let manifest = V4ManifestFrame {
         schema: SCHEMA_MANIFEST_V4.into(),
@@ -481,6 +483,7 @@ struct Obc4StreamReader {
     cursor: usize,
     outcomes: Vec<RangeOutcome>,
     segments_sent: u32,
+    last_sent: Option<usize>,
     payload_bytes_sent: u64,
     frame_bytes_sent: u64,
     truncated: bool,
@@ -528,6 +531,7 @@ impl Obc4StreamReader {
             cursor: 0,
             outcomes,
             segments_sent: 0,
+            last_sent: None,
             payload_bytes_sent: 0,
             frame_bytes_sent: 0,
             truncated: false,
@@ -537,6 +541,24 @@ impl Obc4StreamReader {
             next_after_bytes: Some(StreamPhase::NextItem),
             counters,
             stream_active,
+        }
+    }
+
+    /// Continuation points after the last segment actually sent; when
+    /// nothing was sent it preserves the caller's continuation verbatim.
+    /// Never mint past a consumed-but-unsent (evicted/corrupt) item.
+    fn mint_continuation(&mut self) {
+        if let Some(idx) = self.last_sent {
+            let prev = &self.plan[idx];
+            self.continuation = Some(PullCursorV41 {
+                catalog_generation: self.catalog_generation,
+                range_index: prev.0,
+                after_id: prev.2.id.clone(),
+                newest_first: prev.1,
+                after_start_ms: Some(prev.2.start_ms),
+            });
+        } else {
+            self.continuation = self.original_continuation.clone();
         }
     }
 
@@ -569,34 +591,14 @@ impl Obc4StreamReader {
                     } else {
                         "deadline".into()
                     });
-                    if self.cursor > 0 {
-                        let prev = &self.plan[self.cursor - 1];
-                        self.continuation = Some(PullCursorV41 {
-                            catalog_generation: self.catalog_generation,
-                            range_index: prev.0,
-                            after_id: prev.2.id.clone(),
-                            newest_first: prev.1,
-                            after_start_ms: Some(prev.2.start_ms),
-                        });
-                    } else {
-                        self.continuation = self.original_continuation.clone();
-                    }
+                    self.mint_continuation();
                     self.phase = StreamPhase::EmitSummary;
                     return;
                 }
                 if self.segments_sent >= self.max_segments {
                     self.truncated = true;
                     self.truncation_reason = Some("pack_segments".into());
-                    if self.cursor > 0 {
-                        let prev = &self.plan[self.cursor - 1];
-                        self.continuation = Some(PullCursorV41 {
-                            catalog_generation: self.catalog_generation,
-                            range_index: prev.0,
-                            after_id: prev.2.id.clone(),
-                            newest_first: prev.1,
-                            after_start_ms: Some(prev.2.start_ms),
-                        });
-                    }
+                    self.mint_continuation();
                     self.phase = StreamPhase::EmitSummary;
                     return;
                 }
@@ -608,14 +610,7 @@ impl Obc4StreamReader {
                 {
                     self.truncated = true;
                     self.truncation_reason = Some("pack_bytes".into());
-                    let prev = &self.plan[self.cursor - 1];
-                    self.continuation = Some(PullCursorV41 {
-                        catalog_generation: self.catalog_generation,
-                        range_index: prev.0,
-                        after_id: prev.2.id.clone(),
-                        newest_first: prev.1,
-                        after_start_ms: Some(prev.2.start_ms),
-                    });
+                    self.mint_continuation();
                     self.phase = StreamPhase::EmitSummary;
                     return;
                 }
@@ -645,12 +640,16 @@ impl Obc4StreamReader {
                 };
                 let Ok(meta) = file.metadata() else {
                     self.outcomes[ri].evicted_before_fetch += 1;
+                    self.outcomes[ri].status = RangeStatus::Partial;
+                    self.outcomes[ri].evicted_reason = Some("segment_unreadable".into());
                     self.phase = StreamPhase::NextItem;
                     return;
                 };
                 let len = meta.len();
                 if len == 0 || len > MAX_SEGMENT_COMPRESSED_BYTES || len != entry.bytes {
                     self.outcomes[ri].evicted_before_fetch += 1;
+                    self.outcomes[ri].status = RangeStatus::Partial;
+                    self.outcomes[ri].evicted_reason = Some("corrupt_segment".into());
                     self.enqueue_error(V4ErrorFrame {
                         code: "corrupt_segment".into(),
                         message: "segment size mismatch".into(),
@@ -697,6 +696,7 @@ impl Obc4StreamReader {
                 buf.extend_from_slice(&prefix);
                 buf.extend_from_slice(&hdr_bytes);
                 self.segments_sent += 1;
+                self.last_sent = Some(self.cursor - 1);
                 self.payload_bytes_sent += len;
                 self.outcomes[ri].sent_segments += 1;
                 self.counters.segments_served.fetch_add(1, Ordering::Relaxed);
@@ -709,6 +709,24 @@ impl Obc4StreamReader {
                 });
             }
             StreamPhase::EmitSummary => {
+                // SUMMARY status must reflect what actually shipped: any
+                // range still marked Satisfied with unsent or
+                // evicted-before-fetch segments is Partial. Old plugins
+                // trust this field directly, so a plan-time Satisfied
+                // must never reach the wire unchanged after a short pack.
+                let plan_ranges: HashSet<usize> = self.plan.iter().map(|p| p.0).collect();
+                for (idx, outcome) in self.outcomes.iter_mut().enumerate() {
+                    if outcome.status == RangeStatus::Satisfied
+                        && plan_ranges.contains(&idx)
+                        && (outcome.sent_segments < outcome.matched_segments
+                            || outcome.evicted_before_fetch > 0)
+                    {
+                        outcome.status = RangeStatus::Partial;
+                        if outcome.evicted_reason.is_none() {
+                            outcome.evicted_reason = Some("segment_not_sent".into());
+                        }
+                    }
+                }
                 let summary = V4SummaryFrameV41 {
                     request_id: self.request_id.clone(),
                     shard: self.shard,

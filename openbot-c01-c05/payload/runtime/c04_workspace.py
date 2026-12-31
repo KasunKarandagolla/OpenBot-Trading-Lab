@@ -641,7 +641,8 @@ class C04Workspace:
             eff_as_of=self._eff_as_of(a.get('as_of_ms')) if explicit_as_of else (
                 max(self.effective_decision_ms, self._now_ms()) if self.clock_mode == 'live_advancing' else self.decision_ms
             )
-            cards=[dict(c) for c in CollectorV4Reader(self.collector_v4_path).summarize_window(scope=syms,lane=lane,start_ms=int(a['start_ms']),end_ms=int(a['end_ms']),cutoff_ms=eff_as_of,detail=full_detail,now_ms=eff_as_of)]
+            reader = CollectorV4Reader(self.collector_v4_path, clock_ms=self._now_ms)
+            cards=[dict(c) for c in reader.summarize_window(scope=syms,lane=lane,start_ms=int(a['start_ms']),end_ms=int(a['end_ms']),cutoff_ms=eff_as_of,detail=full_detail,now_ms=eff_as_of)]
             obs_ms=max((c.get('observation_end_ms') for c in cards if type(c.get('observation_end_ms')) is int),default=int(a['end_ms']))
             avails=[c.get('availability_ms') for c in cards if type(c.get('availability_ms')) is int]
             all_avail_known=bool(cards) and all(c.get('availability_known') is True and type(c.get('availability_ms')) is int for c in cards)
@@ -650,6 +651,8 @@ class C04Workspace:
             # decision must cover the actual local materialization of every card.
             retrieved = max((c['retrieved_ms'] for c in cards if type(c.get('retrieved_ms')) is int), default=avail_ms)
             avail_ms = max(avail_ms, retrieved)
+            advancing = not explicit_as_of and self.clock_mode == 'live_advancing'
+            retrieval_cutoff = self._now_ms() if advancing else eff_as_of
             _auth_qualities=('observed_contiguous','observed_contiguous_not_reconciled','complete','correction','verified_zero_trade')
             # Compute isolated per-symbol eligibility so one partial/unverified symbol
             # never conceals or taints another qualified symbol's metadata (F-24).
@@ -661,7 +664,7 @@ class C04Workspace:
                 c_ak=c.get('availability_known') is True and type(c.get('availability_ms')) is int
                 c_ok=c.get('status')=='evaluated' and c.get('quality') in _auth_qualities
                 c_ret=c.get('retrieved_ms') if type(c.get('retrieved_ms')) is int else c.get('availability_ms')
-                c_post=bool(c_ak and ((type(c_ret) is int and c_ret > eff_as_of) or c['availability_ms'] > eff_as_of))
+                c_post=bool(c_ak and ((type(c_ret) is int and c_ret > retrieval_cutoff) or c['availability_ms'] > eff_as_of))
                 if lane in ('profile','daily') and c_ok and c_ak and not c_post:
                     sel='eligible_authoritative'
                     if csym:
@@ -677,8 +680,7 @@ class C04Workspace:
                 c['per_symbol_eligibility']=sel
                 if csym:
                     symbol_eligibility[csym]=sel
-            all_ok=bool(cards) and all(c.get('status')=='evaluated' and c.get('quality') in _auth_qualities for c in cards)
-            is_auth=(lane in ('profile','daily') and all_ok and all_avail_known)
+            is_auth = bool(cards) and all(c['per_symbol_eligibility'] == 'eligible_authoritative' for c in cards)
             obj,entry,tinfo=self._register_live_artifact(cards,'collector_cards',lane=lane,observed_ms=obs_ms,available_ms=avail_ms,authoritative=is_auth,extra_prov={'start_ms':int(a['start_ms']),'end_ms':int(a['end_ms']),'as_of_ms':eff_as_of,'source_class':'collector_v4_wal','availability_known':all_avail_known,'symbol_eligibility':symbol_eligibility,'qualified_symbols':qualified_symbols,'tainted_symbols':tainted_symbols},allow_clock_advance=(not explicit_as_of))
             if full_detail:
                 preview=[{k:v for k,v in c.items() if k not in ('levels','cvd','proof','proof_first','proof_last')} for c in cards[:16]]

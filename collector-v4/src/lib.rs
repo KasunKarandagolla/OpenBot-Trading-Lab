@@ -548,11 +548,19 @@ impl Accumulator {
             first_id: b.first_id,
             last_id: b.last_id,
             quality: quality.into(),
-            levels: b
-                .levels
-                .into_iter()
-                .map(|(p, l)| (p, l.buy, l.sell, l.count))
-                .collect(),
+            // Coarsened bins (floored prices) cannot satisfy the legacy wire
+            // validator (exact extremes + quote conservation) and the wire
+            // format carries no bin_step_ticks per record, so a coarsened
+            // minute publishes flow totals only; profile is explicitly
+            // unavailable downstream instead of quarantining the segment.
+            levels: if b.bin_step_ticks > 1 && !b.profile_dropped {
+                Vec::new()
+            } else {
+                b.levels
+                    .into_iter()
+                    .map(|(p, l)| (p, l.buy, l.sell, l.count))
+                    .collect()
+            },
             order_tick_units: spec.order_tick_units,
             off_order_tick_count: b.off_order_tick_count,
             metadata_epoch: b.metadata_epoch,

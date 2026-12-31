@@ -35,6 +35,13 @@ const QUARANTINE_REFRESH_COOLDOWN_MS: u64 = 15 * 60_000;
 type State = Arc<Mutex<Value>>;
 type Stop = Arc<AtomicBool>;
 
+/// Lock a shared mutex recovering from poisoning: a panicking holder must
+/// never permanently wedge HTTP/seal state (acceptance fix F2.2; the value
+/// behind these locks is snapshot/status data, safe to reuse).
+pub(crate) fn lock_unpoisoned<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -52,14 +59,14 @@ fn parse_utc(v: &str) -> Result<u64> {
 }
 
 fn merge(state: &State, delta: Value) {
-    let mut s = state.lock().unwrap();
+    let mut s = crate::lock_unpoisoned(&state);
     if let (Some(dst), Some(src)) = (s.as_object_mut(), delta.as_object()) {
         dst.extend(src.clone());
     }
 }
 
 fn print_summary(state: &State) {
-    let mut v = state.lock().unwrap().clone();
+    let mut v = crate::lock_unpoisoned(&state).clone();
     if let Some(o) = v.as_object_mut() {
         o.remove("symbols");
         o.remove("sample");
@@ -106,6 +113,7 @@ fn start_http(
     token: String,
     port: u16,
     gateway: api::Gateway,
+    continuous: bool,
 ) -> Result<()> {
     let server = Server::http(("0.0.0.0", port)).map_err(|e| anyhow::anyhow!("HTTP bind: {e}"))?;
     let active_workers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -119,6 +127,22 @@ fn start_http(
                 Err(_) => break,
             };
             let url = req.url().to_owned();
+            // /v4/status is handled inline on this pop thread (like /status)
+            // so slow/trickling authenticated POST bodies occupying all four
+            // workers cannot starve sync status polling. /health and
+            // /readyz were already inline; status joins them.
+            let is_v4_status = req.method() == &tiny_http::Method::Get
+                && (url == "/v4/status" || url == "/v4/status?compact=1");
+            if is_v4_status {
+                let st = state.clone();
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    gateway.handle(req, &st);
+                }));
+                if outcome.is_err() {
+                    eprintln!("http inline handler panicked; request dropped");
+                }
+                continue;
+            }
             if url.starts_with("/v1/") || url.starts_with("/v4/") {
                 let prev = active_workers.fetch_add(1, Ordering::AcqRel);
                 if prev >= MAX_HTTP_WORKERS {
@@ -126,27 +150,48 @@ fn start_http(
                     api::reply_with_retry(req, 503, json!({"error":"http_busy"}), Some(1));
                     continue;
                 }
+                // RAII slot release: a panicking handler must not leak its
+                // worker slot (previous code decremented after handle()).
+                struct WorkerGuard(Arc<std::sync::atomic::AtomicUsize>);
+                impl Drop for WorkerGuard {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, Ordering::Release);
+                    }
+                }
                 let gw = gateway.clone();
                 let st = state.clone();
                 let aw = active_workers.clone();
                 std::thread::spawn(move || {
-                    gw.handle(req, &st);
-                    aw.fetch_sub(1, Ordering::Release);
+                    let _guard = WorkerGuard(aw);
+                    let outcome =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            gw.handle(req, &st);
+                        }));
+                    if outcome.is_err() {
+                        eprintln!("http worker panicked; slot released by guard");
+                    }
                 });
                 continue;
             }
             let (status, body) = if req.method() != &tiny_http::Method::Get {
                 (405, "{}".into())
             } else if url == "/health" || url == "/livez" {
-                let snap = state.lock().unwrap().clone();
+                let snap = crate::lock_unpoisoned(&state).clone();
                 let phase = snap["phase"].as_str().unwrap_or("unknown");
                 let halt = snap["halt_reason"].as_str();
-                let fatal = phase == "halted" || halt.is_some();
+                // Liveness only: in continuous mode the watchdog retries a
+                // halted run on this same process, so the process is alive
+                // and /readyz (not /health) signals not-ready. Probing
+                // /health as liveness must not restart-loop recoverable
+                // halts. In finite modes a halt is terminal.
+                let halted = phase == "halted" || halt.is_some();
+                let fatal = halted && !continuous;
                 let code = if fatal { 503 } else { 200 };
                 (
                     code,
                     json!({
                         "process": if fatal { "halted" } else { "alive" },
+                        "watchdog_retry": continuous && halted,
                         "phase": phase,
                         "halt_reason": halt,
                         "schema": "jackal-rust-capacity-v4",
@@ -155,7 +200,7 @@ fn start_http(
                     .to_string(),
                 )
             } else if url == "/readyz" {
-                let snap = state.lock().unwrap().clone();
+                let snap = crate::lock_unpoisoned(&state).clone();
                 let phase = snap["phase"].as_str().unwrap_or("unknown");
                 let halt = snap["halt_reason"].as_str();
                 let reported_ms = snap["reported_ms"].as_u64().unwrap_or(0);
@@ -186,7 +231,7 @@ fn start_http(
                     (429, "{}".into())
                 } else {
                     last_status = Some(Instant::now());
-                    (200, state.lock().unwrap().to_string())
+                    (200, crate::lock_unpoisoned(&state).to_string())
                 }
             } else {
                 (404, "{}".into())
@@ -388,6 +433,66 @@ fn estimate_rows_bytes(rows: &[jackal_collector::Row]) -> u64 {
         .sum()
 }
 
+/// Move pending seal jobs into the bounded channel without ever blocking
+/// the ingest runtime thread. Blocking `send` here previously froze the
+/// single-threaded tokio runtime (and the SIGTERM handler with it)
+/// whenever the seal worker fell 16 jobs behind.
+fn drain_pending_seals(
+    tx: &std::sync::mpsc::SyncSender<SealJob>,
+    pending: &mut std::collections::VecDeque<SealJob>,
+) -> Result<()> {
+    while let Some(job) = pending.pop_front() {
+        match tx.try_send(job) {
+            Ok(()) => {}
+            Err(std::sync::mpsc::TrySendError::Full(job)) => {
+                pending.push_front(job);
+                break;
+            }
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                anyhow::bail!("seal queue closed")
+            }
+        }
+    }
+    Ok(())
+}
+
+fn offer_seal(
+    tx: &std::sync::mpsc::SyncSender<SealJob>,
+    pending: &mut std::collections::VecDeque<SealJob>,
+    job: SealJob,
+) -> Result<()> {
+    if pending.is_empty() {
+        match tx.try_send(job) {
+            Ok(()) => Ok(()),
+            Err(std::sync::mpsc::TrySendError::Full(job)) => {
+                pending.push_back(job);
+                Ok(())
+            }
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                anyhow::bail!("seal queue closed")
+            }
+        }
+    } else {
+        pending.push_back(job);
+        drain_pending_seals(tx, pending)
+    }
+}
+
+fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_owned()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic".into()
+    }
+}
+
+async fn backoff_sleep(delay_s: u64, shard: usize) {
+    let jitter_ms = (now().wrapping_add((shard as u64) * 317)) % 500;
+    sleep(Duration::from_millis(delay_s * 1000 + jitter_ms)).await;
+}
+
 async fn fetch_universe(
     client: &reqwest::Client,
     rest_url: &str,
@@ -519,29 +624,44 @@ async fn run(
         let j_deg = last_journal_degraded.clone();
         let s_err = seal_err.clone();
         let handle = std::thread::spawn(move || {
+            // Record panics as seal errors instead of dropping them: without
+            // this a panic during the final flush exited cleanly Ok while
+            // silently losing the last queued minutes.
+            struct SealPanicGuard(Arc<Mutex<Option<String>>>);
+            impl Drop for SealPanicGuard {
+                fn drop(&mut self) {
+                    if std::thread::panicking() {
+                        let mut e = crate::lock_unpoisoned(&self.0);
+                        if e.is_none() {
+                            *e = Some("seal worker panicked".into());
+                        }
+                    }
+                }
+            }
+            let _panic_guard = SealPanicGuard(s_err.clone());
             let mut last_trim = Instant::now();
             while let Ok(job) = rx.recv() {
                 if !job.rows.is_empty() {
                     if let Err(e) = worker_journal.write(job.minute, &job.rows, job.stamp) {
-                        *s_err.lock().unwrap() = Some(format!("seal worker write: {e:#}"));
+                        *crate::lock_unpoisoned(&s_err) = Some(format!("seal worker write: {e:#}"));
                         break;
                     }
                 }
                 if let Err(e) = worker_journal.tick(job.stamp, job.finish) {
-                    *s_err.lock().unwrap() = Some(format!("seal worker tick: {e:#}"));
+                    *crate::lock_unpoisoned(&s_err) = Some(format!("seal worker tick: {e:#}"));
                     break;
                 }
                 worker_journal.update_pressure(memory_current_bytes(), memory_limit_bytes());
                 if last_trim.elapsed() >= Duration::from_secs(60) || job.finish {
                     if let Err(e) = worker_journal.trim(job.stamp) {
-                        *s_err.lock().unwrap() = Some(format!("seal worker trim: {e:#}"));
+                        *crate::lock_unpoisoned(&s_err) = Some(format!("seal worker trim: {e:#}"));
                         break;
                     }
                     last_trim = Instant::now();
                 }
                 let rem = q_bytes.fetch_sub(job.est_bytes.min(q_bytes.load(Ordering::Relaxed)), Ordering::Relaxed);
                 c_ref.update_queue_high_water(rem.saturating_sub(job.est_bytes));
-                *j_stat.lock().unwrap() = worker_journal.status();
+                *crate::lock_unpoisoned(&j_stat) = worker_journal.status();
                 j_deg.store(worker_journal.degraded(), Ordering::Relaxed);
             }
         });
@@ -561,10 +681,19 @@ async fn run(
     let mem_limit = memory_limit_bytes().unwrap_or(256 * MIB);
     let mem_ceiling = (mem_limit as f64 * 0.85) as u64; // <= ~217 MiB at 256 MiB limit
 
+    // Jobs that did not fit the bounded channel at seal time wait here and
+    // are retried every loop iteration; FIFO order is preserved. Their
+    // bytes are already counted in queued_bytes (16 MiB ceiling enforced
+    // at offer time as an explicit, recorded overload loss).
+    let mut pending_seals: std::collections::VecDeque<SealJob> = std::collections::VecDeque::new();
+
     let outcome: Result<()> = async {
         'outer: while now() < settings.end && !stop.load(Ordering::Relaxed) {
-            if let Some(err) = seal_err.lock().unwrap().clone() {
+            if let Some(err) = crate::lock_unpoisoned(&seal_err).clone() {
                 bail!("{err}");
+            }
+            if let Some(tx) = seal_tx.as_ref() {
+                drain_pending_seals(tx, &mut pending_seals).context("seal queue closed")?;
             }
             if settings.continuous
                 && (now() >= next_manifest_check
@@ -605,7 +734,7 @@ async fn run(
                                     let cur = queued_bytes.fetch_add(est, Ordering::Relaxed) + est;
                                     ensure!(cur <= MAX_SEAL_QUEUE_BYTES, "seal queue byte ceiling exceeded");
                                     counters.update_queue_high_water(cur);
-                                    tx.send(SealJob { minute: m, rows, stamp: now(), est_bytes: est, finish: false })
+                                    offer_seal(tx, &mut pending_seals, SealJob { minute: m, rows, stamp: now(), est_bytes: est, finish: false })
                                         .context("seal queue closed")?;
                                 }
                             }
@@ -629,7 +758,7 @@ async fn run(
                     acc.counts.reconnects += 1;
                     acc.disconnected_at(now());
                     merge(&state, json!({"phase":"reconnecting"}));
-                    sleep(Duration::from_secs(delay)).await;
+                    backoff_sleep(delay, settings.shard).await;
                     delay = (delay * 2).min(60);
                     continue 'outer;
                 }
@@ -658,7 +787,7 @@ async fn run(
                 tokio::select! {
                     biased;
                     _ = throttle_ticker.tick() => {
-                        if let Some(err) = seal_err.lock().unwrap().clone() {
+                        if let Some(err) = crate::lock_unpoisoned(&seal_err).clone() {
                             bail!("{err}");
                         }
                         let ts = now();
@@ -677,27 +806,28 @@ async fn run(
                                 j.trim(ts)?;
                                 last_trim = Instant::now();
                             }
-                            *last_journal_status.lock().unwrap() = j.status();
+                            *crate::lock_unpoisoned(&last_journal_status) = j.status();
                             last_journal_degraded.store(j.degraded(), Ordering::Relaxed);
                         } else if let Some(tx) = seal_tx.as_ref() {
+                            drain_pending_seals(tx, &mut pending_seals).context("seal queue closed")?;
                             let mut sent_any = false;
                             for (m, rows) in sealed {
                                 let est = estimate_rows_bytes(&rows);
                                 let cur = queued_bytes.fetch_add(est, Ordering::Relaxed) + est;
                                 ensure!(cur <= MAX_SEAL_QUEUE_BYTES, "seal queue byte ceiling exceeded");
                                 counters.update_queue_high_water(cur);
-                                tx.send(SealJob { minute: m, rows, stamp: ts, est_bytes: est, finish: false })
+                                offer_seal(tx, &mut pending_seals, SealJob { minute: m, rows, stamp: ts, est_bytes: est, finish: false })
                                     .context("seal queue closed")?;
                                 sent_any = true;
                             }
-                            if !sent_any {
+                            if !sent_any && pending_seals.is_empty() {
                                 let _ = tx.try_send(SealJob { minute: 0, rows: Vec::new(), stamp: ts, est_bytes: 0, finish: false });
                             }
                         }
                         if last_report.elapsed() >= Duration::from_secs(10) {
                             sample.report(
                                 &acc,
-                                last_journal_status.lock().unwrap().clone(),
+                                crate::lock_unpoisoned(&last_journal_status).clone(),
                                 last_journal_degraded.load(Ordering::Relaxed),
                                 &counters,
                                 &state,
@@ -794,9 +924,12 @@ async fn run(
                     j.write(m, &rows, ts)?;
                 }
                 j.tick(ts, true)?;
-                *last_journal_status.lock().unwrap() = j.status();
+                *crate::lock_unpoisoned(&last_journal_status) = j.status();
                 last_journal_degraded.store(j.degraded(), Ordering::Relaxed);
             } else if let Some(tx) = seal_tx.as_ref() {
+                while let Some(job) = pending_seals.pop_front() {
+                    tx.send(job)?;
+                }
                 for (m, rows) in sealed {
                     let est = estimate_rows_bytes(&rows);
                     queued_bytes.fetch_add(est, Ordering::Relaxed);
@@ -811,16 +944,21 @@ async fn run(
     };
     drop(seal_tx);
     if let Some(h) = seal_handle {
-        let _ = h.join();
+        if h.join().is_err() {
+            let mut e = crate::lock_unpoisoned(&seal_err);
+            if e.is_none() {
+                *e = Some("seal worker panicked during drain".into());
+            }
+        }
     }
-    let worker_err = seal_err.lock().unwrap().take().map(|e| anyhow::anyhow!(e));
+    let worker_err = crate::lock_unpoisoned(&seal_err).take().map(|e| anyhow::anyhow!(e));
     let final_result = outcome.and(flush).and(match worker_err {
         Some(e) => Err(e),
         None => Ok(()),
     });
     sample.report(
         &acc,
-        last_journal_status.lock().unwrap().clone(),
+        crate::lock_unpoisoned(&last_journal_status).clone(),
         last_journal_degraded.load(Ordering::Relaxed),
         &counters,
         &state,
@@ -875,11 +1013,16 @@ async fn main() -> Result<()> {
     tokio::spawn(async move {
         #[cfg(unix)]
         {
-            let mut sig = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                .expect("signal");
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => {},
-                _ = sig.recv() => {}
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                Ok(mut sig) => {
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => {},
+                        _ = sig.recv() => {}
+                    }
+                }
+                Err(_) => {
+                    let _ = tokio::signal::ctrl_c().await;
+                }
             }
         }
         #[cfg(not(unix))]
@@ -912,6 +1055,7 @@ async fn main() -> Result<()> {
             catalog.clone(),
             counters.clone(),
         ),
+        env::var("ENABLE_CONTINUOUS").as_deref() == Ok("1"),
     )?;
     if env::var("ENABLE_CONTINUOUS").as_deref() == Ok("1") {
         // Watchdog: a fatal run error (bad frame, journal IO, memory ceiling,
@@ -934,7 +1078,7 @@ async fn main() -> Result<()> {
             );
             let result = match Settings::from_env() {
                 Ok(cfg) => {
-                    run(
+                    let fut = run(
                         cfg,
                         state.clone(),
                         stop.clone(),
@@ -942,8 +1086,18 @@ async fn main() -> Result<()> {
                         focus.clone(),
                         catalog.clone(),
                         counters.clone(),
-                    )
-                    .await
+                    );
+                    // A panic in the ingest future must reach the watchdog
+                    // as a restartable halt, not unwind out of main.
+                    match futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(fut))
+                        .await
+                    {
+                        Ok(r) => r,
+                        Err(payload) => Err(anyhow::anyhow!(
+                            "collector run panicked: {}",
+                            panic_message(payload)
+                        )),
+                    }
                 }
                 Err(e) => Err(e),
             };
@@ -987,7 +1141,7 @@ async fn main() -> Result<()> {
         // Finite load-test runs keep single-run, fail-visible behaviour.
         let result = match Settings::from_env() {
             Ok(cfg) => {
-                run(
+                let fut = run(
                     cfg,
                     state.clone(),
                     stop.clone(),
@@ -995,8 +1149,16 @@ async fn main() -> Result<()> {
                     focus,
                     catalog,
                     counters,
-                )
-                .await
+                );
+                match futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(fut))
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(payload) => Err(anyhow::anyhow!(
+                        "collector run panicked: {}",
+                        panic_message(payload)
+                    )),
+                }
             }
             Err(e) => Err(e),
         };

@@ -183,6 +183,8 @@ time.sleep(30)
                 if proc.poll() is None:
                     proc.kill()
                     proc.wait(timeout=5)
+                proc.stdout.close()
+                proc.stderr.close()
 
     def test_f03_normalized_db_path_and_independent_dbs(self):
         with tempfile.TemporaryDirectory() as td:

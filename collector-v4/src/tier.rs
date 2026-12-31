@@ -194,6 +194,16 @@ impl Agg {
             .context("off_tick overflow")?;
         self.last_minute = row.minute_ms;
         self.r.observed_minutes += 1;
+        // A trading minute with no levels (profile dropped or coarsened at
+        // minute level in lib) invalidates the whole window profile: totals
+        // above are still conserved, levels would not sum to them.
+        if profile && self.r.profile_available && row.count > 0 && row.levels.is_empty() {
+            *bins = bins.saturating_sub(self.levels.len());
+            self.levels.clear();
+            self.r.profile_available = false;
+            r.quality = "partial".into();
+            return Ok(false);
+        }
         if profile && self.r.profile_available {
             let mut cur_tick = r.tick_units.max(1);
             let mut step_factor = r.bin_step_ticks.unwrap_or(1).max(1);
@@ -288,11 +298,21 @@ impl Agg {
             self.r.row.quality = "partial".into();
         }
         *bins -= self.levels.len();
-        self.r.row.levels = self
-            .levels
-            .into_iter()
-            .map(|(p, (b, s, n))| (p, b, s, n))
-            .collect();
+        if self.r.row.bin_step_ticks.unwrap_or(1) > 1 {
+            // Coarsened bins are not representable on the legacy wire
+            // (validator requires exact extremes/quote; no per-record
+            // bin_step_ticks). Publish conserved flow totals with the
+            // profile explicitly unavailable rather than quarantining
+            // the whole segment at every consumer.
+            self.r.profile_available = false;
+            self.r.row.levels = Vec::new();
+        } else {
+            self.r.row.levels = self
+                .levels
+                .into_iter()
+                .map(|(p, (b, s, n))| (p, b, s, n))
+                .collect();
+        }
         self.r
     }
 }
@@ -326,7 +346,7 @@ fn one(row: &Row) -> Record {
     Record {
         interval_ms: MINUTE,
         observed_minutes: 1,
-        profile_available: !row.verified_zero_activity,
+        profile_available: !row.verified_zero_activity && !row.levels.is_empty(),
         row: row.clone(),
         part: 0,
         expected_parts: 1,
@@ -663,7 +683,7 @@ impl TierStore {
         }
         let fragment_start = self.profile_start.unwrap();
         let focus = {
-            let mut f = self.focus.lock().unwrap();
+            let mut f = crate::lock_unpoisoned(&self.focus);
             f.retain(|_, e| e.1 > minute);
             f.clone()
         };
@@ -924,12 +944,17 @@ mod tests {
         assert!(a.add(&r, &mut bins, true).unwrap());
         assert!(bins > 0 && bins <= SYMBOL_BINS);
         let out = a.finish(&mut bins);
-        assert!(out.profile_available);
+        // Coarsened bins are wire-invalid (legacy validator requires exact
+        // extremes/quote), so the profile is explicitly unavailable and the
+        // conserved flow totals are what publish (acceptance M1 fix).
+        assert!(!out.profile_available);
         assert_eq!(out.row.quality, "partial");
         assert!(out.row.bin_step_ticks.unwrap_or(1) >= 2);
         assert_eq!(out.row.buy, r.buy);
-        assert_eq!(out.row.levels.iter().map(|l| l.1).sum::<u128>(), r.buy);
-        assert!(out.row.levels.iter().all(|l| l.0 % out.row.tick_units == 0));
+        assert_eq!(out.row.sell, r.sell);
+        assert_eq!(out.row.quote, r.quote);
+        assert_eq!(out.row.count, r.count);
+        assert!(out.row.levels.is_empty());
         // When global cap is already exhausted, profile falls back cleanly while flow survives.
         let mut a2 = Agg::new(&r, START, 15 * MINUTE, true);
         let mut full_bins = PROFILE_BINS;

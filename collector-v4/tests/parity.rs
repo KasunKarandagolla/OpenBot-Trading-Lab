@@ -164,16 +164,14 @@ fn capacity_isolation_ingest_known_levels_and_other_symbol_exact() {
     let eth = &rows[&M][1];
     assert_eq!(btc.symbol, "BTCUSDT");
     assert_eq!(btc.quality, "partial");
-    assert!(btc.levels.len() <= 4 && !btc.levels.is_empty());
+    // Coarsened minute: bins are not wire-representable, so levels publish
+    // empty (profile unavailable downstream) while totals stay conserved.
+    assert!(btc.levels.is_empty());
     assert_eq!(btc.bin_step_ticks, Some(2));
     assert_eq!(btc.count, 7); // F-07: ALL 7 trades (ids 2..=8) conserved
     assert_eq!(btc.buy, 875);
     assert_eq!(btc.high, 10005); // F-07: true extreme preserved
     assert_eq!(btc.low, 10000);
-    // Included-subset conservation: level sums equal row totals exactly.
-    assert_eq!(btc.levels.iter().map(|l| l.1).sum::<u128>(), btc.buy);
-    assert_eq!(btc.levels.iter().map(|l| l.2).sum::<u128>(), btc.sell);
-    assert_eq!(btc.levels.iter().map(|l| l.3).sum::<u64>(), btc.count);
     assert_eq!(eth.symbol, "ETHUSDT");
     assert_eq!(eth.quality, "observed_contiguous");
     assert_eq!(eth.count, 3);
@@ -233,10 +231,10 @@ fn capacity_isolation_at_production_cap_5000() {
     let btc = &rows[&M][0];
     let eth = &rows[&M][1];
     assert_eq!(btc.quality, "partial");
-    assert!(btc.levels.len() <= 5000 && !btc.levels.is_empty());
+    // Coarsened at production cap: no wire levels, totals conserved.
+    assert!(btc.levels.is_empty());
     assert!(btc.bin_step_ticks.unwrap_or(1) >= 2);
     assert_eq!(btc.count, 5101);
-    assert_eq!(btc.levels.iter().map(|l| l.3).sum::<u64>(), btc.count);
     assert_eq!(eth.quality, "observed_contiguous");
     assert_eq!(eth.count, eth_id - 1); // priming trade was in the previous minute
     assert_eq!(a.counts.capacity_exceeded, 1);

@@ -25,6 +25,13 @@ tiny_http = "=0.12.0"
 tokio = { version = "=1.48.0", features = ["macros", "rt", "time", "signal", "net"] }
 tokio-tungstenite = { version = "=0.28.0", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 
+# Vendored tiny_http 0.12.0 with Jackal hardening: bounded connection
+# thread pool (8), per-socket read/write timeouts, absolute header deadline
+# and header-line bound. See vendor/tiny_http/src/{lib,client}.rs and
+# util/task_pool.rs. Upstream exposes no hooks for any of these.
+[patch.crates-io]
+tiny_http = { path = "vendor/tiny_http" }
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

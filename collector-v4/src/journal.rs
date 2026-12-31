@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashSet},
     fs::{self, File, OpenOptions},
-    io::{self, BufWriter, Write},
+    io::{self, BufWriter, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::Arc,
     time::Instant,
@@ -327,6 +327,21 @@ impl Journal {
                 }
             }
         }
+        // Sibling part counts per (window, revision) so a segment missing its
+        // sidecar record (crash window / pre-sidecar segments) derives
+        // expected_parts from the directory instead of fabricating part+1.
+        let mut sibling_parts: std::collections::HashMap<(u64, u16), u32> =
+            std::collections::HashMap::new();
+        for e in fs::read_dir(&root)? {
+            let e = e?;
+            if let Some(name_str) = e.file_name().to_str() {
+                if let Some(parsed) = parse_segment_id(name_str) {
+                    *sibling_parts
+                        .entry((parsed.start_ms, parsed.revision))
+                        .or_insert(0) += 1;
+                }
+            }
+        }
         for e in fs::read_dir(&root)? {
             let e = e?;
             let name = e.file_name();
@@ -358,6 +373,10 @@ impl Journal {
                     .map(|d| d.as_millis() as u64)
                     .unwrap_or(end_ms);
                 let sc = sidecar_map.get(name_str);
+                let derived_parts = sibling_parts
+                    .get(&(parsed.start_ms, parsed.revision))
+                    .copied()
+                    .unwrap_or(1);
                 let entry = CatalogEntry {
                     id: name_str.to_owned(),
                     lane: lane.clone(),
@@ -365,7 +384,10 @@ impl Journal {
                     start_ms: parsed.start_ms,
                     end_ms,
                     part: parsed.part,
-                    expected_parts: sc.map(|r| r.expected_parts).unwrap_or(parsed.part + 1).max(parsed.part + 1),
+                    expected_parts: sc
+                        .map(|r| r.expected_parts)
+                        .unwrap_or(derived_parts.min(u16::MAX as u32) as u16)
+                        .max(parsed.part + 1),
                     revision: parsed.revision,
                     seq: parsed.seq,
                     sha256: parsed.sha256,
@@ -690,8 +712,6 @@ impl Journal {
             };
             let committed = self.root.join(&id);
             ensure!(!committed.exists(), "segment digest conflict");
-            fs::rename(&temp, &committed)?;
-            sync_dir(&self.root)?;
 
             let entry = CatalogEntry {
                 id: id.clone(),
@@ -714,7 +734,13 @@ impl Journal {
                 supersedes_sha256: meta.supersedes_sha256.clone(),
                 bin_step_ticks: meta.bin_step_ticks,
             };
+            // Sidecar first, then rename + dir sync: a crash between append
+            // and rename leaves a harmless stale record (scan is
+            // directory-driven), while the reverse order could leave a
+            // durable segment whose metadata is fabricated on restart.
             self.append_index_record(&entry)?;
+            fs::rename(&temp, &committed)?;
+            sync_dir(&self.root)?;
             self.rescan_unmanaged()?;
             self.index.insert((minute, id), entry.clone());
             self.stats.written = seq;
@@ -755,7 +781,22 @@ impl Journal {
         let mut f = OpenOptions::new()
             .create(true)
             .append(true)
+            .read(true)
             .open(self.root.join(INDEX_FILE))?;
+        // Repair a torn tail (crash mid-append): if the file does not end
+        // with a newline, start this record on its own line instead of
+        // merging it into the corrupt line where it would also be lost.
+        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        if len > 0 {
+            let mut last = [0u8; 1];
+            let torn = f.seek(SeekFrom::End(-1)).is_ok()
+                && f.read(&mut last).unwrap_or(0) == 1
+                && last[0] != b'\n';
+            if torn {
+                f.seek(SeekFrom::End(0))?;
+                f.write_all(b"\n")?;
+            }
+        }
         serde_json::to_writer(&mut f, &rec)?;
         f.write_all(b"\n")?;
         f.sync_all()?;
@@ -1227,6 +1268,124 @@ mod tests {
         assert!(recovered.has_off_tick_prices);
         assert_eq!(recovered.supersedes_sha256.as_deref(), Some("a".repeat(64).as_str()));
         assert_eq!(recovered.bin_step_ticks, Some(4));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn sidecar_append_repairs_torn_tail_and_missing_index_derives_parts() {
+        let root = root_for("sidecar-repair");
+        let m = 1_800_000_000_000u64;
+        let m2 = m + 900_000;
+        let mut ids = Vec::new();
+        {
+            let mut j = Journal::new_with_lane(
+                root.clone(),
+                "profile".into(),
+                900_000,
+                "3".repeat(32),
+                64 * 1024 * 1024,
+                0,
+                86_400_000,
+            )
+            .unwrap();
+            for part in [0u16, 1u16] {
+                let rows = vec![fixture_row(part as usize, m, 1)];
+                let meta = CommitMeta {
+                    end_ms: m + 900_000,
+                    part,
+                    expected_parts: 2,
+                    revision: 0,
+                    row_count: 1,
+                    metadata_epoch: 5,
+                    quality: QualityStatus::Partial,
+                    has_off_tick_prices: false,
+                    use_v4_name: true,
+                    supersedes_sha256: None,
+                    bin_step_ticks: None,
+                };
+                ids.push(
+                    j.write_records_with_meta(m, &rows, 1, m + 905_000, meta)
+                        .unwrap()
+                        .id,
+                );
+            }
+        }
+        // Torn tail from a crash mid-append (no trailing newline).
+        {
+            let mut f = OpenOptions::new()
+                .append(true)
+                .open(root.join(INDEX_FILE))
+                .unwrap();
+            f.write_all(b"{\"id\":\"torn").unwrap();
+        }
+        // Next append must repair the tail so its own record survives.
+        let third_id = {
+            let mut j = Journal::new_with_lane(
+                root.clone(),
+                "profile".into(),
+                900_000,
+                "4".repeat(32),
+                64 * 1024 * 1024,
+                0,
+                86_400_000,
+            )
+            .unwrap();
+            let rows = vec![fixture_row(0, m2, 1)];
+            let meta = CommitMeta {
+                end_ms: m2 + 900_000,
+                part: 0,
+                expected_parts: 1,
+                revision: 0,
+                row_count: 1,
+                metadata_epoch: 9,
+                quality: QualityStatus::Partial,
+                has_off_tick_prices: false,
+                use_v4_name: true,
+                supersedes_sha256: None,
+                bin_step_ticks: None,
+            };
+            j.write_records_with_meta(m2, &rows, 1, m2 + 905_000, meta)
+                .unwrap()
+                .id
+        };
+        {
+            let j = Journal::new_with_lane(
+                root.clone(),
+                "profile".into(),
+                900_000,
+                "5".repeat(32),
+                64 * 1024 * 1024,
+                0,
+                86_400_000,
+            )
+            .unwrap();
+            let third = j
+                .entry_by_id(&third_id)
+                .expect("record appended after torn tail must survive");
+            assert_eq!(third.metadata_epoch, 9);
+            assert_eq!(third.row_count, 1);
+        }
+        // Missing sidecar entirely: expected_parts derives from sibling
+        // files on disk (2 for the multipart window), never fabricated.
+        fs::remove_file(root.join(INDEX_FILE)).unwrap();
+        let j = Journal::new_with_lane(
+            root.clone(),
+            "profile".into(),
+            900_000,
+            "6".repeat(32),
+            64 * 1024 * 1024,
+            0,
+            86_400_000,
+        )
+        .unwrap();
+        for id in &ids {
+            assert_eq!(
+                j.entry_by_id(id).expect("segment").expected_parts,
+                2,
+                "multipart expected_parts must come from sibling count"
+            );
+        }
+        assert_eq!(j.entry_by_id(&third_id).expect("segment").expected_parts, 1);
         let _ = fs::remove_dir_all(root);
     }
 }

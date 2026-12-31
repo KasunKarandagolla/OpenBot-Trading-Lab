@@ -263,12 +263,14 @@ class C04LiveEvidenceTests(unittest.TestCase):
                         'start_ms': card['start_ms'], 'end_ms': card['end_ms']})
                 if mode == 'live_advancing':
                     self.assertEqual(ws.decision_ms, card['retrieved_ms'])
+                    self.assertEqual(result['symbol_eligibility']['BTCUSDT'], 'eligible_authoritative')
                     facts = ws.dispatch('live_v4_primitives', {'op': 'window_facts', 'handle_id': result['handle'], 'symbol': 'BTCUSDT'})
                     self.assertEqual(facts['status'], 'ok')
                     self.assertTrue(facts['derived_lineage']['eligible_at_decision'])
                 else:
                     self.assertEqual(ws.decision_ms, DECISION)
                     self.assertEqual(result['eligibility'], 'post_decision_unavailable')
+                    self.assertEqual(result['symbol_eligibility']['BTCUSDT'], 'post_decision_unavailable')
 
     def test_c03_positioning_freshness_evaluates_relative_to_as_of_ms(self):
         with tempfile.TemporaryDirectory() as td:
