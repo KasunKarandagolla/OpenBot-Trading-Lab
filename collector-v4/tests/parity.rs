@@ -479,22 +479,29 @@ fn diagnostic_is_bounded_and_quarantine_does_not_hide_wrong_market() {
 #[test]
 fn source_time_preserves_late_queued_trades_before_sealing() {
     let mut collector = Accumulator::new(vec![spec("BTCUSDT")], 100, 100).unwrap();
-    collector.connected(M - 1);
+    collector.connected(M - 60_000);
     collector
-        .ingest(&event(1, M + 58_000, "100", "1", false, "BTCUSDT"), M + 58_050)
+        .ingest(&event(1, M - 1_000, "100", "1", false, "BTCUSDT"), M - 950)
         .unwrap();
+    collector
+        .ingest(&event(2, M + 58_000, "100", "1", false, "BTCUSDT"), M + 58_050)
+        .unwrap();
+    let preceding = collector.seal_at_source_time(M + 58_050, M + 58_000, false);
+    assert_eq!(preceding[&(M - 60_000)][0].quality, "partial");
 
     let held = collector.seal_at_source_time(M + 68_000, M + 58_000, false);
     assert!(held.is_empty(), "the wall clock must not overtake queued exchange data");
     collector
-        .ingest(&event(2, M + 59_999, "101", "2", true, "BTCUSDT"), M + 68_100)
+        .ingest(&event(3, M + 59_999, "101", "2", true, "BTCUSDT"), M + 68_100)
         .unwrap();
     collector
-        .ingest(&event(3, M + 65_000, "102", "1", false, "BTCUSDT"), M + 68_200)
+        .ingest(&event(4, M + 65_000, "102", "1", false, "BTCUSDT"), M + 68_200)
         .unwrap();
 
     let sealed = collector.seal_at_source_time(M + 68_200, M + 65_000, false);
     assert_eq!(sealed[&M][0].count, 2);
     assert_eq!(sealed[&M][0].quality, "observed_contiguous");
     assert_eq!(collector.counts.late_after_seal, 0);
+    let unfinished = collector.seal_at_source_time(M + 180_000, M + 65_000, true);
+    assert_eq!(unfinished[&(M + 60_000)][0].quality, "partial");
 }

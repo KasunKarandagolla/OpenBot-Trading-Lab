@@ -731,10 +731,6 @@ impl TierStore {
         Ok(())
     }
 
-    pub fn tick(&mut self, stamp: u64, finish: bool) -> Result<()> {
-        self.tick_at_source_time(stamp, stamp, finish)
-    }
-
     pub fn tick_at_source_time(&mut self, stamp: u64, source_ms: u64, finish: bool) -> Result<()> {
         let closed = stamp.min(source_ms).saturating_sub(5_000);
         if self.flow_start.is_some_and(|m| finish || closed >= m + 5 * MINUTE) {
@@ -1145,7 +1141,8 @@ mod tests {
         // Clean 15m window clears recent_profile_drops while keeping lifetime profile_drops == 1
         let r = fixture("BTCUSDT", START, 1, 5);
         store.write(START, &[r], START + 65_000).unwrap();
-        store.tick(START + 15 * MINUTE + 10_000, false).unwrap();
+        let stamp = START + 15 * MINUTE + 10_000;
+        store.tick_at_source_time(stamp, stamp, false).unwrap();
         assert_eq!(store.profile_drops, 1);
         assert_eq!(store.recent_profile_drops, 0);
         // 3 clean pressure ticks recover Degraded -> Recovery -> Normal
