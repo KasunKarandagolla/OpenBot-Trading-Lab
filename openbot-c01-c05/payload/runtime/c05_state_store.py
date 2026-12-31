@@ -921,6 +921,24 @@ class C05StateStore:
             return nxt
 
     # --- Transactional handover intake + plan persistence ---
+    @staticmethod
+    def _risk_clusters(plan, primary):
+        clusters = plan.get('cluster_ids')
+        return {cluster for cluster in [primary, *(clusters if isinstance(clusters, list) else [])]
+                if isinstance(cluster, str) and cluster}
+
+    def _active_risk_by_cluster(self, conn, *, exclude_plan_id=None):
+        rows = conn.execute(
+            "SELECT r.plan_id, r.cluster_id, r.reserved_risk_usd, p.plan_json "
+            "FROM portfolio_reservations r JOIN plans p ON p.plan_id=r.plan_id WHERE r.status='ACTIVE'"
+        )
+        totals = {}
+        for row in rows:
+            if row['plan_id'] != exclude_plan_id:
+                for cluster in self._risk_clusters(json.loads(row['plan_json']), row['cluster_id']):
+                    totals[cluster] = totals.get(cluster, 0.0) + float(row['reserved_risk_usd'])
+        return totals
+
     def commit_handover_plans(
         self,
         *,
@@ -940,8 +958,11 @@ class C05StateStore:
         with self._tx() as conn:
             fence_rid = None
             fence_now = now
+            deadlines = []
             if isinstance(pre_commit_fence, dict):
-                fence_now = int(pre_commit_fence.get('fence_now_ms') if pre_commit_fence.get('fence_now_ms') is not None else now)
+                persistence_time = pre_commit_fence.get('persistence_time', _now_ms)
+                fence_now = int(persistence_time())
+                now = fence_now
                 fence_rid = pre_commit_fence.get('request_id')
                 exp_epoch = pre_commit_fence.get('expected_claim_epoch')
                 exp_claimant = pre_commit_fence.get('expected_claimant')
@@ -960,10 +981,10 @@ class C05StateStore:
                             return {'status': 'fenced_rejected', 'reason': 'stale_claim:stale_claim_rejected', 'claim_valid': False, 'execution_authorized': False}
                         if exp_claimant is not None and hreq.get('claimant') and hreq['claimant'] != str(exp_claimant):
                             return {'status': 'fenced_rejected', 'reason': 'stale_claim:claimant_mismatch_rejected', 'claim_valid': False, 'execution_authorized': False}
-                        if hreq.get('claim_expires_ms') is not None and fence_now > int(hreq['claim_expires_ms']):
-                            return {'status': 'fenced_rejected', 'reason': 'stale_claim:claim_expired', 'claim_valid': False, 'execution_authorized': False}
-                    if hreq.get('deadline_ms') is not None and fence_now > int(hreq['deadline_ms']):
-                        return {'status': 'fenced_rejected', 'reason': 'refresh_request_deadline_expired', 'claim_valid': True, 'execution_authorized': False}
+                        if hreq.get('claim_expires_ms') is not None:
+                            deadlines.append((int(hreq['claim_expires_ms']) + 1, 'stale_claim:claim_expired', False))
+                    if hreq.get('deadline_ms') is not None:
+                        deadlines.append((int(hreq['deadline_ms']) + 1, 'refresh_request_deadline_expired', True))
                 f_pid = pre_commit_fence.get('plan_id')
                 if f_pid:
                     prow = conn.execute('SELECT * FROM plans WHERE plan_id=?', (f_pid,)).fetchone()
@@ -978,30 +999,31 @@ class C05StateStore:
                     p_obj = json.loads(prow['plan_json']) if prow['plan_json'] else {}
                     p_clocks = p_obj.get('clocks') or {}
                     e_exp = p_clocks.get('entry_expiry_ts')
-                    if type(e_exp) is int and fence_now >= e_exp:
-                        return {'status': 'fenced_rejected', 'reason': 'plan_expired_at_persist', 'claim_valid': True, 'execution_authorized': False}
+                    if type(e_exp) is int:
+                        deadlines.append((e_exp, 'plan_expired_at_persist', True))
                     r_dl = p_clocks.get('reassessment_deadline_ts')
-                    if type(r_dl) is int and fence_now >= r_dl:
-                        return {'status': 'fenced_rejected', 'reason': 'reassessment_deadline_expired_at_persist', 'claim_valid': True, 'execution_authorized': False}
+                    if type(r_dl) is int:
+                        deadlines.append((r_dl, 'reassessment_deadline_expired_at_persist', True))
+                for deadline, reason, claim_valid in deadlines:
+                    if fence_now >= deadline:
+                        return {'status': 'fenced_rejected', 'reason': reason, 'claim_valid': claim_valid, 'execution_authorized': False}
                 max_port = pre_commit_fence.get('max_portfolio_risk_usd')
                 max_cl = pre_commit_fence.get('max_cluster_risk_usd')
                 if max_port is not None or max_cl is not None:
-                    rrows = conn.execute("SELECT cluster_id, reserved_risk_usd FROM portfolio_reservations WHERE status='ACTIVE'").fetchall()
-                    act_port = sum(float(r['reserved_risk_usd'] or 0.0) for r in rrows)
-                    act_cl_map: Dict[str, float] = {}
-                    for r in rrows:
-                        cid = r['cluster_id']
-                        if cid:
-                            act_cl_map[cid] = act_cl_map.get(cid, 0.0) + float(r['reserved_risk_usd'] or 0.0)
+                    act_port = float(conn.execute(
+                        "SELECT COALESCE(SUM(reserved_risk_usd),0) FROM portfolio_reservations WHERE status='ACTIVE'"
+                    ).fetchone()[0])
+                    act_cl_map = self._active_risk_by_cluster(conn) if max_cl is not None else {}
                     for inc_p in plans:
                         if not isinstance(inc_p, dict) or inc_p.get('disposition') != 'prepare':
                             continue
                         inc_risk = float((inc_p.get('sizing_and_costs') or {}).get('max_dollar_risk_usd') or 0.0)
                         if max_port is not None and (act_port + inc_risk) > float(max_port) + 1e-6:
                             return {'status': 'fenced_rejected', 'reason': 'portfolio_capacity_exhausted_at_persist', 'claim_valid': True, 'execution_authorized': False}
-                        cids = inc_p.get('cluster_ids')
-                        cid = (cids[0] if isinstance(cids, list) and cids else None) or inc_p.get('cluster_id')
-                        if cid and max_cl is not None and (act_cl_map.get(cid, 0.0) + inc_risk) > float(max_cl) + 1e-6:
+                        clusters = self._risk_clusters(inc_p, inc_p.get('cluster_id'))
+                        if max_cl is not None and any(
+                            act_cl_map.get(cluster, 0.0) + inc_risk > float(max_cl) + 1e-6 for cluster in clusters
+                        ):
                             return {'status': 'fenced_rejected', 'reason': 'cluster_capacity_exhausted_at_persist', 'claim_valid': True, 'execution_authorized': False}
             existing = conn.execute('SELECT status, plan_ids_json FROM handover_intake WHERE bundle_id=?', (bundle_id,)).fetchone()
             if existing is not None and existing['status'] == 'CONSUMED':
@@ -1011,6 +1033,8 @@ class C05StateStore:
                     'plan_ids': json.loads(existing['plan_ids_json']),
                     'execution_authorized': False,
                 }
+            if deadlines:
+                conn.execute('SAVEPOINT refresh_persistence')
             reg_rev = int(conn.execute('SELECT COALESCE(MAX(regime_revision), 0) FROM market_bulletins').fetchone()[0])
             crev_row = conn.execute('SELECT value_json FROM runtime_meta WHERE key=?', ('cluster_revisions',)).fetchone()
             crevs = json.loads(crev_row['value_json']) if crev_row else {}
@@ -1195,6 +1219,16 @@ class C05StateStore:
                     "UPDATE host_requests SET status='completed', response_json=?, completed_ms=?, apply_outcome='updated_shadow_plan', error=NULL WHERE request_id=?",
                     (_dumps({'status': 'updated_shadow_plan', 'bundle_id': bundle_id, 'plan_ids': persisted_ids}), fence_now, fence_rid),
                 )
+            if deadlines:
+                # Reconciliation may perform multiple writes. Discard the whole
+                # handover if a deadline passed before it could become durable.
+                final_now = int(persistence_time())
+                for deadline, reason, claim_valid in deadlines:
+                    if final_now >= deadline:
+                        conn.execute('ROLLBACK TO SAVEPOINT refresh_persistence')
+                        conn.execute('RELEASE SAVEPOINT refresh_persistence')
+                        return {'status': 'fenced_rejected', 'reason': reason, 'claim_valid': claim_valid, 'execution_authorized': False}
+                conn.execute('RELEASE SAVEPOINT refresh_persistence')
             return {
                 'status': 'consumed',
                 'bundle_id': bundle_id,
@@ -1669,8 +1703,11 @@ class C05StateStore:
                 if (active_res is not None and open_pos is None and new_max_risk > 0.0)
                 else (float(active_res['reserved_risk_usd']) if active_res is not None else 0.0)
             )
+            old_clusters = self._risk_clusters(json.loads(row['plan_json']), row['cluster_id'])
+            new_clusters = self._risk_clusters(plan_obj, new_cluster)
             if active_res is not None and (
                 new_cluster != active_res['cluster_id']
+                or new_clusters != old_clusters
                 or new_cg != active_res['conflict_group']
                 or abs(target_res_risk - float(active_res['reserved_risk_usd'])) > 1e-6
             ):
@@ -1683,17 +1720,12 @@ class C05StateStore:
                         raise RiskInvariantError(
                             f'revised conflict_group {new_cg!r} already occupied by active plan {cg_hit["plan_id"]}'
                         )
-                if new_cluster and max_cluster_risk_usd is not None and new_cluster != active_res['cluster_id']:
-                    cl_used = float(conn.execute(
-                        "SELECT COALESCE(SUM(reserved_risk_usd), 0.0) FROM portfolio_reservations "
-                        "WHERE cluster_id=? AND status='ACTIVE' AND plan_id!=?",
-                        (new_cluster, plan_id),
-                    ).fetchone()[0])
-                    if cl_used + target_res_risk > float(max_cluster_risk_usd) + 1e-6:
-                        raise RiskInvariantError(
-                            f'revised cluster {new_cluster!r} exceeds capacity: '
-                            f'{round(cl_used + target_res_risk, 6)} > {max_cluster_risk_usd}'
-                        )
+                added_clusters = new_clusters - old_clusters
+                if added_clusters and max_cluster_risk_usd is not None:
+                    active_by_cluster = self._active_risk_by_cluster(conn, exclude_plan_id=plan_id)
+                    for cluster in sorted(added_clusters):
+                        if active_by_cluster.get(cluster, 0.0) + target_res_risk > max_cluster_risk_usd + 1e-6:
+                            raise RiskInvariantError(f'revised cluster {cluster!r} exceeds capacity')
                 conn.execute(
                     "UPDATE portfolio_reservations SET cluster_id=?, conflict_group=?, reserved_risk_usd=?, updated_ms=? WHERE plan_id=? AND status='ACTIVE'",
                     (new_cluster, new_cg, target_res_risk, now, plan_id),
@@ -1971,15 +2003,14 @@ class C05StateStore:
                         raise RiskInvariantError(
                             f'fork conflict_group {child_conflict!r} already active on plan {conf_hit["plan_id"]}'
                         )
-                if active_res is not None and max_cluster_risk_usd is not None and child_cluster and child_cluster != parent['cluster_id']:
-                    cl_used = float(conn.execute(
-                        "SELECT COALESCE(SUM(reserved_risk_usd),0.0) FROM portfolio_reservations WHERE status='ACTIVE' AND cluster_id=? AND plan_id!=?",
-                        (child_cluster, parent_plan_id),
-                    ).fetchone()[0])
-                    if cl_used + float(active_res['reserved_risk_usd']) > float(max_cluster_risk_usd) + 1e-6:
-                        raise RiskInvariantError(
-                            f'fork cluster_id {child_cluster!r} risk cap exceeded: {cl_used + float(active_res["reserved_risk_usd"])} > {max_cluster_risk_usd}'
-                        )
+                added_clusters = self._risk_clusters(new_plan, child_cluster) - self._risk_clusters(
+                    json.loads(parent['plan_json']), parent['cluster_id'],
+                )
+                if active_res is not None and max_cluster_risk_usd is not None and added_clusters:
+                    active_by_cluster = self._active_risk_by_cluster(conn, exclude_plan_id=parent_plan_id)
+                    for cluster in sorted(added_clusters):
+                        if active_by_cluster.get(cluster, 0.0) + float(active_res['reserved_risk_usd']) > max_cluster_risk_usd + 1e-6:
+                            raise RiskInvariantError(f'fork cluster_id {cluster!r} risk cap exceeded')
             child_state = 'SIM_POSITION_OPEN' if open_pos is not None else 'ARMED'
             child_obj = copy.deepcopy(new_plan)
             child_obj['plan_id'] = child_id
@@ -2147,7 +2178,7 @@ class C05StateStore:
             rows = conn.execute(
                 """
                 SELECT r.plan_id, r.cluster_id, r.conflict_group, r.reserved_risk_usd,
-                       p.state AS plan_state,
+                       p.state AS plan_state, p.plan_json,
                        EXISTS(
                            SELECT 1 FROM positions pos
                            WHERE pos.plan_id = r.plan_id AND pos.status = 'OPEN'
@@ -2170,8 +2201,7 @@ class C05StateStore:
                 committed_total = round(committed_total + amt, 6)
             else:
                 working_order_total = round(working_order_total + amt, 6)
-            cid = r['cluster_id']
-            if cid:
+            for cid in sorted(self._risk_clusters(json.loads(r['plan_json'] or '{}'), r['cluster_id'])):
                 c_ent = by_cluster.setdefault(cid, {'active': 0.0, 'committed': 0.0, 'working': 0.0})
                 c_ent['active'] = round(c_ent['active'] + amt, 6)
                 if is_committed:
@@ -2360,13 +2390,13 @@ class C05StateStore:
             tot_risk = float(conn.execute("SELECT COALESCE(SUM(reserved_risk_usd),0.0) FROM portfolio_reservations WHERE status='ACTIVE'").fetchone()[0])
             if tot_risk + risk_usd > max_portfolio_risk_usd + 1e-6:
                 return {'reserved': False, 'reason': 'portfolio_risk_cap_exceeded', 'active_risk_usd': tot_risk, 'max_portfolio_risk_usd': max_portfolio_risk_usd}
-            if max_cluster_risk_usd is not None and plan['cluster_id']:
-                cl_risk = float(conn.execute(
-                    "SELECT COALESCE(SUM(reserved_risk_usd),0.0) FROM portfolio_reservations WHERE status='ACTIVE' AND cluster_id=?",
-                    (plan['cluster_id'],),
-                ).fetchone()[0])
-                if cl_risk + risk_usd > max_cluster_risk_usd + 1e-6:
-                    return {'reserved': False, 'reason': 'cluster_risk_cap_exceeded', 'cluster_id': plan['cluster_id'], 'active_cluster_risk_usd': cl_risk}
+            clusters = self._risk_clusters(json.loads(plan['plan_json']), plan['cluster_id'])
+            if max_cluster_risk_usd is not None and clusters:
+                active_by_cluster = self._active_risk_by_cluster(conn)
+                for cluster in sorted(clusters):
+                    used = active_by_cluster.get(cluster, 0.0)
+                    if used + risk_usd > max_cluster_risk_usd + 1e-6:
+                        return {'reserved': False, 'reason': 'cluster_risk_cap_exceeded', 'cluster_id': cluster, 'active_cluster_risk_usd': used}
             conn.execute(
                 """
                 INSERT INTO portfolio_reservations (

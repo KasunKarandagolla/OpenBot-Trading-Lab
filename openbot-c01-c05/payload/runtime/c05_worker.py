@@ -3257,6 +3257,7 @@ class C05WorkerLoop:
                 claimant=claimant_arg or req.get('claimant'),
                 now_ms=eff_now,
                 trusted_internal_override=trusted_internal_override,
+                live_clock=live_clock,
             )
 
         raise C05StateError(f'unhandled request kind: {kind}')
@@ -3378,7 +3379,7 @@ class C05WorkerLoop:
                     'request_id': rid, 'kind': kind,
                     'outcome': sub.get('application_outcome') or sub.get('status'),
                     'status': sub.get('status'),
-                    'applied': bool(sub.get('applied', sub.get('status') == 'committed')),
+                    'applied': bool(sub.get('applied', sub.get('status') in ('committed', 'updated_shadow_plan'))),
                     'rejection_reasons': sub.get('rejection_reasons'),
                     'freshness_diagnostics': sub.get('freshness_diagnostics'),
                 })
@@ -3586,7 +3587,9 @@ class C05WorkerLoop:
         claimant: Optional[str],
         now_ms: int,
         trusted_internal_override: bool = False,
+        live_clock: bool = False,
     ) -> Dict[str, Any]:
+        started = time.monotonic()
         rid = req['request_id']
         pid = req.get('plan_id')
         post_chk = self._validate_post_refresh_state(
@@ -3607,7 +3610,18 @@ class C05WorkerLoop:
             return {'request_id': rid, 'plan_id': pid, 'status': 'rejected', 'reason': reason_r, 'execution_authorized': False}
 
         handover = post_chk['handover']
-        if not callable(self.compiler_fn):
+        compiler_fn = self.compiler_fn
+        if not callable(compiler_fn) and isinstance(out.get('plans'), list):
+            proposals = out['plans']
+
+            def compiler_fn(batch):
+                opportunity_ids = {item['opportunity_id'] for item in batch['opportunities']}
+                return [
+                    plan for plan in proposals
+                    if isinstance(plan, dict) and plan.get('opportunity_id') in opportunity_ids
+                ]
+
+        if not callable(compiler_fn):
             try:
                 self.runtime.store.complete_host_request(
                     rid, response={'status': 'rejected', 'reason': 'missing_compiler_fn'}, expected_claim_epoch=claim_epoch, ts_ms=now_ms,
@@ -3619,9 +3633,15 @@ class C05WorkerLoop:
             return {'request_id': rid, 'plan_id': pid, 'status': 'rejected', 'reason': 'missing_compiler_fn', 'execution_authorized': False}
 
         pkt = req.get('packet') or {}
-        t_comp0 = time.monotonic()
         persist_now_fn = getattr(self, 'persist_now_fn', None)
-        fence_now = int(persist_now_fn(now_ms)) if callable(persist_now_fn) else now_ms
+
+        def persistence_time() -> int:
+            if callable(persist_now_fn):
+                return int(persist_now_fn(now_ms))
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+            advancing_ms = now_ms + elapsed_ms
+            return max(advancing_ms, store_mod._now_ms()) if live_clock else advancing_ms
+
         cap_cfg = self.runtime.portfolio.risk_capacity_summary() if self.runtime.portfolio is not None else {}
         fence = {
             'request_id': rid,
@@ -3631,22 +3651,14 @@ class C05WorkerLoop:
             'plan_id': pid,
             'expected_state': 'MONITOR_ONLY',
             'expected_plan_revision': int(pkt.get('plan_revision') or 0),
-            'fence_now_ms': fence_now,
+            'fence_now_ms': persistence_time(),
+            'persistence_time': persistence_time,
             'max_portfolio_risk_usd': cap_cfg.get('max_portfolio_risk_usd'),
             'max_cluster_risk_usd': cap_cfg.get('max_cluster_risk_usd'),
         }
-        def _fenced_compiler(batch):
-            out_plans = self.compiler_fn(batch)
-            if callable(persist_now_fn):
-                fence['fence_now_ms'] = int(persist_now_fn(now_ms))
-            else:
-                elapsed_ms = max(0, int((time.monotonic() - t_comp0) * 1000))
-                fence['fence_now_ms'] = max(now_ms, now_ms + elapsed_ms)
-            return out_plans
-
         ing = self.runtime.ingest_handover(
             handover,
-            compiler_fn=_fenced_compiler,
+            compiler_fn=compiler_fn,
             c05_decision_ms=max(now_ms, int(handover.get('decision_ms') or now_ms)),
             ts_ms=fence['fence_now_ms'],
             pre_commit_fence=fence,
@@ -3656,7 +3668,7 @@ class C05WorkerLoop:
             if ing.get('claim_valid'):
                 try:
                     self.runtime.store.complete_host_request(
-                        rid, response={'status': 'rejected', 'reason': reason_f}, expected_claim_epoch=claim_epoch, ts_ms=fence['fence_now_ms'],
+                        rid, response={'status': 'rejected', 'reason': reason_f}, expected_claim_epoch=claim_epoch, ts_ms=persistence_time(),
                     )
                 except Exception:
                     pass
@@ -3666,7 +3678,7 @@ class C05WorkerLoop:
         st_out = 'updated_shadow_plan' if ing.get('status') == 'consumed' else f"compile_rejected:{ing.get('status')}"
         if not ing.get('host_request_completed'):
             self.runtime.store.complete_host_request(
-                rid, response={'status': st_out, 'ingest': ing}, expected_claim_epoch=claim_epoch, ts_ms=fence['fence_now_ms'],
+                rid, response={'status': st_out, 'ingest': ing}, expected_claim_epoch=claim_epoch, ts_ms=persistence_time(),
             )
         if pid:
             self.runtime.store.record_targeted_c04_refresh_outcome(pid, st_out)
@@ -3728,14 +3740,15 @@ class C05WorkerLoop:
                     self.runtime.store.record_targeted_c04_refresh_outcome(pid, f'refresh_error:{type(exc).__name__}')
                 results.append({'request_id': rid, 'plan_id': pid, 'status': 'refresh_error', 'error': str(exc), 'execution_authorized': False})
                 continue
-            if isinstance(out, dict) and type(out.get('completed_ms')) is int:
-                comp_now = max(now, int(out['completed_ms']))
-            elif now_ms is None:
+            if now_ms is None:
                 comp_now = store_mod._now_ms()
+            elif isinstance(out, dict) and type(out.get('completed_ms')) is int:
+                comp_now = max(now, int(out['completed_ms']))
             else:
                 comp_now = now + max(0, int((time.monotonic() - t_run0) * 1000))
             res_item = self._apply_targeted_c04_refresh_result(
                 req=req, out=out, claim_epoch=int(cl['claim_epoch']), claimant=cl_id, now_ms=comp_now,
+                live_clock=now_ms is None,
             )
             results.append(res_item)
         return results
@@ -5596,7 +5609,8 @@ def render_host_prompt(req: Dict[str, Any]) -> str:
             "You are performing a targeted single-symbol C04 refresh (`execution_authorized=false`, `allow_recursive=false`).\n"
             "Do NOT trigger a full C01-C05 universe scan. Acquire fresh evidence for the target symbol only, evaluate remaining "
             "economic opportunity and execution costs honestly, and return ONLY a single valid JSON object: "
-            '`{"status": "ok", "handover": <openbot-c05-wp2-handover-v1 with execution_authorized=false>}` OR '
+            '`{"status": "ok", "handover": <openbot-c05-wp2-handover-v1 with execution_authorized=false>, '
+            '"plans": <C05 plan-v2 proposals with a disposition per handover opportunity>}` OR '
             '`{"status": "rejected"|"unavailable_evidence", "reason": str}`.\n\n'
             f"REQUEST_ID: {req['request_id']}\n"
             f"INPUT_PACKET_JSON:\n{json.dumps(pkt, separators=(',', ':'), ensure_ascii=False)}"
@@ -6180,7 +6194,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             if existing is None:
                 raise C05StateError(f'unknown request_id: {a.request_id}')
             mode = getattr(a, 'apply_mode', 'auto')
-            use_queue = (mode == 'queue') or (mode == 'auto' and existing['kind'] in ('tier2_shock', 'tier3_consult'))
+            use_queue = (mode == 'queue') or (
+                mode == 'auto' and existing['kind'] in ('tier2_shock', 'tier3_consult', 'c04_targeted_refresh')
+            )
             if use_queue:
                 out = worker.queue_host_response(
                     a.request_id, resp, usage=usage_obj, host_meta=host_meta, expected_claim_epoch=a.claim_epoch,

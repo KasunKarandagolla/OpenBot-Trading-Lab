@@ -120,6 +120,83 @@ class TestP03HF1DeadlineEnforcement(unittest.TestCase):
         self.assertEqual(res[0]['reason'], 'reassessment_deadline_expired_at_persist')
         self.assertEqual(len(runtime.store.list_plans(states=('ARMED',))), 0)
 
+    def test_queued_host_proposals_are_consumed_without_an_inline_compiler(self):
+        runtime, _, req = self._setup_watch_plan()
+        rid = req['request_id']
+        claimant = 'isolated-openbot-host'
+        claim = runtime.store.claim_host_request(rid, claimant=claimant, ts_ms=self.now + 1_500)
+        done = self.now + 2_000
+        handover = tp03._make_handover('b_queued', 'HYPEUSDT', 'opp_hype_new', done)
+        plan = tp03._make_prepare_plan('b_queued', 'opp_hype_new', 'HYPEUSDT', done)
+        worker = wk.C05WorkerLoop(runtime)
+        try:
+            self.assertIn('"plans"', wk.render_host_prompt(runtime.store.get_host_request(rid)))
+            queued = worker.queue_host_response(
+                rid, {'status': 'ok', 'handover': handover, 'plans': [plan]},
+                expected_claim_epoch=claim['claim_epoch'], expected_claimant=claimant, now_ms=done,
+            )
+            self.assertEqual(queued['status'], 'queued')
+            applied = worker._process_submitted_responses(done)
+            self.assertEqual(applied[0]['status'], 'updated_shadow_plan')
+            self.assertTrue(applied[0]['applied'])
+            self.assertEqual(len(runtime.store.list_plans(states=('ARMED',))), 1)
+            self.assertEqual(runtime.store.get_host_request(rid)['status'], 'completed')
+        finally:
+            worker.close()
+
+    def test_deadline_crossed_during_final_writes_rolls_back_handover(self):
+        runtime, pid, _ = self._setup_watch_plan()
+        done = self.now + 9_500
+        handover = tp03._make_handover('b_rollback', 'HYPEUSDT', 'opp_hype_new', done)
+        worker = self._make_worker(runtime)
+        times = iter((done, done, self.now + 10_000, self.now + 10_001))
+        worker.persist_now_fn = lambda _: next(times)
+        try:
+            result = worker.process_targeted_c04_refreshes(
+                lambda _: {'status': 'ok', 'handover': handover, 'completed_ms': done},
+                now_ms=self.now + 2_000,
+            )[0]
+            self.assertEqual(result['reason'], 'reassessment_deadline_expired_at_persist')
+            self.assertEqual(runtime.store.list_plans(states=('ARMED',)), [])
+            self.assertEqual(runtime.store.get_plan(pid)['state'], 'MONITOR_ONLY')
+            self.assertIsNone(runtime.store.get_handover_intake(handover['bundle_id']))
+        finally:
+            worker.close()
+
+    def test_active_reservations_enforce_portfolio_and_cluster_memberships(self):
+        runtime = rt.C05Runtime(self.db)
+        candidates = [
+            ('BTCUSDT', ['btc', 'common'], 350),
+            ('ETHUSDT', ['eth', 'common'], 200),
+            ('SOLUSDT', ['sol'], 450),
+            ('XRPUSDT', ['xrp'], 250),
+            ('BNBUSDT', ['btc'], 200),
+        ]
+        records = []
+        for index, (symbol, clusters, risk) in enumerate(candidates):
+            bundle = f'b_risk_{index}'
+            plan = tp03._make_prepare_plan(bundle, f'opp_{index}', symbol, self.now, max_risk_usd=risk)
+            plan['plan_id'] = f'plan_risk_{index}'
+            plan['cluster_ids'] = clusters
+            result = runtime.store.commit_handover_plans(
+                bundle_id=bundle, c04_run_id=bundle, state_revision=None, plans=[plan], ts_ms=self.now,
+            )
+            records.append(runtime.store.get_plan(result['plan_ids'][0]))
+        self.assertEqual(runtime.portfolio.risk_capacity_summary()['active_portfolio_risk_usd'], 0)
+        self.assertTrue(runtime.portfolio.try_reserve_for_entry(records[0], ts_ms=self.now)['reserved'])
+        overlap = runtime.portfolio.try_reserve_for_entry(records[1], ts_ms=self.now)
+        self.assertEqual(overlap['reason'], 'cluster_risk_cap_exceeded')
+        self.assertEqual(overlap['cluster_id'], 'common')
+        self.assertTrue(runtime.portfolio.try_reserve_for_entry(records[2], ts_ms=self.now)['reserved'])
+        shared = runtime.portfolio.try_reserve_for_entry(records[4], ts_ms=self.now)
+        self.assertEqual(shared['reason'], 'cluster_risk_cap_exceeded')
+        self.assertEqual(shared['cluster_id'], 'btc')
+        aggregate = runtime.portfolio.try_reserve_for_entry(records[3], ts_ms=self.now)
+        self.assertEqual(aggregate['reason'], 'portfolio_risk_cap_exceeded')
+        summary = runtime.portfolio.risk_capacity_summary()
+        self.assertEqual(summary['active_portfolio_risk_usd'], 800)
+        self.assertEqual(summary['cluster_risk']['common']['active_risk_usd'], 350)
+
     def test_7_async_host_response_path_enforces_reassessment_deadline(self):
         """Asynchronous submit_host_response path enforces the exact same reassessment_deadline_ts."""
         runtime, pid, req = self._setup_watch_plan(reassess_offset_ms=10_000, expiry_offset_ms=3_600_000)

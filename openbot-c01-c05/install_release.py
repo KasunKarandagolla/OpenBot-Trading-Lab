@@ -2,7 +2,7 @@
 import argparse, hashlib, json, os, shutil, sys, tempfile
 from pathlib import Path
 
-VERSION='1.4.0-rc7-dev14-c2.2-p03-hf1'
+VERSION='1.4.0-rc7-dev14-c2.2-p03-hf2'
 HERE=Path(__file__).resolve().parent
 WIN_PATH_BUDGET=240
 
@@ -101,7 +101,7 @@ def main():
         vis_src=HERE/'payload'/'skills'/'openbot-visual-structure-analyst'/'SKILL.md'
         if vis_src.is_file():
             vdest=st/'skills'/'openbot-visual-structure-analyst'/'SKILL.md';vdest.parent.mkdir(parents=True)
-            marker='Collector V4 & Selective Visualization Note (1.4.0-rc7-dev8):'
+            marker='Collector V4 & Selective Visualization Note (1.4.0-rc7-dev14-c2.1):'
             vdest.write_text(vis_src.read_text(encoding='utf-8').replace(
                 marker, f'Collector V4 & Selective Visualization Note ({VERSION}):'), encoding='utf-8', newline='\n')
         c04_tpl=HERE/'C04_SKILL.template.md'
