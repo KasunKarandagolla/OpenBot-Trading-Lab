@@ -424,6 +424,7 @@ struct SealJob {
     rows: Vec<jackal_collector::Row>,
     stamp: u64,
     est_bytes: u64,
+    rollup_at_source_ms: Option<u64>,
     finish: bool,
 }
 
@@ -647,9 +648,11 @@ async fn run(
                         break;
                     }
                 }
-                if let Err(e) = worker_journal.tick(job.stamp, job.finish) {
-                    *crate::lock_unpoisoned(&s_err) = Some(format!("seal worker tick: {e:#}"));
-                    break;
+                if let Some(source_ms) = job.rollup_at_source_ms {
+                    if let Err(e) = worker_journal.tick_at_source_time(job.stamp, source_ms, job.finish) {
+                        *crate::lock_unpoisoned(&s_err) = Some(format!("seal worker tick: {e:#}"));
+                        break;
+                    }
                 }
                 worker_journal.update_pressure(memory_current_bytes(), memory_limit_bytes());
                 if last_trim.elapsed() >= Duration::from_secs(60) || job.finish {
@@ -678,6 +681,7 @@ async fn run(
     let mut last_trim = Instant::now();
     let mut next_manifest_check = now() + 86_400_000;
     let mut last_quarantine_refresh = 0u64;
+    let mut source_ms = 0u64;
     let mem_limit = memory_limit_bytes().unwrap_or(256 * MIB);
     let mem_ceiling = (mem_limit as f64 * 0.85) as u64; // <= ~217 MiB at 256 MiB limit
 
@@ -734,7 +738,7 @@ async fn run(
                                     let cur = queued_bytes.fetch_add(est, Ordering::Relaxed) + est;
                                     ensure!(cur <= MAX_SEAL_QUEUE_BYTES, "seal queue byte ceiling exceeded");
                                     counters.update_queue_high_water(cur);
-                                    offer_seal(tx, &mut pending_seals, SealJob { minute: m, rows, stamp: now(), est_bytes: est, finish: false })
+                                    offer_seal(tx, &mut pending_seals, SealJob { minute: m, rows, stamp: now(), est_bytes: est, rollup_at_source_ms: None, finish: false })
                                         .context("seal queue closed")?;
                                 }
                             }
@@ -791,7 +795,7 @@ async fn run(
                             bail!("{err}");
                         }
                         let ts = now();
-                        let sealed = acc.seal(ts, false);
+                        let sealed = acc.seal_at_source_time(ts, source_ms, false);
                         if let Some(j) = journal_opt.as_mut() {
                             let mut batch_est = 0u64;
                             for (m, rows) in sealed {
@@ -800,7 +804,7 @@ async fn run(
                                 j.write(m, &rows, ts).context("journal write")?;
                             }
                             counters.update_queue_high_water(0);
-                            j.tick(ts, false)?;
+                            j.tick_at_source_time(ts, source_ms, false)?;
                             j.update_pressure(memory_current_bytes(), memory_limit_bytes());
                             if last_trim.elapsed() >= Duration::from_secs(60) {
                                 j.trim(ts)?;
@@ -810,18 +814,22 @@ async fn run(
                             last_journal_degraded.store(j.degraded(), Ordering::Relaxed);
                         } else if let Some(tx) = seal_tx.as_ref() {
                             drain_pending_seals(tx, &mut pending_seals).context("seal queue closed")?;
-                            let mut sent_any = false;
-                            for (m, rows) in sealed {
+                            // A timer may wake before frames already in the socket.
+                            // Keep the rollup behind the source clock and behind every
+                            // sealed minute in this ordered batch.
+                            let mut sealed = sealed.into_iter().peekable();
+                            let sent_any = sealed.peek().is_some();
+                            while let Some((m, rows)) = sealed.next() {
                                 let est = estimate_rows_bytes(&rows);
                                 let cur = queued_bytes.fetch_add(est, Ordering::Relaxed) + est;
                                 ensure!(cur <= MAX_SEAL_QUEUE_BYTES, "seal queue byte ceiling exceeded");
                                 counters.update_queue_high_water(cur);
-                                offer_seal(tx, &mut pending_seals, SealJob { minute: m, rows, stamp: ts, est_bytes: est, finish: false })
+                                let rollup_at_source_ms = sealed.peek().is_none().then_some(source_ms);
+                                offer_seal(tx, &mut pending_seals, SealJob { minute: m, rows, stamp: ts, est_bytes: est, rollup_at_source_ms, finish: false })
                                     .context("seal queue closed")?;
-                                sent_any = true;
                             }
                             if !sent_any && pending_seals.is_empty() {
-                                let _ = tx.try_send(SealJob { minute: 0, rows: Vec::new(), stamp: ts, est_bytes: 0, finish: false });
+                                let _ = tx.try_send(SealJob { minute: 0, rows: Vec::new(), stamp: ts, est_bytes: 0, rollup_at_source_ms: Some(source_ms), finish: false });
                             }
                         }
                         if last_report.elapsed() >= Duration::from_secs(10) {
@@ -862,6 +870,9 @@ async fn run(
                                         if let Some(t) = envelope.data {
                                             if ack {
                                                 acc.ingest(&t, recv)?;
+                                                if t.ts <= recv {
+                                                    source_ms = source_ms.max(t.ts);
+                                                }
                                             } else {
                                                 acc.counts.pre_ack_frames += 1;
                                             }
@@ -918,12 +929,12 @@ async fn run(
     let flush = if outcome.is_ok() {
         (|| -> Result<()> {
             let ts = now();
-            let sealed = acc.seal(ts, true);
+            let sealed = acc.seal_at_source_time(ts, source_ms, true);
             if let Some(j) = journal_opt.as_mut() {
                 for (m, rows) in sealed {
                     j.write(m, &rows, ts)?;
                 }
-                j.tick(ts, true)?;
+                j.tick_at_source_time(ts, source_ms, true)?;
                 *crate::lock_unpoisoned(&last_journal_status) = j.status();
                 last_journal_degraded.store(j.degraded(), Ordering::Relaxed);
             } else if let Some(tx) = seal_tx.as_ref() {
@@ -933,9 +944,9 @@ async fn run(
                 for (m, rows) in sealed {
                     let est = estimate_rows_bytes(&rows);
                     queued_bytes.fetch_add(est, Ordering::Relaxed);
-                    tx.send(SealJob { minute: m, rows, stamp: ts, est_bytes: est, finish: false })?;
+                    tx.send(SealJob { minute: m, rows, stamp: ts, est_bytes: est, rollup_at_source_ms: None, finish: false })?;
                 }
-                tx.send(SealJob { minute: 0, rows: Vec::new(), stamp: ts, est_bytes: 0, finish: true })?;
+                tx.send(SealJob { minute: 0, rows: Vec::new(), stamp: ts, est_bytes: 0, rollup_at_source_ms: Some(source_ms), finish: true })?;
             }
             Ok(())
         })()

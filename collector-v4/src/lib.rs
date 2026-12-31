@@ -899,8 +899,17 @@ impl Accumulator {
     }
 
     pub fn seal(&mut self, stamp: u64, finish: bool) -> BTreeMap<u64, Vec<Row>> {
+        self.seal_at_source_time(stamp, stamp, finish)
+    }
+
+    pub fn seal_at_source_time(
+        &mut self,
+        stamp: u64,
+        source_ms: u64,
+        finish: bool,
+    ) -> BTreeMap<u64, Vec<Row>> {
         let timer = std::time::Instant::now();
-        let boundary = stamp.saturating_sub(GRACE) / MINUTE * MINUTE;
+        let boundary = stamp.min(source_ms).saturating_sub(GRACE) / MINUTE * MINUTE;
         let prev_sealed_before = self.sealed_before;
         self.sealed_before = self.sealed_before.max(boundary);
         let keys: Vec<_> = self

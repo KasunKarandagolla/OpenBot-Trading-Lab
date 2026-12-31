@@ -475,3 +475,26 @@ fn diagnostic_is_bounded_and_quarantine_does_not_hide_wrong_market() {
     t.market=Some(2);
     assert!(a.ingest(&t,M+3).is_err());
 }
+
+#[test]
+fn source_time_preserves_late_queued_trades_before_sealing() {
+    let mut collector = Accumulator::new(vec![spec("BTCUSDT")], 100, 100).unwrap();
+    collector.connected(M - 1);
+    collector
+        .ingest(&event(1, M + 58_000, "100", "1", false, "BTCUSDT"), M + 58_050)
+        .unwrap();
+
+    let held = collector.seal_at_source_time(M + 68_000, M + 58_000, false);
+    assert!(held.is_empty(), "the wall clock must not overtake queued exchange data");
+    collector
+        .ingest(&event(2, M + 59_999, "101", "2", true, "BTCUSDT"), M + 68_100)
+        .unwrap();
+    collector
+        .ingest(&event(3, M + 65_000, "102", "1", false, "BTCUSDT"), M + 68_200)
+        .unwrap();
+
+    let sealed = collector.seal_at_source_time(M + 68_200, M + 65_000, false);
+    assert_eq!(sealed[&M][0].count, 2);
+    assert_eq!(sealed[&M][0].quality, "observed_contiguous");
+    assert_eq!(collector.counts.late_after_seal, 0);
+}

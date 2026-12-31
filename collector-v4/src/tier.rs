@@ -732,7 +732,11 @@ impl TierStore {
     }
 
     pub fn tick(&mut self, stamp: u64, finish: bool) -> Result<()> {
-        let closed = stamp.saturating_sub(5_000);
+        self.tick_at_source_time(stamp, stamp, finish)
+    }
+
+    pub fn tick_at_source_time(&mut self, stamp: u64, source_ms: u64, finish: bool) -> Result<()> {
+        let closed = stamp.min(source_ms).saturating_sub(5_000);
         if self.flow_start.is_some_and(|m| finish || closed >= m + 5 * MINUTE) {
             self.flush_flow(stamp)?;
         }
@@ -896,6 +900,31 @@ mod tests {
         assert_eq!(files(&root, "benchmark").len(), 15);
         assert_eq!(files(&root, "focus").len(), 2);
         drop(t);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rollup_waits_for_the_last_source_minute() {
+        let root = std::env::temp_dir().join(format!("jackal-tier-source-time-{}", std::process::id()));
+        let focus: Focus = Arc::new(Mutex::new(HashMap::new()));
+        let mut store = TierStore::new(root.clone(), "e".repeat(32), focus).unwrap();
+        let end = START + 15 * MINUTE;
+        let stamp = end + 8_000;
+        for k in 0..14 {
+            let minute = START + k * MINUTE;
+            store.write(minute, &[fixture("ALTUSDT", minute, k * 4 + 1, 2)], minute + 65_000).unwrap();
+        }
+        store.tick_at_source_time(stamp, end + 4_999, false).unwrap();
+        assert!(files(&root, "profile").is_empty());
+
+        let last_minute = end - MINUTE;
+        store.write(last_minute, &[fixture("ALTUSDT", last_minute, 57, 2)], stamp).unwrap();
+        store.tick_at_source_time(stamp, end + 5_000, false).unwrap();
+        let profile = files(&root, "profile");
+        assert_eq!(profile.len(), 1);
+        assert_eq!(profile[0]["observed_minutes"], 15);
+        assert_eq!(profile[0]["row"]["count"], 60);
+        drop(store);
         fs::remove_dir_all(root).unwrap();
     }
 
