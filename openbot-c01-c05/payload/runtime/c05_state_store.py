@@ -32,6 +32,10 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+from c04_refresh import (
+    TERMINAL_REFRESH_OUTCOME_TOKENS,
+    is_terminal_refresh_outcome,
+)
 import c05_decision_evidence as dec_ev_mod
 
 DAY_MS = 86_400_000
@@ -384,6 +388,42 @@ CREATE TABLE IF NOT EXISTS decision_evidence (
 );
 CREATE INDEX IF NOT EXISTS idx_dec_ev_plan ON decision_evidence(plan_id, ts_ms);
 CREATE INDEX IF NOT EXISTS idx_dec_ev_ts ON decision_evidence(ts_ms);
+CREATE TABLE IF NOT EXISTS progressive_runs (
+    run_id TEXT PRIMARY KEY,
+    bundle_id TEXT NOT NULL,
+    c04_run_id TEXT,
+    status TEXT NOT NULL,
+    expected_candidates INTEGER,
+    published_count INTEGER NOT NULL DEFAULT 0,
+    failed_count INTEGER NOT NULL DEFAULT 0,
+    error_summary TEXT,
+    created_ms INTEGER NOT NULL,
+    updated_ms INTEGER NOT NULL,
+    completed_ms INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_prog_runs_status ON progressive_runs(status);
+
+CREATE TABLE IF NOT EXISTS progressive_candidates (
+    run_id TEXT NOT NULL,
+    candidate_id TEXT NOT NULL,
+    plan_revision INTEGER NOT NULL,
+    plan_id TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    disposition TEXT NOT NULL,
+    state TEXT NOT NULL,
+    risk_usd REAL NOT NULL DEFAULT 0.0,
+    cluster_id TEXT,
+    conflict_group TEXT,
+    status TEXT NOT NULL,
+    risk_reserved INTEGER NOT NULL DEFAULT 0,
+    risk_reservation_reason TEXT,
+    plan_json TEXT NOT NULL,
+    published_ms INTEGER NOT NULL,
+    updated_ms INTEGER NOT NULL,
+    PRIMARY KEY (run_id, candidate_id, plan_revision)
+);
+CREATE INDEX IF NOT EXISTS idx_prog_cand_plan ON progressive_candidates(plan_id, plan_revision);
+CREATE INDEX IF NOT EXISTS idx_prog_cand_run_status ON progressive_candidates(run_id, status);
 """
 
 
@@ -2739,24 +2779,6 @@ class C05StateStore:
         if allow_recursive:
             raise ValueError('recursive C04 refresh is prohibited')
         now = _now_ms() if now_ms is None else int(now_ms)
-        _terminal_tokens = (
-            'reassessment_deadline_expired',
-            'plan_expired',
-            'plan_invalidated',
-            'plan_not_monitor_only',
-            'plan_state_changed',
-            'max_refresh_count_reached',
-            'obsolete_plan_changed',
-            'terminal_refresh_suppressed',
-            'deadline_infeasible',
-            'execution_authorized_violation',
-        )
-
-        def _is_terminal_outcome(outcome: Any) -> bool:
-            if not isinstance(outcome, str) or not outcome.strip():
-                return False
-            low = outcome.strip().lower()
-            return low == 'expired' or any(tok in low for tok in _terminal_tokens)
 
         with self._tx() as conn:
             prow = conn.execute("SELECT * FROM plans WHERE plan_id=?", (plan_id,)).fetchone()
@@ -2766,7 +2788,7 @@ class C05StateStore:
                 return {'accepted': False, 'enqueued': False, 'reason': 'plan_not_monitor_only', 'execution_authorized': False}
             att = conn.execute("SELECT * FROM c04_refresh_attempts WHERE plan_id=?", (plan_id,)).fetchone()
             last_outcome = att['last_outcome'] if att is not None else None
-            if _is_terminal_outcome(last_outcome):
+            if is_terminal_refresh_outcome(last_outcome):
                 return {
                     'accepted': False,
                     'enqueued': False,
@@ -3717,3 +3739,538 @@ class C05StateStore:
                 'shock_summary': row['shock_summary'],
                 'bulletin': json.loads(row['bulletin_json']) if row['bulletin_json'] else None,
             }
+
+    # --- WP16: Bounded Backward-Compatible Progressive Candidate Publication ---
+
+    PROGRESSIVE_RUN_STATUSES = frozenset(('open', 'completed', 'partial_failed', 'cancelled'))
+
+    def open_progressive_run(
+        self,
+        run_id: str,
+        *,
+        bundle_id: str,
+        c04_run_id: Optional[str] = None,
+        expected_candidates: Optional[int] = None,
+        ts_ms: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Open a progressive candidate publication run idempotently."""
+        if not run_id or not bundle_id:
+            raise C05StateError('run_id and bundle_id are required')
+        now = _now_ms() if ts_ms is None else int(ts_ms)
+        with self._tx() as conn:
+            row = conn.execute('SELECT * FROM progressive_runs WHERE run_id=?', (run_id,)).fetchone()
+            if row is not None:
+                return {
+                    'run_id': row['run_id'],
+                    'bundle_id': row['bundle_id'],
+                    'c04_run_id': row['c04_run_id'],
+                    'status': row['status'],
+                    'expected_candidates': row['expected_candidates'],
+                    'published_count': int(row['published_count']),
+                    'failed_count': int(row['failed_count']),
+                    'already_existed': True,
+                    'execution_authorized': False,
+                }
+            conn.execute(
+                """
+                INSERT INTO progressive_runs (
+                    run_id, bundle_id, c04_run_id, status, expected_candidates,
+                    published_count, failed_count, error_summary, created_ms, updated_ms, completed_ms
+                ) VALUES (?, ?, ?, 'open', ?, 0, 0, NULL, ?, ?, NULL)
+                """,
+                (run_id, bundle_id, c04_run_id, expected_candidates, now, now),
+            )
+            return {
+                'run_id': run_id,
+                'bundle_id': bundle_id,
+                'c04_run_id': c04_run_id,
+                'status': 'open',
+                'expected_candidates': expected_candidates,
+                'published_count': 0,
+                'failed_count': 0,
+                'already_existed': False,
+                'execution_authorized': False,
+            }
+
+    def publish_progressive_candidate(
+        self,
+        *,
+        run_id: str,
+        bundle_id: str,
+        candidate_id: str,
+        plan: Dict[str, Any],
+        plan_revision: Optional[int] = None,
+        c04_run_id: Optional[str] = None,
+        expected_plan_revision: Optional[int] = None,
+        reserve_risk: bool = True,
+        max_portfolio_risk_usd: float = 1000.0,
+        max_cluster_risk_usd: float = 500.0,
+        now_ms: Optional[int] = None,
+        ts_ms: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Atomically publish one validated candidate with immutable (run_id, candidate_id, plan_revision).
+
+        Separates plan availability from portfolio/cluster risk commitment:
+        - Persists/updates the plan immediately so plan consumers can inspect it.
+        - Serializes `$1,000` portfolio / `$500` cluster risk reservations inside the same
+          SQLite `BEGIN IMMEDIATE` transaction across concurrent arrivals.
+        - Never reserves risk for or labels `MONITOR_ONLY` plans as actionable.
+        - Never replaces a terminal plan or newer revision with a stale candidate.
+        """
+        if not isinstance(plan, dict):
+            raise C05StateError('plan must be a dict')
+        if plan.get('execution_authorized') is not False:
+            raise C05StateError('hard lock violation: execution_authorized must be false')
+        if not run_id or not bundle_id or not candidate_id:
+            raise C05StateError('run_id, bundle_id, and candidate_id are required')
+        pid = str(plan.get('plan_id') or '').strip()
+        sym = str(plan.get('symbol') or '').strip()
+        if not pid or not sym:
+            raise C05StateError('plan.plan_id and plan.symbol are required')
+        rev = int(plan_revision if plan_revision is not None else (plan.get('plan_revision') or 1))
+        if rev < 1:
+            raise C05StateError('plan_revision must be >= 1')
+        now = _now_ms() if ts_ms is None else int(ts_ms)
+        check_now = now if now_ms is None else int(now_ms)
+
+        disp = str(plan.get('disposition') or 'prepare')
+        if disp == 'reject':
+            init_state = 'CANCELLED'
+        elif disp == 'prepare':
+            init_state = 'ARMED'
+        elif disp == 'monitor_only':
+            init_state = 'MONITOR_ONLY'
+        else:
+            init_state = 'SUSPENDED'
+
+        cluster_id = (
+            (plan.get('cluster_ids') or [None])[0]
+            if isinstance(plan.get('cluster_ids'), list)
+            else plan.get('cluster_id')
+        )
+        conflict_group = plan.get('conflict_group')
+        risk_usd = float((plan.get('sizing_and_costs') or {}).get('max_dollar_risk_usd') or 0.0)
+        lineage_id = str(plan.get('exposure_lineage_id') or pid)
+        plan_serialized = _dumps(plan)
+
+        with self._tx() as conn:
+            # 1. Ensure progressive run exists and is open.
+            rrow = conn.execute('SELECT * FROM progressive_runs WHERE run_id=?', (run_id,)).fetchone()
+            if rrow is None:
+                conn.execute(
+                    """
+                    INSERT INTO progressive_runs (
+                        run_id, bundle_id, c04_run_id, status, expected_candidates,
+                        published_count, failed_count, error_summary, created_ms, updated_ms, completed_ms
+                    ) VALUES (?, ?, ?, 'open', NULL, 0, 0, NULL, ?, ?, NULL)
+                    """,
+                    (run_id, bundle_id, c04_run_id, now, now),
+                )
+            elif rrow['status'] in ('cancelled', 'completed'):
+                return {
+                    'accepted': False,
+                    'status': 'run_closed',
+                    'run_status': rrow['status'],
+                    'run_id': run_id,
+                    'candidate_id': candidate_id,
+                    'plan_id': pid,
+                    'plan_revision': rev,
+                    'plan_available': False,
+                    'actionable': False,
+                    'risk_reserved': False,
+                    'execution_authorized': False,
+                }
+
+            # 2. Immutable (run_id, candidate_id, plan_revision) idempotency check.
+            dup = conn.execute(
+                'SELECT * FROM progressive_candidates WHERE run_id=? AND candidate_id=? AND plan_revision=?',
+                (run_id, candidate_id, rev),
+            ).fetchone()
+            if dup is not None:
+                is_actionable = bool(dup['state'] == 'ARMED' and dup['risk_reserved'])
+                return {
+                    'accepted': dup['status'] == 'published',
+                    'duplicate': True,
+                    'status': dup['status'],
+                    'run_id': run_id,
+                    'candidate_id': candidate_id,
+                    'plan_id': dup['plan_id'],
+                    'plan_revision': int(dup['plan_revision']),
+                    'state': dup['state'],
+                    'disposition': dup['disposition'],
+                    'plan_available': dup['status'] == 'published',
+                    'actionable': is_actionable,
+                    'risk_reserved': bool(dup['risk_reserved']),
+                    'risk_reservation_reason': dup['risk_reservation_reason'],
+                    'execution_authorized': False,
+                }
+
+            # 3. Expiry guard before mutating state.
+            clocks = plan.get('clocks') or {}
+            e_exp = clocks.get('entry_expiry_ts')
+            r_dl = clocks.get('reassessment_deadline_ts')
+            expired_reason = None
+            if type(e_exp) is int and check_now >= e_exp:
+                expired_reason = 'plan_expired_at_publish'
+            elif disp == 'monitor_only' and type(r_dl) is int and check_now >= r_dl:
+                expired_reason = 'reassessment_deadline_expired_at_publish'
+            if expired_reason is not None:
+                conn.execute(
+                    """
+                    INSERT INTO progressive_candidates (
+                        run_id, candidate_id, plan_revision, plan_id, symbol, disposition, state,
+                        risk_usd, cluster_id, conflict_group, status, risk_reserved, risk_reservation_reason,
+                        plan_json, published_ms, updated_ms
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'rejected', 0, ?, ?, ?, ?)
+                    """,
+                    (run_id, candidate_id, rev, pid, sym, disp, init_state, risk_usd, cluster_id, conflict_group, expired_reason, plan_serialized, now, now),
+                )
+                conn.execute(
+                    'UPDATE progressive_runs SET failed_count=failed_count+1, updated_ms=? WHERE run_id=?',
+                    (now, run_id),
+                )
+                return {
+                    'accepted': False,
+                    'duplicate': False,
+                    'status': 'rejected',
+                    'reason': expired_reason,
+                    'run_id': run_id,
+                    'candidate_id': candidate_id,
+                    'plan_id': pid,
+                    'plan_revision': rev,
+                    'plan_available': False,
+                    'actionable': False,
+                    'risk_reserved': False,
+                    'execution_authorized': False,
+                }
+
+            # 4. CAS & supersession fence against existing plan and candidate revisions.
+            existing_plan = conn.execute('SELECT * FROM plans WHERE plan_id=?', (pid,)).fetchone()
+            if existing_plan is not None:
+                cur_state = existing_plan['state']
+                cur_rev = int(existing_plan['plan_revision'])
+                if cur_state in TERMINAL_STATES:
+                    conn.execute(
+                        """
+                        INSERT INTO progressive_candidates (
+                            run_id, candidate_id, plan_revision, plan_id, symbol, disposition, state,
+                            risk_usd, cluster_id, conflict_group, status, risk_reserved, risk_reservation_reason,
+                            plan_json, published_ms, updated_ms
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'superseded', 0, 'terminal_plan_immutable', ?, ?, ?)
+                        """,
+                        (run_id, candidate_id, rev, pid, sym, disp, cur_state, risk_usd, cluster_id, conflict_group, plan_serialized, now, now),
+                    )
+                    return {
+                        'accepted': False,
+                        'duplicate': False,
+                        'status': 'superseded',
+                        'reason': 'terminal_plan_immutable',
+                        'run_id': run_id,
+                        'candidate_id': candidate_id,
+                        'plan_id': pid,
+                        'plan_revision': rev,
+                        'current_plan_revision': cur_rev,
+                        'plan_available': False,
+                        'actionable': False,
+                        'risk_reserved': False,
+                        'execution_authorized': False,
+                    }
+                if expected_plan_revision is not None and cur_rev != int(expected_plan_revision):
+                    conn.execute(
+                        """
+                        INSERT INTO progressive_candidates (
+                            run_id, candidate_id, plan_revision, plan_id, symbol, disposition, state,
+                            risk_usd, cluster_id, conflict_group, status, risk_reserved, risk_reservation_reason,
+                            plan_json, published_ms, updated_ms
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'rejected', 0, 'cas_revision_mismatch', ?, ?, ?)
+                        """,
+                        (run_id, candidate_id, rev, pid, sym, disp, cur_state, risk_usd, cluster_id, conflict_group, plan_serialized, now, now),
+                    )
+                    return {
+                        'accepted': False,
+                        'duplicate': False,
+                        'status': 'rejected',
+                        'reason': 'cas_revision_mismatch',
+                        'run_id': run_id,
+                        'candidate_id': candidate_id,
+                        'plan_id': pid,
+                        'plan_revision': rev,
+                        'current_plan_revision': cur_rev,
+                        'plan_available': False,
+                        'actionable': False,
+                        'risk_reserved': False,
+                        'execution_authorized': False,
+                    }
+                if rev <= cur_rev:
+                    conn.execute(
+                        """
+                        INSERT INTO progressive_candidates (
+                            run_id, candidate_id, plan_revision, plan_id, symbol, disposition, state,
+                            risk_usd, cluster_id, conflict_group, status, risk_reserved, risk_reservation_reason,
+                            plan_json, published_ms, updated_ms
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'superseded', 0, 'stale_revision_fenced', ?, ?, ?)
+                        """,
+                        (run_id, candidate_id, rev, pid, sym, disp, cur_state, risk_usd, cluster_id, conflict_group, plan_serialized, now, now),
+                    )
+                    return {
+                        'accepted': False,
+                        'duplicate': False,
+                        'status': 'superseded',
+                        'reason': 'stale_revision_fenced',
+                        'run_id': run_id,
+                        'candidate_id': candidate_id,
+                        'plan_id': pid,
+                        'plan_revision': rev,
+                        'current_plan_revision': cur_rev,
+                        'plan_available': False,
+                        'actionable': False,
+                        'risk_reserved': False,
+                        'execution_authorized': False,
+                    }
+
+            # Mark any older published candidate revisions for the same (run_id, candidate_id) as superseded.
+            conn.execute(
+                """
+                UPDATE progressive_candidates
+                SET status='superseded', updated_ms=?
+                WHERE run_id=? AND candidate_id=? AND plan_revision<? AND status='published'
+                """,
+                (now, run_id, candidate_id, rev),
+            )
+
+            # 5. Persist plan availability in `plans` table.
+            reg_row = conn.execute('SELECT COALESCE(MAX(regime_revision),0) FROM market_bulletins').fetchone()
+            reg_rev = int(reg_row[0]) if reg_row else 0
+            if existing_plan is None:
+                ledger = [{'ts_ms': now, 'from': None, 'to': init_state, 'reason': f'progressive_publish:{run_id}:{candidate_id}', 'epistemic_class': 'observed_live_shadow_decision'}]
+                conn.execute(
+                    """
+                    INSERT INTO plans (
+                        plan_id, bundle_id, parent_plan_id, exposure_lineage_id, plan_revision,
+                        symbol, direction, cluster_id, conflict_group, state, profile_tier,
+                        thesis_change_reason, owner_authorized_risk_usd, regime_revision_seen,
+                        cluster_revision_seen, plan_json, dependency_json, decision_ledger_json,
+                        created_ms, updated_ms
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'sentinel', NULL, ?, ?, 0, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        pid, bundle_id, plan.get('parent_plan_id'), lineage_id, rev,
+                        sym, plan.get('direction'), cluster_id, conflict_group,
+                        init_state, risk_usd, reg_rev, plan_serialized,
+                        _dumps(plan.get('market_dependency_profile') or {}),
+                        _dumps(ledger), now, now,
+                    ),
+                )
+            else:
+                old_ledger = json.loads(existing_plan['decision_ledger_json'] or '[]')
+                old_ledger.append({'ts_ms': now, 'from': existing_plan['state'], 'to': init_state, 'reason': f'progressive_supersede:{run_id}:{candidate_id}:r{rev}', 'epistemic_class': 'observed_live_shadow_decision'})
+                conn.execute(
+                    """
+                    UPDATE plans
+                    SET bundle_id=?, plan_revision=?, cluster_id=?, conflict_group=?, state=?,
+                        owner_authorized_risk_usd=?, plan_json=?, dependency_json=?,
+                        decision_ledger_json=?, updated_ms=?
+                    WHERE plan_id=?
+                    """,
+                    (
+                        bundle_id, rev, cluster_id, conflict_group, init_state,
+                        risk_usd, plan_serialized,
+                        _dumps(plan.get('market_dependency_profile') or {}),
+                        _dumps(old_ledger[-64:]), now, pid,
+                    ),
+                )
+
+            # 6. Serialized portfolio/cluster risk commitment (separate from plan availability).
+            risk_reserved = False
+            risk_reason = None
+            if init_state != 'ARMED':
+                risk_reason = 'not_actionable_state'
+            elif not reserve_risk:
+                risk_reason = 'reservation_deferred'
+            elif risk_usd <= 0:
+                risk_reason = 'zero_risk_plan'
+            else:
+                existing_res = conn.execute(
+                    "SELECT * FROM portfolio_reservations WHERE plan_id=? AND status='ACTIVE'",
+                    (pid,),
+                ).fetchone()
+                if existing_res is not None:
+                    risk_reserved = True
+                    risk_reason = 'already_reserved'
+                else:
+                    conflict = None
+                    if conflict_group:
+                        conflict = conn.execute(
+                            "SELECT plan_id FROM portfolio_reservations WHERE conflict_group=? AND status='ACTIVE' AND plan_id!=?",
+                            (conflict_group, pid),
+                        ).fetchone()
+                    if conflict is not None:
+                        risk_reserved = False
+                        risk_reason = 'conflict_group_active'
+                    else:
+                        tot_risk = float(
+                            conn.execute(
+                                "SELECT COALESCE(SUM(reserved_risk_usd),0.0) FROM portfolio_reservations WHERE status='ACTIVE'"
+                            ).fetchone()[0]
+                        )
+                        if tot_risk + risk_usd > max_portfolio_risk_usd + 1e-6:
+                            risk_reserved = False
+                            risk_reason = 'portfolio_risk_cap_exceeded'
+                        else:
+                            clusters = self._risk_clusters(plan, cluster_id)
+                            cluster_blocked = False
+                            if max_cluster_risk_usd is not None and clusters:
+                                active_by_cluster = self._active_risk_by_cluster(conn)
+                                for cl in sorted(clusters):
+                                    used = active_by_cluster.get(cl, 0.0)
+                                    if used + risk_usd > max_cluster_risk_usd + 1e-6:
+                                        risk_reserved = False
+                                        risk_reason = 'cluster_risk_cap_exceeded'
+                                        cluster_blocked = True
+                                        break
+                            if not cluster_blocked:
+                                conn.execute(
+                                    """
+                                    INSERT INTO portfolio_reservations (
+                                        reservation_id, plan_id, exposure_lineage_id, symbol, cluster_id,
+                                        conflict_group, reserved_risk_usd, status, updated_ms
+                                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?)
+                                    ON CONFLICT(reservation_id) DO UPDATE SET
+                                        exposure_lineage_id=excluded.exposure_lineage_id,
+                                        cluster_id=excluded.cluster_id,
+                                        conflict_group=excluded.conflict_group,
+                                        reserved_risk_usd=excluded.reserved_risk_usd,
+                                        status='ACTIVE',
+                                        updated_ms=excluded.updated_ms
+                                    """,
+                                    (pid, pid, lineage_id, sym, cluster_id, conflict_group, risk_usd, now),
+                                )
+                                risk_reserved = True
+                                risk_reason = 'reserved'
+
+            # 7. Record candidate row & bump run counter atomically.
+            conn.execute(
+                """
+                INSERT INTO progressive_candidates (
+                    run_id, candidate_id, plan_revision, plan_id, symbol, disposition, state,
+                    risk_usd, cluster_id, conflict_group, status, risk_reserved, risk_reservation_reason,
+                    plan_json, published_ms, updated_ms
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'published', ?, ?, ?, ?, ?)
+                """,
+                (
+                    run_id, candidate_id, rev, pid, sym, disp, init_state,
+                    risk_usd, cluster_id, conflict_group, int(risk_reserved), risk_reason,
+                    plan_serialized, now, now,
+                ),
+            )
+            conn.execute(
+                'UPDATE progressive_runs SET published_count=published_count+1, updated_ms=? WHERE run_id=?',
+                (now, run_id),
+            )
+            conn.execute(
+                'INSERT OR IGNORE INTO events(event_id,plan_id,position_id,ts_ms,event_type,epistemic_class,payload_json) '
+                'VALUES(?,?,NULL,?,?,?,?)',
+                (
+                    f'prog:{run_id}:{candidate_id}:r{rev}', pid, now,
+                    'PROGRESSIVE_CANDIDATE_PUBLISHED', 'observed_live_shadow_decision',
+                    _dumps({
+                        'run_id': run_id, 'candidate_id': candidate_id, 'plan_revision': rev,
+                        'state': init_state, 'disposition': disp, 'risk_reserved': risk_reserved,
+                        'risk_reservation_reason': risk_reason,
+                    }),
+                ),
+            )
+            return {
+                'accepted': True,
+                'duplicate': False,
+                'status': 'published',
+                'run_id': run_id,
+                'candidate_id': candidate_id,
+                'plan_id': pid,
+                'plan_revision': rev,
+                'state': init_state,
+                'disposition': disp,
+                'plan_available': True,
+                'actionable': bool(init_state == 'ARMED' and risk_reserved),
+                'risk_reserved': risk_reserved,
+                'risk_reservation_reason': risk_reason,
+                'risk_usd': risk_usd,
+                'execution_authorized': False,
+            }
+
+    def finalize_progressive_run(
+        self,
+        run_id: str,
+        *,
+        status: str = 'completed',
+        error_summary: Optional[str] = None,
+        release_reservations: bool = True,
+        ts_ms: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Finalize a progressive run as completed, partial_failed, or cancelled."""
+        if status not in ('completed', 'partial_failed', 'cancelled'):
+            raise C05StateError(f'invalid progressive run terminal status: {status}')
+        now = _now_ms() if ts_ms is None else int(ts_ms)
+        with self._tx() as conn:
+            row = conn.execute('SELECT * FROM progressive_runs WHERE run_id=?', (run_id,)).fetchone()
+            if row is None:
+                raise C05StateError(f'unknown progressive run_id: {run_id}')
+            released_count = 0
+            if status == 'cancelled' and release_reservations:
+                crows = conn.execute(
+                    "SELECT DISTINCT plan_id FROM progressive_candidates WHERE run_id=? AND status='published'",
+                    (run_id,),
+                ).fetchall()
+                for crow in crows:
+                    cur = conn.execute(
+                        "UPDATE portfolio_reservations SET status='RELEASED', updated_ms=? WHERE plan_id=? AND status='ACTIVE'",
+                        (now, crow['plan_id']),
+                    )
+                    released_count += int(cur.rowcount or 0)
+                conn.execute(
+                    "UPDATE progressive_candidates SET status='cancelled', risk_reserved=0, updated_ms=? WHERE run_id=? AND status='published'",
+                    (now, run_id),
+                )
+            conn.execute(
+                """
+                UPDATE progressive_runs
+                SET status=?, error_summary=?, updated_ms=?, completed_ms=?
+                WHERE run_id=?
+                """,
+                (status, error_summary, now, now, run_id),
+            )
+            return {
+                'run_id': run_id,
+                'status': status,
+                'published_count': int(row['published_count']),
+                'failed_count': int(row['failed_count']),
+                'reservations_released': released_count,
+                'error_summary': error_summary,
+                'execution_authorized': False,
+            }
+
+    def get_progressive_run(self, run_id: str) -> Optional[Dict[str, Any]]:
+        with self._ro() as conn:
+            row = conn.execute('SELECT * FROM progressive_runs WHERE run_id=?', (run_id,)).fetchone()
+            if row is None:
+                return None
+            return dict(row)
+
+    def list_progressive_candidates(
+        self,
+        *,
+        run_id: Optional[str] = None,
+        status: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        q = 'SELECT * FROM progressive_candidates WHERE 1=1'
+        params: List[Any] = []
+        if run_id is not None:
+            q += ' AND run_id=?'
+            params.append(run_id)
+        if status is not None:
+            q += ' AND status=?'
+            params.append(status)
+        q += ' ORDER BY published_ms ASC, candidate_id ASC, plan_revision ASC'
+        with self._ro() as conn:
+            return [dict(r) for r in conn.execute(q, params).fetchall()]
+

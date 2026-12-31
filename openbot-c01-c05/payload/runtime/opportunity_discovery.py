@@ -440,3 +440,32 @@ def validate_comparison(decisions, *, symbols, load, run_id, cutoff_ms, manifest
                         "evidence_handles": list(dict.fromkeys(handles)),
                         "attribution": "cited by decision author; material influence not independently observed"})
     return checked
+
+
+def map_nomination_lifecycle_stage(family, nomination, *, features=None):
+    """Map an existing discovery nomination into canonical WP10 lifecycle stages.
+
+    Pure projection helper; never modifies nomination scores, ranks, or counts.
+    """
+    nom = nomination if isinstance(nomination, dict) else {}
+    f = features if isinstance(features, dict) else {}
+    raw_stage = nom.get("lifecycle_stage")
+    if raw_stage in (
+        "early_compression", "developing_migration", "pre_expansion",
+        "active_expansion", "mature_extended", "exhausted_or_failed", "unknown",
+    ):
+        return raw_stage
+    if family == "failed_breakout" or f.get("failed_high") or f.get("failed_low"):
+        return "exhausted_or_failed"
+    if family == "pre_expansion_pressure":
+        return "pre_expansion"
+    if family in ("early_breakout", "compression_release") or raw_stage == "early":
+        return "active_expansion"
+    if raw_stage == "developing" or family in ("value_interaction", "vwap_reclaim", "trend_continuation"):
+        return "developing_migration"
+    if raw_stage == "mature":
+        return "mature_extended"
+    rr, prr = f.get("range_ratio"), f.get("prior_range_ratio")
+    if number(rr) and number(prr) and rr <= 0.75 and prr <= 0.85:
+        return "early_compression"
+    return "unknown"

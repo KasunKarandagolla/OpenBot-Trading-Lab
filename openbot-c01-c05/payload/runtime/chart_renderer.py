@@ -808,3 +808,1082 @@ def render_executed_flow_chart(
         'multi_candle_supported': False,
         'thesis_free': True,
     }
+
+
+# ---------------------------------------------------------------------------
+# WP13: Matplotlib (Agg) Microstructure Visual Engine (openbot-chart-evidence-v1)
+# ---------------------------------------------------------------------------
+
+import json as _json
+import os as _os
+import shutil as _shutil
+
+MICROSTRUCTURE_RENDERER_VERSION = 'wp13-microstructure-v1'
+MICROSTRUCTURE_SIDECAR_SCHEMA = 'openbot-chart-sidecar-v1'
+MICROSTRUCTURE_EVIDENCE_SCHEMA = 'openbot-chart-evidence-v1'
+
+# Hex palette matched to chart_renderer dark quant aesthetic
+_HEX_BG = '#0d1117'
+_HEX_PANEL = '#151b23'
+_HEX_GRID = '#262f3b'
+_HEX_BORDER = '#303b4a'
+_HEX_TEXT = '#e6edf3'
+_HEX_MUTED = '#8b949e'
+_HEX_UP = '#26a69a'
+_HEX_DOWN = '#ef5350'
+_HEX_VWAP = '#ffc107'
+_HEX_OI = '#64b5f6'
+_HEX_CVD_UP = '#4dd0e1'
+_HEX_CVD_DN = '#ff8a65'
+_HEX_FUND = '#ce93d8'
+_HEX_POC = '#ffd54f'
+_HEX_VA = '#81d4fa'
+_HEX_HVN = '#2d4a46'
+_HEX_LVN = '#4a3535'
+_HEX_ENTRY = '#26a69a'
+_HEX_INVAL = '#ef5350'
+_HEX_OBST = '#ffb74d'
+_HEX_DEST = '#4fc3f7'
+_HEX_IMB_BUY = '#00e676'
+_HEX_IMB_SELL = '#ff5252'
+_HEX_OK_BG = '#163529'
+_HEX_OK_FG = '#56d364'
+_HEX_WARN_BG = '#3d2c0b'
+_HEX_WARN_FG = '#f2cc60'
+_HEX_BAD_BG = '#43191b'
+_HEX_BAD_FG = '#ff7b72'
+
+
+def _ensure_matplotlib():
+    import matplotlib
+    matplotlib.use('Agg', force=False)
+    import matplotlib.pyplot as plt
+    import matplotlib.dates as mdates
+    from matplotlib.patches import Rectangle, FancyBboxPatch
+    from matplotlib.gridspec import GridSpec
+    return matplotlib, plt, mdates, Rectangle, FancyBboxPatch, GridSpec
+
+
+def _effective_tick_size(grid_info, tick_size=None):
+    if tick_size is not None:
+        try:
+            tv = float(tick_size)
+            if tv > 0 and math.isfinite(tv):
+                return tv
+        except (TypeError, ValueError):
+            pass
+    if isinstance(grid_info, dict):
+        ps = grid_info.get('price_scale')
+        tu = grid_info.get('tick_units', 1)
+        if type(ps) is int and ps >= 0 and type(tu) is int and tu > 0:
+            return float(tu) / float(10 ** ps)
+    return None
+
+
+def _decimals_for_price(value, *, price_scale=None, tick_size=None):
+    if type(price_scale) is int and price_scale >= 0:
+        return min(max(price_scale, 0), 12)
+    if tick_size is not None and tick_size > 0:
+        try:
+            d = Decimal(str(tick_size)).normalize()
+            exp = d.as_tuple().exponent
+            if exp < 0:
+                return min(abs(exp), 12)
+        except InvalidOperation:
+            pass
+    av = abs(float(value))
+    if av == 0:
+        return 2
+    if av >= 1000:
+        return 1
+    if av >= 10:
+        return 2
+    if av >= 1:
+        return 3
+    if av >= 0.01:
+        return 5
+    # Sub-cent precision: keep at least 4 significant digits after leading zeros
+    mag = int(math.floor(math.log10(av)))
+    return min(12, max(6, -mag + 3))
+
+
+def format_adaptive_price(value, *, price_scale=None, tick_size=None, currency='$'):
+    """Format prices cleanly across BTC ($95,000.0) and sub-cent instruments ($0.00001234)."""
+    if value is None or isinstance(value, bool):
+        return 'N/A'
+    try:
+        fv = float(value)
+    except (TypeError, ValueError):
+        return 'N/A'
+    if not math.isfinite(fv):
+        return 'N/A'
+    dec = _decimals_for_price(fv, price_scale=price_scale, tick_size=tick_size)
+    sign = '-' if fv < 0 else ''
+    return f'{sign}{currency}{abs(fv):,.{dec}f}'
+
+
+def _canonical_json_bytes(obj):
+    return _json.dumps(obj, sort_keys=True, separators=(',', ':'), allow_nan=False, default=str).encode('utf-8')
+
+
+def compute_chart_cache_key(evidence, *, params=None, renderer_version=MICROSTRUCTURE_RENDERER_VERSION, cutoff_ms=None):
+    """Compute deterministic cache key from (evidence_identity, params, renderer_version, cutoff_ms)."""
+    ev_digest = hashlib.sha256(_canonical_json_bytes(evidence)).hexdigest()
+    payload = {
+        'evidence_sha256': ev_digest,
+        'params': params or {},
+        'renderer_version': str(renderer_version),
+        'cutoff_ms': cutoff_ms,
+    }
+    return hashlib.sha256(_canonical_json_bytes(payload)).hexdigest()
+
+
+def _atomic_write_bytes(target_path, data: bytes):
+    target = Path(target_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.parent / f'.{target.name}.{_os.getpid()}.{time.time_ns()}.tmp'
+    try:
+        with tmp.open('wb') as f:
+            f.write(data)
+            f.flush()
+            _os.fsync(f.fileno())
+        _os.replace(tmp, target)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _atomic_write_json(target_path, obj: dict):
+    data = _json.dumps(obj, indent=2, sort_keys=True, allow_nan=False).encode('utf-8')
+    _atomic_write_bytes(target_path, data)
+
+
+def _prune_cache_dir(cache_root: Path, max_entries: int):
+    if max_entries <= 0 or not cache_root.exists():
+        return
+    pngs = sorted(
+        (p for p in cache_root.glob('*.png') if not p.name.startswith('.')),
+        key=lambda p: p.stat().st_mtime_ns,
+    )
+    while len(pngs) > max_entries:
+        victim = pngs.pop(0)
+        try:
+            victim.unlink(missing_ok=True)
+        except OSError:
+            pass
+        sc = victim.with_suffix('.json')
+        try:
+            sc.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _derive_hvn_lvn_from_levels(levels, *, low_fraction=0.40, high_fraction=0.80):
+    """Deterministically derive HVN/LVN zones from retained price-level totals."""
+    if not levels:
+        return [], []
+    totals = [float(lv.get('total_units', 0)) for lv in levels]
+    max_t = max(totals) if totals else 0.0
+    if max_t <= 0:
+        return [], []
+    hvns = []
+    lvns = []
+    for lv in levels:
+        tot = float(lv.get('total_units', 0))
+        ratio = tot / max_t
+        entry = {
+            'price_units': lv.get('price_units'),
+            'price_display': lv.get('price_display'),
+            'total_units': lv.get('total_units'),
+            'volume_share_of_poc': round(ratio, 4),
+        }
+        if ratio >= high_fraction:
+            hvns.append(entry)
+        elif ratio <= low_fraction:
+            lvns.append(entry)
+    return hvns, lvns
+
+
+def _evaluate_qualification_banner(evidence):
+    """Return (banner_status, banner_label, reasons, bg_hex, fg_hex)."""
+    qual = evidence.get('qualification') if isinstance(evidence.get('qualification'), dict) else {}
+    missing = list(evidence.get('missing_inputs') or [])
+    flow_ok = bool(qual.get('flow_qualified'))
+    prof_ok = bool(qual.get('profile_qualified'))
+    flow_disq = qual.get('flow_disqualification')
+    prof_disq = qual.get('profile_disqualification')
+
+    reasons = []
+    if 'mixed_grids' in missing or 'grid_mismatch_between_flow_and_profile' in missing:
+        reasons.append('mixed_grids' if 'mixed_grids' in missing else 'grid_mismatch_between_flow_and_profile')
+        if flow_disq:
+            reasons.append(f'flow:{flow_disq}')
+        if prof_disq:
+            reasons.append(f'profile:{prof_disq}')
+        return (
+            'mixed_grids',
+            'DISQUALIFIED: MIXED GRIDS — grid/VWAP/footprint withheld',
+            sorted(set(reasons)),
+            _HEX_BAD_BG,
+            _HEX_BAD_FG,
+        )
+
+    if not flow_ok or not prof_ok:
+        if flow_disq:
+            reasons.append(f'flow:{flow_disq}')
+        elif not flow_ok:
+            reasons.append('flow:unqualified')
+        if prof_disq:
+            reasons.append(f'profile:{prof_disq}')
+        elif not prof_ok:
+            reasons.append('profile:unqualified')
+        return (
+            'partial_unqualified',
+            'UNQUALIFIED / PARTIAL — ' + '; '.join(reasons),
+            sorted(set(reasons)),
+            _HEX_WARN_BG,
+            _HEX_WARN_FG,
+        )
+
+    if missing:
+        return (
+            'qualified_with_gaps',
+            'QUALIFIED (with missing inputs: ' + ', '.join(missing) + ')',
+            list(missing),
+            _HEX_WARN_BG,
+            _HEX_WARN_FG,
+        )
+
+    return (
+        'qualified',
+        'QUALIFIED (observed_contiguous_not_reconciled — executed trades only, NOT L2)',
+        [],
+        _HEX_OK_BG,
+        _HEX_OK_FG,
+    )
+
+
+def _normalize_ts_val_series(series, ts_keys=('ts_ms', 'ts', 'time', 'timestamp'), val_keys=('value', 'oi', 'open_interest', 'qty', 'cvd', 'funding_rate', 'rate', 'bps')):
+    out = []
+    if not isinstance(series, list):
+        return out
+    for item in series:
+        ts = None
+        val = None
+        if isinstance(item, dict):
+            for k in ts_keys:
+                if item.get(k) is not None:
+                    ts = item[k]
+                    break
+            for k in val_keys:
+                if item.get(k) is not None:
+                    val = item[k]
+                    break
+        elif isinstance(item, (list, tuple)) and len(item) >= 2:
+            ts = item[0]
+            # For cvd_series [[ts_ms, delta, cum_cvd]] prefer cumulative last element when len >= 3
+            val = item[2] if len(item) >= 3 else item[1]
+        if ts is None or val is None or isinstance(val, bool):
+            continue
+        try:
+            ts_i = int(ts)
+            val_f = float(val)
+            if not math.isfinite(val_f):
+                continue
+        except (TypeError, ValueError):
+            continue
+        out.append((ts_i, val_f))
+    out.sort(key=lambda x: x[0])
+    return out
+
+
+def _detect_time_gaps(points, *, multiplier=2.5):
+    """Return list of (t0_ms, t1_ms) intervals exceeding multiplier * median spacing."""
+    if len(points) < 3:
+        return []
+    dts = sorted(points[i + 1][0] - points[i][0] for i in range(len(points) - 1) if points[i + 1][0] > points[i][0])
+    if not dts:
+        return []
+    med = dts[len(dts) // 2]
+    if med <= 0:
+        return []
+    gaps = []
+    for i in range(len(points) - 1):
+        t0, t1 = points[i][0], points[i + 1][0]
+        if t1 - t0 > med * multiplier:
+            gaps.append((t0, t1))
+    return gaps
+
+
+def _normalize_ohlcv_bars(bars, *, region=None):
+    out = []
+    if not isinstance(bars, list):
+        return out
+    t_min = None
+    t_max = None
+    bar_limit = None
+    if isinstance(region, dict):
+        t_min = region.get('start_ms')
+        t_max = region.get('end_ms')
+        bar_limit = region.get('bar_limit')
+    elif isinstance(region, (list, tuple)) and len(region) == 2:
+        t_min, t_max = region[0], region[1]
+    for b in bars:
+        if not isinstance(b, dict):
+            continue
+        t = b.get('t', b.get('open_time', b.get('ts_ms')))
+        ct = b.get('ct', b.get('close_time', t))
+        if t is None:
+            continue
+        try:
+            t_i = int(t)
+            ct_i = int(ct)
+            o, h, l, c = float(b['o']), float(b['h']), float(b['l']), float(b['c'])
+            v = float(b.get('qv', b.get('v', 0.0)))
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not all(math.isfinite(x) for x in (o, h, l, c, v)):
+            continue
+        if t_min is not None and ct_i < int(t_min):
+            continue
+        if t_max is not None and t_i > int(t_max):
+            continue
+        out.append({'t': t_i, 'ct': ct_i, 'o': o, 'h': h, 'l': l, 'c': c, 'v': v})
+    out.sort(key=lambda x: x['t'])
+    if isinstance(bar_limit, int) and bar_limit > 0 and len(out) > bar_limit:
+        out = out[-bar_limit:]
+    return out
+
+
+def _draw_candlesticks(ax, bars, mdates, Rectangle, *, up_col=_HEX_UP, down_col=_HEX_DOWN):
+    """Draw crisp matplotlib candlesticks on a UTC datetime axis."""
+    if not bars:
+        return [], 1.0
+    xs = [mdates.date2num(datetime.fromtimestamp(b['t'] / 1000.0, tz=timezone.utc)) for b in bars]
+    if len(xs) >= 2:
+        diffs = sorted(xs[i + 1] - xs[i] for i in range(len(xs) - 1) if xs[i + 1] > xs[i])
+        step = diffs[len(diffs) // 2] if diffs else (15.0 / 1440.0)
+    else:
+        step = 15.0 / 1440.0
+    body_w = step * 0.62
+    for x, b in zip(xs, bars):
+        col = up_col if b['c'] >= b['o'] else down_col
+        ax.plot([x, x], [b['l'], b['h']], color=col, linewidth=1.0, zorder=3)
+        lo = min(b['o'], b['c'])
+        hi = max(b['o'], b['c'])
+        h_body = max(hi - lo, (b['h'] - b['l']) * 0.02, 1e-12)
+        rect = Rectangle(
+            (x - body_w / 2.0, lo), body_w, h_body,
+            facecolor=col, edgecolor=col, linewidth=0.5, zorder=4,
+        )
+        ax.add_patch(rect)
+    return xs, step
+
+
+def render_microstructure_chart(
+    evidence,
+    output_path,
+    *,
+    ohlcv_bars=None,
+    timeframe='15m',
+    secondary_ohlcv_bars=None,
+    secondary_timeframe=None,
+    cvd_series=None,
+    oi_series=None,
+    oi_unit=None,
+    funding_series=None,
+    vwap_series=None,
+    prior_profile=None,
+    hvn_lvn_zones=None,
+    scenario_geometry=None,
+    observation_cutoff_ms=None,
+    venue_market='Binance USD-M Perpetual',
+    mask_ticker=None,
+    tick_size=None,
+    region=None,
+    anchor_spec=None,
+    cache_dir=None,
+    max_cache_entries=128,
+    write_sidecar=True,
+    sidecar_path=None,
+    width_px=1600,
+    height_px=1060,
+    dpi=120,
+):
+    """Render a deterministic matplotlib (Agg) microstructure PNG + exact-value JSON sidecar.
+
+    Consumes `openbot-chart-evidence-v1` contracts produced by `analytical_microstructure.py`
+    and supports all 6 WP13 capabilities:
+      (1) Multi-timeframe price / volume / structure
+      (2) Footprint (executed aggressive buy/sell per retained level, delta, qualified imbalance)
+      (3) Horizontal Volume Profile (POC, VAH, VAL, HVN/LVN, developing value migration)
+      (4) Anchored VWAP (explicit event anchor & volume weighting)
+      (5) Aligned Price / CVD / OI / Funding (synchronized UTC axis, explicit gaps/unavailability)
+      (6) Scenario Geometry (entry regions, invalidation, obstacles, destinations — HYPOTHETICAL)
+
+    Preserves `historical_resting_l2_reconstructed=False` and `execution_authorized=False`.
+    """
+    t0 = time.perf_counter()
+    if not isinstance(evidence, dict) or evidence.get('schema') != MICROSTRUCTURE_EVIDENCE_SCHEMA:
+        raise ValueError(f'evidence must be a dict with schema={MICROSTRUCTURE_EVIDENCE_SCHEMA!r}')
+
+    symbol = str(evidence.get('symbol') or 'UNKNOWN').strip().upper()
+    display_sym = str(mask_ticker) if mask_ticker else symbol
+    grid_info = evidence.get('grid') if isinstance(evidence.get('grid'), dict) else None
+    price_scale = grid_info.get('price_scale') if grid_info else None
+    eff_tick = _effective_tick_size(grid_info, tick_size=tick_size)
+
+    # Determine observation cutoff
+    if observation_cutoff_ms is None:
+        fresh = evidence.get('cvd_oi_freshness') or {}
+        observation_cutoff_ms = fresh.get('cvd_last_ms') or fresh.get('oi_last_ms')
+        if observation_cutoff_ms is None and ohlcv_bars:
+            try:
+                observation_cutoff_ms = max(int(b.get('ct', b.get('t', 0))) for b in ohlcv_bars if isinstance(b, dict))
+            except ValueError:
+                observation_cutoff_ms = None
+    cutoff_utc = _utc_str(observation_cutoff_ms) if isinstance(observation_cutoff_ms, (int, float)) else 'UNSPECIFIED'
+
+    # Strip scenario geometry automatically when ticker is masked (blind analyst protection)
+    effective_scenario = None if mask_ticker else scenario_geometry
+
+    params_for_key = {
+        'timeframe': str(timeframe),
+        'secondary_timeframe': str(secondary_timeframe) if secondary_timeframe else None,
+        'has_ohlcv': bool(ohlcv_bars),
+        'ohlcv_len': len(ohlcv_bars) if isinstance(ohlcv_bars, list) else 0,
+        'has_secondary_ohlcv': bool(secondary_ohlcv_bars),
+        'has_cvd': bool(cvd_series),
+        'has_oi': bool(oi_series),
+        'oi_unit': oi_unit,
+        'has_funding': bool(funding_series),
+        'has_vwap_series': bool(vwap_series),
+        'has_prior_profile': bool(prior_profile),
+        'has_scenario': bool(effective_scenario),
+        'mask_ticker': mask_ticker,
+        'tick_size': eff_tick,
+        'region': region,
+        'anchor_spec': anchor_spec,
+        'width_px': int(width_px),
+        'height_px': int(height_px),
+        'dpi': int(dpi),
+    }
+    cache_key = compute_chart_cache_key(
+        evidence,
+        params=params_for_key,
+        renderer_version=MICROSTRUCTURE_RENDERER_VERSION,
+        cutoff_ms=observation_cutoff_ms,
+    )
+
+    out_path = Path(output_path)
+    sc_path = Path(sidecar_path) if sidecar_path else out_path.with_suffix('.json')
+
+    # --- Bounded atomic disk cache lookup ---
+    if cache_dir:
+        c_root = Path(cache_dir)
+        c_png = c_root / f'{cache_key}.png'
+        c_json = c_root / f'{cache_key}.json'
+        if c_png.is_file() and c_json.is_file() and not c_png.is_symlink() and not c_json.is_symlink():
+            try:
+                cached_sc = _json.loads(c_json.read_text(encoding='utf-8'))
+                raw_png = c_png.read_bytes()
+                png_sha = hashlib.sha256(raw_png).hexdigest()
+                if cached_sc.get('sha256') == png_sha and cached_sc.get('cache_key') == cache_key:
+                    _atomic_write_bytes(out_path, raw_png)
+                    cached_sc = dict(cached_sc)
+                    cached_sc['path'] = str(out_path)
+                    cached_sc['sidecar_path'] = str(sc_path) if write_sidecar else None
+                    cached_sc['cache_hit'] = True
+                    cached_sc['render_ms'] = round((time.perf_counter() - t0) * 1000.0, 2)
+                    if write_sidecar:
+                        _atomic_write_json(sc_path, cached_sc)
+                    return cached_sc
+            except Exception:
+                # Corrupt cache entry -> fall through and re-render cleanly
+                pass
+
+    matplotlib, plt, mdates, Rectangle, FancyBboxPatch, GridSpec = _ensure_matplotlib()
+
+    bars = _normalize_ohlcv_bars(ohlcv_bars or [], region=region)
+    sec_bars = _normalize_ohlcv_bars(secondary_ohlcv_bars or [])
+    cvd_pts = _normalize_ts_val_series(cvd_series or [])
+    oi_pts = _normalize_ts_val_series(oi_series or [], val_keys=('qty', 'open_interest', 'oi', 'value'))
+    fund_pts = _normalize_ts_val_series(funding_series or [], val_keys=('bps', 'funding_rate', 'rate', 'value'))
+    vwap_pts = _normalize_ts_val_series(vwap_series if isinstance(vwap_series, list) else (vwap_series.get('points', []) if isinstance(vwap_series, dict) else []), val_keys=('vwap', 'value', 'price'))
+
+    banner_status, banner_label, banner_reasons, banner_bg, banner_fg = _evaluate_qualification_banner(evidence)
+
+    fp = evidence.get('footprint') if isinstance(evidence.get('footprint'), dict) else {}
+    fp_avail = bool(fp.get('available') and fp.get('levels'))
+    levels = list(fp.get('levels') or []) if fp_avail else []
+    imb_summary = fp.get('imbalance_summary') if fp_avail else None
+
+    vp = evidence.get('volume_profile') if isinstance(evidence.get('volume_profile'), dict) else {}
+    vp_avail = bool(vp.get('available') and vp.get('poc_display') is not None)
+
+    vwap_ev = evidence.get('vwap') if isinstance(evidence.get('vwap'), dict) else {}
+    vwap_avail = bool(vwap_ev.get('available') or vwap_pts)
+    vwap_price = vwap_ev.get('vwap_price')
+    if vwap_price is None and vwap_pts:
+        vwap_price = vwap_pts[-1][1]
+
+    # HVN / LVN zones
+    if isinstance(hvn_lvn_zones, dict):
+        hvn_zones = list(hvn_lvn_zones.get('hvn') or [])
+        lvn_zones = list(hvn_lvn_zones.get('lvn') or [])
+    else:
+        hvn_zones, lvn_zones = _derive_hvn_lvn_from_levels(levels)
+
+    # Value migration relative to optional prior profile
+    val_migration = None
+    if vp_avail and isinstance(prior_profile, dict) and prior_profile.get('poc_display') is not None:
+        poc_cur = float(vp['poc_display'])
+        poc_prev = float(prior_profile['poc_display'])
+        val_migration = {
+            'prior_poc_display': poc_prev,
+            'current_poc_display': poc_cur,
+            'poc_shift': poc_cur - poc_prev,
+            'prior_vah_display': prior_profile.get('vah_display'),
+            'prior_val_display': prior_profile.get('val_display'),
+            'prior_label': prior_profile.get('label', 'Prior'),
+        }
+
+    # Build missing inputs disclosure
+    missing_all = set(evidence.get('missing_inputs') or [])
+    if not bars:
+        missing_all.add('ohlcv_bars_unavailable')
+    if not cvd_pts:
+        missing_all.add('cvd_series_unavailable')
+    if not oi_pts:
+        missing_all.add('oi_series_unavailable')
+    if not fund_pts:
+        missing_all.add('funding_series_unavailable')
+
+    def _pfmt(val):
+        return format_adaptive_price(val, price_scale=price_scale, tick_size=eff_tick)
+
+    # --- Figure & GridSpec Layout ---
+    fig_w = max(8.0, float(width_px) / float(dpi))
+    fig_h = max(6.0, float(height_px) / float(dpi))
+    fig = plt.figure(figsize=(fig_w, fig_h), dpi=dpi, facecolor=_HEX_BG)
+    plt.rcParams['font.family'] = 'DejaVu Sans'
+    plt.rcParams['axes.unicode_minus'] = False
+
+    has_sec = bool(sec_bars)
+    gs = GridSpec(
+        nrows=5,
+        ncols=3,
+        figure=fig,
+        width_ratios=[3.2, 1.35, 1.25],
+        height_ratios=[2.75, 0.72, 0.88, 0.88, 0.72],
+        left=0.065,
+        right=0.975,
+        top=0.865,
+        bottom=0.075,
+        wspace=0.20,
+        hspace=0.40,
+    )
+
+    ax_price = fig.add_subplot(gs[0, 0])
+    ax_fp = fig.add_subplot(gs[0, 1])
+    ax_vp = fig.add_subplot(gs[0, 2])
+    ax_vol = fig.add_subplot(gs[1, 0], sharex=ax_price if bars else None)
+    ax_cvd = fig.add_subplot(gs[2, 0], sharex=ax_price if bars else None)
+    ax_oi = fig.add_subplot(gs[3, 0], sharex=ax_price if bars else None)
+    ax_fund = fig.add_subplot(gs[4, 0], sharex=ax_price if bars else None)
+    ax_htf = fig.add_subplot(gs[1:3, 1:3])
+    ax_meta = fig.add_subplot(gs[3:5, 1:3])
+
+    all_axes = (ax_price, ax_fp, ax_vp, ax_vol, ax_cvd, ax_oi, ax_fund, ax_htf, ax_meta)
+    for ax in all_axes:
+        ax.set_facecolor(_HEX_PANEL)
+        for spine in ax.spines.values():
+            spine.set_color(_HEX_BORDER)
+            spine.set_linewidth(0.8)
+        ax.tick_params(colors=_HEX_MUTED, labelsize=7.5)
+        ax.grid(True, color=_HEX_GRID, linewidth=0.5, alpha=0.85)
+
+    # --- Title & Qualification Banner ---
+    grid_lbl = (
+        f"[{grid_info['price_scale']}, {grid_info['qty_scale']}, {grid_info['tick_units']}]"
+        if grid_info else 'UNAVAILABLE'
+    )
+    tick_lbl = _pfmt(eff_tick) if eff_tick is not None else 'N/A'
+    title_line = (
+        f"{display_sym}  |  {venue_market}  |  TF: {timeframe.upper()}"
+        + (f" + {secondary_timeframe.upper()}" if has_sec and secondary_timeframe else "")
+        + f"  |  Grid {grid_lbl}  |  Tick {tick_lbl}  |  Cutoff {cutoff_utc}"
+    )
+    fig.text(0.02, 0.962, title_line, color=_HEX_TEXT, fontsize=11.0, fontweight='bold', va='center')
+
+    # Qualification banner strip (NEVER hidden!)
+    banner_patch = FancyBboxPatch(
+        (0.02, 0.905), 0.96, 0.036,
+        boxstyle='round,pad=0.004,rounding_size=0.004',
+        transform=fig.transFigure,
+        facecolor=banner_bg, edgecolor=banner_fg, linewidth=1.0,
+    )
+    fig.patches.append(banner_patch)
+    fig.text(0.03, 0.923, banner_label, color=banner_fg, fontsize=8.8, fontweight='bold', va='center')
+
+    # --- Compute shared price bounds ---
+    price_candidates = []
+    for b in bars:
+        price_candidates.extend([b['l'], b['h']])
+    for lv in levels:
+        price_candidates.append(float(lv['price_display']))
+    if vp_avail:
+        for k in ('poc_display', 'vah_display', 'val_display'):
+            if vp.get(k) is not None:
+                price_candidates.append(float(vp[k]))
+    if vwap_price is not None and math.isfinite(float(vwap_price)):
+        price_candidates.append(float(vwap_price))
+    if isinstance(effective_scenario, dict):
+        for reg in effective_scenario.get('entry_regions') or []:
+            if isinstance(reg, dict):
+                if reg.get('low') is not None:
+                    price_candidates.append(float(reg['low']))
+                if reg.get('high') is not None:
+                    price_candidates.append(float(reg['high']))
+        for k in ('invalidation',):
+            val = effective_scenario.get(k)
+            if isinstance(val, (int, float)):
+                price_candidates.append(float(val))
+        for lst_k in ('obstacles', 'destinations'):
+            for item in effective_scenario.get(lst_k) or []:
+                pv = item.get('price') if isinstance(item, dict) else item
+                if isinstance(pv, (int, float)):
+                    price_candidates.append(float(pv))
+
+    if price_candidates:
+        p_lo, p_hi = min(price_candidates), max(price_candidates)
+        p_span = max(p_hi - p_lo, abs(p_lo) * 0.002, eff_tick or 1e-9)
+        p_lo -= p_span * 0.09
+        p_hi += p_span * 0.09
+    else:
+        p_lo, p_hi = 0.0, 1.0
+
+    # --- Panel (1): Primary Price + (4) Anchored VWAP + (6) Scenario Geometry ---
+    price_title = f'Price / Structure ({timeframe.upper()})'
+    if effective_scenario:
+        price_title += '  [HYPOTHETICAL SCENARIO OVERLAY]'
+    ax_price.set_title(price_title, color=_HEX_TEXT, fontsize=8.8, fontweight='bold', loc='left', pad=5)
+    ax_price.yaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda y, _pos: _pfmt(y)))
+
+    if bars:
+        xs_bar, bar_step = _draw_candlesticks(ax_price, bars, mdates, Rectangle)
+        ax_price.set_xlim(xs_bar[0] - bar_step * 1.4, xs_bar[-1] + bar_step * 1.8)
+    else:
+        ax_price.text(
+            0.5, 0.5, 'OHLCV bars unavailable\n(Reference lines from contract shown if available)',
+            transform=ax_price.transAxes, color=_HEX_MUTED, fontsize=8.5, ha='center', va='center',
+        )
+    ax_price.set_ylim(p_lo, p_hi)
+
+    # (4) Anchored VWAP overlay
+    if vwap_avail:
+        anchor_lbl = (anchor_spec or {}).get('label') if isinstance(anchor_spec, dict) else None
+        if not anchor_lbl:
+            anchor_lbl = vwap_ev.get('anchor_kind') or 'window_start'
+        weight_lbl = vwap_ev.get('weighting') or 'volume_weighted'
+        if vwap_pts:
+            vx = [mdates.date2num(datetime.fromtimestamp(t / 1000.0, tz=timezone.utc)) for t, _ in vwap_pts]
+            vy = [v for _, v in vwap_pts]
+            ax_price.plot(vx, vy, color=_HEX_VWAP, linewidth=1.7, linestyle='-', zorder=5,
+                          label=f'Anchored VWAP [{anchor_lbl}] {_pfmt(vy[-1])}')
+            ax_price.axvline(vx[0], color=_HEX_VWAP, linewidth=0.9, linestyle=':', alpha=0.8, zorder=2)
+            ax_price.text(vx[0], p_hi - (p_hi - p_lo) * 0.03, f' Anchor: {anchor_lbl}',
+                          color=_HEX_VWAP, fontsize=6.8, va='top', ha='left')
+        elif vwap_price is not None:
+            ax_price.axhline(float(vwap_price), color=_HEX_VWAP, linewidth=1.5, linestyle='--', zorder=5,
+                             label=f'VWAP ({anchor_lbl}, {weight_lbl}): {_pfmt(vwap_price)}')
+    else:
+        ax_price.text(0.015, 0.04, 'VWAP: UNAVAILABLE', transform=ax_price.transAxes,
+                      color=_HEX_WARN_FG, fontsize=7.0, fontweight='bold')
+
+    # Reference POC/VAH/VAL lines on price panel
+    if vp_avail:
+        ax_price.axhline(float(vp['poc_display']), color=_HEX_POC, linewidth=1.0, linestyle='-.', alpha=0.85,
+                         label=f"POC {_pfmt(vp['poc_display'])}")
+        if vp.get('vah_display') is not None:
+            ax_price.axhline(float(vp['vah_display']), color=_HEX_VA, linewidth=0.8, linestyle=':', alpha=0.7)
+        if vp.get('val_display') is not None:
+            ax_price.axhline(float(vp['val_display']), color=_HEX_VA, linewidth=0.8, linestyle=':', alpha=0.7)
+
+    # (6) Scenario Geometry (HYPOTHETICAL)
+    scenario_rendered = False
+    if isinstance(effective_scenario, dict):
+        xlim_l, xlim_r = ax_price.get_xlim()
+        x_span = xlim_r - xlim_l
+        for i, reg in enumerate(effective_scenario.get('entry_regions') or []):
+            if isinstance(reg, dict) and reg.get('low') is not None and reg.get('high') is not None:
+                lo_r, hi_r = float(reg['low']), float(reg['high'])
+                lbl_r = reg.get('label') or f'ENTRY {i + 1}'
+                ax_price.axhspan(lo_r, hi_r, color=_HEX_ENTRY, alpha=0.18, zorder=1)
+                ax_price.axhline(lo_r, color=_HEX_ENTRY, linewidth=0.8, linestyle='--')
+                ax_price.axhline(hi_r, color=_HEX_ENTRY, linewidth=0.8, linestyle='--')
+                ax_price.text(xlim_l + x_span * 0.01, (lo_r + hi_r) / 2.0,
+                              f' {lbl_r} [HYP]: {_pfmt(lo_r)}-{_pfmt(hi_r)}',
+                              color=_HEX_OK_FG, fontsize=6.5, fontweight='bold', va='center', ha='left')
+                scenario_rendered = True
+        inv = effective_scenario.get('invalidation')
+        if isinstance(inv, (int, float)):
+            inv_f = float(inv)
+            ax_price.axhline(inv_f, color=_HEX_INVAL, linewidth=1.2, linestyle='--', zorder=6,
+                             label=f'INVALIDATION [HYP]: {_pfmt(inv_f)}')
+            scenario_rendered = True
+        for i, obs in enumerate(effective_scenario.get('obstacles') or []):
+            pv = obs.get('price') if isinstance(obs, dict) else obs
+            lbl = obs.get('label') if isinstance(obs, dict) else f'OBSTACLE {i + 1}'
+            if isinstance(pv, (int, float)):
+                ax_price.axhline(float(pv), color=_HEX_OBST, linewidth=1.0, linestyle=':', zorder=5,
+                                 label=f'{lbl} [HYP]: {_pfmt(pv)}')
+                scenario_rendered = True
+        for i, dst in enumerate(effective_scenario.get('destinations') or []):
+            pv = dst.get('price') if isinstance(dst, dict) else dst
+            lbl = dst.get('label') if isinstance(dst, dict) else f'DEST {i + 1}'
+            if isinstance(pv, (int, float)):
+                ax_price.axhline(float(pv), color=_HEX_DEST, linewidth=1.1, linestyle='-.', zorder=5,
+                                 label=f'{lbl} [HYP]: {_pfmt(pv)}')
+                scenario_rendered = True
+        if scenario_rendered:
+            ax_price.text(
+                0.985, 0.04, 'HYPOTHETICAL SCENARIO — NOT EXECUTION INSTRUCTION',
+                transform=ax_price.transAxes, color=_HEX_WARN_FG, fontsize=6.6,
+                fontweight='bold', ha='right', va='bottom',
+                bbox=dict(boxstyle='round,pad=0.22', facecolor=_HEX_WARN_BG, edgecolor=_HEX_WARN_FG, linewidth=0.7),
+            )
+
+    handles, labels = ax_price.get_legend_handles_labels()
+    if handles:
+        ax_price.legend(handles, labels, loc='upper left', fontsize=6.4,
+                        facecolor=_HEX_BG, edgecolor=_HEX_BORDER, labelcolor=_HEX_TEXT, framealpha=0.9)
+
+    # --- Panel (2): Footprint / Executed-Flow Ladder (Aggregate Only) ---
+    ax_fp.set_title('Executed-Flow (Agg, NOT L2)', color=_HEX_TEXT, fontsize=8.0, fontweight='bold', loc='left', pad=5)
+    ax_fp.set_ylim(p_lo, p_hi)
+    ax_fp.yaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda y, _pos: _pfmt(y)))
+    if fp_avail:
+        p_vals = [float(lv['price_display']) for lv in levels]
+        buys = [float(lv['buy_units']) for lv in levels]
+        sells = [float(lv['sell_units']) for lv in levels]
+        deltas = [float(lv['delta_units']) for lv in levels]
+        if len(p_vals) >= 2:
+            gaps = [abs(p_vals[i + 1] - p_vals[i]) for i in range(len(p_vals) - 1) if p_vals[i + 1] != p_vals[i]]
+            bar_h = min(gaps) * 0.72 if gaps else (eff_tick or (p_hi - p_lo) * 0.05)
+        else:
+            bar_h = max(eff_tick or 0.0, (p_hi - p_lo) * 0.06)
+        max_tot = max((b + s for b, s in zip(buys, sells)), default=1.0) or 1.0
+        # Centered diverging executed buy (+right) vs sell (-left)
+        ax_fp.barh(p_vals, [-s for s in sells], height=bar_h, color=_HEX_DOWN, alpha=0.82, label='Taker Sell')
+        ax_fp.barh(p_vals, buys, height=bar_h, color=_HEX_UP, alpha=0.82, label='Taker Buy')
+        ax_fp.axvline(0, color=_HEX_MUTED, linewidth=0.7)
+        # Mark qualified imbalances if present
+        imb_levels = set()
+        if isinstance(imb_summary, dict):
+            for lst_key in ('buy_imbalances', 'sell_imbalances'):
+                for item in imb_summary.get(lst_key) or []:
+                    if isinstance(item, dict) and item.get('price_units') is not None:
+                        imb_levels.add((lst_key, item['price_units']))
+        for lv, pv, b, s, d in zip(levels, p_vals, buys, sells, deltas):
+            tag = ''
+            col_t = _HEX_TEXT
+            if ('buy_imbalances', lv['price_units']) in imb_levels:
+                tag = ' [BI]'
+                col_t = _HEX_IMB_BUY
+            elif ('sell_imbalances', lv['price_units']) in imb_levels:
+                tag = ' [SI]'
+                col_t = _HEX_IMB_SELL
+            ax_fp.text(
+                max_tot * 0.04 if d >= 0 else -max_tot * 0.04,
+                pv,
+                f'd={_fmt(d)}{tag}',
+                color=col_t, fontsize=6.0, va='center',
+                ha='left' if d >= 0 else 'right',
+            )
+        ax_fp.set_xlim(-max_tot * 1.15, max_tot * 1.15)
+        ax_fp.legend(loc='upper right', fontsize=6.2, facecolor=_HEX_BG, edgecolor=_HEX_BORDER, labelcolor=_HEX_TEXT)
+    else:
+        reason_txt = 'mixed_grids' if banner_status == 'mixed_grids' else 'profile_levels_unavailable'
+        ax_fp.text(
+            0.5, 0.5, f'FOOTPRINT UNAVAILABLE\n({reason_txt})\nNever fabricated from flow-only cards',
+            transform=ax_fp.transAxes, color=_HEX_BAD_FG if banner_status == 'mixed_grids' else _HEX_MUTED,
+            fontsize=7.6, fontweight='bold', ha='center', va='center',
+        )
+
+    # --- Panel (3): Horizontal Volume Profile (POC / VAH / VAL / HVN / LVN / Migration) ---
+    ax_vp.set_title('Volume Profile (POC / VA)', color=_HEX_TEXT, fontsize=8.0, fontweight='bold', loc='left', pad=5)
+    ax_vp.set_ylim(p_lo, p_hi)
+    ax_vp.tick_params(axis='y', labelleft=False)
+    if fp_avail and vp_avail:
+        p_vals = [float(lv['price_display']) for lv in levels]
+        tots = [float(lv['total_units']) for lv in levels]
+        if len(p_vals) >= 2:
+            gaps = [abs(p_vals[i + 1] - p_vals[i]) for i in range(len(p_vals) - 1) if p_vals[i + 1] != p_vals[i]]
+            bar_h = min(gaps) * 0.72 if gaps else (eff_tick or (p_hi - p_lo) * 0.05)
+        else:
+            bar_h = max(eff_tick or 0.0, (p_hi - p_lo) * 0.06)
+        max_t = max(tots, default=1.0) or 1.0
+        hvn_pu = {z['price_units'] for z in hvn_zones}
+        lvn_pu = {z['price_units'] for z in lvn_zones}
+        bar_cols = []
+        for lv in levels:
+            if lv['price_units'] in hvn_pu:
+                bar_cols.append(_HEX_VA)
+            elif lv['price_units'] in lvn_pu:
+                bar_cols.append('#6e5a44')
+            else:
+                bar_cols.append('#4b5d73')
+        ax_vp.barh(p_vals, tots, height=bar_h, color=bar_cols, alpha=0.88, edgecolor=_HEX_BORDER, linewidth=0.4)
+        poc_p = float(vp['poc_display'])
+        ax_vp.axhline(poc_p, color=_HEX_POC, linewidth=1.4, linestyle='-', label=f'POC {_pfmt(poc_p)}')
+        if vp.get('vah_display') is not None:
+            ax_vp.axhline(float(vp['vah_display']), color=_HEX_VA, linewidth=1.0, linestyle='--',
+                          label=f"VAH {_pfmt(vp['vah_display'])}")
+        if vp.get('val_display') is not None:
+            ax_vp.axhline(float(vp['val_display']), color=_HEX_VA, linewidth=1.0, linestyle='--',
+                          label=f"VAL {_pfmt(vp['val_display'])}")
+        if val_migration is not None:
+            prev_p = val_migration['prior_poc_display']
+            ax_vp.axhline(prev_p, color='#ce93d8', linewidth=0.9, linestyle=':',
+                          label=f"Prior POC {_pfmt(prev_p)}")
+            ax_vp.annotate(
+                '', xy=(max_t * 0.92, poc_p), xytext=(max_t * 0.92, prev_p),
+                arrowprops=dict(arrowstyle='->', color='#ce93d8', lw=1.2),
+            )
+        ax_vp.set_xlim(0, max_t * 1.18)
+        ax_vp.legend(loc='upper right', fontsize=6.0, facecolor=_HEX_BG, edgecolor=_HEX_BORDER, labelcolor=_HEX_TEXT)
+    else:
+        ax_vp.text(
+            0.5, 0.5, 'PROFILE UNAVAILABLE\n(POC/VAH/VAL withheld)',
+            transform=ax_vp.transAxes, color=_HEX_BAD_FG if banner_status == 'mixed_grids' else _HEX_MUTED,
+            fontsize=7.6, fontweight='bold', ha='center', va='center',
+        )
+
+    # --- Panel (1b): Quote / Base Volume ---
+    ax_vol.set_title('Volume', color=_HEX_TEXT, fontsize=7.6, fontweight='bold', loc='left', pad=3)
+    if bars:
+        xs_bar = [mdates.date2num(datetime.fromtimestamp(b['t'] / 1000.0, tz=timezone.utc)) for b in bars]
+        diffs = sorted(xs_bar[i + 1] - xs_bar[i] for i in range(len(xs_bar) - 1) if xs_bar[i + 1] > xs_bar[i])
+        step = diffs[len(diffs) // 2] if diffs else (15.0 / 1440.0)
+        cols = [_HEX_UP if b['c'] >= b['o'] else _HEX_DOWN for b in bars]
+        ax_vol.bar(xs_bar, [b['v'] for b in bars], width=step * 0.65, color=cols, alpha=0.8)
+        ax_vol.yaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda y, _pos: _fmt(y)))
+    else:
+        ax_vol.text(0.5, 0.5, 'Volume unavailable (no OHLCV bars)', transform=ax_vol.transAxes,
+                    color=_HEX_MUTED, fontsize=7.4, ha='center', va='center')
+
+    # --- Panel (5a): Aligned CVD ---
+    ax_cvd.set_title('Aligned CVD (Executed Trade Delta — NOT L2)', color=_HEX_TEXT, fontsize=7.6, fontweight='bold', loc='left', pad=3)
+    if cvd_pts:
+        cx = [mdates.date2num(datetime.fromtimestamp(t / 1000.0, tz=timezone.utc)) for t, _ in cvd_pts]
+        cy = [v for _, v in cvd_pts]
+        col = _HEX_CVD_UP if cy[-1] >= cy[0] else _HEX_CVD_DN
+        ax_cvd.plot(cx, cy, color=col, linewidth=1.4, label=f'CVD end {_fmt(cy[-1])}')
+        ax_cvd.axhline(0, color=_HEX_MUTED, linewidth=0.6, linestyle=':')
+        for g0, g1 in _detect_time_gaps(cvd_pts):
+            gx0 = mdates.date2num(datetime.fromtimestamp(g0 / 1000.0, tz=timezone.utc))
+            gx1 = mdates.date2num(datetime.fromtimestamp(g1 / 1000.0, tz=timezone.utc))
+            ax_cvd.axvspan(gx0, gx1, color=_HEX_WARN_FG, alpha=0.14)
+        ax_cvd.yaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda y, _pos: _fmt(y)))
+        ax_cvd.legend(loc='upper left', fontsize=6.4, facecolor=_HEX_BG, edgecolor=_HEX_BORDER, labelcolor=_HEX_TEXT)
+    else:
+        ax_cvd.text(0.5, 0.5, 'CVD UNAVAILABLE', transform=ax_cvd.transAxes,
+                    color=_HEX_MUTED, fontsize=7.4, fontweight='bold', ha='center', va='center')
+
+    # --- Panel (5b): Aligned Open Interest ---
+    oi_lbl = f' ({oi_unit})' if oi_unit else ' (unit unspecified)'
+    ax_oi.set_title(f'Aligned Open Interest{oi_lbl}', color=_HEX_TEXT, fontsize=7.6, fontweight='bold', loc='left', pad=3)
+    if oi_pts:
+        ox = [mdates.date2num(datetime.fromtimestamp(t / 1000.0, tz=timezone.utc)) for t, _ in oi_pts]
+        oy = [v for _, v in oi_pts]
+        ax_oi.plot(ox, oy, color=_HEX_OI, linewidth=1.4, marker='o', markersize=2.5,
+                   label=f'OI {_fmt(oy[0])} → {_fmt(oy[-1])}')
+        for g0, g1 in _detect_time_gaps(oi_pts):
+            gx0 = mdates.date2num(datetime.fromtimestamp(g0 / 1000.0, tz=timezone.utc))
+            gx1 = mdates.date2num(datetime.fromtimestamp(g1 / 1000.0, tz=timezone.utc))
+            ax_oi.axvspan(gx0, gx1, color=_HEX_WARN_FG, alpha=0.14)
+        ax_oi.yaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda y, _pos: _fmt(y)))
+        ax_oi.legend(loc='upper left', fontsize=6.4, facecolor=_HEX_BG, edgecolor=_HEX_BORDER, labelcolor=_HEX_TEXT)
+    else:
+        ax_oi.text(0.5, 0.5, 'OI UNAVAILABLE', transform=ax_oi.transAxes,
+                   color=_HEX_MUTED, fontsize=7.4, fontweight='bold', ha='center', va='center')
+
+    # --- Panel (5c): Aligned Funding ---
+    ax_fund.set_title('Aligned Funding Rate (bps)', color=_HEX_TEXT, fontsize=7.6, fontweight='bold', loc='left', pad=3)
+    if fund_pts:
+        fx = [mdates.date2num(datetime.fromtimestamp(t / 1000.0, tz=timezone.utc)) for t, _ in fund_pts]
+        fy = [v for _, v in fund_pts]
+        ax_fund.axhline(0, color=_HEX_MUTED, linewidth=0.6, linestyle=':')
+        ax_fund.plot(fx, fy, color=_HEX_FUND, linewidth=1.3, marker='s', markersize=2.5,
+                     label=f'Funding last {fy[-1]:+.2f} bps')
+        ax_fund.legend(loc='upper left', fontsize=6.4, facecolor=_HEX_BG, edgecolor=_HEX_BORDER, labelcolor=_HEX_TEXT)
+    else:
+        ax_fund.text(0.5, 0.5, 'FUNDING UNAVAILABLE (not supplied)', transform=ax_fund.transAxes,
+                     color=_HEX_MUTED, fontsize=7.4, fontweight='bold', ha='center', va='center')
+
+    # Format shared UTC time axis on bottom panel
+    for ax in (ax_price, ax_vol, ax_cvd, ax_oi):
+        ax.tick_params(axis='x', labelbottom=False)
+    if bars or cvd_pts or oi_pts or fund_pts:
+        ax_fund.xaxis.set_major_formatter(mdates.DateFormatter('%m-%d %H:%M'))
+        ax_fund.set_xlabel('UTC Time', color=_HEX_MUTED, fontsize=7.8)
+
+    # --- Secondary Multi-Timeframe Structure Inset ---
+    htf_title = f'HTF Context ({secondary_timeframe.upper()})' if has_sec and secondary_timeframe else 'HTF Context (Optional)'
+    ax_htf.set_title(htf_title, color=_HEX_TEXT, fontsize=8.0, fontweight='bold', loc='left', pad=4)
+    if has_sec:
+        _draw_candlesticks(ax_htf, sec_bars, mdates, Rectangle)
+        if vp_avail:
+            ax_htf.axhline(float(vp['poc_display']), color=_HEX_POC, linewidth=0.9, linestyle='-.', alpha=0.8)
+        ax_htf.yaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda y, _pos: _pfmt(y)))
+        ax_htf.xaxis.set_major_formatter(mdates.DateFormatter('%m-%d %H:%M'))
+        ax_htf.tick_params(axis='x', labelsize=6.5, rotation=20)
+    else:
+        ax_htf.text(
+            0.5, 0.5, 'Secondary HTF bars not supplied\n(Pass secondary_ohlcv_bars for MTF overlay)',
+            transform=ax_htf.transAxes, color=_HEX_MUTED, fontsize=7.4, ha='center', va='center',
+        )
+
+    # --- Right-Bottom Authoritative Provenance & Freshness Card ---
+    import textwrap as _textwrap
+    ax_meta.set_title('Contract Provenance / Exact Summary', color=_HEX_TEXT, fontsize=8.0, fontweight='bold', loc='left', pad=4)
+    ax_meta.set_xticks([])
+    ax_meta.set_yticks([])
+    fresh = evidence.get('cvd_oi_freshness') or {}
+    missing_str = ', '.join(sorted(missing_all)) if missing_all else 'none'
+    missing_wrapped = _textwrap.fill(f'Missing inputs: {missing_str}', width=62, subsequent_indent='  ')
+    meta_lines = [
+        f"Schema: {MICROSTRUCTURE_EVIDENCE_SCHEMA}  |  Renderer: {MICROSTRUCTURE_RENDERER_VERSION}",
+        f"Symbol: {display_sym}  |  Grid: {grid_lbl}  |  Tick: {tick_lbl}",
+        f"Flow qualified: {evidence.get('qualification', {}).get('flow_qualified')}  "
+        f"(disq: {evidence.get('qualification', {}).get('flow_disqualification') or 'none'})",
+        f"Profile qualified: {evidence.get('qualification', {}).get('profile_qualified')}  "
+        f"(disq: {evidence.get('qualification', {}).get('profile_disqualification') or 'none'})",
+        f"Footprint levels: {len(levels)} (aggregate only)  |  HVN: {len(hvn_zones)}  LVN: {len(lvn_zones)}",
+        f"POC: {_pfmt(vp.get('poc_display'))}  |  VAH: {_pfmt(vp.get('vah_display'))}  |  VAL: {_pfmt(vp.get('val_display'))}",
+        f"VWAP: {_pfmt(vwap_price)}  ({vwap_ev.get('source') or 'unavailable'})",
+        f"Freshness skew (CVD vs OI): {fresh.get('cvd_oi_alignment_skew_ms')} ms",
+        missing_wrapped,
+        f"resting_l2_reconstructed: False  |  execution_authorized: False",
+    ]
+    ax_meta.text(
+        0.025, 0.94, '\n'.join(meta_lines),
+        transform=ax_meta.transAxes, color=_HEX_TEXT, fontsize=6.7,
+        va='top', ha='left', linespacing=1.42, family='DejaVu Sans Mono',
+    )
+
+    # Footer safety & authority disclaimer
+    fig.text(
+        0.02, 0.018,
+        'Read-only analytical artifact  |  execution_authorized=False  |  historical_resting_l2_reconstructed=False  |  Exact JSON sidecar is authoritative',
+        color=_HEX_MUTED, fontsize=7.4, va='center',
+    )
+
+    # --- Save PNG atomically ---
+    import io as _io
+    buf = _io.BytesIO()
+    try:
+        fig.savefig(buf, format='PNG', dpi=dpi, facecolor=_HEX_BG)
+    finally:
+        plt.close(fig)
+    png_bytes = buf.getvalue()
+    _atomic_write_bytes(out_path, png_bytes)
+    png_sha = hashlib.sha256(png_bytes).hexdigest()
+    render_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
+    capabilities_rendered = {
+        'price_volume_structure': bool(bars),
+        'multi_timeframe_context': bool(bars and sec_bars),
+        'footprint_aggregate': bool(fp_avail),
+        'footprint_per_bar': False,
+        'volume_profile': bool(vp_avail and fp_avail),
+        'anchored_vwap': bool(vwap_avail),
+        'aligned_cvd': bool(cvd_pts),
+        'aligned_oi': bool(oi_pts),
+        'aligned_funding': bool(fund_pts),
+        'scenario_geometry': bool(scenario_rendered),
+    }
+
+    sidecar = {
+        'schema': MICROSTRUCTURE_SIDECAR_SCHEMA,
+        'evidence_schema': MICROSTRUCTURE_EVIDENCE_SCHEMA,
+        'renderer_version': MICROSTRUCTURE_RENDERER_VERSION,
+        'cache_key': cache_key,
+        'cache_hit': False,
+        'path': str(out_path),
+        'sidecar_path': str(sc_path) if write_sidecar else None,
+        'sha256': png_sha,
+        'bytes': len(png_bytes),
+        'width': int(width_px),
+        'height': int(height_px),
+        'dpi': int(dpi),
+        'render_ms': render_ms,
+        'symbol': symbol,
+        'display_symbol': display_sym,
+        'masked': bool(mask_ticker),
+        'venue_market': venue_market,
+        'timeframe': timeframe,
+        'secondary_timeframe': secondary_timeframe if has_sec else None,
+        'bar_count': len(bars),
+        'cutoff_ms': observation_cutoff_ms,
+        'cutoff_utc': cutoff_utc,
+        'read_only': True,
+        'execution_authorized': False,
+        'historical_resting_l2_reconstructed': False,
+        'thesis_free': not bool(scenario_rendered),
+        'qualification': {
+            **(evidence.get('qualification') or {}),
+            'banner_status': banner_status,
+            'banner_label': banner_label,
+            'banner_reasons': banner_reasons,
+        },
+        'grid': {
+            **(grid_info or {}),
+            'available': grid_info is not None,
+            'effective_tick_size': eff_tick,
+        },
+        'price_format': {
+            'price_scale': price_scale,
+            'effective_tick_size': eff_tick,
+            'sample_poc_formatted': _pfmt(vp.get('poc_display')),
+            'sample_vwap_formatted': _pfmt(vwap_price),
+        },
+        'missing_inputs': sorted(missing_all),
+        'capabilities_rendered': capabilities_rendered,
+        'exact_values': {
+            'footprint_levels': levels,
+            'imbalance_summary': imb_summary,
+            'volume_profile': vp,
+            'hvn_zones': hvn_zones,
+            'lvn_zones': lvn_zones,
+            'value_migration': val_migration,
+            'vwap': vwap_ev,
+            'cvd_oi_freshness': fresh,
+            'cvd_point_count': len(cvd_pts),
+            'cvd_last': {'ts_ms': cvd_pts[-1][0], 'value': cvd_pts[-1][1]} if cvd_pts else None,
+            'oi_point_count': len(oi_pts),
+            'oi_unit': oi_unit,
+            'oi_last': {'ts_ms': oi_pts[-1][0], 'value': oi_pts[-1][1]} if oi_pts else None,
+            'funding_point_count': len(fund_pts),
+            'funding_last': {'ts_ms': fund_pts[-1][0], 'bps': fund_pts[-1][1]} if fund_pts else None,
+            'scenario_geometry': effective_scenario if scenario_rendered else None,
+        },
+        'source_note': evidence.get('source_note'),
+    }
+
+    if write_sidecar:
+        _atomic_write_json(sc_path, sidecar)
+
+    if cache_dir:
+        c_root = Path(cache_dir)
+        c_root.mkdir(parents=True, exist_ok=True)
+        _atomic_write_bytes(c_root / f'{cache_key}.png', png_bytes)
+        _atomic_write_json(c_root / f'{cache_key}.json', sidecar)
+        _prune_cache_dir(c_root, max_cache_entries)
+
+    return sidecar
+

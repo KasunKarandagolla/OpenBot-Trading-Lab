@@ -1420,5 +1420,38 @@ def main(argv=None):
     print(json.dumps(out, indent=2, ensure_ascii=False, allow_nan=False))
 
 
+def publish_progressive_candidate_from_orchestrator(
+    store,
+    *,
+    run_id: str,
+    bundle_id: str,
+    candidate_id: str,
+    plan: dict,
+    plan_revision: int | None = None,
+    c04_run_id: str | None = None,
+    expected_plan_revision: int | None = None,
+    reserve_risk: bool = True,
+    max_portfolio_risk_usd: float = 1000.0,
+    max_cluster_risk_usd: float = 500.0,
+    now_ms: int | None = None,
+    ts_ms: int | None = None,
+) -> dict:
+    """Opt-in progressive candidate publisher; batch publish_c04_bundle remains default."""
+    return store.publish_progressive_candidate(
+        run_id=run_id,
+        bundle_id=bundle_id,
+        candidate_id=candidate_id,
+        plan=plan,
+        plan_revision=plan_revision,
+        c04_run_id=c04_run_id,
+        expected_plan_revision=expected_plan_revision,
+        reserve_risk=reserve_risk,
+        max_portfolio_risk_usd=max_portfolio_risk_usd,
+        max_cluster_risk_usd=max_cluster_risk_usd,
+        now_ms=now_ms,
+        ts_ms=ts_ms,
+    )
+
+
 if __name__ == '__main__':
     main()

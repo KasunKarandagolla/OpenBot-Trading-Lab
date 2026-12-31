@@ -10,7 +10,11 @@ import re
 from c04_context import HANDLE, permitted_evidence_scope
 from c04_scenario_state import contract_blockers, leaves
 from c04_conditions import validate_condition, validate_entry_sequence, validate_obligation_bindings, ms, text, LANES
-from c04_economics import geometry, number, reference_friction, carry_sensitivity, settlements_for_horizon, adjusted_geometry, slippage_only_adjusted_geometry
+from c04_economics import (
+    geometry, number, reference_friction, carry_sensitivity,
+    settlements_for_horizon, adjusted_geometry, slippage_only_adjusted_geometry,
+    evaluate_multipath_scenario,
+)
 import intelligence_state as ist
 
 SCHEMA='openbot-c04-handover-v1-draft'
@@ -445,6 +449,55 @@ def _scenario(s, o, hs, reader, blockers):
         dest=next((r['level'] for r in refs if r['id']==cs.get('reference_id')),None)
         if dest is None:raise ValueError('cost scenario reference unknown')
         out['net_sensitivity']=adjusted_geometry(s['direction'],entry['low'],entry['high'],inv['level'],dest,cs.get('favorable_cost_pct'),cs.get('adverse_cost_pct'))
+    # WP14: optional read-only multi-path scenario economics summary (never authorizes execution).
+    mp_cfg = s.get('multipath')
+    if mp_cfg is not None:
+        if not isinstance(mp_cfg, dict):
+            raise ValueError('multipath must be object')
+        if inv.get('level') is None:
+            blockers.append('multipath economics unavailable: fixed analytical invalidation level missing')
+        else:
+            fo_id = mp_cfg.get('first_obstacle_id')
+            do_id = mp_cfg.get('distant_objective_id')
+            fo_ref = next((r for r in refs if fo_id and r.get('id') == fo_id), None) or next((r for r in refs if r.get('role') == 'obstacle'), None)
+            do_ref = next((r for r in refs if do_id and r.get('id') == do_id), None) or next((r for r in refs if r.get('role') == 'destination'), None)
+            if fo_ref is None:
+                blockers.append('multipath economics unavailable: first_obstacle reference missing')
+            else:
+                entry_mid = (number(entry['low'], 'entry low', positive=True) + number(entry['high'], 'entry high', positive=True)) / 2.0
+                inv_mech = inv.get('observation_type') if inv.get('observation_type') in ('closed_bar', 'live_snapshot', 'qualitative') else 'stop_order'
+                if mp_cfg.get('invalidation_mechanism') in ('stop_order', 'closed_bar', 'live_snapshot', 'qualitative'):
+                    inv_mech = mp_cfg['invalidation_mechanism']
+                fr_dict = out.get('friction') if isinstance(out.get('friction'), dict) else {}
+                carry_dict = out.get('carry') if isinstance(out.get('carry'), dict) else {}
+                mp_res = evaluate_multipath_scenario(
+                    s['direction'],
+                    entry_mid,
+                    inv['level'],
+                    fo_ref['level'],
+                    distant_objective=(do_ref['level'] if do_ref is not None else None),
+                    executable_stop=mp_cfg.get('executable_stop'),
+                    invalidation_mechanism=inv_mech,
+                    partial_exit_fraction=mp_cfg.get('partial_exit_fraction', 0.5),
+                    after_partial_stop=mp_cfg.get('after_partial_stop'),
+                    expiry_exit_price=mp_cfg.get('expiry_exit_price'),
+                    expiry_horizon_hours=mp_cfg.get('expiry_horizon_hours'),
+                    fee_rt_bps=fr_dict.get('fee_assumption_bps_rt'),
+                    slippage=(fr.get('slippage') if isinstance(fr, dict) and isinstance(fr.get('slippage'), dict) and fr['slippage'].get('status') == 'measured' else None),
+                    extra_spread_bps=(fr.get('extra_spread_bps_assumed') if isinstance(fr, dict) else None),
+                    slippage_includes_spread=(fr.get('slippage_includes_spread') if isinstance(fr, dict) else None),
+                    funding_rate_pct=(carry_dict.get('rate_pct') if carry_dict else None),
+                    funding_cadence_hours=(carry_dict.get('cadence_hours') if carry_dict else None),
+                    funding_settlements=(carry_dict.get('settlements') if carry_dict else None),
+                    symbol=o['symbol'],
+                    notional_usd=mp_cfg.get('notional_usd'),
+                    max_risk_usd=mp_cfg.get('max_risk_usd'),
+                    tick_size=mp_cfg.get('tick_size'),
+                    lot_size=mp_cfg.get('lot_size'),
+                    min_notional_usd=mp_cfg.get('min_notional_usd'),
+                    first_obstacle_is_mandatory_target=bool(mp_cfg.get('first_obstacle_is_mandatory_target', False)),
+                )
+                out['multipath_economics'] = mp_res
     return out
 
 
@@ -789,6 +842,19 @@ def render_report(obj, receipt):
                 for ref in g['references']:
                     ri=ref['gross_r']; lines.append(f"- {ref['id']} {ref['level']:g}: gross R {ri['min']:.3g}–{ri['max']:.3g}" if ri else f"- {ref['id']} {ref['level']:g}: ratio undefined")
             else:lines.append('No fixed point-risk geometry.')
+            mp = s.get('multipath_economics')
+            if isinstance(mp, dict) and isinstance(mp.get('paths'), dict):
+                ps = mp['paths']
+                be = (mp.get('breakeven_win_rate') or {}).get('vs_full_stop_continuation')
+                be_s = f"{be:.3f}" if be is not None else 'n/a'
+                lines.append(
+                    f"- Multi-path ({mp.get('disposition')}): "
+                    f"full_stop={ps['full_stop'].get('net_r')}R, "
+                    f"partial_rev={ps['partial_exit_then_reversal'].get('net_r')}R, "
+                    f"cont={ps['continuation_to_distant_objective'].get('net_r')}R, "
+                    f"expiry={ps['expiry_or_time_decay'].get('net_r')}R; "
+                    f"BE_win_rate(arith)={be_s}"
+                )
         lines.append('')
     return '\n'.join(lines)+'\n'
 

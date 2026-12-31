@@ -1,5 +1,6 @@
 """Pure scenario arithmetic. No trading decisions, market acquisition or order construction."""
 import math
+from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
 
 
 def number(value, name, *, positive=False, nonnegative=False):
@@ -825,4 +826,608 @@ def evaluate_scenarios_batch(scenarios):
         'verified_account_fees': None,
         'results': results,
         'note': 'Deterministic arithmetic only; no universal R thresholds, scoring, or trade selection.',
+    }
+
+
+DEFAULT_PORTFOLIO_RISK_CAP_USD = 1000.0
+DEFAULT_CLUSTER_RISK_CAP_USD = 500.0
+
+
+def _round_to_tick(price, tick_size, mode='nearest'):
+    """Round a positive price to tick_size using exact Decimal arithmetic."""
+    px_f = number(price, 'price', positive=True)
+    if tick_size is None:
+        return px_f
+    tick_f = number(tick_size, 'tick_size', positive=True)
+    px_d = Decimal(str(px_f))
+    tick_d = Decimal(str(tick_f))
+    rm = {'floor': ROUND_FLOOR, 'ceil': ROUND_CEILING, 'nearest': ROUND_HALF_UP}.get(mode)
+    if rm is None:
+        raise ValueError(f'invalid tick rounding mode: {mode!r}')
+    units = (px_d / tick_d).to_integral_value(rounding=rm)
+    rounded = float(units * tick_d)
+    if rounded <= 0.0:
+        raise ValueError('tick rounding produced nonpositive price')
+    return rounded
+
+
+def _round_to_lot(qty, lot_size):
+    """Floor a nonnegative quantity to lot_size using exact Decimal arithmetic."""
+    q_f = number(qty, 'qty', nonnegative=True)
+    if lot_size is None:
+        return q_f
+    lot_f = number(lot_size, 'lot_size', positive=True)
+    q_d = Decimal(str(q_f))
+    lot_d = Decimal(str(lot_f))
+    units = (q_d / lot_d).to_integral_value(rounding=ROUND_FLOOR)
+    return float(units * lot_d)
+
+
+def evaluate_multipath_scenario(
+    direction,
+    entry_price,
+    invalidation_level,
+    first_obstacle,
+    *,
+    distant_objective=None,
+    executable_stop=None,
+    invalidation_mechanism='stop_order',
+    partial_exit_fraction=0.5,
+    after_partial_stop=None,
+    expiry_exit_price=None,
+    expiry_horizon_hours=None,
+    funding_rate_pct=None,
+    funding_cadence_hours=None,
+    funding_settlements=None,
+    fee_rt_bps=None,
+    entry_fee_bps=None,
+    exit_fee_bps=None,
+    entry_role='maker',
+    exit_role='taker',
+    maker_bps=None,
+    taker_bps=None,
+    slippage=None,
+    slippage_bps=None,
+    extra_spread_bps=None,
+    slippage_includes_spread=None,
+    orderbook=None,
+    symbol=None,
+    reference_notionals_usd=(10000.0, 50000.0, 100000.0),
+    notional_usd=None,
+    max_risk_usd=None,
+    portfolio_risk_cap_usd=DEFAULT_PORTFOLIO_RISK_CAP_USD,
+    cluster_risk_cap_usd=DEFAULT_CLUSTER_RISK_CAP_USD,
+    tick_size=None,
+    lot_size=None,
+    min_notional_usd=None,
+    adverse_entry_slip_bps=None,
+    adverse_stop_slip_bps=None,
+    adverse_fill_bps_grid=(0.0, 5.0, 10.0, 20.0),
+    first_obstacle_is_mandatory_target=False,
+    require_complete_costs=True,
+    min_continuation_net_r=1.0,
+    min_partial_net_r=-0.25,
+    max_breakeven_win_rate=0.65,
+):
+    """Deterministic multi-path scenario economics (WP14).
+
+    Models four explicit outcome paths without inventing calibrated probabilities:
+      1. ``full_stop``: 100% stopped at executable stop.
+      2. ``partial_exit_then_reversal``: partial take-profit at ``first_obstacle``,
+         remainder stopped at ``after_partial_stop`` (default: entry/breakeven).
+      3. ``continuation_to_distant_objective``: partial take-profit at ``first_obstacle``,
+         remainder exits at ``distant_objective`` (or 100% at first obstacle when omitted).
+      4. ``expiry_or_time_decay``: 100% exits at ``expiry_exit_price`` (default: flat
+         at entry) after round-trip friction and expiry funding carry.
+
+    Preserves ``$1,000`` portfolio / ``$500`` cluster caps, ``execution_authorized=False``,
+    distinguishes analytical invalidation from executable stop protection, and records
+    structured disposition rationale (``conditionally_actionable``, ``monitor_only``, or
+    ``rejected``).
+    """
+    s = direction_sign(direction)
+    raw_entry = number(entry_price, 'entry_price', positive=True)
+    raw_inv = number(invalidation_level, 'invalidation_level', positive=True)
+    raw_fo = number(first_obstacle, 'first_obstacle', positive=True)
+    raw_do = None if distant_objective is None else number(distant_objective, 'distant_objective', positive=True)
+    if executable_stop is not None:
+        raw_stop = number(executable_stop, 'executable_stop', positive=True)
+        stop_source = 'explicit_executable_stop'
+    else:
+        raw_stop = raw_inv
+        stop_source = 'invalidation_level'
+    if invalidation_mechanism not in ('stop_order', 'closed_bar', 'live_snapshot', 'qualitative'):
+        raise ValueError(f'invalid invalidation_mechanism: {invalidation_mechanism!r}')
+
+    p_frac = number(partial_exit_fraction, 'partial_exit_fraction', positive=True)
+    if p_frac > 1.0:
+        raise ValueError('partial_exit_fraction must be in (0, 1]')
+    rem_frac = 1.0 - p_frac
+
+    if type(first_obstacle_is_mandatory_target) is not bool:
+        raise ValueError('first_obstacle_is_mandatory_target must be boolean')
+    if type(require_complete_costs) is not bool:
+        raise ValueError('require_complete_costs must be boolean')
+
+    p_cap = number(portfolio_risk_cap_usd, 'portfolio_risk_cap_usd', positive=True)
+    c_cap = number(cluster_risk_cap_usd, 'cluster_risk_cap_usd', positive=True)
+    if p_cap > DEFAULT_PORTFOLIO_RISK_CAP_USD + 1e-9:
+        raise ValueError(f'portfolio_risk_cap_usd cannot exceed hard ceiling ${DEFAULT_PORTFOLIO_RISK_CAP_USD:.0f}')
+    if c_cap > DEFAULT_CLUSTER_RISK_CAP_USD + 1e-9 or c_cap > p_cap + 1e-9:
+        raise ValueError(f'cluster_risk_cap_usd cannot exceed ${DEFAULT_CLUSTER_RISK_CAP_USD:.0f} or portfolio cap')
+
+    # Conservative tick rounding: long entry ceil / stop+targets floor; short entry floor / stop+targets ceil.
+    entry_mode = 'ceil' if direction == 'long' else 'floor'
+    exit_adv_mode = 'floor' if direction == 'long' else 'ceil'
+    eff_entry = _round_to_tick(raw_entry, tick_size, mode=entry_mode)
+    eff_stop = _round_to_tick(raw_stop, tick_size, mode=exit_adv_mode)
+    eff_inv = _round_to_tick(raw_inv, tick_size, mode=exit_adv_mode)
+    eff_fo = _round_to_tick(raw_fo, tick_size, mode=exit_adv_mode)
+    eff_do = None if raw_do is None else _round_to_tick(raw_do, tick_size, mode=exit_adv_mode)
+    raw_ap_stop = raw_entry if after_partial_stop is None else number(after_partial_stop, 'after_partial_stop', positive=True)
+    eff_ap_stop = _round_to_tick(raw_ap_stop, tick_size, mode=exit_adv_mode)
+    raw_exp_px = raw_entry if expiry_exit_price is None else number(expiry_exit_price, 'expiry_exit_price', positive=True)
+    eff_exp_px = _round_to_tick(raw_exp_px, tick_size, mode=exit_adv_mode)
+
+    rounding_drag_bps = None
+    if tick_size is not None:
+        entry_drag = s * (eff_entry - raw_entry) / raw_entry * 10000.0
+        fo_drag = s * (raw_fo - eff_fo) / raw_entry * 10000.0
+        stop_drag = s * (raw_stop - eff_stop) / raw_entry * 10000.0
+        rounding_drag_bps = {
+            'tick_size': float(tick_size),
+            'entry_drag_bps': round(entry_drag, 4),
+            'first_obstacle_drag_bps': round(fo_drag, 4),
+            'stop_drag_bps': round(stop_drag, 4),
+            'round_trip_entry_fo_drag_bps': round(entry_drag + fo_drag, 4),
+        }
+
+    # --- Fee resolution (never fabricate unknown account fees) ---
+    entry_role_l = str(entry_role or 'maker').lower()
+    exit_role_l = str(exit_role or 'taker').lower()
+    if entry_role_l not in ('maker', 'taker') or exit_role_l not in ('maker', 'taker'):
+        raise ValueError('entry_role and exit_role must be maker or taker')
+
+    resolved_fee_rt_bps = None
+    fee_source = None
+    if fee_rt_bps is not None:
+        resolved_fee_rt_bps = number(fee_rt_bps, 'fee_rt_bps', nonnegative=True)
+        fee_source = 'explicit_fee_rt_bps'
+    elif entry_fee_bps is not None and exit_fee_bps is not None:
+        resolved_fee_rt_bps = number(entry_fee_bps, 'entry_fee_bps', nonnegative=True) + number(exit_fee_bps, 'exit_fee_bps', nonnegative=True)
+        fee_source = 'explicit_side_fees'
+    elif maker_bps is not None or taker_bps is not None:
+        mk = number(maker_bps, 'maker_bps', nonnegative=True) if maker_bps is not None else None
+        tk = number(taker_bps, 'taker_bps', nonnegative=True) if taker_bps is not None else None
+        ef = mk if entry_role_l == 'maker' else tk
+        xf = mk if exit_role_l == 'maker' else tk
+        if ef is not None and xf is not None:
+            resolved_fee_rt_bps = ef + xf
+            fee_source = 'assumed_role_config'
+
+    # --- Funding / expiry carry resolution ---
+    settlements_info = None
+    carry_info = None
+    funding_bps = None
+    funding_status = 'unknown'
+    if funding_rate_pct is not None and funding_cadence_hours is not None:
+        eff_settle = funding_settlements
+        if eff_settle is None and expiry_horizon_hours is not None:
+            h_ms = int(round(number(expiry_horizon_hours, 'expiry_horizon_hours', nonnegative=True) * 3600_000.0))
+            settlements_info = settlements_for_horizon(h_ms, funding_cadence_hours)
+            eff_settle = settlements_info['settlements_max']
+        if eff_settle is not None:
+            carry_info = carry_sensitivity(direction, funding_rate_pct, funding_cadence_hours, int(eff_settle))
+            funding_bps = carry_info['cost_bps']
+            funding_status = 'assumed_unchanged_rate_sensitivity'
+    elif funding_settlements == 0:
+        funding_bps = 0.0
+        funding_status = 'zero_settlements'
+
+    # --- Structural geometry & risk per unit ---
+    gross_risk_unit = s * (eff_entry - eff_stop)
+    gross_fo_unit = s * (eff_fo - eff_entry)
+    gross_do_unit = None if eff_do is None else s * (eff_do - eff_entry)
+    risk_positive = gross_risk_unit > 0.0
+    fo_ahead = gross_fo_unit > 0.0
+    do_beyond_fo = True if eff_do is None else (s * (eff_do - eff_fo) > 0.0)
+
+    # --- Initial notional sizing (for L2 depth evaluation) ---
+    risk_budget_usd = None
+    if max_risk_usd is not None:
+        risk_budget_usd = number(max_risk_usd, 'max_risk_usd', positive=True)
+    implied_notional_from_risk = None
+    if risk_budget_usd is not None and risk_positive:
+        capped_risk = min(risk_budget_usd, c_cap, p_cap)
+        implied_notional_from_risk = (capped_risk / gross_risk_unit) * eff_entry
+    actual_notional_raw = (
+        number(notional_usd, 'notional_usd', positive=True)
+        if notional_usd is not None
+        else implied_notional_from_risk
+    )
+
+    # --- Orderbook L2 size-sensitive friction matrix ---
+    l2_tiers = []
+    l2_actual = None
+    if orderbook is not None:
+        ref_sizes = [number(x, 'reference_notionals_usd[]', positive=True) for x in (reference_notionals_usd or ())]
+        l2_res = compute_native_l2_slippage(
+            orderbook,
+            symbol or 'UNKNOWN',
+            notionals_usd=ref_sizes,
+            operating_size_usd=actual_notional_raw,
+        )
+        for tier in l2_res.get('tiers') or []:
+            rt_sl = tier.get('round_trip_slippage_bps_illustration')
+            tot_rt = (
+                round(rt_sl + resolved_fee_rt_bps + (funding_bps if funding_bps is not None else 0.0), 4)
+                if (rt_sl is not None and resolved_fee_rt_bps is not None and funding_bps is not None)
+                else None
+            )
+            row = {
+                'notional_usd': tier['notional_usd'],
+                'is_operating_size': tier['is_operating_size'],
+                'status': 'measured' if tier['fully_covered_both_sides'] else 'insufficient_depth',
+                'buy_slippage_bps': tier['buy'].get('adverseSlippageBpsFromMid'),
+                'sell_slippage_bps': tier['sell'].get('adverseSlippageBpsFromMid'),
+                'round_trip_slippage_bps': rt_sl,
+                'slippage_includes_spread': True,
+                'fee_rt_bps': resolved_fee_rt_bps,
+                'funding_bps': funding_bps,
+                'total_round_trip_bps': tot_rt,
+                'buy_coverage_ratio': tier['buy'].get('coverageRatio'),
+                'sell_coverage_ratio': tier['sell'].get('coverageRatio'),
+            }
+            l2_tiers.append(row)
+            if tier['is_operating_size']:
+                l2_actual = row
+        if l2_actual is None and l2_tiers:
+            l2_actual = l2_tiers[0]
+
+    # --- Effective entry/exit slippage & spread ---
+    friction_obj = None
+    entry_slip_bps = None
+    exit_slip_bps = None
+    spread_bps_extra = 0.0
+    slip_source = 'unavailable'
+    if isinstance(slippage, dict):
+        friction_obj = reference_friction(
+            direction,
+            slippage,
+            fee_rt_bps=resolved_fee_rt_bps,
+            carry_cost_pct=(funding_bps / 100.0 if funding_bps is not None else None),
+            extra_spread_bps=extra_spread_bps,
+            slippage_includes_spread=slippage_includes_spread,
+        )
+        if friction_obj.get('status') == 'measured':
+            entry_slip_bps = friction_obj.get('entry_slippage_bps')
+            exit_slip_bps = friction_obj.get('exit_slippage_bps')
+            spread_bps_extra = friction_obj.get('additional_spread_assumption_bps') or 0.0
+            slip_source = 'reference_friction'
+    elif l2_actual is not None:
+        if l2_actual['status'] == 'measured':
+            entry_slip_bps = l2_actual['buy_slippage_bps'] if direction == 'long' else l2_actual['sell_slippage_bps']
+            exit_slip_bps = l2_actual['sell_slippage_bps'] if direction == 'long' else l2_actual['buy_slippage_bps']
+            spread_bps_extra = 0.0
+            slip_source = 'native_l2_depth'
+        else:
+            slip_source = 'insufficient_depth'
+    elif slippage_bps is not None:
+        sb = number(slippage_bps, 'slippage_bps', nonnegative=True)
+        entry_slip_bps = sb
+        exit_slip_bps = sb
+        spread_bps_extra = 0.0 if extra_spread_bps is None else number(extra_spread_bps, 'extra_spread_bps', nonnegative=True)
+        slip_source = 'explicit_one_way_slippage_bps'
+
+    if adverse_entry_slip_bps is not None:
+        entry_slip_bps = number(adverse_entry_slip_bps, 'adverse_entry_slip_bps', nonnegative=True)
+    stop_slip_bps = (
+        number(adverse_stop_slip_bps, 'adverse_stop_slip_bps', nonnegative=True)
+        if adverse_stop_slip_bps is not None
+        else exit_slip_bps
+    )
+
+    unknown_costs = []
+    if resolved_fee_rt_bps is None:
+        unknown_costs.append('fee_rt_bps')
+    if entry_slip_bps is None:
+        unknown_costs.append('entry_slippage_bps')
+    if exit_slip_bps is None:
+        unknown_costs.append('exit_slippage_bps')
+    if funding_bps is None:
+        unknown_costs.append('funding_bps')
+    if extra_spread_bps is not None and slippage_includes_spread is False and spread_bps_extra is None:
+        unknown_costs.append('extra_spread_bps')
+    cost_complete = len(unknown_costs) == 0
+
+    # For arithmetic evaluation when a cost component is missing, track whether we
+    # evaluate with known components only (flagged cost_complete=False so disposition
+    # never claims actionable!).
+    eff_fee_rt = resolved_fee_rt_bps if resolved_fee_rt_bps is not None else 0.0
+    eff_entry_sl = entry_slip_bps if entry_slip_bps is not None else 0.0
+    eff_exit_sl = exit_slip_bps if exit_slip_bps is not None else 0.0
+    eff_stop_sl = stop_slip_bps if stop_slip_bps is not None else eff_exit_sl
+    eff_spread = spread_bps_extra or 0.0
+    eff_funding = funding_bps if funding_bps is not None else 0.0
+
+    # Lot rounding on actual notional (if any)
+    raw_qty = None
+    rounded_qty = None
+    actual_notional_usd = None
+    below_min_notional = False
+    if actual_notional_raw is not None:
+        raw_qty = actual_notional_raw / eff_entry
+        rounded_qty = _round_to_lot(raw_qty, lot_size)
+        actual_notional_usd = rounded_qty * eff_entry
+        if min_notional_usd is not None and actual_notional_usd < number(min_notional_usd, 'min_notional_usd', positive=True):
+            below_min_notional = True
+
+    def _compute_paths(extra_adv_bps=0.0):
+        # Apply extra_adv_bps to entry & stop/exit fill adversity
+        fee_unit = eff_entry * (eff_fee_rt / 10000.0)
+        spread_unit = eff_entry * (eff_spread / 10000.0)
+        fund_unit = eff_entry * (eff_funding / 10000.0)
+
+        def _leg_eval(frac, exit_px, leg_exit_sl_bps):
+            sl_unit = eff_entry * ((eff_entry_sl + leg_exit_sl_bps + extra_adv_bps) / 10000.0)
+            gross_u = s * (exit_px - eff_entry)
+            net_u = gross_u - fee_unit - spread_unit - sl_unit - fund_unit
+            return {
+                'fraction': round(frac, 6),
+                'exit_price': exit_px,
+                'gross_pnl_per_unit': gross_u,
+                'fee_cost_per_unit': fee_unit,
+                'spread_cost_per_unit': spread_unit,
+                'slippage_cost_per_unit': sl_unit,
+                'funding_cost_per_unit': fund_unit,
+                'net_pnl_per_unit': net_u,
+            }
+
+        # Denominator: full_stop net risk per unit (always positive when risk_positive)
+        fs_leg = _leg_eval(1.0, eff_stop, eff_stop_sl)
+        risk_u_net = -fs_leg['net_pnl_per_unit']
+        valid_denom = risk_positive and risk_u_net > 0.0
+
+        def _pack(path_id, legs, *, notes=None):
+            gross_tot = sum(lg['fraction'] * lg['gross_pnl_per_unit'] for lg in legs)
+            net_tot = sum(lg['fraction'] * lg['net_pnl_per_unit'] for lg in legs)
+            fric_tot = sum(lg['fraction'] * (lg['fee_cost_per_unit'] + lg['spread_cost_per_unit'] + lg['slippage_cost_per_unit']) for lg in legs)
+            fund_tot = sum(lg['fraction'] * lg['funding_cost_per_unit'] for lg in legs)
+            out = {
+                'path_id': path_id,
+                'exit_legs': legs,
+                'gross_pnl_pct': round((gross_tot / eff_entry) * 100.0, 6),
+                'net_pnl_pct': round((net_tot / eff_entry) * 100.0, 6),
+                'friction_pct': round((fric_tot / eff_entry) * 100.0, 6),
+                'funding_pct': round((fund_tot / eff_entry) * 100.0, 6),
+                'gross_r': round(gross_tot / gross_risk_unit, 6) if risk_positive else None,
+                'net_r': round(net_tot / risk_u_net, 6) if valid_denom else None,
+                'net_pnl_usd': round(net_tot * rounded_qty, 4) if rounded_qty is not None else None,
+                'cost_complete': cost_complete,
+            }
+            if notes:
+                out['note'] = notes
+            return out
+
+        p_full_stop = _pack('full_stop', [fs_leg])
+
+        pr_legs = [_leg_eval(p_frac, eff_fo, eff_exit_sl)]
+        if rem_frac > 1e-12:
+            pr_legs.append(_leg_eval(rem_frac, eff_ap_stop, eff_stop_sl))
+        p_partial_rev = _pack(
+            'partial_exit_then_reversal',
+            pr_legs,
+            notes=('after_partial_stop=entry_breakeven' if after_partial_stop is None else 'after_partial_stop=explicit_level'),
+        )
+
+        if eff_do is not None:
+            cont_legs = [_leg_eval(p_frac, eff_fo, eff_exit_sl)]
+            if rem_frac > 1e-12:
+                cont_legs.append(_leg_eval(rem_frac, eff_do, eff_exit_sl))
+            p_cont = _pack('continuation_to_distant_objective', cont_legs)
+        else:
+            p_cont = _pack(
+                'continuation_to_distant_objective',
+                [_leg_eval(1.0, eff_fo, eff_exit_sl)],
+                notes='distant_objective_omitted_evaluated_at_first_obstacle',
+            )
+
+        p_expiry = _pack(
+            'expiry_or_time_decay',
+            [_leg_eval(1.0, eff_exp_px, eff_exit_sl)],
+            notes=('flat_exit_at_entry' if expiry_exit_price is None else 'explicit_expiry_exit_price'),
+        )
+
+        fo_full_leg = _leg_eval(1.0, eff_fo, eff_exit_sl)
+        fo_net_r = round(fo_full_leg['net_pnl_per_unit'] / risk_u_net, 6) if valid_denom else None
+
+        # Pure arithmetic break-even win rates (NOT calibrated probabilities!)
+        cont_r = p_cont['net_r']
+        pr_r = p_partial_rev['net_r']
+        be_cont = (round(1.0 / (1.0 + cont_r), 6) if (cont_r is not None and cont_r > 0.0) else None)
+        be_fo = (round(1.0 / (1.0 + fo_net_r), 6) if (fo_net_r is not None and fo_net_r > 0.0) else None)
+        # If non-full-stop winners achieve partial_exit_then_reversal instead of full_stop,
+        # break-even continuation share given a losing leg at -1R vs partial_r:
+        be_cont_given_partial = None
+        if cont_r is not None and pr_r is not None and cont_r > pr_r:
+            if pr_r >= 0.0:
+                be_cont_given_partial = 0.0
+            else:
+                denom = cont_r - pr_r
+                be_cont_given_partial = round(min(1.0, max(0.0, (-pr_r) / denom)), 6) if denom > 0 else None
+
+        return {
+            'paths': {
+                'full_stop': p_full_stop,
+                'partial_exit_then_reversal': p_partial_rev,
+                'continuation_to_distant_objective': p_cont,
+                'expiry_or_time_decay': p_expiry,
+            },
+            'first_obstacle_net_r_full_exit': fo_net_r,
+            'risk_per_unit_net': round(risk_u_net, 8) if risk_positive else None,
+            'breakeven_win_rate': {
+                'vs_full_stop_continuation': be_cont,
+                'vs_full_stop_first_obstacle': be_fo,
+                'continuation_share_vs_partial_floor': be_cont_given_partial,
+                'basis': 'pure_arithmetic_threshold_not_calibrated_probability',
+            },
+        }
+
+    base = _compute_paths(extra_adv_bps=0.0)
+
+    # Sensitivity across adverse fill bps grid
+    sens_grid = []
+    for bps_extra in (adverse_fill_bps_grid or (0.0,)):
+        ex = number(bps_extra, 'adverse_fill_bps_grid[]', nonnegative=True)
+        ev = _compute_paths(extra_adv_bps=ex)
+        sens_grid.append({
+            'extra_adverse_fill_bps': ex,
+            'continuation_net_r': ev['paths']['continuation_to_distant_objective']['net_r'],
+            'partial_reversal_net_r': ev['paths']['partial_exit_then_reversal']['net_r'],
+            'expiry_net_r': ev['paths']['expiry_or_time_decay']['net_r'],
+            'first_obstacle_net_r_full_exit': ev['first_obstacle_net_r_full_exit'],
+            'breakeven_win_rate_continuation': ev['breakeven_win_rate']['vs_full_stop_continuation'],
+        })
+
+    def _safe_interval(key):
+        vals = [row[key] for row in sens_grid if row.get(key) is not None]
+        return interval(vals)
+
+    # Analytical invalidation vs executable stop protection
+    invalidation_distinct = (
+        stop_source == 'explicit_executable_stop'
+        and not math.isclose(eff_stop, eff_inv, rel_tol=1e-9, abs_tol=1e-12)
+    )
+    protection_gap_pct = round(s * (eff_inv - eff_stop) / eff_entry * 100.0, 6)
+
+    # --- Deterministic disposition rationale (never forces trades) ---
+    reasons_reject = []
+    reasons_monitor = []
+
+    if not risk_positive:
+        reasons_reject.append({'code': 'nonpositive_structural_risk', 'detail': 'executable stop is not on the protective side of entry'})
+    if not fo_ahead:
+        reasons_reject.append({'code': 'first_obstacle_not_ahead', 'detail': 'first_obstacle is not in the trade direction beyond entry'})
+    if not do_beyond_fo:
+        reasons_reject.append({'code': 'distant_objective_not_beyond_first_obstacle', 'detail': 'distant_objective must lie beyond first_obstacle'})
+    if below_min_notional:
+        reasons_reject.append({'code': 'below_min_notional', 'detail': f'lot-rounded notional ${actual_notional_usd:.2f} below min_notional ${min_notional_usd:.2f}'})
+    if risk_budget_usd is not None and risk_budget_usd > p_cap + 1e-9:
+        reasons_reject.append({'code': 'exceeds_portfolio_risk_cap', 'detail': f'requested risk ${risk_budget_usd:.2f} exceeds ${p_cap:.2f} portfolio cap'})
+    if risk_budget_usd is not None and risk_budget_usd > c_cap + 1e-9:
+        reasons_reject.append({'code': 'exceeds_cluster_risk_cap', 'detail': f'requested risk ${risk_budget_usd:.2f} exceeds ${c_cap:.2f} cluster cap'})
+    if l2_actual is not None and l2_actual['status'] == 'insufficient_depth':
+        reasons_reject.append({'code': 'insufficient_orderbook_depth', 'detail': f'orderbook depth does not cover notional ${l2_actual["notional_usd"]:.2f} without extrapolation'})
+
+    cont_net_r = base['paths']['continuation_to_distant_objective']['net_r']
+    pr_net_r = base['paths']['partial_exit_then_reversal']['net_r']
+    fo_full_net_r = base['first_obstacle_net_r_full_exit']
+    be_cont = base['breakeven_win_rate']['vs_full_stop_continuation']
+
+    if cont_net_r is not None and cont_net_r <= 0.0:
+        reasons_reject.append({'code': 'nonpositive_continuation_net_r', 'detail': f'continuation net R {cont_net_r:.3f} <= 0 after friction'})
+
+    if require_complete_costs and not cost_complete:
+        reasons_monitor.append({'code': 'incomplete_cost_inputs', 'detail': f'missing cost components: {unknown_costs}'})
+    if first_obstacle_is_mandatory_target and fo_full_net_r is not None and fo_full_net_r < min_continuation_net_r:
+        reasons_monitor.append({'code': 'mandatory_first_obstacle_below_threshold', 'detail': f'mandatory first obstacle net R {fo_full_net_r:.3f} < {min_continuation_net_r:.3f}'})
+    if cont_net_r is not None and 0.0 < cont_net_r < min_continuation_net_r:
+        reasons_monitor.append({'code': 'weak_continuation_net_r', 'detail': f'continuation net R {cont_net_r:.3f} < {min_continuation_net_r:.3f}'})
+    if pr_net_r is not None and pr_net_r < min_partial_net_r:
+        reasons_monitor.append({'code': 'weak_partial_reversal_floor', 'detail': f'partial_exit_then_reversal net R {pr_net_r:.3f} < {min_partial_net_r:.3f}'})
+    if be_cont is not None and be_cont > max_breakeven_win_rate:
+        reasons_monitor.append({'code': 'high_breakeven_win_rate', 'detail': f'breakeven win rate {be_cont:.3f} > {max_breakeven_win_rate:.3f}'})
+    if invalidation_mechanism == 'closed_bar' and not invalidation_distinct:
+        reasons_monitor.append({'code': 'closed_bar_without_distinct_protective_stop', 'detail': 'analytical invalidation is closed_bar with no distinct executable stop protection'})
+
+    if reasons_reject:
+        disposition = 'rejected'
+        disposition_reasons = reasons_reject + reasons_monitor
+    elif reasons_monitor:
+        disposition = 'monitor_only'
+        disposition_reasons = reasons_monitor
+    else:
+        disposition = 'conditionally_actionable'
+        disposition_reasons = [{'code': 'all_deterministic_gates_passed', 'detail': 'requires live evidence/clock eligibility and independent C05 review; execution not authorized'}]
+
+    return {
+        'schema': 'openbot-c04-multipath-economics-v1',
+        'symbol': symbol,
+        'direction': direction,
+        'execution_authorized': False,
+        'calibrated_probabilities_used': False,
+        'probability_model': 'none_uncalibrated',
+        'expectancy_estimate': False,
+        'risk_caps': {
+            'portfolio_risk_cap_usd': p_cap,
+            'cluster_risk_cap_usd': c_cap,
+            'requested_max_risk_usd': risk_budget_usd,
+        },
+        'levels': {
+            'raw': {'entry': raw_entry, 'analytical_invalidation': raw_inv, 'executable_stop': raw_stop, 'first_obstacle': raw_fo, 'distant_objective': raw_do, 'after_partial_stop': raw_ap_stop, 'expiry_exit_price': raw_exp_px},
+            'effective': {'entry': eff_entry, 'analytical_invalidation': eff_inv, 'executable_stop': eff_stop, 'first_obstacle': eff_fo, 'distant_objective': eff_do, 'after_partial_stop': eff_ap_stop, 'expiry_exit_price': eff_exp_px},
+            'tick_size': tick_size,
+            'rounding_drag_bps': rounding_drag_bps,
+        },
+        'invalidation_protection': {
+            'analytical_invalidation': eff_inv,
+            'invalidation_mechanism': invalidation_mechanism,
+            'executable_stop': eff_stop,
+            'stop_source': stop_source,
+            'distinct_from_analytical': invalidation_distinct,
+            'invalidation_is_executable_stop': (invalidation_mechanism == 'stop_order' and not invalidation_distinct),
+            'protection_gap_pct': protection_gap_pct,
+        },
+        'first_obstacle': {
+            'level': eff_fo,
+            'is_mandatory_target': first_obstacle_is_mandatory_target,
+            'gross_r': round(gross_fo_unit / gross_risk_unit, 6) if risk_positive else None,
+            'net_r_full_exit': fo_full_net_r,
+            'clears_friction_alone': (fo_full_net_r > 0.0) if (fo_full_net_r is not None and cost_complete) else None,
+        },
+        'distant_objective': {
+            'level': eff_do,
+            'role': 'conditional_continuation_objective' if eff_do is not None else 'not_supplied',
+            'gross_r': round(gross_do_unit / gross_risk_unit, 6) if (risk_positive and gross_do_unit is not None) else None,
+        },
+        'partial_exit_fraction': p_frac,
+        'sizing': {
+            'implied_notional_from_risk_usd': round(implied_notional_from_risk, 4) if implied_notional_from_risk is not None else None,
+            'raw_qty': round(raw_qty, 8) if raw_qty is not None else None,
+            'rounded_qty': rounded_qty,
+            'lot_size': lot_size,
+            'actual_notional_usd': round(actual_notional_usd, 4) if actual_notional_usd is not None else None,
+            'min_notional_usd': min_notional_usd,
+            'below_min_notional': below_min_notional,
+        },
+        'costs': {
+            'cost_complete': cost_complete,
+            'unknown_components': unknown_costs,
+            'fee_rt_bps': resolved_fee_rt_bps,
+            'fee_source': fee_source,
+            'entry_slippage_bps': entry_slip_bps,
+            'exit_slippage_bps': exit_slip_bps,
+            'stop_slippage_bps': stop_slip_bps,
+            'slippage_source': slip_source,
+            'extra_spread_bps': spread_bps_extra,
+            'funding_bps': funding_bps,
+            'funding_status': funding_status,
+            'settlements': settlements_info,
+            'carry': carry_info,
+        },
+        'size_sensitivity_matrix': l2_tiers,
+        'paths': base['paths'],
+        'breakeven_win_rate': base['breakeven_win_rate'],
+        'adverse_fill_sensitivity': {
+            'grid': sens_grid,
+            'intervals': {
+                'continuation_net_r': _safe_interval('continuation_net_r'),
+                'partial_reversal_net_r': _safe_interval('partial_reversal_net_r'),
+                'expiry_net_r': _safe_interval('expiry_net_r'),
+                'first_obstacle_net_r_full_exit': _safe_interval('first_obstacle_net_r_full_exit'),
+                'breakeven_win_rate_continuation': _safe_interval('breakeven_win_rate_continuation'),
+            },
+        },
+        'disposition': disposition,
+        'disposition_reasons': disposition_reasons,
     }

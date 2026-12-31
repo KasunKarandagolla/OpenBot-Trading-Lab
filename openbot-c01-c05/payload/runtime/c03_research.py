@@ -2618,3 +2618,21 @@ class Research:
         supplement_provenance={'collector_supplement_handles':collector_supplements} if collector_supplements else {}
         obj=self.store.put([{'symbol':sym,'status':'evaluated',**dossier}],self.provenance('candidate_dossier',symbol=sym,lane=lane,supporting_handles=sh,**supplement_provenance))
         return {'handle':obj['handle'],'symbol':sym,'lane':lane,'dossier':dossier,'provenance':obj['provenance'],**supplement_provenance}
+
+    def comparative_triage(self, candidates, *, selected_symbols=None, close_alternative_symbols=None):
+        """Read-only WP11 comparative triage & witness view anchored to this Research cutoff."""
+        from c03_dossier import build_comparative_triage as _bct
+        return _bct(
+            candidates,
+            cutoff_ms=self.cutoff,
+            selected_symbols=selected_symbols,
+            close_alternative_symbols=close_alternative_symbols,
+        )
+
+    def preliminary_economics(self, **kwargs):
+        """Read-only WP12 preliminary economic range assessment for research-effort allocation."""
+        from c03_dossier import assess_preliminary_economics as _ape
+        return _ape(**kwargs)
+
+
+from c03_dossier import assess_preliminary_economics, build_comparative_triage  # noqa: E402,F401

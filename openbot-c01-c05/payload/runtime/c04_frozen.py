@@ -16,6 +16,32 @@ import c03_math as cm
 from analytical_microstructure import anchored_session_vwap, approximate_volume_profile, candle_taker_delta_proxy
 
 
+def _bounded_content_fingerprint(path, file_size, chunk_bytes=65536):
+    """Fast bounded SHA-256 fingerprint over head, middle, and tail windows.
+
+    Catches same-size preserved-mtime edits (including Windows NTFS where
+    st_ctime_ns is creation time) without hashing the full SQLite file.
+    """
+    h = hashlib.sha256()
+    h.update(str(file_size).encode('ascii') + b':')
+    with open(path, 'rb') as fh:
+        if file_size <= chunk_bytes * 3:
+            h.update(fh.read())
+        else:
+            fh.seek(0)
+            h.update(b'H:')
+            h.update(fh.read(chunk_bytes))
+            mid_off = max(0, (file_size - chunk_bytes) // 2)
+            fh.seek(mid_off)
+            h.update(b'M:')
+            h.update(fh.read(chunk_bytes))
+            tail_off = max(0, file_size - chunk_bytes)
+            fh.seek(tail_off)
+            h.update(b'T:')
+            h.update(fh.read(chunk_bytes))
+    return h.hexdigest()
+
+
 class FrozenSnapshot:
     def __init__(self, run_dir, *, expected_run_id, expected_cutoff_ms, expected_sha256=None, cache_dir=None, enable_stamp_cache=True):
         self.root=Path(run_dir).resolve()
@@ -40,15 +66,18 @@ class FrozenSnapshot:
         if any(Path(str(self.path)+s).exists() for s in ('-wal','-shm','-journal')):raise ValueError('snapshot not sealed')
         stamp_key=None
         stamp_hit=False
+        content_fp=None
         if enable_stamp_cache and self.cache_dir is not None:
+            content_fp=_bounded_content_fingerprint(self.path, stat.st_size)
             stamp_obj={
-                'stamp_contract':1,
+                'stamp_contract':2,
                 'path':str(self.path),
                 'st_dev':stat.st_dev,
                 'st_ino':stat.st_ino,
                 'st_size':stat.st_size,
                 'st_mtime_ns':stat.st_mtime_ns,
                 'st_ctime_ns':stat.st_ctime_ns,
+                'content_fp':content_fp,
                 'manifest_sha256':manifest_sha,
                 'run_id':expected_run_id,
                 'cutoff_ms':expected_cutoff_ms,
@@ -62,7 +91,10 @@ class FrozenSnapshot:
             if sp.is_file():
                 try:
                     rec=json.loads(sp.read_text(encoding='utf-8'))
-                    if rec.get('stamp_key')==stamp_key and rec.get('digest')==info['sha256'] and rec.get('kline_rows')==info['kline_rows']:
+                    if (rec.get('stamp_key')==stamp_key
+                            and rec.get('content_fp')==content_fp
+                            and rec.get('digest')==info['sha256']
+                            and rec.get('kline_rows')==info['kline_rows']):
                         stamp_hit=True
                 except (OSError,ValueError,TypeError):
                     stamp_hit=False
@@ -86,7 +118,7 @@ class FrozenSnapshot:
                         self.cache_dir.mkdir(parents=True,exist_ok=True)
                         tmp=self.cache_dir/f'.stamp.{uuid.uuid4().hex[:12]}.tmp'
                         with tmp.open('x',encoding='utf-8',newline='\n') as f:
-                            f.write(json.dumps({'stamp_key':stamp_key,'digest':self.digest,'kline_rows':count,'run_id':self.run_id,'cutoff_ms':self.cutoff},ensure_ascii=False)+'\n');f.flush();os.fsync(f.fileno())
+                            f.write(json.dumps({'stamp_key':stamp_key,'content_fp':content_fp,'digest':self.digest,'kline_rows':count,'run_id':self.run_id,'cutoff_ms':self.cutoff},ensure_ascii=False)+'\n');f.flush();os.fsync(f.fileno())
                         tmp.replace(self.cache_dir/f'snapshot_stamp_{stamp_key}.json')
                     except (OSError,ValueError,TypeError):
                         pass

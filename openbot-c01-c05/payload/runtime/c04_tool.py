@@ -469,6 +469,7 @@ def _read_cache_store(cfg, cache_key, tool, out_text):
     if len(out_text.encode('utf-8')) > 2 * 1024 * 1024:
         return
     cdir = Path(out_dir).resolve() / 'c04_read_cache'
+    tmp = None
     try:
         import os as _os, uuid as _uuid
         cdir.mkdir(parents=True, exist_ok=True)
@@ -479,15 +480,26 @@ def _read_cache_store(cfg, cache_key, tool, out_text):
             fh.write(payload)
             fh.flush()
         _os.replace(tmp, cpath)
-        files = sorted(cdir.glob('*.json'), key=lambda p: p.stat().st_mtime_ns)
-        if len(files) > 256:
-            for old in files[:len(files) - 256]:
+        tmp = None
+        sized = []
+        for p in cdir.glob('*.json'):
+            try:
+                sized.append((p.stat().st_mtime_ns, p))
+            except FileNotFoundError:
+                continue
+        if len(sized) > 256:
+            sized.sort(key=lambda item: item[0])
+            for _mtime, old in sized[:len(sized) - 256]:
                 try:
                     old.unlink()
                 except OSError:
                     pass
     except OSError:
-        pass
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def _find_duplicate_ts(trace_path, tool, arg_sha256):
@@ -699,11 +711,16 @@ def main(argv=None):
                     _append_trace(cfg, tname, True, err_msg, round((time.monotonic() - t_call) * 1000, 2), 0, {})
                     results.append({'tool': tname, 'ok': False, 'error': err_msg})
                     continue
-                if tname == 'live_v4_primitives' and targs.get('persist') is True:
-                    err_msg = 'batch only permits non-persisting live_v4_primitives; remove persist=true'
-                    _append_trace(cfg, tname, True, err_msg, round((time.monotonic() - t_call) * 1000, 2), 0, targs)
-                    results.append({'tool': tname, 'ok': False, 'error': err_msg})
-                    continue
+                if tname == 'live_v4_primitives' and 'persist' in targs:
+                    persist_val = targs.get('persist')
+                    if persist_val is not None and (type(persist_val) is not bool or persist_val):
+                        err_msg = (
+                            'batch only permits non-persisting live_v4_primitives; '
+                            f'persist must be omitted or false, got {persist_val!r}'
+                        )
+                        _append_trace(cfg, tname, True, err_msg, round((time.monotonic() - t_call) * 1000, 2), 0, targs)
+                        results.append({'tool': tname, 'ok': False, 'error': err_msg})
+                        continue
                 ckey = None
                 if not (tname == 'capabilities' and cfg.get('shadow_capacity_db')):
                     ckey, ctext = _read_cache_lookup(cfg, tname, targs)

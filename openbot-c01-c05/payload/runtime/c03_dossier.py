@@ -824,3 +824,498 @@ def build_microstructure_card(
         'unresolved_questions': list(unresolved_questions) if unresolved_questions else [],
         'supporting_handles': list(dict.fromkeys(supporting_handles or ())),
     }
+
+
+# --- Session 2 WP11: C03 Comparative Opportunity Triage & Witness ---
+
+COMPARATIVE_TRIAGE_SCHEMA = 'openbot-c03-comparative-triage-v1'
+_CANONICAL_LIFECYCLE_STAGES = (
+    'early_compression',
+    'developing_migration',
+    'pre_expansion',
+    'active_expansion',
+    'mature_extended',
+    'exhausted_or_failed',
+    'unknown',
+)
+
+
+def _normalize_lifecycle_stage(raw_stage, family=None):
+    if isinstance(raw_stage, str) and raw_stage in _CANONICAL_LIFECYCLE_STAGES:
+        return raw_stage
+    if raw_stage == 'early':
+        return 'active_expansion'
+    if raw_stage == 'developing':
+        return 'developing_migration'
+    if raw_stage == 'mature':
+        return 'mature_extended'
+    if family == 'failed_breakout':
+        return 'exhausted_or_failed'
+    if family == 'pre_expansion_pressure':
+        return 'pre_expansion'
+    if family == 'early_breakout':
+        return 'active_expansion'
+    return 'unknown'
+
+
+def _infer_timeframe_alignment(tf_dirs: dict) -> tuple[str, bool]:
+    dirs = [
+        str(v).lower()
+        for v in (tf_dirs or {}).values()
+        if str(v).lower() in ('long', 'short', 'bullish', 'bearish')
+    ]
+    if not dirs:
+        return 'undetermined', False
+    signs = {'long' if d in ('long', 'bullish') else 'short' for d in dirs}
+    if len(signs) > 1:
+        return 'conflicting', True
+    if len(dirs) == 1:
+        return 'single_timeframe', False
+    return ('aligned_bullish' if 'long' in signs else 'aligned_bearish'), False
+
+
+def build_comparative_triage(
+    candidates: list[dict],
+    *,
+    cutoff_ms: int | None = None,
+    selected_symbols: list[str] | set[str] | tuple[str, ...] | None = None,
+    close_alternative_symbols: list[str] | set[str] | tuple[str, ...] | None = None,
+) -> dict:
+    """Deterministic, read-only comparative triage & witness helper (WP11).
+
+    Strict boundaries:
+    - NO universal composite opportunity score (`scoring_applied=False`).
+    - NO mandatory long/short quotas (`quotas_applied=False`).
+    - NO rigid shortlist sizes (`shortlist_cap_applied=False`).
+    - NO fixed liquidity cutoff blocking exceptional opportunities (`liquidity_cutoff_applied=False`).
+    """
+    raw_items = [c for c in (candidates or []) if isinstance(c, dict) and isinstance(c.get('symbol'), str) and c['symbol'].strip()]
+    sel_set = {s.upper() for s in (selected_symbols or ())}
+    close_set = {s.upper() for s in (close_alternative_symbols or ())}
+
+    # Identify score-ceiling tie groups across (lane, family, direction, strength)
+    group_members: dict[tuple, list[str]] = {}
+    for c in raw_items:
+        sym = c['symbol'].upper()
+        noms = c.get('nominations')
+        if isinstance(noms, dict):
+            lane = c.get('lane') or c.get('primary_lane') or 'unknown'
+            for fam, nom in noms.items():
+                if isinstance(nom, dict) and isinstance(nom.get('strength'), (int, float)):
+                    d = nom.get('direction') or 'undetermined'
+                    key = (str(lane), str(fam), str(d), round(float(nom['strength']), 8))
+                    group_members.setdefault(key, []).append(sym)
+        elif isinstance(c.get('family'), str) and isinstance(c.get('strength'), (int, float)):
+            lane = c.get('lane') or c.get('primary_lane') or 'unknown'
+            d = c.get('direction') or c.get('conditional_direction') or 'undetermined'
+            key = (str(lane), str(c['family']), str(d), round(float(c['strength']), 8))
+            group_members.setdefault(key, []).append(sym)
+
+    tie_groups_by_key = {}
+    tie_groups_by_symbol: dict[str, list[dict]] = {}
+    for key, syms in sorted(group_members.items()):
+        uniq = sorted(set(syms))
+        if len(uniq) > 1:
+            lane, fam, d, strength = key
+            tg = {
+                'group_id': f'{lane}:{fam}:{d}:{strength}',
+                'lane': lane,
+                'family': fam,
+                'direction': d,
+                'strength': strength,
+                'tie_count': len(uniq),
+                'symbols': uniq,
+            }
+            tie_groups_by_key[tg['group_id']] = tg
+            for s in uniq:
+                tie_groups_by_symbol.setdefault(s, []).append(tg['group_id'])
+
+    entries = []
+    conflict_symbols = []
+    low_liq_exceptions = []
+
+    for c in raw_items:
+        sym = c['symbol'].upper()
+        primary_family = c.get('family')
+        if not primary_family and isinstance(c.get('nominations'), dict) and c['nominations']:
+            primary_family = sorted(c['nominations'].keys())[0]
+        lifecycle = _normalize_lifecycle_stage(c.get('lifecycle_stage'), family=primary_family)
+
+        tf_dirs = c.get('timeframe_directions') if isinstance(c.get('timeframe_directions'), dict) else {}
+        if not tf_dirs and c.get('conditional_direction') in ('long', 'short'):
+            tf_dirs = {str(c.get('lane') or c.get('horizon') or 'primary'): c['conditional_direction']}
+        tf_alignment, tf_conflict = _infer_timeframe_alignment(tf_dirs)
+        if tf_conflict:
+            conflict_symbols.append(sym)
+
+        support_handles = set(str(h) for h in (c.get('evidence_handles') or ()) if h)
+        support_sources = set(str(s) for s in (c.get('independent_sources') or ()) if s)
+        if support_handles:
+            indep_count = len(support_handles)
+        elif support_sources:
+            indep_count = len(support_sources)
+        else:
+            indep_count = int(c.get('independent_support_count') or 0)
+
+        contra = [str(x).strip() for x in (c.get('contradictory_evidence') or ()) if str(x).strip()]
+        if tf_conflict and not any('timeframe' in x.lower() or 'conflict' in x.lower() for x in contra):
+            contra.append(f'timeframe_conflict:{tf_dirs}')
+
+        room_raw = c.get('remaining_room_pct')
+        room_pct = float(room_raw) if isinstance(room_raw, (int, float)) and not isinstance(room_raw, bool) else None
+
+        obs_ms = c.get('observed_ms') if type(c.get('observed_ms')) is int else c.get('last_close_ms')
+        lane = str(c.get('lane') or c.get('horizon') or '1h')
+        if lane not in core.IV_MS:
+            lane = '1h'
+        if type(cutoff_ms) is int and type(obs_ms) is int and obs_ms <= cutoff_ms:
+            fresh = assess_handoff_freshness(cutoff_ms=obs_ms, decision_ms=cutoff_ms, lane=lane)
+            fresh_info = {
+                'status': fresh['freshness_status'],
+                'age_ms': fresh['elapsed_ms'],
+                'observed_ms': obs_ms,
+                'cutoff_ms': cutoff_ms,
+            }
+        else:
+            fresh_info = {
+                'status': c.get('freshness_status') or 'unknown',
+                'age_ms': None,
+                'observed_ms': obs_ms if type(obs_ms) is int else None,
+                'cutoff_ms': cutoff_ms,
+            }
+
+        liq = c.get('liquidity_context') if isinstance(c.get('liquidity_context'), dict) else {}
+        liq_status = liq.get('status') or c.get('liquidity_status') or 'unknown'
+        low_liq = bool(
+            liq_status in ('insufficient_depth', 'thin')
+            or liq.get('fully_covered_both_sides') is False
+        )
+        if low_liq:
+            low_liq_exceptions.append(sym)
+
+        ties = sorted(tie_groups_by_symbol.get(sym, []))
+        if sym in sel_set:
+            disp = 'selected'
+        elif sym in close_set:
+            disp = 'close_alternative'
+        else:
+            disp = 'unselected'
+
+        witness_parts = [f'stage={lifecycle}', f'tf={tf_alignment}', f'support={indep_count}', f'contra={len(contra)}']
+        if room_pct is not None:
+            witness_parts.append(f'room={room_pct:.2f}%')
+        if ties:
+            witness_parts.append(f'ties={len(ties)}')
+        if low_liq:
+            witness_parts.append('low_liquidity_exception=retained')
+        if fresh_info['status'] != 'unknown':
+            witness_parts.append(f"freshness={fresh_info['status']}")
+
+        econ = c.get('preliminary_economics') if isinstance(c.get('preliminary_economics'), dict) else None
+        econ_sum = None
+        if econ is not None:
+            econ_sum = {
+                'proposed_notional_usd': econ.get('proposed_notional_usd'),
+                'depth_status': (econ.get('proposed_size_slippage') or {}).get('status'),
+                'research_effort_allocation': econ.get('research_effort_allocation'),
+                'unknown_components': list(econ.get('unknown_components') or ()),
+            }
+
+        entries.append({
+            'symbol': sym,
+            'lifecycle_stage': lifecycle,
+            'timeframe_directions': dict(tf_dirs),
+            'timeframe_alignment': tf_alignment,
+            'timeframe_conflict': tf_conflict,
+            'independent_support_count': indep_count,
+            'contradictory_evidence': contra,
+            'contradictory_evidence_count': len(contra),
+            'remaining_room_pct': room_pct,
+            'freshness': fresh_info,
+            'tie_groups': ties,
+            'low_liquidity_exception': low_liq,
+            'blocked_by_liquidity_cutoff': False,
+            'preliminary_economics_summary': econ_sum,
+            'disposition': disp,
+            'witness': '; '.join(witness_parts),
+        })
+
+    # Stable deterministic order: by symbol (never a composite score rank!)
+    entries.sort(key=lambda e: e['symbol'])
+    by_sym = {e['symbol']: e for e in entries}
+    selected_entries = [e for e in entries if e['disposition'] == 'selected']
+    alt_entries = [e for e in entries if e['disposition'] == 'close_alternative']
+    witnesses = []
+    for sel in selected_entries:
+        for alt in alt_entries:
+            diffs = []
+            if sel['timeframe_alignment'] != alt['timeframe_alignment']:
+                diffs.append(f"tf:{sel['timeframe_alignment']} vs {alt['timeframe_alignment']}")
+            if sel['lifecycle_stage'] != alt['lifecycle_stage']:
+                diffs.append(f"stage:{sel['lifecycle_stage']} vs {alt['lifecycle_stage']}")
+            if sel['independent_support_count'] != alt['independent_support_count']:
+                diffs.append(f"support:{sel['independent_support_count']} vs {alt['independent_support_count']}")
+            if sel['contradictory_evidence_count'] != alt['contradictory_evidence_count']:
+                diffs.append(f"contra:{sel['contradictory_evidence_count']} vs {alt['contradictory_evidence_count']}")
+            shared_ties = sorted(set(sel['tie_groups']) & set(alt['tie_groups']))
+            if shared_ties:
+                diffs.append(f"shared_tie_groups:{','.join(shared_ties)}")
+            witnesses.append({
+                'selected': sel['symbol'],
+                'close_alternative': alt['symbol'],
+                'distinguishing_factors': diffs or ['qualitative_judgment_required_no_numeric_separator'],
+                'summary': (
+                    f"{sel['symbol']} selected over {alt['symbol']} ({'; '.join(diffs)})"
+                    if diffs else
+                    f"{sel['symbol']} vs {alt['symbol']}: tied on compact fields; requires qualitative judgment"
+                ),
+            })
+
+    return {
+        'schema': COMPARATIVE_TRIAGE_SCHEMA,
+        'cutoff_ms': cutoff_ms,
+        'input_count': len(entries),
+        'selected_count': len(selected_entries),
+        'close_alternative_count': len(alt_entries),
+        'scoring_applied': False,
+        'quotas_applied': False,
+        'shortlist_cap_applied': False,
+        'liquidity_cutoff_applied': False,
+        'tie_group_summary': list(tie_groups_by_key.values()),
+        'conflict_symbols': sorted(set(conflict_symbols)),
+        'low_liquidity_exceptions': sorted(set(low_liq_exceptions)),
+        'entries': entries,
+        'selected_vs_rejected_witnesses': witnesses,
+        'by_symbol': by_sym,
+        'execution_authorized': False,
+        'note': 'Read-only comparative triage without universal scoring, quotas, shortlist caps, or fixed liquidity cutoffs.',
+    }
+
+
+# --- Session 2 WP12: Preliminary Economic Ranges in C03 ---
+
+PRELIMINARY_ECONOMICS_SCHEMA = 'openbot-c03-preliminary-economics-v1'
+DEFAULT_REFERENCE_TIER_NOTIONALS = (10_000.0, 50_000.0, 100_000.0)
+
+
+def _cost_component(val, unit='bps'):
+    """Explicitly distinguish `unknown` (None) from `known_zero` (0.0)."""
+    if val is None:
+        return {'value': None, 'unit': unit, 'status': 'unknown'}
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return {'value': None, 'unit': unit, 'status': 'unknown'}
+    fv = float(val)
+    return {
+        'value': fv,
+        'unit': unit,
+        'status': ('known_zero' if fv == 0.0 else 'known'),
+    }
+
+
+def _extract_reference_tiers(slippage_summary: dict | None, tier_notionals=DEFAULT_REFERENCE_TIER_NOTIONALS) -> list[dict]:
+    if not isinstance(slippage_summary, dict):
+        return []
+    tiers = slippage_summary.get('tiers')
+    if not isinstance(tiers, list):
+        return []
+    out = []
+    target_set = {float(x) for x in tier_notionals}
+    for t in tiers:
+        if not isinstance(t, dict) or not isinstance(t.get('notional_usd'), (int, float)):
+            continue
+        n = float(t['notional_usd'])
+        buy = t.get('buy') if isinstance(t.get('buy'), dict) else {}
+        sell = t.get('sell') if isinstance(t.get('sell'), dict) else {}
+        full_both = (
+            bool(buy.get('fullyCoveredByObservedDepth') is True and sell.get('fullyCoveredByObservedDepth') is True)
+            if (buy.get('fullyCoveredByObservedDepth') is not None and sell.get('fullyCoveredByObservedDepth') is not None)
+            else t.get('fully_covered_both_sides')
+        )
+        rt_bps = t.get('round_trip_slippage_bps_illustration')
+        if rt_bps is None and isinstance(buy.get('adverseSlippageBpsFromMid'), (int, float)) and isinstance(sell.get('adverseSlippageBpsFromMid'), (int, float)):
+            rt_bps = round(float(buy['adverseSlippageBpsFromMid']) + float(sell['adverseSlippageBpsFromMid']), 4)
+        out.append({
+            'notional_usd': n,
+            'is_standard_reference_tier': any(abs(n - tgt) <= 1.0 for tgt in target_set),
+            'fully_covered_both_sides': full_both,
+            'buy_slippage_bps': buy.get('adverseSlippageBpsFromMid'),
+            'sell_slippage_bps': sell.get('adverseSlippageBpsFromMid'),
+            'round_trip_slippage_bps': rt_bps,
+        })
+    return sorted(out, key=lambda x: x['notional_usd'])
+
+
+def assess_preliminary_economics(
+    *,
+    symbol: str,
+    proposed_notional_usd: float,
+    direction: str | None = None,
+    entry_low: float | None = None,
+    entry_high: float | None = None,
+    invalidation: float | None = None,
+    target_price: float | None = None,
+    slippage_summary: dict | None = None,
+    fee_rt_bps: float | None = None,
+    funding_carry_bps: float | None = None,
+    spread_bps: float | None = None,
+    slippage_includes_spread: bool | None = None,
+    lifecycle_stage: str = 'unknown',
+    reference_tier_notionals: tuple[float, ...] = DEFAULT_REFERENCE_TIER_NOTIONALS,
+) -> dict:
+    """Lightweight preliminary economic range assessment for C03 research allocation (WP12).
+
+    Reuses `c04_economics` deterministic primitives where applicable.
+    - Strictly separates `proposed_notional_usd` from `$10k/$50k/$100k` `reference_tiers`.
+    - Never extrapolates slippage beyond observed depth.
+    - Explicitly distinguishes `unknown` (None) from `known_zero` (0.0).
+    - Allocates research effort ONLY — never authorizes execution or imposes a universal rejection threshold.
+    """
+    import c04_economics as c04e
+
+    if isinstance(proposed_notional_usd, bool) or not isinstance(proposed_notional_usd, (int, float)) or float(proposed_notional_usd) <= 0:
+        raise ValueError('proposed_notional_usd must be a positive number')
+    p_notional = float(proposed_notional_usd)
+    ref_tiers = _extract_reference_tiers(slippage_summary, reference_tier_notionals)
+
+    # Match slippage strictly at proposed notional — NO extrapolation from reference tiers!
+    prop_slip = {
+        'status': 'unknown',
+        'notional_usd': p_notional,
+        'buy_bps': None,
+        'sell_bps': None,
+        'round_trip_slippage_bps': None,
+        'fully_covered_both_sides': None,
+        'extrapolated': False,
+        'match_kind': 'none',
+    }
+    if isinstance(slippage_summary, dict) and slippage_summary:
+        # 1. Exact tier match for proposed notional
+        tol = max(1.0, 0.01 * p_notional)
+        matched_tier = None
+        for t in ref_tiers:
+            if abs(t['notional_usd'] - p_notional) <= tol:
+                matched_tier = t
+                break
+        if matched_tier is not None:
+            if matched_tier['fully_covered_both_sides'] is False:
+                prop_slip.update(
+                    status='insufficient_depth',
+                    fully_covered_both_sides=False,
+                    match_kind='exact_proposed_size_insufficient_depth',
+                )
+            elif matched_tier['fully_covered_both_sides'] is True and matched_tier['round_trip_slippage_bps'] is not None:
+                prop_slip.update(
+                    status='measured',
+                    buy_bps=matched_tier['buy_slippage_bps'],
+                    sell_bps=matched_tier['sell_slippage_bps'],
+                    round_trip_slippage_bps=float(matched_tier['round_trip_slippage_bps']),
+                    fully_covered_both_sides=True,
+                    match_kind='exact_proposed_size',
+                )
+        # 2. Direct flat measurement for proposed notional
+        elif (
+            slippage_summary.get('status') == 'measured'
+            and isinstance(slippage_summary.get('notional_usd'), (int, float))
+            and abs(float(slippage_summary['notional_usd']) - p_notional) <= tol
+            and isinstance(slippage_summary.get('buy_slippage_bps', slippage_summary.get('buy_bps')), (int, float))
+            and isinstance(slippage_summary.get('sell_slippage_bps', slippage_summary.get('sell_bps')), (int, float))
+        ):
+            b_bps = float(slippage_summary.get('buy_slippage_bps', slippage_summary.get('buy_bps')))
+            s_bps = float(slippage_summary.get('sell_slippage_bps', slippage_summary.get('sell_bps')))
+            prop_slip.update(
+                status='measured',
+                buy_bps=b_bps,
+                sell_bps=s_bps,
+                round_trip_slippage_bps=round(b_bps + s_bps, 4),
+                fully_covered_both_sides=True,
+                match_kind='exact_proposed_size',
+            )
+        elif ref_tiers:
+            prop_slip['status'] = 'unknown_unmeasured_at_proposed_size'
+            prop_slip['match_kind'] = 'reference_tiers_only_no_extrapolation'
+
+    eff_spread = spread_bps if spread_bps is not None else (
+        slippage_summary.get('spread_bps') if isinstance(slippage_summary, dict) else None
+    )
+    if slippage_includes_spread is True and eff_spread is not None:
+        spread_comp = {'value': 0.0, 'unit': 'bps', 'status': 'included_in_slippage'}
+        extra_spread_val = 0.0
+    else:
+        spread_comp = _cost_component(eff_spread, 'bps')
+        extra_spread_val = spread_comp['value']
+
+    components = {
+        'slippage_rt': _cost_component(prop_slip['round_trip_slippage_bps'], 'bps'),
+        'spread': spread_comp,
+        'fee_rt': _cost_component(fee_rt_bps, 'bps'),
+        'funding_carry': _cost_component(funding_carry_bps, 'bps'),
+    }
+    unknown_components = [k for k, v in components.items() if v['status'] == 'unknown']
+    total_rt_bps = (
+        round(sum(v['value'] for v in components.values() if v['value'] is not None), 4)
+        if not unknown_components else None
+    )
+
+    # Geometry & net R via c04_economics primitives
+    geom_info = None
+    remaining_room_pct = None
+    net_r_interval = None
+    net_r_reason = None
+    if (
+        direction in ('long', 'short')
+        and all(isinstance(x, (int, float)) and not isinstance(x, bool) and x > 0 for x in (entry_low, entry_high, invalidation))
+    ):
+        refs = [{'id': 'target', 'level': float(target_price)}] if isinstance(target_price, (int, float)) and target_price > 0 else []
+        g = c04e.geometry(direction, entry_low, entry_high, invalidation, refs)
+        geom_info = {
+            'direction': g['direction'],
+            'entry_region': g['entry_region'],
+            'analytical_invalidation': g['analytical_invalidation'],
+            'risk_pct': g['risk_pct'],
+            'risk_positive_entire_region': g['risk_positive_entire_region'],
+            'references': g['references'],
+        }
+        if g['references']:
+            remaining_room_pct = g['references'][0]['room_pct']
+            if total_rt_bps is not None:
+                cost_pct = c04e.bps_to_pct(total_rt_bps)
+                adj = c04e.adjusted_geometry(direction, entry_low, entry_high, invalidation, float(target_price), cost_pct, cost_pct)
+                net_r_interval = adj.get('net_r')
+            else:
+                net_r_reason = 'unknown_cost_components'
+        else:
+            net_r_reason = 'target_price_missing'
+    else:
+        net_r_reason = 'geometry_incomplete'
+
+    # Research-effort allocation hint (NOT a trade authorization or universal rejection gate!)
+    if prop_slip['status'] == 'insufficient_depth':
+        effort = 'conditional_resize'
+    elif unknown_components:
+        effort = 'data_needed'
+    elif net_r_interval is not None and net_r_interval['max'] > 1.5:
+        effort = 'high'
+    else:
+        effort = 'standard'
+
+    return {
+        'schema': PRELIMINARY_ECONOMICS_SCHEMA,
+        'symbol': symbol.upper(),
+        'lifecycle_stage': lifecycle_stage,
+        'proposed_notional_usd': p_notional,
+        'reference_tiers_distinct': True,
+        'reference_tiers': ref_tiers,
+        'proposed_size_slippage': prop_slip,
+        'cost_components': components,
+        'unknown_components': unknown_components,
+        'total_known_round_trip_cost_bps': total_rt_bps,
+        'total_known_round_trip_cost_pct': (c04e.bps_to_pct(total_rt_bps) if total_rt_bps is not None else None),
+        'entry_stop_geometry': geom_info,
+        'remaining_room_pct': remaining_room_pct,
+        'net_r_interval': net_r_interval,
+        'net_r_reason': net_r_reason,
+        'research_effort_allocation': effort,
+        'authorizes_execution': False,
+        'universal_rejection_threshold_applied': False,
+        'note': 'Preliminary economics allocate C03 research effort only; never extrapolates beyond observed depth or authorizes execution.',
+    }

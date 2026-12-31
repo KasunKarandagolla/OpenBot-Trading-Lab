@@ -21,12 +21,17 @@ ALLOWED_NEUTRAL_KEYS = frozenset({
     'footprint_rendered', 'footprint_status', 'footprint_window',
     'footprint_bin_width', 'footprint_truncated', 'footprint_capped',
     'footprint_units', 'multi_candle_supported',
+    'renderer_version', 'grid', 'qualification_banner', 'missing_inputs',
+    'capabilities_rendered', 'historical_resting_l2_reconstructed',
+    'execution_authorized', 'sidecar_path',
 })
 
 FORBIDDEN_THESIS_KEYS = frozenset({
     'thesis', 'bias', 'direction', 'ranking', 'rank', 'score', 'tier',
     'priority', 'entry', 'stop', 'target', 'invalidation', 'market_context',
     'c01_prose', 'c02_output', 'recommendation', 'verdict', 'rationale',
+    'scenario_geometry', 'scenario', 'obstacle', 'destination', 'future_return',
+    'outcome', 'pnl',
 })
 
 EXPECTED_C1_SECTIONS = (
@@ -92,6 +97,13 @@ def build_neutral_c1_packet(chart_records, *, mask_tickers=None, extra_neutral_l
             'footprint_capped': bool(rec.get('footprint_capped')) if rec.get('footprint_rendered') else None,
             'footprint_units': rec.get('footprint_units'),
             'multi_candle_supported': False if rec.get('footprint_rendered') else None,
+            'renderer_version': rec.get('renderer_version'),
+            'grid': rec.get('grid'),
+            'qualification_banner': (rec.get('qualification') or {}).get('banner_status') if isinstance(rec.get('qualification'), dict) else rec.get('qualification_banner'),
+            'missing_inputs': list(rec.get('missing_inputs')) if isinstance(rec.get('missing_inputs'), (list, tuple)) else None,
+            'capabilities_rendered': dict(rec.get('capabilities_rendered')) if isinstance(rec.get('capabilities_rendered'), dict) else None,
+            'historical_resting_l2_reconstructed': False,
+            'execution_authorized': False,
             'indicator_legend': legend,
         }
         sanitized_charts.append(item)
@@ -107,6 +119,8 @@ def build_neutral_c1_packet(chart_records, *, mask_tickers=None, extra_neutral_l
             'thesis_omitted': True,
             'ranking_omitted': True,
             'c01_prose_omitted': True,
+            'scenario_geometry_omitted': True,
+            'outcomes_omitted': True,
             'stripped_forbidden_keys': sorted(stripped_keys),
         },
         'instruction': 'Interpret only the provided neutral closed-bar charts using the skill structure. Separate direct visual observation from hypothesis.',
@@ -123,6 +137,32 @@ def validate_c1_output(markdown_text):
         'valid': not missing,
         'missing_sections': missing,
         'chars': len(markdown_text),
+    }
+
+
+def build_blind_analyst_receipt(c1_packet, raw_output, *, observations=None, inferences=None, disagreements=None):
+    """Record a blind visual analyst receipt separating direct observations from inferences.
+
+    The visual analyst remains free to disagree with any upstream thesis because
+    thesis/ranking/outcome/scenario fields are stripped from `c1_packet`.
+    """
+    validation = validate_c1_output(raw_output)
+    iso = c1_packet.get('isolation_guarantees') if isinstance(c1_packet, dict) else {}
+    return {
+        'schema': 'openbot-blind-visual-receipt-v1',
+        'blind_to_thesis': bool(iso.get('thesis_omitted', False)),
+        'blind_to_outcomes': bool(iso.get('outcomes_omitted', True)),
+        'blind_to_scenario_geometry': bool(iso.get('scenario_geometry_omitted', True)),
+        'free_to_disagree': True,
+        'observations': list(observations or []),
+        'inferences': list(inferences or []),
+        'disagreements': list(disagreements or []),
+        'validation': validation,
+        'chart_sha256s': [
+            c.get('sha256') for c in (c1_packet.get('charts') or []) if isinstance(c, dict)
+        ],
+        'historical_resting_l2_reconstructed': False,
+        'execution_authorized': False,
     }
 
 

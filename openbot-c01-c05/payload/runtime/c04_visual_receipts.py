@@ -64,3 +64,52 @@ def verify_record(record, hs, *, chart_dir, snapshot, reader):
             else:raise ValueError('unsupported exact visual check')
         except (ValueError,KeyError,TypeError) as e:blockers.append(f'visual receipt: {e}')
     return blockers
+
+
+def store_microstructure_receipt(chart_dir, sidecar):
+    """Store an atomic lineage receipt for a WP13 microstructure PNG + JSON sidecar pair."""
+    root = Path(chart_dir).resolve()
+    p = Path(sidecar['path']).resolve()
+    if p.parent != root or not p.is_file() or sha256(p) != sidecar['sha256']:
+        raise ValueError('microstructure chart output identity mismatch')
+    sidecar_path = Path(sidecar['sidecar_path']).resolve() if sidecar.get('sidecar_path') else None
+    sidecar_sha = None
+    if sidecar_path is not None:
+        if sidecar_path.parent != root or not sidecar_path.is_file() or sidecar_path.is_symlink():
+            raise ValueError('microstructure sidecar path mismatch')
+        sidecar_sha = sha256(sidecar_path)
+    receipt = {
+        'schema': 'openbot-microstructure-receipt-v1',
+        'sha256': sidecar['sha256'],
+        'filename': p.name,
+        'sidecar_filename': sidecar_path.name if sidecar_path is not None else None,
+        'sidecar_sha256': sidecar_sha,
+        'renderer_version': sidecar.get('renderer_version'),
+        'symbol': sidecar['symbol'],
+        'timeframe': sidecar.get('timeframe'),
+        'cutoff_ms': sidecar.get('cutoff_ms'),
+        'cache_key': sidecar.get('cache_key'),
+        'historical_resting_l2_reconstructed': False,
+        'execution_authorized': False,
+    }
+    target = root / f"{sidecar['sha256']}.microstructure.receipt.json"
+    if target.is_symlink():
+        raise ValueError('symlink receipt refused')
+    if target.exists():
+        old = read_json(target)
+        if any(old.get(k) != v for k, v in receipt.items() if k not in ('filename', 'sidecar_filename')):
+            raise ValueError('microstructure receipt conflict')
+        return old
+    tmp = root / f".{sidecar['sha256']}.{os.getpid()}.tmp"
+    try:
+        with tmp.open('w', encoding='utf-8') as f:
+            json.dump(receipt, f, indent=2, sort_keys=True, allow_nan=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, target)
+    except Exception:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+        raise
+    return receipt
+

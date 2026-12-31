@@ -963,3 +963,243 @@ def compute_oi_flow_temporal_decomposition(oi_slices, flow_slices, *, cutoff_ms=
         'slices': aligned,
         'note': 'Descriptive slice alignment only; distinguishes contemporaneous OI build from opposing delta without implying trade direction.',
     }
+
+
+# --- Session 2 WP10: C01/C02 Anticipatory Lifecycle & Epistemic Primitives ---
+
+LIFECYCLE_STAGES = (
+    'early_compression',
+    'developing_migration',
+    'pre_expansion',
+    'active_expansion',
+    'mature_extended',
+    'exhausted_or_failed',
+    'unknown',
+)
+ANTICIPATORY_HYPOTHESIS_SCHEMA = 'openbot-anticipatory-hypothesis-v1'
+ANTICIPATORY_DIRECTIONS = ('long', 'short', 'two_sided', 'undetermined')
+EPISTEMIC_LIMITS_EXECUTED_DELTA = (
+    'Executed delta observes aggressive trade executions only and cannot prove '
+    'participant intent, passive absorption, or historical resting L2 liquidity.'
+)
+_DELTA_OVERCLAIM_RE = re.compile(
+    r'\b(delta|cvd|taker[- ]?buy|executed flow)\b.{0,40}\b(proves?|confirms?|shows?)\b.{0,40}'
+    r'\b(intent|absorption|resting\s+l2|hidden\s+(?:bid|ask|liquidity)|iceberg|passive\s+wall)\b',
+    re.IGNORECASE,
+)
+
+
+def classify_lifecycle_stage(
+    *,
+    family: str | None = None,
+    features: dict[str, Any] | None = None,
+    direction: str | None = None,
+    existing_stage: str | None = None,
+) -> str:
+    """Deterministically classify a candidate into one canonical WP10 lifecycle stage.
+
+    Uses only point-in-time closed-bar features; never forces direction or infers intent.
+    """
+    if isinstance(existing_stage, str) and existing_stage in LIFECYCLE_STAGES:
+        return existing_stage
+    f = features if isinstance(features, dict) else {}
+    if family == 'failed_breakout' or f.get('failed_high') or f.get('failed_low'):
+        return 'exhausted_or_failed'
+    if existing_stage == 'pre_expansion' or family == 'pre_expansion_pressure':
+        return 'pre_expansion'
+    rr = f.get('range_ratio')
+    prr = f.get('prior_range_ratio')
+    if _finite(rr) and _finite(prr):
+        if float(rr) <= 0.75 and float(prr) <= 0.85:
+            return 'early_compression'
+        if float(rr) <= 0.90 and float(prr) <= 0.85:
+            return 'pre_expansion'
+        if float(prr) <= 0.75 and float(rr) >= 1.25:
+            return 'active_expansion'
+    closes = None
+    if direction == 'long' and _finite(f.get('closes_above')):
+        closes = int(f['closes_above'])
+    elif direction == 'short' and _finite(f.get('closes_below')):
+        closes = int(f['closes_below'])
+    if closes is not None:
+        if closes == 0:
+            return 'pre_expansion'
+        if closes <= 2:
+            return 'active_expansion'
+        if closes <= 5:
+            return 'developing_migration'
+        return 'mature_extended'
+    if existing_stage == 'early' or family == 'early_breakout':
+        return 'active_expansion'
+    if existing_stage == 'developing' or family in ('value_interaction', 'vwap_reclaim'):
+        return 'developing_migration'
+    if existing_stage == 'mature':
+        return 'mature_extended'
+    eff = f.get('efficiency')
+    if family == 'trend_continuation' and _finite(eff):
+        return 'mature_extended' if abs(float(eff)) >= 0.85 else 'developing_migration'
+    if family == 'compression_release':
+        return 'active_expansion'
+    return 'unknown'
+
+
+def qualify_4h_flow_status(flow_4h: dict[str, Any] | None, *, lower_tf_available: bool = False) -> dict[str, Any]:
+    """Preserve missing/unqualified 4H flow as explicitly unqualified.
+
+    Never silently substitutes 15m or 1h flow into the 4H lane.
+    """
+    if not isinstance(flow_4h, dict) or flow_4h.get('status') != 'evaluated':
+        reason = (flow_4h.get('reason') if isinstance(flow_4h, dict) else None) or 'missing_or_unqualified_4h_flow'
+        return {
+            'lane': '4h',
+            'status': 'unqualified',
+            'qualified': False,
+            'reason': reason,
+            'substituted_with_lower_tf': False,
+            'lower_tf_opportunities_preserved': bool(lower_tf_available),
+        }
+    return {
+        'lane': '4h',
+        'status': 'qualified',
+        'qualified': True,
+        'reason': None,
+        'substituted_with_lower_tf': False,
+        'lower_tf_opportunities_preserved': bool(lower_tf_available),
+    }
+
+
+def _epistemic_delta_warnings(items: list[str]) -> list[str]:
+    warnings = []
+    for text in items:
+        if isinstance(text, str) and _DELTA_OVERCLAIM_RE.search(text):
+            warnings.append(f'executed_delta_overclaim: {text[:160]}')
+    return warnings
+
+
+def build_anticipatory_hypothesis(
+    *,
+    symbol: str,
+    horizon: str,
+    lifecycle_stage: str,
+    direction_hypothesis: str = 'undetermined',
+    cutoff_ms: int,
+    observed_ms: int | None = None,
+    observations: list[str] | tuple[str, ...] = (),
+    inferences: list[str] | tuple[str, ...] = (),
+    competing_explanations: list[str] | tuple[str, ...] = (),
+    invalidating_evidence: list[str] | tuple[str, ...] = (),
+    unresolved_uncertainty: list[str] | tuple[str, ...] = (),
+    flow_4h_status: dict[str, Any] | None = None,
+    lower_tf_preserved: bool = True,
+    freshness_budget_ms: int | None = None,
+) -> dict[str, Any]:
+    """Construct a structured, point-in-time anticipatory hypothesis (WP10).
+
+    Enforces explicit separation between `observations` and `inferences`,
+    records competing explanations and invalidating evidence, preserves
+    unqualified 4H flow without substitution, and prevents execution authorization.
+    """
+    if not _text(symbol):
+        raise ValueError('symbol must be a non-empty string')
+    if horizon not in LANES:
+        raise ValueError(f'horizon must be one of {LANES}')
+    if lifecycle_stage not in LIFECYCLE_STAGES:
+        raise ValueError(f'lifecycle_stage must be one of {LIFECYCLE_STAGES}')
+    if direction_hypothesis not in ANTICIPATORY_DIRECTIONS:
+        raise ValueError(f'direction_hypothesis must be one of {ANTICIPATORY_DIRECTIONS}')
+    if type(cutoff_ms) is not int:
+        raise ValueError('cutoff_ms must be an integer')
+    if observed_ms is not None:
+        if type(observed_ms) is not int:
+            raise ValueError('observed_ms must be an integer or None')
+        if observed_ms > cutoff_ms:
+            raise ValueError('point-in-time violation: observed_ms exceeds cutoff_ms')
+    age_ms = (cutoff_ms - observed_ms) if observed_ms is not None else None
+    default_budgets = {'15m': 10 * 60_000, '1h': 20 * 60_000, '4h': 45 * 60_000}
+    budget = int(freshness_budget_ms) if freshness_budget_ms is not None else default_budgets[horizon]
+    if age_ms is None:
+        fresh_status = 'unknown'
+    elif age_ms <= budget:
+        fresh_status = 'fresh'
+    elif age_ms <= 2 * budget:
+        fresh_status = 'aging'
+    else:
+        fresh_status = 'stale'
+
+    obs_list = [str(x).strip() for x in (observations or ()) if _text(str(x))]
+    inf_list = [str(x).strip() for x in (inferences or ()) if _text(str(x))]
+    comp_list = [str(x).strip() for x in (competing_explanations or ()) if _text(str(x))]
+    inv_list = [str(x).strip() for x in (invalidating_evidence or ()) if _text(str(x))]
+    unc_list = [str(x).strip() for x in (unresolved_uncertainty or ()) if _text(str(x))]
+    epistemic_warnings = _epistemic_delta_warnings(inf_list)
+    if epistemic_warnings and 'executed_delta_cannot_prove_intent_or_absorption' not in unc_list:
+        unc_list.append('executed_delta_cannot_prove_intent_or_absorption')
+
+    flow_qual = qualify_4h_flow_status(flow_4h_status, lower_tf_available=lower_tf_preserved)
+    if not flow_qual['qualified'] and '4h_flow_unqualified' not in unc_list:
+        unc_list.append('4h_flow_unqualified')
+
+    return {
+        'schema': ANTICIPATORY_HYPOTHESIS_SCHEMA,
+        'symbol': symbol.strip().upper(),
+        'horizon': horizon,
+        'lifecycle_stage': lifecycle_stage,
+        'direction_hypothesis': direction_hypothesis,
+        'observations': obs_list,
+        'inferences': inf_list,
+        'competing_explanations': comp_list,
+        'invalidating_evidence': inv_list,
+        'unresolved_uncertainty': unc_list,
+        'freshness': {
+            'cutoff_ms': cutoff_ms,
+            'observed_ms': observed_ms,
+            'age_ms': age_ms,
+            'budget_ms': budget,
+            'status': fresh_status,
+        },
+        'flow_qualification': flow_qual,
+        'epistemic_separation': {
+            'observations_are_facts_only': True,
+            'inferences_are_hypotheses': True,
+            'executed_delta_proves_intent_absorption_or_l2': False,
+            'limit_statement': EPISTEMIC_LIMITS_EXECUTED_DELTA,
+            'warnings': epistemic_warnings,
+        },
+        'execution_authorized': False,
+    }
+
+
+def validate_anticipatory_hypothesis(obj: Any, *, cutoff_ms: int | None = None) -> dict[str, Any]:
+    """Validate an anticipatory hypothesis contract deterministically."""
+    errors = []
+    if not isinstance(obj, dict):
+        return {'valid': False, 'errors': ['hypothesis must be an object']}
+    if obj.get('schema') != ANTICIPATORY_HYPOTHESIS_SCHEMA:
+        errors.append('invalid schema')
+    if obj.get('lifecycle_stage') not in LIFECYCLE_STAGES:
+        errors.append('invalid lifecycle_stage')
+    if obj.get('horizon') not in LANES:
+        errors.append('invalid horizon')
+    if obj.get('direction_hypothesis') not in ANTICIPATORY_DIRECTIONS:
+        errors.append('invalid direction_hypothesis')
+    if obj.get('execution_authorized') is not False:
+        errors.append('execution_authorized must remain False')
+    for key in ('observations', 'inferences', 'competing_explanations', 'invalidating_evidence', 'unresolved_uncertainty'):
+        val = obj.get(key)
+        if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
+            errors.append(f'{key} must be a list of strings')
+    fresh = obj.get('freshness')
+    if not isinstance(fresh, dict):
+        errors.append('freshness must be an object')
+    else:
+        obs_ms = fresh.get('observed_ms')
+        cut_ms = cutoff_ms if cutoff_ms is not None else fresh.get('cutoff_ms')
+        if obs_ms is not None and cut_ms is not None and type(obs_ms) is int and type(cut_ms) is int and obs_ms > cut_ms:
+            errors.append('point-in-time violation: observed_ms exceeds cutoff_ms')
+    fq = obj.get('flow_qualification')
+    if isinstance(fq, dict) and fq.get('substituted_with_lower_tf') is True:
+        errors.append('unqualified 4H flow must never be silently substituted with lower timeframe flow')
+    epi = obj.get('epistemic_separation')
+    if not isinstance(epi, dict) or epi.get('executed_delta_proves_intent_absorption_or_l2') is not False:
+        errors.append('epistemic_separation must assert executed_delta_proves_intent_absorption_or_l2=False')
+    return {'valid': not errors, 'errors': errors}

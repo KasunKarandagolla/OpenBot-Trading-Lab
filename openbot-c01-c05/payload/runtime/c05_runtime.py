@@ -7313,3 +7313,524 @@ class C05Runtime:
             'last_seen_ms': self.store.get_meta('last_seen_ms'),
             'protection_degraded_mode': self.store.get_meta('protection_degraded_mode') or {'active': False},
         }
+
+    # --- WP16: Opt-in progressive publication wrappers (batch ingest_handover stays default) ---
+
+    def open_progressive_run(
+        self,
+        run_id: str,
+        *,
+        bundle_id: str,
+        c04_run_id: Optional[str] = None,
+        expected_candidates: Optional[int] = None,
+        ts_ms: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        return self.store.open_progressive_run(
+            run_id,
+            bundle_id=bundle_id,
+            c04_run_id=c04_run_id,
+            expected_candidates=expected_candidates,
+            ts_ms=ts_ms,
+        )
+
+    def publish_progressive_candidate(
+        self,
+        *,
+        run_id: str,
+        bundle_id: str,
+        candidate_id: str,
+        plan: Dict[str, Any],
+        plan_revision: Optional[int] = None,
+        c04_run_id: Optional[str] = None,
+        expected_plan_revision: Optional[int] = None,
+        reserve_risk: bool = True,
+        max_portfolio_risk_usd: float = 1000.0,
+        max_cluster_risk_usd: float = 500.0,
+        now_ms: Optional[int] = None,
+        ts_ms: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        return self.store.publish_progressive_candidate(
+            run_id=run_id,
+            bundle_id=bundle_id,
+            candidate_id=candidate_id,
+            plan=plan,
+            plan_revision=plan_revision,
+            c04_run_id=c04_run_id,
+            expected_plan_revision=expected_plan_revision,
+            reserve_risk=reserve_risk,
+            max_portfolio_risk_usd=max_portfolio_risk_usd,
+            max_cluster_risk_usd=max_cluster_risk_usd,
+            now_ms=now_ms,
+            ts_ms=ts_ms,
+        )
+
+    def finalize_progressive_run(
+        self,
+        run_id: str,
+        *,
+        status: str = 'completed',
+        error_summary: Optional[str] = None,
+        release_reservations: bool = True,
+        ts_ms: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        return self.store.finalize_progressive_run(
+            run_id,
+            status=status,
+            error_summary=error_summary,
+            release_reservations=release_reservations,
+            ts_ms=ts_ms,
+        )
+
+
+# ---------------------------------------------------------------------------
+# WP15: Adaptive Execution Intelligence (wake evidence, coalescing, revalidation)
+# ---------------------------------------------------------------------------
+
+ADAPTIVE_WAKE_CATEGORIES = (
+    'price',
+    'flow',
+    'profile',
+    'positioning',
+    'btc_macro_shock',
+    'reassessment_deadline',
+)
+
+
+def _is_event_qualified(
+    ev: Dict[str, Any],
+    *,
+    now_ms: int,
+    activation_ms: Optional[int] = None,
+    max_age_ms: int = 300_000,
+    temporal_mode: str = 'forward_transition',
+) -> Tuple[bool, Optional[str]]:
+    """Validate event temporal eligibility, closure, and freshness for adaptive wakes."""
+    if ev.get('qualified') is False or ev.get('is_closed') is False:
+        return False, 'unqualified_or_incomplete'
+    ev_ms = ev.get('event_ms')
+    avail_ms = ev.get('available_ms', ev_ms)
+    if type(ev_ms) is not int or type(avail_ms) is not int:
+        return False, 'missing_timestamp'
+    if avail_ms < ev_ms:
+        return False, 'availability_before_event'
+    if avail_ms > now_ms + 5_000:
+        return False, 'clock_skew_future'
+    if temporal_mode == 'forward_transition' and type(activation_ms) is int and ev_ms <= activation_ms:
+        return False, 'pre_activation'
+    if max_age_ms > 0 and (now_ms - ev_ms) > max_age_ms:
+        return False, 'stale_event'
+    return True, None
+
+
+def build_adaptive_wake_package(
+    plan_rec: Dict[str, Any],
+    events: Iterable[Dict[str, Any]],
+    *,
+    now_ms: int,
+    activation_ms: Optional[int] = None,
+    max_age_ms: int = 300_000,
+    max_items_per_category: int = 5,
+    budget_summary: Optional[Dict[str, Any]] = None,
+    temporal_mode: str = 'forward_transition',
+) -> Dict[str, Any]:
+    """Build a compact, bounded, qualified-only wake evidence package for C05 consultation.
+
+    Never triggers a full C04 redo and enforces `execution_authorized=False`.
+    """
+    plan = plan_rec.get('plan') if isinstance(plan_rec.get('plan'), dict) else plan_rec
+    pid = str(plan_rec.get('plan_id') or plan.get('plan_id') or '')
+    sym = str(plan_rec.get('symbol') or plan.get('symbol') or '')
+    rev = int(plan_rec.get('plan_revision') or plan.get('plan_revision') or 1)
+    by_cat: Dict[str, List[Dict[str, Any]]] = {}
+    dropped: List[Dict[str, Any]] = []
+    seen_ids = set()
+    dup_count = 0
+
+    for raw in events:
+        if not isinstance(raw, dict):
+            continue
+        eid = raw.get('event_id')
+        if eid is not None:
+            if eid in seen_ids:
+                dup_count += 1
+                continue
+            seen_ids.add(eid)
+        ok, reason = _is_event_qualified(
+            raw,
+            now_ms=int(now_ms),
+            activation_ms=activation_ms,
+            max_age_ms=max_age_ms,
+            temporal_mode=temporal_mode,
+        )
+        if not ok:
+            dropped.append({'event_id': eid, 'category': raw.get('category'), 'reason': reason})
+            continue
+        cat = str(raw.get('category') or 'price').strip().lower()
+        if cat not in ADAPTIVE_WAKE_CATEGORIES:
+            cat = 'price'
+        bucket = by_cat.setdefault(cat, [])
+        compact = {
+            'event_id': eid,
+            'category': cat,
+            'symbol': raw.get('symbol') or sym,
+            'event_ms': int(raw['event_ms']),
+            'available_ms': int(raw.get('available_ms', raw['event_ms'])),
+            'metric': raw.get('metric'),
+            'value': raw.get('value'),
+            'delta_bps': raw.get('delta_bps'),
+            'summary': str(raw.get('summary') or '')[:240],
+        }
+        bucket.append(compact)
+
+    # Sort each bucket newest-first and cap size for compact consultation payloads.
+    for cat in list(by_cat.keys()):
+        by_cat[cat].sort(key=lambda x: x['event_ms'], reverse=True)
+        by_cat[cat] = by_cat[cat][:max(1, int(max_items_per_category))]
+
+    return {
+        'schema': 'openbot-c05-adaptive-wake-package-v1',
+        'plan_id': pid,
+        'symbol': sym,
+        'plan_revision': rev,
+        'temporal_mode': temporal_mode,
+        'built_ms': int(now_ms),
+        'evidence_by_category': by_cat,
+        'qualified_event_count': sum(len(v) for v in by_cat.values()),
+        'duplicate_events_dropped': dup_count,
+        'unqualified_dropped': dropped,
+        'budget_snapshot': dict(budget_summary) if isinstance(budget_summary, dict) else None,
+        'no_full_c04_redo': True,
+        'execution_authorized': False,
+    }
+
+
+def evaluate_adaptive_wake_triggers(
+    plan_rec: Dict[str, Any],
+    events: Iterable[Dict[str, Any]],
+    *,
+    now_ms: int,
+    activation_ms: Optional[int] = None,
+    last_event_ms: Optional[int] = None,
+    seen_event_ids: Optional[set] = None,
+    material_price_bps: float = 40.0,
+    material_btc_shock_bps: float = 150.0,
+    material_flow_abs: float = 1.0,
+    material_profile_score: float = 1.0,
+    material_positioning_abs: float = 1.0,
+    max_age_ms: int = 300_000,
+    coalesce_window_ms: int = 60_000,
+    budget_summary: Optional[Dict[str, Any]] = None,
+    p0_reserve_fraction: float = 0.20,
+    temporal_mode: str = 'forward_transition',
+) -> Dict[str, Any]:
+    """Evaluate strategy-specific adaptive wake triggers with deduplication, coalescing, and budget awareness.
+
+    Returns a deterministic decision dict including `wake`, `priority`, `reasons`,
+    `coalesce_key`, `coalesced_count`, `wake_package`, `full_c04_redo_requested=False`,
+    and `execution_authorized=False`.
+    """
+    state = str(plan_rec.get('state') or '')
+    plan = plan_rec.get('plan') if isinstance(plan_rec.get('plan'), dict) else plan_rec
+    pid = str(plan_rec.get('plan_id') or plan.get('plan_id') or '')
+    sym = str(plan_rec.get('symbol') or plan.get('symbol') or '')
+    rev = int(plan_rec.get('plan_revision') or plan.get('plan_revision') or 1)
+    if state in TERMINAL_STATES:
+        return {
+            'wake': False,
+            'reason': 'terminal_state_suppressed',
+            'plan_id': pid,
+            'state': state,
+            'coalesced_count': 0,
+            'full_c04_redo_requested': False,
+            'execution_authorized': False,
+        }
+
+    wakes_cfg = plan.get('wake_triggers') or {}
+    eff_price_bps = float(wakes_cfg.get('material_change_bps') or material_price_bps)
+    seen = set(seen_event_ids) if seen_event_ids else set()
+    material_events: List[Dict[str, Any]] = []
+    reasons: List[str] = []
+    dropped: List[Dict[str, Any]] = []
+    deduped = 0
+
+    for ev in events:
+        if not isinstance(ev, dict):
+            continue
+        eid = ev.get('event_id')
+        if eid is not None and eid in seen:
+            deduped += 1
+            continue
+        ok, bad_reason = _is_event_qualified(
+            ev,
+            now_ms=int(now_ms),
+            activation_ms=activation_ms,
+            max_age_ms=max_age_ms,
+            temporal_mode=temporal_mode,
+        )
+        if not ok:
+            dropped.append({'event_id': eid, 'category': ev.get('category'), 'reason': bad_reason})
+            continue
+        if type(last_event_ms) is int and int(ev['event_ms']) <= last_event_ms:
+            dropped.append({'event_id': eid, 'category': ev.get('category'), 'reason': 'out_of_order_delayed'})
+            continue
+
+        cat = str(ev.get('category') or 'price').strip().lower()
+        triggered_tag = None
+        if cat == 'btc_macro_shock':
+            bps = abs(float(ev.get('delta_bps') or ev.get('value') or 0.0))
+            if bps >= material_btc_shock_bps:
+                triggered_tag = 'btc_macro_shock'
+        elif cat == 'price':
+            bps = abs(float(ev.get('delta_bps') or 0.0))
+            if bps >= eff_price_bps:
+                triggered_tag = 'material_price_move'
+        elif cat == 'flow':
+            val = abs(float(ev.get('value') or ev.get('delta') or 0.0))
+            if val >= material_flow_abs:
+                triggered_tag = 'material_flow_shift'
+        elif cat == 'profile':
+            val = abs(float(ev.get('value') or ev.get('score') or 0.0))
+            if val >= material_profile_score:
+                triggered_tag = 'material_profile_shift'
+        elif cat == 'positioning':
+            val = abs(float(ev.get('value') or ev.get('delta') or 0.0))
+            if val >= material_positioning_abs:
+                triggered_tag = 'material_positioning_shift'
+        elif cat == 'reassessment_deadline':
+            triggered_tag = 'reassessment_deadline'
+
+        if triggered_tag:
+            if eid is not None:
+                seen.add(eid)
+            material_events.append(ev)
+            if triggered_tag not in reasons:
+                reasons.append(triggered_tag)
+
+    if not material_events:
+        return {
+            'wake': False,
+            'reason': 'no_qualified_material_trigger',
+            'plan_id': pid,
+            'symbol': sym,
+            'plan_revision': rev,
+            'deduped_count': deduped,
+            'dropped_count': len(dropped),
+            'dropped': dropped,
+            'coalesced_count': 0,
+            'full_c04_redo_requested': False,
+            'execution_authorized': False,
+        }
+
+    # Priority: BTC macro shock / open-position protective -> P1/P0; routine -> P2.
+    if 'btc_macro_shock' in reasons or state in OPEN_POSITION_STATES:
+        priority = 'P0' if state in OPEN_POSITION_STATES else 'P1'
+    else:
+        priority = 'P2'
+
+    # Budget & P0 reserve awareness.
+    if isinstance(budget_summary, dict):
+        remaining_frac = budget_summary.get('remaining_fraction')
+        if remaining_frac is None:
+            used = float(budget_summary.get('used_usd') or 0.0)
+            cap = float(budget_summary.get('max_usd_24h') or 0.0)
+            remaining_frac = ((cap - used) / cap) if cap > 0 else 1.0
+        remaining_frac = float(remaining_frac)
+        if remaining_frac <= 0.0:
+            return {
+                'wake': False,
+                'deferred': True,
+                'reason': 'budget_exhausted',
+                'priority': priority,
+                'plan_id': pid,
+                'reasons': reasons,
+                'coalesced_count': len(material_events),
+                'full_c04_redo_requested': False,
+                'execution_authorized': False,
+            }
+        if priority == 'P2' and remaining_frac <= float(p0_reserve_fraction):
+            return {
+                'wake': False,
+                'deferred': True,
+                'reason': 'reserved_for_p0',
+                'priority': priority,
+                'plan_id': pid,
+                'reasons': reasons,
+                'coalesced_count': len(material_events),
+                'full_c04_redo_requested': False,
+                'execution_authorized': False,
+            }
+
+    # Coalesce storm events inside the rolling window into a single episode key.
+    win = max(1, int(coalesce_window_ms))
+    bucket_id = int(now_ms) // win
+    coalesce_key = f'{pid}:r{rev}:{"+".join(sorted(reasons))}:w{bucket_id}'
+    pkg = build_adaptive_wake_package(
+        plan_rec,
+        material_events,
+        now_ms=int(now_ms),
+        activation_ms=activation_ms,
+        max_age_ms=max_age_ms,
+        budget_summary=budget_summary,
+        temporal_mode=temporal_mode,
+    )
+    return {
+        'wake': True,
+        'deferred': False,
+        'priority': priority,
+        'plan_id': pid,
+        'symbol': sym,
+        'plan_revision': rev,
+        'reasons': reasons,
+        'coalesce_key': coalesce_key,
+        'coalesced_count': len(material_events),
+        'deduped_count': deduped,
+        'dropped_count': len(dropped),
+        'wake_package': pkg,
+        'full_c04_redo_requested': False,
+        'execution_authorized': False,
+    }
+
+
+def revalidate_adaptive_candidate(
+    plan: Dict[str, Any],
+    *,
+    now_ms: int,
+    current_price: Optional[float] = None,
+    reference_price: Optional[float] = None,
+    max_slippage_bps: float = 50.0,
+    evidence_fresh: bool = True,
+    max_evidence_age_ms: int = 300_000,
+    evidence_ms: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Intake/post-refresh revalidation of evidence, slippage, and expiry without mutating stale state."""
+    if plan.get('execution_authorized') is not False:
+        return {
+            'valid': False,
+            'reason': 'execution_authorized_violation',
+            'mutated': False,
+            'execution_authorized': False,
+        }
+    clocks = plan.get('clocks') or {}
+    e_exp = clocks.get('entry_expiry_ts')
+    r_dl = clocks.get('reassessment_deadline_ts')
+    if type(e_exp) is int and int(now_ms) >= e_exp:
+        return {'valid': False, 'reason': 'plan_expired', 'mutated': False, 'execution_authorized': False}
+    if plan.get('disposition') == 'monitor_only' and type(r_dl) is int and int(now_ms) >= r_dl:
+        return {
+            'valid': False,
+            'reason': 'reassessment_deadline_expired',
+            'mutated': False,
+            'execution_authorized': False,
+        }
+    if not evidence_fresh:
+        return {'valid': False, 'reason': 'stale_evidence', 'mutated': False, 'execution_authorized': False}
+    if type(evidence_ms) is int and (int(now_ms) - evidence_ms) > int(max_evidence_age_ms):
+        return {'valid': False, 'reason': 'evidence_age_exceeded', 'mutated': False, 'execution_authorized': False}
+    slippage_bps = None
+    if current_price is not None and reference_price is not None and reference_price > 0:
+        slippage_bps = abs(float(current_price) - float(reference_price)) / float(reference_price) * 10_000.0
+        if slippage_bps > float(max_slippage_bps):
+            return {
+                'valid': False,
+                'reason': 'slippage_exceeded',
+                'slippage_bps': round(slippage_bps, 4),
+                'max_slippage_bps': float(max_slippage_bps),
+                'mutated': False,
+                'execution_authorized': False,
+            }
+    return {
+        'valid': True,
+        'reason': 'ok',
+        'slippage_bps': round(slippage_bps, 4) if slippage_bps is not None else None,
+        'mutated': False,
+        'execution_authorized': False,
+    }
+
+
+def benchmark_batch_vs_progressive(
+    store: C05StateStore,
+    candidates: List[Dict[str, Any]],
+    *,
+    run_prefix: str = 'bench',
+    compile_delay_ms: float = 5.0,
+    now_ms: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Controlled, strictly labeled SYNTHETIC timing benchmark comparing batch vs progressive publication.
+
+    Reports separately:
+    - `time_to_first_validated_plan_ms`
+    - `time_to_first_actionable_plan_ms` (never mislabels `MONITOR_ONLY` as actionable!)
+    - `total_wall_time_ms`
+    """
+    base_now = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    delay_s = max(0.0, float(compile_delay_ms) / 1000.0)
+
+    # 1. Batch baseline on isolated cloned list
+    b_t0 = time.perf_counter()
+    b_validated: List[Dict[str, Any]] = []
+    for cand in candidates:
+        if delay_s > 0:
+            time.sleep(delay_s)
+        b_validated.append(cand)
+    b_commit = store.commit_handover_plans(
+        bundle_id=f'{run_prefix}-batch',
+        c04_run_id=f'{run_prefix}-c04-batch',
+        state_revision=1,
+        plans=b_validated,
+        ts_ms=base_now,
+    )
+    b_end = time.perf_counter()
+    b_total_ms = round((b_end - b_t0) * 1000.0, 3)
+    b_first_val_ms = b_total_ms
+    b_has_actionable = any(p.get('disposition') == 'prepare' for p in b_validated)
+    b_first_act_ms = b_total_ms if b_has_actionable else None
+
+    # 2. Progressive mode on identical frozen candidate list (distinct plan_ids via suffix)
+    p_run_id = f'{run_prefix}-prog'
+    p_t0 = time.perf_counter()
+    p_first_val_ms: Optional[float] = None
+    p_first_act_ms: Optional[float] = None
+    p_results: List[Dict[str, Any]] = []
+    for idx, cand in enumerate(candidates):
+        if delay_s > 0:
+            time.sleep(delay_s)
+        p_plan = copy.deepcopy(cand)
+        p_plan['plan_id'] = f"{cand['plan_id']}-prog"
+        p_plan['exposure_lineage_id'] = p_plan['plan_id']
+        res = store.publish_progressive_candidate(
+            run_id=p_run_id,
+            bundle_id=f'{run_prefix}-prog-bundle',
+            candidate_id=f'cand-{idx}',
+            plan=p_plan,
+            plan_revision=1,
+            ts_ms=base_now,
+        )
+        p_results.append(res)
+        elapsed_ms = round((time.perf_counter() - p_t0) * 1000.0, 3)
+        if p_first_val_ms is None and res.get('plan_available'):
+            p_first_val_ms = elapsed_ms
+        if p_first_act_ms is None and res.get('actionable'):
+            p_first_act_ms = elapsed_ms
+    store.finalize_progressive_run(p_run_id, status='completed', ts_ms=base_now)
+    p_total_ms = round((time.perf_counter() - p_t0) * 1000.0, 3)
+
+    return {
+        'benchmark_kind': 'synthetic_controlled_timing',
+        'candidate_count': len(candidates),
+        'per_candidate_compile_delay_ms': float(compile_delay_ms),
+        'batch': {
+            'time_to_first_validated_plan_ms': b_first_val_ms,
+            'time_to_first_actionable_plan_ms': b_first_act_ms,
+            'total_wall_time_ms': b_total_ms,
+            'committed_plan_count': len(b_commit.get('plan_ids') or []),
+        },
+        'progressive': {
+            'time_to_first_validated_plan_ms': p_first_val_ms,
+            'time_to_first_actionable_plan_ms': p_first_act_ms,
+            'total_wall_time_ms': p_total_ms,
+            'published_count': sum(1 for r in p_results if r.get('plan_available')),
+            'actionable_count': sum(1 for r in p_results if r.get('actionable')),
+        },
+        'execution_authorized': False,
+    }
+

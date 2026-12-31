@@ -65,6 +65,7 @@ def _c03_read_cache_store(out_dir, cache_key, tool, out_text):
     if len(out_text.encode('utf-8')) > 2 * 1024 * 1024:
         return
     cdir = Path(out_dir).resolve() / 'c03_read_cache'
+    tmp = None
     try:
         cdir.mkdir(parents=True, exist_ok=True)
         cpath = cdir / f'{cache_key}.json'
@@ -74,15 +75,26 @@ def _c03_read_cache_store(out_dir, cache_key, tool, out_text):
             fh.write(payload)
             fh.flush()
         os.replace(tmp, cpath)
-        files = sorted(cdir.glob('*.json'), key=lambda p: p.stat().st_mtime_ns)
-        if len(files) > 256:
-            for old in files[:len(files) - 256]:
+        tmp = None
+        stamped = []
+        for p in cdir.glob('*.json'):
+            try:
+                stamped.append((p.stat().st_mtime_ns, p))
+            except (FileNotFoundError, OSError):
+                continue
+        stamped.sort(key=lambda item: item[0])
+        if len(stamped) > 256:
+            for _, old in stamped[:len(stamped) - 256]:
                 try:
                     old.unlink()
                 except OSError:
                     pass
     except OSError:
-        pass
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def main():
@@ -135,6 +147,7 @@ def main():
     r = Research(cfg)
     t0 = time.monotonic()
     cap_cache_hit = False
+    read_cache_hit = False
     read_cache_key = None
     try:
         out_dir = Path(cfg['output_dir']).resolve()
@@ -174,11 +187,12 @@ def main():
                 read_cache_key, cached_text = _c03_read_cache_lookup(out_dir, r, cfg, a.tool, args)
                 if cached_text is not None:
                     res = {'isError': False, 'content': [{'type': 'text', 'text': cached_text}]}
-                    cap_cache_hit = True
+                    read_cache_hit = True
             if res is None:
                 res = dispatch(r, {'method': 'tools/call', 'params': {'name': a.tool, 'arguments': args}}, from_cli=True)
                 if read_cache_key is not None and not res.get('isError'):
                     _c03_read_cache_store(out_dir, read_cache_key, a.tool, res['content'][0]['text'])
+        any_cache_hit = bool(cap_cache_hit or read_cache_hit)
         elapsed_ms = round((time.monotonic() - t0) * 1000, 2)
         ended_ms = int(time.time() * 1000)
         started_ms = max(0, ended_ms - int(round(elapsed_ms)))
@@ -223,7 +237,9 @@ def main():
                 'error_msg': err_msg,
                 'elapsed_ms': elapsed_ms,
                 'output_bytes': len(text.encode('utf-8')),
-                'cache_hit': cap_cache_hit,
+                'cache_hit': any_cache_hit,
+                'cap_cache_hit': cap_cache_hit,
+                'read_cache_hit': read_cache_hit,
                 'is_duplicate_query': dup_of_ts_ms is not None,
                 'duplicate_of_ts_ms': dup_of_ts_ms,
             }, ensure_ascii=False) + '\n')
@@ -232,7 +248,7 @@ def main():
             _ds.SpanRecorder(Path(cfg['output_dir']).resolve() / 'c03_task_spans.jsonl', run_id=cfg.get('run_id'), component='c03_cli').record(
                 a.tool, started_ms=started_ms, ended_ms=ended_ms, elapsed_ms=elapsed_ms,
                 stage=classify_c03_stage(a.tool), outcome=('error' if is_err else 'ok'), error=err_msg,
-                meta={'cache_hit': cap_cache_hit, 'output_bytes': len(text.encode('utf-8'))},
+                meta={'cache_hit': any_cache_hit, 'cap_cache_hit': cap_cache_hit, 'read_cache_hit': read_cache_hit, 'output_bytes': len(text.encode('utf-8'))},
             )
         except Exception:
             pass
@@ -303,6 +319,8 @@ def summarize_c03_trace(trace_path):
     errors = 0
     dupes = 0
     cache_hits = 0
+    cap_cache_hits = 0
+    read_cache_hits = 0
     for r in rows:
         t = r.get('tool') or 'unknown'
         st = r.get('stage') or classify_c03_stage(t)
@@ -311,7 +329,7 @@ def summarize_c03_trace(trace_path):
         total_ms += ms
         total_bytes += ob
         by_tool[t] = by_tool.get(t, 0) + 1
-        rec = by_stage.setdefault(st, {'calls': 0, 'elapsed_ms': 0.0, 'output_bytes': 0, 'errors': 0, 'cache_hits': 0})
+        rec = by_stage.setdefault(st, {'calls': 0, 'elapsed_ms': 0.0, 'output_bytes': 0, 'errors': 0, 'cache_hits': 0, 'cap_cache_hits': 0, 'read_cache_hits': 0})
         rec['calls'] += 1
         rec['elapsed_ms'] = round(rec['elapsed_ms'] + ms, 2)
         rec['output_bytes'] += ob
@@ -320,9 +338,17 @@ def summarize_c03_trace(trace_path):
             rec['errors'] += 1
         if r.get('is_duplicate_query'):
             dupes += 1
-        if r.get('cache_hit'):
+        is_cap = bool(r.get('cap_cache_hit'))
+        is_read = bool(r.get('read_cache_hit'))
+        if r.get('cache_hit') or is_cap or is_read:
             cache_hits += 1
             rec['cache_hits'] += 1
+        if is_cap:
+            cap_cache_hits += 1
+            rec['cap_cache_hits'] += 1
+        if is_read:
+            read_cache_hits += 1
+            rec['read_cache_hits'] += 1
     span_ms = (rows[-1]['ts_ms'] - rows[0]['ts_ms']) if len(rows) >= 2 and isinstance(rows[0].get('ts_ms'), int) and isinstance(rows[-1].get('ts_ms'), int) else None
     return {
         'schema': 'openbot-tool-trace-summary-v1',
@@ -331,6 +357,8 @@ def summarize_c03_trace(trace_path):
         'error_count': errors,
         'duplicate_calls': dupes,
         'cache_hits': cache_hits,
+        'cap_cache_hits': cap_cache_hits,
+        'read_cache_hits': read_cache_hits,
         'total_elapsed_ms': round(total_ms, 2),
         'wall_span_ms': span_ms,
         'total_output_bytes': total_bytes,
