@@ -180,6 +180,7 @@ def _build_workspace(cfg, *, config_path=None):
             expected_cutoff_ms=int(cfg['cutoff_ms']),
             expected_sha256=cfg.get('snapshot_sha256'),
             cache_dir=(str(Path(_out) / 'feature_cache') if _out else None),
+            enable_stamp_cache=(cfg.get('enable_read_cache', True) is not False),
         )
     _rv = cfg.get('release_version')
     _rtb = cfg.get('require_two_book', False)
@@ -289,9 +290,11 @@ _CACHEABLE_READ_TOOLS = frozenset((
     'report',
     'frozen_measures',
     'frozen_measures_batch',
+    'frozen_microstructure',
     'frozen_bars',
+    'handoff_freshness',
 ))
-_FROZEN_READ_TOOLS = frozenset(('frozen_measures', 'frozen_measures_batch', 'frozen_bars'))
+_FROZEN_READ_TOOLS = frozenset(('frozen_measures', 'frozen_measures_batch', 'frozen_microstructure', 'frozen_bars'))
 _INHERITED_READ_TOOLS = frozenset(('candidate', 'report'))
 
 
@@ -467,10 +470,22 @@ def _read_cache_store(cfg, cache_key, tool, out_text):
         return
     cdir = Path(out_dir).resolve() / 'c04_read_cache'
     try:
+        import os as _os, uuid as _uuid
         cdir.mkdir(parents=True, exist_ok=True)
         cpath = cdir / f'{cache_key}.json'
         payload = json.dumps({'cache_key': cache_key, 'tool': tool, 'ts_ms': int(time.time() * 1000), 'output_text': out_text}, ensure_ascii=False)
-        cpath.write_text(payload, encoding='utf-8')
+        tmp = cdir / f'.{cache_key[:12]}.{_uuid.uuid4().hex[:8]}.tmp'
+        with tmp.open('x', encoding='utf-8', newline='\n') as fh:
+            fh.write(payload)
+            fh.flush()
+        _os.replace(tmp, cpath)
+        files = sorted(cdir.glob('*.json'), key=lambda p: p.stat().st_mtime_ns)
+        if len(files) > 256:
+            for old in files[:len(files) - 256]:
+                try:
+                    old.unlink()
+                except OSError:
+                    pass
     except OSError:
         pass
 
@@ -603,6 +618,8 @@ def build_c04_schema_summary() -> str:
         opt = [k for k in (sc.get('properties') or {}) if k not in req]
         sig = ','.join(req + [f'{k}?' for k in opt[:3]])
         parts.append(f'{name}({sig})')
+    parts.append('batch(calls)')
+    parts.append('write-bundle(draft,bundle-name?)')
     return 'C04 CLI: ' + '; '.join(parts)
 
 
@@ -611,7 +628,8 @@ _BATCH_ALLOWED_READ_TOOLS = frozenset((
     'artifact', 'artifact_unqualified', 'geometry', 'carry', 'settlements',
     'friction', 'adjusted', 'evaluate_scenarios_batch', 'bps_to_pct', 'pct_to_bps',
     'count_claim', 'watermark', 'frozen_measures', 'frozen_microstructure',
-    'frozen_bars', 'frozen_measures_batch', 'handoff_freshness',
+    'frozen_bars', 'frozen_measures_batch', 'frozen_chart', 'handoff_freshness',
+    'live_v4_primitives',
 ))
 
 def main(argv=None):
@@ -662,26 +680,59 @@ def main(argv=None):
         calls = args.get('calls') if isinstance(args, dict) else None
         if not isinstance(calls, list) or not (1 <= len(calls) <= 64):
             p.error('batch requires {"calls": [...]} with 1 to 64 call objects')
-        ws, snap = _build_workspace(cfg)
+        ws = None
+        snap = None
+        setup_ms = None
         try:
             results = []
             for item in calls:
                 t_call = time.monotonic()
                 tname = item.get('tool') if isinstance(item, dict) else None
-                targs = (item.get('args') or {}) if isinstance(item, dict) else {}
+                targs = (item.get('args') if isinstance(item, dict) and isinstance(item.get('args'), dict) else ({} if not isinstance(item, dict) or item.get('args') is None else None))
                 if not isinstance(tname, str) or tname not in _BATCH_ALLOWED_READ_TOOLS:
-                    err_msg = f'batch only permits read-only C04 tools; rejected {tname!r}'
-                    _append_trace(cfg, str(tname or 'unknown'), True, err_msg, round((time.monotonic() - t_call) * 1000, 2), 0, targs)
+                    err_msg = f'batch only permits read-only C04 tools (plus frozen_chart and non-persisting live_v4_primitives); rejected {tname!r}'
+                    _append_trace(cfg, str(tname or 'unknown'), True, err_msg, round((time.monotonic() - t_call) * 1000, 2), 0, targs if isinstance(targs, dict) else {})
                     results.append({'tool': tname, 'ok': False, 'error': err_msg})
                     continue
+                if targs is None:
+                    err_msg = f"batch call for '{tname}' requires args to be a JSON object"
+                    _append_trace(cfg, tname, True, err_msg, round((time.monotonic() - t_call) * 1000, 2), 0, {})
+                    results.append({'tool': tname, 'ok': False, 'error': err_msg})
+                    continue
+                if tname == 'live_v4_primitives' and targs.get('persist') is True:
+                    err_msg = 'batch only permits non-persisting live_v4_primitives; remove persist=true'
+                    _append_trace(cfg, tname, True, err_msg, round((time.monotonic() - t_call) * 1000, 2), 0, targs)
+                    results.append({'tool': tname, 'ok': False, 'error': err_msg})
+                    continue
+                ckey = None
+                if not (tname == 'capabilities' and cfg.get('shadow_capacity_db')):
+                    ckey, ctext = _read_cache_lookup(cfg, tname, targs)
+                    if ctext is not None:
+                        try:
+                            cres = json.loads(ctext)
+                        except ValueError:
+                            cres = ctext
+                        _append_trace(cfg, tname, False, None, round((time.monotonic() - t_call) * 1000, 2), len(ctext.encode('utf-8')), targs, cache_hit=True)
+                        results.append({'tool': tname, 'ok': True, 'result': cres, 'cache_hit': True})
+                        continue
                 try:
                     if tname in ('artifact', 'artifact_unqualified'):
                         validate_artifact_view(targs)
+                    if ws is None:
+                        ws_t0 = time.monotonic()
+                        ws, snap = _build_workspace(cfg)
+                        setup_ms = round((time.monotonic() - ws_t0) * 1000, 2)
+                        call_ws_ms = setup_ms
+                    else:
+                        call_ws_ms = 0.0
                     res = ws.dispatch(tname, targs)
                     if tname == 'capabilities':
                         res['portfolio_risk_capacity'] = _shadow_capacity(cfg)
-                    res_bytes = len((res if isinstance(res, str) else dump(res)).encode('utf-8'))
-                    _append_trace(cfg, tname, False, None, round((time.monotonic() - t_call) * 1000, 2), res_bytes, targs)
+                    res_text = res if isinstance(res, str) else dump(res)
+                    if ckey is not None:
+                        _read_cache_store(cfg, ckey, tname, res_text)
+                    res_bytes = len(res_text.encode('utf-8'))
+                    _append_trace(cfg, tname, False, None, round((time.monotonic() - t_call) * 1000, 2), res_bytes, targs, workspace_setup_ms=call_ws_ms)
                     results.append({'tool': tname, 'ok': True, 'result': res})
                 except Exception as exc:
                     _append_trace(cfg, tname, True, str(exc), round((time.monotonic() - t_call) * 1000, 2), 0, targs)

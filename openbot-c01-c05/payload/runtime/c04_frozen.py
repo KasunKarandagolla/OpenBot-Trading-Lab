@@ -17,30 +17,79 @@ from analytical_microstructure import anchored_session_vwap, approximate_volume_
 
 
 class FrozenSnapshot:
-    def __init__(self, run_dir, *, expected_run_id, expected_cutoff_ms, expected_sha256=None, cache_dir=None):
+    def __init__(self, run_dir, *, expected_run_id, expected_cutoff_ms, expected_sha256=None, cache_dir=None, enable_stamp_cache=True):
         self.root=Path(run_dir).resolve()
         # Optional shared read-only feature cache (C04 output area, never the
         # frozen run dir). Entries are keyed by snapshot digest + exact
         # request, so a hit is only served for the identical sealed snapshot.
         self.cache_dir=Path(cache_dir).resolve() if cache_dir else None
-        m=read_json(_file(self.root,'run_manifest.json'))
+        self.verification_cache_hit=False
+        manifest_path=_file(self.root,'run_manifest.json')
+        manifest_bytes=manifest_path.read_bytes()
+        manifest_sha=hashlib.sha256(manifest_bytes).hexdigest()
+        m=json.loads(manifest_bytes.decode('utf-8-sig'))
         if m.get('schema')!=MANIFEST_SCHEMA_VERSION or m.get('run_id')!=expected_run_id or m.get('cutoff_ms')!=expected_cutoff_ms:
             raise ValueError('snapshot manifest identity mismatch')
         info=m['evidence_snapshot']
         if info.get('file')!='evidence_snapshot.sqlite':raise ValueError('unexpected snapshot path')
-        self.path=_file(self.root,'evidence_snapshot.sqlite');self.digest=sha256(self.path)
-        if self.digest!=info['sha256'] or expected_sha256 is not None and self.digest!=expected_sha256:raise ValueError('snapshot digest mismatch')
-        if self.path.stat().st_size!=info['size_bytes']:raise ValueError('snapshot size mismatch')
+        self.path=_file(self.root,'evidence_snapshot.sqlite')
+        if expected_sha256 is not None and info.get('sha256')!=expected_sha256:raise ValueError('snapshot digest mismatch')
+        stat=self.path.stat()
+        if stat.st_size!=info['size_bytes']:raise ValueError('snapshot size mismatch')
         # immutable avoids journals/writes; legitimate frozen file only. Refuse sidecars.
         if any(Path(str(self.path)+s).exists() for s in ('-wal','-shm','-journal')):raise ValueError('snapshot not sealed')
+        stamp_key=None
+        stamp_hit=False
+        if enable_stamp_cache and self.cache_dir is not None:
+            stamp_obj={
+                'stamp_contract':1,
+                'path':str(self.path),
+                'st_dev':stat.st_dev,
+                'st_ino':stat.st_ino,
+                'st_size':stat.st_size,
+                'st_mtime_ns':stat.st_mtime_ns,
+                'st_ctime_ns':stat.st_ctime_ns,
+                'manifest_sha256':manifest_sha,
+                'run_id':expected_run_id,
+                'cutoff_ms':expected_cutoff_ms,
+                'expected_sha256':expected_sha256,
+                'info_sha256':info['sha256'],
+                'kline_rows':info['kline_rows'],
+                'snapshot_schema':SNAPSHOT_SCHEMA_VERSION,
+            }
+            stamp_key=hashlib.sha256(json.dumps(stamp_obj,sort_keys=True,ensure_ascii=False).encode('utf-8')).hexdigest()
+            sp=self.cache_dir/f'snapshot_stamp_{stamp_key}.json'
+            if sp.is_file():
+                try:
+                    rec=json.loads(sp.read_text(encoding='utf-8'))
+                    if rec.get('stamp_key')==stamp_key and rec.get('digest')==info['sha256'] and rec.get('kline_rows')==info['kline_rows']:
+                        stamp_hit=True
+                except (OSError,ValueError,TypeError):
+                    stamp_hit=False
+        if stamp_hit:
+            self.digest=info['sha256']
+            self.verification_cache_hit=True
+        else:
+            self.digest=sha256(self.path)
+            if self.digest!=info['sha256'] or (expected_sha256 is not None and self.digest!=expected_sha256):raise ValueError('snapshot digest mismatch')
         self.db=sqlite3.connect(self.path.as_uri()+'?mode=ro&immutable=1',uri=True)
         self.run_id=expected_run_id;self.cutoff=expected_cutoff_ms
         try:
             self.db.execute('PRAGMA query_only=ON')
             meta=dict(self.db.execute('SELECT key,value FROM snapshot_meta'))
             if meta.get('schema')!=SNAPSHOT_SCHEMA_VERSION or meta.get('run_id')!=self.run_id or meta.get('cutoff_ms')!=str(self.cutoff):raise ValueError('snapshot metadata mismatch')
-            count,future=self.db.execute('SELECT count(*),coalesce(sum(close_time_ms>?),0) FROM klines',(self.cutoff,)).fetchone()
-            if future or count!=info['kline_rows']:raise ValueError('snapshot row count/future bar mismatch')
+            if not stamp_hit:
+                count,future=self.db.execute('SELECT count(*),coalesce(sum(close_time_ms>?),0) FROM klines',(self.cutoff,)).fetchone()
+                if future or count!=info['kline_rows']:raise ValueError('snapshot row count/future bar mismatch')
+                if stamp_key is not None and self.cache_dir is not None:
+                    try:
+                        self.cache_dir.mkdir(parents=True,exist_ok=True)
+                        tmp=self.cache_dir/f'.stamp.{uuid.uuid4().hex[:12]}.tmp'
+                        with tmp.open('x',encoding='utf-8',newline='\n') as f:
+                            f.write(json.dumps({'stamp_key':stamp_key,'digest':self.digest,'kline_rows':count,'run_id':self.run_id,'cutoff_ms':self.cutoff},ensure_ascii=False)+'\n');f.flush();os.fsync(f.fileno())
+                        tmp.replace(self.cache_dir/f'snapshot_stamp_{stamp_key}.json')
+                    except (OSError,ValueError,TypeError):
+                        pass
         except BaseException:self.db.close();raise
     def _cache_key(self,op,**kw):
         raw=json.dumps({'snapshot':self.digest,'op':op,**kw},sort_keys=True,ensure_ascii=False).encode()

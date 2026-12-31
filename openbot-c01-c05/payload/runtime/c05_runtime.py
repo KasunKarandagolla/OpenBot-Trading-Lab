@@ -4338,7 +4338,7 @@ class Tier3ConsultationManager:
             source_typed_invalidation = (source.get('typed_conditions') or {}).get('invalidation') is not None
             if source.get('closed_invalidation') or source_typed_invalidation:
                 inv_uses_closed_only = True
-                if inv_expr is not None and engine.eval_expr(inv_expr, metrics_map, V2MetricView(self.hub), now_ms) is True:
+                if inv_expr is not None and engine.eval_expr(inv_expr, metrics_map, V2MetricView(self.hub), now_ms, temporal_mode='forward_transition', activation_ms=prec.get('created_ms')) is True:
                     hard_reasons.append('closed_bar_invalidation_confirmed_during_latency')
             eff_inv_lv = sat.get('hard_wick_invalidation_level') if inv_uses_closed_only else sat.get('invalidation_level')
             if current_price is not None and eff_inv_lv is not None:
@@ -6320,7 +6320,7 @@ class Tier1Worker:
             # closed bar/math/V4 metrics (no live.*), NEVER let an intrabar spot wick bypass it!
             minv_expr = mplan.get('invalidation_expr')
             closed_bar_checks = []
-            minv_ast = engine.eval_expr(minv_expr, mmetrics, mview, now, trace=closed_bar_checks) if minv_expr else None
+            minv_ast = engine.eval_expr(minv_expr, mmetrics, mview, now, trace=closed_bar_checks, temporal_mode='forward_transition', activation_ms=mrec.get('created_ms')) if minv_expr else None
             minv_uses_closed_only = bool(
                 minv_expr is not None
                 and compiler._expr_uses_capability_prefix(minv_expr, mmetrics, ('bar.', 'math.', 'v4.'))
@@ -6486,7 +6486,8 @@ class Tier1Worker:
                 and all(mid in metrics_map for mid in ws1.expr_refs(inv_expr))
             )
             closed_bar_checks = []
-            inv_ast = engine.eval_expr(inv_expr, metrics_map, view, now, trace=closed_bar_checks) if can_eval_inv_ast else None
+            inv_ast = engine.eval_expr(inv_expr, metrics_map, view, now, trace=closed_bar_checks, temporal_mode='forward_transition', activation_ms=prec.get('created_ms')) if can_eval_inv_ast else None
+            inv_initial = engine.eval_expr(inv_expr, metrics_map, view, now, temporal_mode='initial_assessment') if (can_eval_inv_ast and inv_ast is None) else inv_ast
             eff_inv_px_lv = sat.get('hard_wick_invalidation_level') if inv_uses_closed_only else inv_lv
             inv_px = (
                 price is not None and eff_inv_px_lv is not None
@@ -6589,7 +6590,7 @@ class Tier1Worker:
             conf_mode = str(ep.get('confirmation_mode') or 'mandatory').lower()
             sequence_status = self.hub.entry_sequence_status(plan, now)
             sequence_ok = sequence_status is None or sequence_status['satisfied']
-            invalidation_available = not source_invalidation or inv_ast is False
+            invalidation_available = not source_invalidation or (inv_ast is False) or (inv_ast is None and inv_initial is False)
             confirmation_ok = conf_val is True or conf_mode == 'advisory'
             source_readiness_ok = compiler.readiness_preserved(plan, metrics_map)
             if not source_readiness_ok and compiler.readiness_qualitative_ids(plan):

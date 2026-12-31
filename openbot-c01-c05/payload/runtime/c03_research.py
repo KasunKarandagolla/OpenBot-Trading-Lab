@@ -889,16 +889,43 @@ class Research:
     def batch_measure(self,lane,measurements,symbols=None,market='futures'):
         if lane not in LANES or market not in ('futures','spot') or not isinstance(measurements,list) or not measurements:raise ValueError('lane and measurements required')
         aliases=set();plans=[]
-        for m in measurements:
-            name=m['op'];alias=m.get('as',name);params=m.get('args',{}).copy()
-            if name not in OPERATIONS or not isinstance(alias,str) or not re.fullmatch('[A-Za-z][A-Za-z0-9_]{0,63}',alias) or alias in aliases:raise ValueError('invalid operation or duplicate alias')
+        _allowed_m_keys={'op','as','args'}
+        for i,m in enumerate(measurements):
+            if not isinstance(m,dict):
+                raise ValueError(f'measurements[{i}] must be a JSON object with schema {{"op":"<operation>","as":"<alias?>","args":{{<params>}}}}')
+            extra=sorted(set(m)-_allowed_m_keys)
+            if 'op' not in m or not isinstance(m.get('op'),str) or not m['op'].strip():
+                raise ValueError(
+                    f"measurements[{i}] missing required string key 'op' (got keys={sorted(m.keys())}); "
+                    'expected schema: {"op":"<operation>","as":"<alias?>","args":{<params>}}'
+                )
+            if extra:
+                raise ValueError(
+                    f"measurements[{i}] unexpected keys {extra}; "
+                    'only {"op","as","args"} are accepted (place operation parameters inside "args", not "params" or top-level)'
+                )
+            raw_args=m.get('args',{})
+            if raw_args is None:
+                raw_args={}
+            if not isinstance(raw_args,dict):
+                raise ValueError(f"measurements[{i}] 'args' must be a JSON object (got {type(raw_args).__name__})")
+            name=m['op'];alias=m.get('as',name);params=raw_args.copy()
+            if name not in OPERATIONS or not isinstance(alias,str) or not re.fullmatch('[A-Za-z][A-Za-z0-9_]{0,63}',alias) or alias in aliases:raise ValueError(f"measurements[{i}] invalid operation {name!r} or duplicate/invalid alias {alias!r}")
             aliases.add(alias);fn=OPERATIONS[name]
             if set(params)&{'rows','benchmark_rows','cutoff_ms'}:raise ValueError('evidence/cutoff controlled by host')
             bench=params.pop('benchmark',None) if name in BENCHMARK_OPS else None
             if name in BENCHMARK_OPS and bench not in self.evidence.symbols:raise ValueError('authorized benchmark required')
             # Reject unsupported arguments before launching a population computation.
             positional=[[],[]] if bench else [[]]
-            inspect.signature(fn).bind(*positional,cutoff_ms=self.cutoff,**params)
+            sig=inspect.signature(fn)
+            try:
+                sig.bind(*positional,cutoff_ms=self.cutoff,**params)
+            except TypeError as exc:
+                expected_params=[p.name for p in sig.parameters.values() if p.name not in ('rows','benchmark_rows','cutoff_ms')]
+                raise ValueError(
+                    f"measurements[{i}] op '{name}' invalid args: {exc}; "
+                    f"expected args keys={expected_params} (place parameters inside 'args', not 'params' or top-level)"
+                ) from exc
             plans.append((alias,name,fn,params,bench))
         rows=[];counts={a:{st:0 for st in STATUS} for a in aliases};dependencies={}
         for s in self.evidence.scope(symbols):
@@ -933,6 +960,46 @@ class Research:
             kwargs['sort']=sort_by
         obj=self.store.load(handle)
         def size(out):return len(json.dumps(out,ensure_ascii=False,allow_nan=False,separators=(',',':')).encode('utf-8'))
+        def _unknown_col_error(col, names, *, is_filter=False):
+            tokens=[t for t in re.split(r'[._]+', str(col).lower()) if len(t)>=2 and t not in ('by','of','in','to','at')]
+            scored=[]
+            for k in names:
+                kl=k.lower()
+                hits=sum(1 for t in tokens if t in kl)
+                if hits:
+                    scored.append((-hits, len(k), k))
+            similar=[k for _h, _l, k in sorted(scored)[:8]]
+            avail=names[:40]
+            label='unknown filter column' if is_filter else 'unknown column'
+            msg=f"{label} '{col}'"
+            if similar:
+                msg+=f"; similar: {', '.join(similar)}"
+            msg+=f"; available_columns ({len(avail)}/{len(names)}): {', '.join(avail)}"
+            if len(names)>len(avail):
+                msg+="; call inspect_result_table with include_schema=true (no columns) for full schema"
+            return ValueError(msg)
+        def _validate_cols_and_filters(opts):
+            rows_flat=None
+            names=None
+            cols=opts.get('columns')
+            flts=opts.get('filters')
+            if not cols and not flts:
+                return
+            from c03_evidence import flatten as _ev_flatten
+            rows_flat=[_ev_flatten(r) for r in obj['rows']]
+            names=list(dict.fromkeys(k for r in rows_flat for k in r))
+            if cols:
+                for c in cols:
+                    if c not in names and not any(k.startswith(c+'.') for k in names):
+                        raise _unknown_col_error(c, names, is_filter=False)
+            if isinstance(flts, dict):
+                for key in flts:
+                    if key not in names:
+                        raise _unknown_col_error(key, names, is_filter=True)
+            elif isinstance(flts, list):
+                for f in flts:
+                    if isinstance(f, dict) and isinstance(f.get('column'), str) and f['column'] not in names:
+                        raise _unknown_col_error(f['column'], names, is_filter=True)
         if slices is not None:
             if not isinstance(slices,list) or not slices or len(slices)>8:
                 raise ValueError('slices must be a non-empty list of 1..8 slice objects')
@@ -957,6 +1024,7 @@ class Research:
                     s_opts['sort']=sl['sort_by']
                 s_opts.setdefault('format',base_fmt)
                 if base_cols and 'columns' not in s_opts:s_opts['columns']=base_cols
+                _validate_cols_and_filters(s_opts)
                 sv=inspect_table(obj,**s_opts)
                 show=include_schema if include_schema is not None else not (s_opts.get('format')=='compact' and s_opts.get('columns'))
                 if not show:
@@ -966,6 +1034,7 @@ class Research:
             if max_bytes and size(res)>max_bytes:
                 raise ValueError('multi-slice response exceeds max_bytes; narrow columns/limits or explicitly raise max_bytes (0 disables). Full handle retained')
             return res
+        _validate_cols_and_filters(kwargs)
         def view(limit=None):
             opts=dict(kwargs)
             if limit is not None:opts['limit']=limit
@@ -1623,15 +1692,16 @@ class Research:
         lane_list = list(dict.fromkeys(lanes or ()))
         if not lane_list:
             raise ValueError('at least one lane required')
+        ops = measurements if measurements is not None else metrics
+        if not isinstance(ops, list) or not ops:
+            raise ValueError('measurements required (non-empty list of {"op","as?","args?"} objects)')
         max_w = max(1, min(int(workers), len(lane_list), 4))
         results = {}
         if max_w == 1 or len(lane_list) == 1:
             for ln in lane_list:
-                ops = measurements if measurements is not None else metrics
                 results[ln] = self.batch_measure(ln, ops, symbols=symbols)
         else:
             with _cf.ThreadPoolExecutor(max_workers=max_w) as ex:
-                ops = measurements if measurements is not None else metrics
                 futs = {ex.submit(self.batch_measure, ln, ops, symbols): ln for ln in lane_list}
                 for fut in _cf.as_completed(futs):
                     ln = futs[fut]

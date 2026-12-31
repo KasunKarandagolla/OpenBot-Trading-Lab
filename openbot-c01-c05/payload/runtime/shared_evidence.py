@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import json
+import math
 import os
 import sqlite3
 import threading
@@ -45,6 +46,16 @@ MAX_RETENTION_DAYS = 30
 DEFAULT_RESERVATION_TTL_MS = 120_000
 DEFAULT_COLLECTOR_STALE_MS = 180_000
 COLLECTOR_SNAPSHOT_MAX_ADVANCE_MS = 1_000
+
+# Conservative adaptive per-(producer, endpoint) application-byte estimation bounds.
+# Only reduces caller's static upper bound when sufficient measured rolling-24h samples
+# exist; never exceeds caller requested_bytes and expands immediately on overrun.
+ADAPTIVE_ESTIMATE_MIN_SAMPLES = 5
+ADAPTIVE_ESTIMATE_MAX_SAMPLES = 100
+ADAPTIVE_ESTIMATE_MIN_FLOOR_BYTES = 2_048
+ADAPTIVE_ESTIMATE_SAFETY_MULTIPLIER = 1.5
+ADAPTIVE_ESTIMATE_SPIKE_MULTIPLIER = 2.0
+ADAPTIVE_ESTIMATE_HEADER_HEADROOM_BYTES = 512
 
 _BUDGET_PRODUCERS = frozenset(('research_rest', 'c05_rest', 'c05_ws', 'collector', 'other'))
 _BUDGET_PRIORITIES = frozenset(('normal', 'critical', 'emergency'))
@@ -1449,6 +1460,95 @@ class DailyBandwidthLedger:
         finally:
             c.close()
 
+    def estimate_reservation_bytes(
+        self,
+        producer,
+        endpoint,
+        requested_bytes,
+        *,
+        now_ms=None,
+        min_samples=ADAPTIVE_ESTIMATE_MIN_SAMPLES,
+        max_samples=ADAPTIVE_ESTIMATE_MAX_SAMPLES,
+        min_floor_bytes=ADAPTIVE_ESTIMATE_MIN_FLOOR_BYTES,
+        safety_multiplier=ADAPTIVE_ESTIMATE_SAFETY_MULTIPLIER,
+        spike_multiplier=ADAPTIVE_ESTIMATE_SPIKE_MULTIPLIER,
+        header_headroom_bytes=ADAPTIVE_ESTIMATE_HEADER_HEADROOM_BYTES,
+        conn=None,
+    ):
+        """Compute a conservative adaptive application-byte reservation for (producer, endpoint).
+
+        Uses only measured reconciled reservations within the rolling 24h window.
+        Falls back to ``requested_bytes`` on cold start (< ``min_samples``) or missing endpoint.
+        Never exceeds ``requested_bytes`` and expands immediately if any recent sample overran
+        its reserved estimate. Wire bytes (TLS/TCP/retransmits) remain strictly unmeasured.
+        """
+        req = _measured_bytes(requested_bytes, 'requested_bytes')
+        if not req:
+            raise ValueError('requested_bytes must be positive')
+        if not endpoint:
+            return {
+                'estimated_bytes': req,
+                'requested_bytes': req,
+                'basis': 'caller_requested_no_endpoint',
+                'sample_count': 0,
+                'p95_actual_bytes': None,
+                'max_actual_bytes': None,
+                'overrun_seen': False,
+            }
+        now = int(time.time() * 1000) if now_ms is None else _ms(now_ms, 'now_ms')
+        since = now - DAY_MS
+        prod = str(producer or 'other').lower()
+        ep = str(endpoint)
+        lim = max(int(min_samples), int(max_samples))
+
+        def _query(c):
+            return c.execute(
+                "SELECT reserved_bytes, actual_bytes FROM budget_reservations "
+                "WHERE producer=? AND endpoint=? AND status='reconciled' "
+                "AND failed_bytes = 0 AND actual_bytes IS NOT NULL AND actual_bytes > 0 "
+                "AND COALESCE(reconciled_ms, created_ms) BETWEEN ? AND ? "
+                "ORDER BY COALESCE(reconciled_ms, created_ms) DESC LIMIT ?",
+                (prod, ep, since, now, lim),
+            ).fetchall()
+
+        if conn is not None:
+            rows = _query(conn)
+        else:
+            c = self._open()
+            try:
+                rows = _query(c)
+            finally:
+                c.close()
+
+        n = len(rows)
+        if n < int(min_samples):
+            return {
+                'estimated_bytes': req,
+                'requested_bytes': req,
+                'basis': 'caller_requested_insufficient_samples',
+                'sample_count': n,
+                'p95_actual_bytes': None,
+                'max_actual_bytes': max((int(a) for _, a in rows), default=None),
+                'overrun_seen': any(int(a) > int(r) for r, a in rows),
+            }
+        actuals = sorted(int(a) for _, a in rows)
+        p95 = actuals[min(n - 1, math.ceil(0.95 * n) - 1)]
+        mx = actuals[-1]
+        overrun_seen = any(int(a) > int(r) for r, a in rows)
+        mult = float(spike_multiplier) if overrun_seen else float(safety_multiplier)
+        raw_est = int(math.ceil(max(p95, mx) * mult)) + max(0, int(header_headroom_bytes))
+        floor_b = min(req, max(1, int(min_floor_bytes)))
+        est = max(floor_b, min(req, raw_est))
+        return {
+            'estimated_bytes': est,
+            'requested_bytes': req,
+            'basis': 'adaptive_endpoint_measured_spike' if overrun_seen else 'adaptive_endpoint_measured',
+            'sample_count': n,
+            'p95_actual_bytes': p95,
+            'max_actual_bytes': mx,
+            'overrun_seen': overrun_seen,
+        }
+
     def reserve_budget(
         self,
         producer,
@@ -1467,15 +1567,18 @@ class DailyBandwidthLedger:
         max_inflight=None,
         max_inflight_per_producer=None,
         max_failed_bytes_24h=None,
+        adaptive_estimate=True,
     ):
         """Atomically reserve rolling 24h application budget across all local producers.
 
         Uses SQLite `BEGIN IMMEDIATE` + WAL + `busy_timeout` on `bandwidth_ledger.sqlite3`
         (`budget_reservations` table shared directly with Rust `collector-plugin`).
-        Enforces soft 120 MB (normal) / hard 135 MB (critical protection), reclaims
-        leaked/crashed reservations on TTL expiry, enforces <=30-day retention, and
-        fails closed for ordinary traffic when Collector accounting is missing/stale
-        while preserving the dedicated critical protection reserve.
+        Enforces configured soft/hard/reserve bounds, reclaims leaked/crashed reservations
+        on TTL expiry, enforces <=30-day retention, and fails closed for ordinary traffic
+        when Collector accounting is missing/stale while preserving the dedicated critical
+        protection reserve. When ``adaptive_estimate=True`` and ``endpoint`` has sufficient
+        measured rolling-24h history, caps static over-reservations conservatively without
+        exceeding the caller's ``bytes_est``.
         """
         prod = str(producer or 'other').lower()
         if prod not in _BUDGET_PRODUCERS:
@@ -1483,9 +1586,11 @@ class DailyBandwidthLedger:
         prio = str(priority or 'normal').lower()
         if prio not in _BUDGET_PRIORITIES:
             raise ValueError(f'invalid budget priority: {priority!r}')
-        est = _measured_bytes(bytes_est, 'bytes_est')
-        if not est:
+        requested_est = _measured_bytes(bytes_est, 'bytes_est')
+        if not requested_est:
             raise ValueError('bytes_est must be positive')
+        est = requested_est
+        est_basis = 'caller_requested_disabled' if not adaptive_estimate else 'caller_requested_no_endpoint'
         ttl = _measured_bytes(ttl_ms, 'ttl_ms')
         if not ttl:
             raise ValueError('ttl_ms must be positive')
@@ -1532,6 +1637,12 @@ class DailyBandwidthLedger:
             if self._last_retention_prune_ms == 0 or (now - self._last_retention_prune_ms) >= 3_600_000:
                 self.prune_retention(now_ms=now, conn=conn)
                 self._last_retention_prune_ms = now
+            if adaptive_estimate and endpoint:
+                est_info = self.estimate_reservation_bytes(
+                    prod, endpoint, requested_est, now_ms=now, conn=conn
+                )
+                est = int(est_info['estimated_bytes'])
+                est_basis = str(est_info['basis'])
 
             inf_row = conn.execute(
                 "SELECT COUNT(*), SUM(CASE WHEN producer=? THEN 1 ELSE 0 END), "
@@ -1691,6 +1802,8 @@ class DailyBandwidthLedger:
                 'producer': prod,
                 'priority': prio,
                 'reserved_bytes': est,
+                'requested_bytes': requested_est,
+                'estimate_basis': est_basis,
                 'created_ms': now,
                 'expires_ms': expires_ms,
                 'reclaimed_expired_count': reclaimed,
@@ -1834,6 +1947,9 @@ class DailyBandwidthLedger:
                 'priority': prio,
                 'reserved_bytes': int(res_b),
                 'actual_bytes': eff_actual,
+                'over_reserved_bytes': max(0, int(res_b) - eff_actual),
+                'overrun_bytes': max(0, eff_actual - int(res_b)),
+                'estimate_ratio': (round(int(res_b) / eff_actual, 3) if eff_actual > 0 else None),
                 'failed_bytes': eff_failed,
                 'protocol_overhead_bytes': proto_oh,
                 'recorded_in_events': bool(recorded_flag),
@@ -1888,9 +2004,12 @@ class DailyBandwidthLedger:
                 "COALESCE(SUM(CASE WHEN status='active' AND expires_ms > ? THEN 1 ELSE 0 END),0), "
                 "COALESCE(SUM(CASE WHEN status='reconciled' AND recorded_in_events=0 AND producer!='collector' AND COALESCE(reconciled_ms, created_ms) BETWEEN ? AND ? THEN COALESCE(actual_bytes,0) ELSE 0 END),0), "
                 "COALESCE(SUM(CASE WHEN status='reconciled' AND recorded_in_events=0 AND COALESCE(reconciled_ms, created_ms) BETWEEN ? AND ? THEN failed_bytes ELSE 0 END),0), "
-                "COALESCE(SUM(CASE WHEN status='reconciled' AND recorded_in_events=0 AND COALESCE(reconciled_ms, created_ms) BETWEEN ? AND ? THEN protocol_overhead_bytes ELSE 0 END),0) "
+                "COALESCE(SUM(CASE WHEN status='reconciled' AND recorded_in_events=0 AND COALESCE(reconciled_ms, created_ms) BETWEEN ? AND ? THEN protocol_overhead_bytes ELSE 0 END),0), "
+                "COALESCE(SUM(CASE WHEN status='expired' AND COALESCE(reconciled_ms, expires_ms) BETWEEN ? AND ? THEN 1 ELSE 0 END),0), "
+                "COALESCE(SUM(CASE WHEN status='reconciled' AND COALESCE(reconciled_ms, created_ms) BETWEEN ? AND ? THEN reserved_bytes ELSE 0 END),0), "
+                "COALESCE(SUM(CASE WHEN status='reconciled' AND COALESCE(reconciled_ms, created_ms) BETWEEN ? AND ? THEN COALESCE(actual_bytes,0) ELSE 0 END),0) "
                 "FROM budget_reservations",
-                (now, now, since, now, since, now, since, now),
+                (now, now, since, now, since, now, since, now, since, now, since, now, since, now),
             ).fetchone()
             by_prod_active = {}
             for p_name, cnt_p, b_p in conn.execute(
@@ -1915,6 +2034,12 @@ class DailyBandwidthLedger:
         reconciled_unlogged_b = int(rec_row[2] or 0)
         active_res_b = int(rec_row[0] or 0) + peer_info['active_reserved_bytes']
         active_cnt = int(rec_row[1] or 0)
+        expired_24h = int(rec_row[5] or 0)
+        reconciled_res_24h = int(rec_row[6] or 0)
+        reconciled_act_24h = int(rec_row[7] or 0)
+        over_res_ratio = (
+            round(reconciled_res_24h / reconciled_act_24h, 3) if reconciled_act_24h > 0 else None
+        )
         failed_24h = int(ev_row[2] or 0) + int(rec_row[3] or 0) + peer_info['failed_bytes'] + int(v4_info['failed_bytes'] or 0)
         proto_oh_24h = int(ev_row[3] or 0) + int(rec_row[4] or 0) + peer_info['protocol_overhead_bytes']
         v4_b = int(v4_info['total_bytes'] or 0) if v4_info['ok'] else None
@@ -1964,6 +2089,10 @@ class DailyBandwidthLedger:
             'remaining_critical_bytes': rem_critical,
             'active_inflight_count': active_cnt,
             'active_inflight_by_producer': by_prod_active,
+            'expired_reservations_24h': expired_24h,
+            'reconciled_reserved_bytes_24h': reconciled_res_24h,
+            'reconciled_actual_bytes_24h': reconciled_act_24h,
+            'over_reservation_ratio_24h': over_res_ratio,
             'failed_bytes_24h': failed_24h,
             'protocol_overhead_bytes_24h': proto_oh_24h,
             'provider_llm_telemetry': {

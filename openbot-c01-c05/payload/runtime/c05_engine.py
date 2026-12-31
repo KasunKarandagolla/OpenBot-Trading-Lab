@@ -202,12 +202,45 @@ class View:
         a,b=Decimal(prev["value"]),Decimal(cur["value"]);x=Decimal(level)
         return a<=x<b if direction=="above" else a>=x>b
 
-def eval_expr(n,metrics,view,t,source_results=None,*,trace=None):
+TEMPORAL_MODES=frozenset({"historical_qualification","initial_assessment","forward_transition"})
+
+def classify_bar_evidence(event_ms,available_ms,evaluation_ms,*,activation_ms=None,is_closed=True,lane_step_ms=None,max_age_ms=None,clock_skew_tolerance_ms=0,temporal_mode="forward_transition"):
+    """Classify a bar observation's temporal eligibility for a given evaluation role.
+
+    Separates:
+      - historical_qualification: pre-plan closed bars are valid structure evidence.
+      - initial_assessment: explicit initial check of plan state at activation.
+      - forward_transition: only strictly post-activation closed bars (event_ms > activation_ms)
+        may trigger forward state transitions such as INVALIDATED.
+    """
+    if temporal_mode not in TEMPORAL_MODES:
+        raise ValueError(f"invalid temporal_mode: {temporal_mode!r}")
+    if is_closed is not True:
+        return {"eligible":False,"status":"incomplete_bar","event_ms":event_ms,"available_ms":available_ms,"evaluation_ms":evaluation_ms}
+    if type(event_ms) is not int or type(available_ms) is not int or type(evaluation_ms) is not int:
+        return {"eligible":False,"status":"invalid_timestamp","event_ms":event_ms,"available_ms":available_ms,"evaluation_ms":evaluation_ms}
+    tol=max(0,int(clock_skew_tolerance_ms or 0))
+    if lane_step_ms is not None and event_ms>evaluation_ms+tol and event_ms>due(evaluation_ms+tol,int(lane_step_ms)):
+        return {"eligible":False,"status":"incomplete_bar","event_ms":event_ms,"available_ms":available_ms,"evaluation_ms":evaluation_ms}
+    if available_ms<event_ms:
+        return {"eligible":False,"status":"availability_before_event","event_ms":event_ms,"available_ms":available_ms,"evaluation_ms":evaluation_ms}
+    if event_ms>evaluation_ms+tol or available_ms>evaluation_ms+tol:
+        return {"eligible":False,"status":"clock_skew_future","event_ms":event_ms,"available_ms":available_ms,"evaluation_ms":evaluation_ms}
+    if temporal_mode=="forward_transition" and activation_ms is not None and (event_ms<int(activation_ms) or (event_ms==int(activation_ms) and available_ms<=int(activation_ms))):
+        return {"eligible":False,"status":"pre_activation","event_ms":event_ms,"available_ms":available_ms,"evaluation_ms":evaluation_ms,"activation_ms":int(activation_ms)}
+    if max_age_ms is not None and evaluation_ms-event_ms>int(max_age_ms):
+        return {"eligible":False,"status":"stale_bar","event_ms":event_ms,"available_ms":available_ms,"evaluation_ms":evaluation_ms,"max_age_ms":int(max_age_ms)}
+    return {"eligible":True,"status":"eligible","event_ms":event_ms,"available_ms":available_ms,"evaluation_ms":evaluation_ms}
+
+def eval_expr(n,metrics,view,t,source_results=None,*,trace=None,temporal_mode=None,activation_ms=None,require_closed=True,max_bar_age_ms=None,clock_skew_tolerance_ms=0):
+    if temporal_mode is not None and temporal_mode not in TEMPORAL_MODES:
+        raise ValueError(f"invalid temporal_mode: {temporal_mode!r}")
     if n is None:return None
     k=n["kind"]
-    if k=="all":return tri_all(eval_expr(c,metrics,view,t,source_results,trace=trace) for c in n["children"])
-    if k=="any":return tri_any(eval_expr(c,metrics,view,t,source_results,trace=trace) for c in n["children"])
-    if k=="not":return tri_not(eval_expr(n["child"],metrics,view,t,source_results,trace=trace))
+    kw=dict(trace=trace,temporal_mode=temporal_mode,activation_ms=activation_ms,require_closed=require_closed,max_bar_age_ms=max_bar_age_ms,clock_skew_tolerance_ms=clock_skew_tolerance_ms)
+    if k=="all":return tri_all(eval_expr(c,metrics,view,t,source_results,**kw) for c in n["children"])
+    if k=="any":return tri_any(eval_expr(c,metrics,view,t,source_results,**kw) for c in n["children"])
+    if k=="not":return tri_not(eval_expr(n["child"],metrics,view,t,source_results,**kw))
     if k=="after":return t>=n["at_ms"]
     if k=="source_condition":return (source_results or {}).get(n["group"])
     m=metrics[n["metric"]]
@@ -230,6 +263,29 @@ def eval_expr(n,metrics,view,t,source_results=None,*,trace=None):
         return all(op_fn(Decimal(item["value"]),target) for item in vals)
     v=view.metric(m,t)
     if v is None:return None
+    if temporal_mode is not None and m.get('capability','').startswith(('bar.','math.')):
+        lane=m.get('lane')
+        ev_ms=v.get('event_ms')
+        av_ms=v.get('available_ms',ev_ms)
+        is_closed=(v.get('is_closed',True) is not False) if require_closed else True
+        tchk=classify_bar_evidence(
+            ev_ms,av_ms,t,
+            activation_ms=activation_ms,
+            is_closed=is_closed,
+            lane_step_ms=LANES.get(lane) if (require_closed and lane in LANES) else None,
+            max_age_ms=max_bar_age_ms,
+            clock_skew_tolerance_ms=clock_skew_tolerance_ms,
+            temporal_mode=temporal_mode,
+        )
+        if not tchk['eligible']:
+            if trace is not None and m['capability']=='bar.close':
+                trace.append({
+                    'source':'closed_bar','symbol':m['symbol'],'lane':lane,
+                    'condition':json.dumps(n,separators=(',',':')),'result':None,
+                    'close':v['value'],'close_ms':ev_ms,'available_ms':av_ms,
+                    'temporal_mode':temporal_mode,'temporal_status':tchk['status'],'eligible':False,
+                })
+            return None
     x=Decimal(v["value"])
     if k=="cmp":
         result = OPS[n["op"]](x, Decimal(n["value"]))
@@ -239,12 +295,22 @@ def eval_expr(n,metrics,view,t,source_results=None,*,trace=None):
     else:
         raise ValueError("invalid expression")
     if trace is not None and m['capability'] == 'bar.close':
-        trace.append({
+        entry = {
             'source': 'closed_bar', 'symbol': m['symbol'], 'lane': m['lane'],
             'condition': json.dumps(n, separators=(',', ':')), 'result': result,
             'close': v['value'], 'close_ms': v['event_ms'], 'available_ms': v.get('available_ms'),
-        })
+        }
+        if temporal_mode is not None:
+            entry['temporal_mode'] = temporal_mode
+            entry['temporal_status'] = 'eligible'
+            entry['eligible'] = True
+        trace.append(entry)
     return result
+
+def eval_invalidation_expr(expr,metrics,view,t,*,activation_ms=None,initial_assessment=False,trace=None,clock_skew_tolerance_ms=0,max_bar_age_ms=None):
+    """Evaluate an invalidation expression with explicit temporal semantics."""
+    mode="initial_assessment" if initial_assessment else ("forward_transition" if activation_ms is not None else "historical_qualification")
+    return eval_expr(expr,metrics,view,t,trace=trace,temporal_mode=mode,activation_ms=activation_ms,require_closed=True,max_bar_age_ms=max_bar_age_ms,clock_skew_tolerance_ms=clock_skew_tolerance_ms)
 
 def _source(n,view,t,cutoff,confirmations,*,potential=False,post_cutoff=True):
     k=n["kind"]

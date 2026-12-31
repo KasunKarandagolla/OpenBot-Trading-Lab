@@ -531,6 +531,30 @@ def plan_scoped_book_refresh(current_state, *, target_book, c01_regime_changed=F
     }
 
 
+TERMINAL_REFRESH_OUTCOME_TOKENS = (
+    'reassessment_deadline_expired',
+    'plan_expired',
+    'plan_invalidated',
+    'plan_not_monitor_only',
+    'plan_state_changed',
+    'max_refresh_count_reached',
+    'obsolete_plan_changed',
+    'terminal_refresh_suppressed',
+    'deadline_infeasible',
+    'execution_authorized_violation',
+)
+
+
+def is_terminal_refresh_outcome(outcome: str | None) -> bool:
+    """Return True when a prior targeted refresh outcome indicates terminal suppression."""
+    if not outcome or not isinstance(outcome, str):
+        return False
+    low = outcome.strip().lower()
+    if low == 'expired':
+        return True
+    return any(tok in low for tok in TERMINAL_REFRESH_OUTCOME_TOKENS)
+
+
 def request_targeted_c04_refresh(
     *,
     plan_id: str,
@@ -545,18 +569,48 @@ def request_targeted_c04_refresh(
     max_refresh_count: int = 3,
     ttl_ms: int = 3_600_000,
     allow_recursive: bool = False,
+    reassessment_deadline_ms: int | None = None,
+    entry_expiry_ms: int | None = None,
+    estimated_latency_ms: int = 0,
+    last_outcome: str | None = None,
 ) -> dict:
-    """Build a bounded, idempotent targeted C04 refresh request for MONITOR_ONLY plans."""
+    """Build a bounded, idempotent, deadline-feasible targeted C04 refresh request for MONITOR_ONLY plans."""
     if allow_recursive:
         raise ValueError('recursive C04 refresh is prohibited')
     if plan_state != 'MONITOR_ONLY':
         return {'accepted': False, 'reason': 'plan_not_monitor_only', 'execution_authorized': False}
     if has_executable_scenario:
         return {'accepted': False, 'reason': 'executable_scenario_already_present', 'execution_authorized': False}
+    if is_terminal_refresh_outcome(last_outcome):
+        return {'accepted': False, 'reason': 'terminal_refresh_suppressed', 'prior_outcome': last_outcome, 'execution_authorized': False}
+    deadlines = [
+        (int(d), label)
+        for d, label in (
+            (reassessment_deadline_ms, 'reassessment_deadline_expired_before_enqueue'),
+            (entry_expiry_ms, 'plan_expired_before_enqueue'),
+        )
+        if type(d) is int
+    ]
+    opp_deadline = min((d for d, _ in deadlines), default=None)
+    if deadlines:
+        for d, label in sorted(deadlines, key=lambda item: item[0]):
+            if now_ms >= d:
+                return {'accepted': False, 'reason': label, 'opportunity_deadline_ms': d, 'execution_authorized': False}
+        if estimated_latency_ms and int(estimated_latency_ms) > 0 and (now_ms + int(estimated_latency_ms)) >= opp_deadline:
+            return {
+                'accepted': False,
+                'reason': 'deadline_infeasible_for_latency',
+                'opportunity_deadline_ms': opp_deadline,
+                'estimated_latency_ms': int(estimated_latency_ms),
+                'execution_authorized': False,
+            }
     if prior_refresh_count >= max_refresh_count:
         return {'accepted': False, 'reason': 'max_refresh_count_reached', 'prior_refresh_count': prior_refresh_count, 'execution_authorized': False}
     if last_refresh_ms is not None and (now_ms - last_refresh_ms) < cooldown_ms:
         return {'accepted': False, 'reason': 'refresh_cooldown_active', 'retry_after_ms': last_refresh_ms + cooldown_ms, 'execution_authorized': False}
+    expires_ms = int(now_ms + ttl_ms)
+    if opp_deadline is not None:
+        expires_ms = min(expires_ms, opp_deadline)
     return {
         'accepted': True,
         'schema': 'openbot-targeted-c04-refresh-v1',
@@ -564,7 +618,8 @@ def request_targeted_c04_refresh(
         'symbol': symbol,
         'reason': reason,
         'requested_ms': int(now_ms),
-        'expires_ms': int(now_ms + ttl_ms),
+        'expires_ms': expires_ms,
+        'opportunity_deadline_ms': opp_deadline,
         'refresh_attempt': int(prior_refresh_count + 1),
         'max_refresh_count': int(max_refresh_count),
         'cooldown_ms': int(cooldown_ms),

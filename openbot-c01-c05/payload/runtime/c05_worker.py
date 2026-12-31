@@ -3503,7 +3503,18 @@ class C05WorkerLoop:
             trusted_internal_override=trusted_internal_override,
         )
         if not chk.get('ok'):
-            return {'ok': False, 'status': 'rejected', 'reason': f"stale_claim:{chk.get('status')}", 'claim_valid': False}
+            chk_status = chk.get('status')
+            if chk_status == 'claim_expired_rejected' and pid:
+                prec_exp = self.runtime.store.get_plan(pid)
+                if prec_exp is not None:
+                    p_clocks = (prec_exp.get('plan') or {}).get('clocks') or {}
+                    e_exp = p_clocks.get('entry_expiry_ts')
+                    r_dl = p_clocks.get('reassessment_deadline_ts')
+                    if type(e_exp) is int and now_ms >= e_exp:
+                        return {'ok': False, 'status': 'rejected', 'reason': 'plan_expired_during_refresh', 'claim_valid': False}
+                    if type(r_dl) is int and now_ms >= r_dl:
+                        return {'ok': False, 'status': 'rejected', 'reason': 'reassessment_deadline_expired_during_refresh', 'claim_valid': False}
+            return {'ok': False, 'status': 'rejected', 'reason': f"stale_claim:{chk_status}", 'claim_valid': False}
 
         # 2. Original plan still exists, has not expired, cancelled, or superseded, and revision matches
         prec = self.runtime.store.get_plan(pid) if pid else None
@@ -3532,7 +3543,11 @@ class C05WorkerLoop:
         metrics_map = {m['id']: m for m in (plan_obj.get('metrics') or ()) if isinstance(m, dict) and 'id' in m}
         mview = rt_mod.V2MetricView(self.runtime.hub)
         if inv_expr is not None and all(mid in metrics_map for mid in rt_mod.ws1.expr_refs(inv_expr)):
-            if rt_mod.engine.eval_expr(inv_expr, metrics_map, mview, now_ms) is True:
+            if rt_mod.engine.eval_expr(
+                inv_expr, metrics_map, mview, now_ms,
+                temporal_mode='forward_transition',
+                activation_ms=prec.get('created_ms'),
+            ) is True:
                 return {'ok': False, 'status': 'rejected', 'reason': 'plan_invalidated_during_refresh', 'claim_valid': True}
         inv_lv = sat.get('invalidation_level')
         if tk is not None and tk.get('last') is not None and inv_lv is not None and prec.get('direction') in ('long', 'short'):
@@ -3690,14 +3705,16 @@ class C05WorkerLoop:
         *,
         now_ms: Optional[int] = None,
         claimant: Optional[str] = None,
+        estimated_latency_ms: int = 0,
     ) -> List[Dict[str, Any]]:
         """Claim and execute pending durable c04_targeted_refresh requests end-to-end.
 
-        Re-verifies plan state & revision at dispatch time, executes fresh targeted
-        C04 evaluation (allow_recursive=False, execution_authorized=False), re-validates
-        claim/revision/expiry/invalidation/freshness/capacity post-research (FIX03),
-        compiles and risk-validates the handover via runtime.ingest_handover, and records
-        the durable outcome (updated shadow plan or justified rejection).
+        Re-verifies plan state, revision, opportunity deadlines, and latency feasibility
+        at dispatch time (preventing wasted host inference on expired requests), executes
+        fresh targeted C04 evaluation (allow_recursive=False, execution_authorized=False),
+        re-validates claim/revision/expiry/invalidation/freshness/capacity post-research
+        (FIX03), compiles and risk-validates the handover via runtime.ingest_handover, and
+        records the durable outcome (updated shadow plan or justified rejection).
         """
         now = store_mod._now_ms() if now_ms is None else int(now_ms)
         cl_id = claimant or self.agent_id or 'c05-worker-refresh'
@@ -3727,6 +3744,35 @@ class C05WorkerLoop:
                 if pid:
                     self.runtime.store.record_targeted_c04_refresh_outcome(pid, 'obsolete_plan_changed')
                 results.append({'request_id': rid, 'plan_id': pid, 'status': 'obsolete_plan_changed', 'execution_authorized': False})
+                continue
+            plan_clocks = (prec.get('plan') or {}).get('clocks') or {}
+            reassess_ms = plan_clocks.get('reassessment_deadline_ts', pkt.get('reassessment_deadline_ts'))
+            entry_exp_ms = plan_clocks.get('entry_expiry_ts', pkt.get('entry_expiry_ts'))
+            opp_reason = None
+            opp_dl = None
+            if type(reassess_ms) is int and now >= reassess_ms:
+                opp_reason = 'reassessment_deadline_expired_before_dispatch'
+                opp_dl = int(reassess_ms)
+            elif type(entry_exp_ms) is int and now >= entry_exp_ms:
+                opp_reason = 'plan_expired_before_dispatch'
+                opp_dl = int(entry_exp_ms)
+            else:
+                avail_dls = [int(d) for d in (reassess_ms, entry_exp_ms) if type(d) is int]
+                if avail_dls and estimated_latency_ms and int(estimated_latency_ms) > 0:
+                    nearest_dl = min(avail_dls)
+                    if (now + int(estimated_latency_ms)) >= nearest_dl:
+                        opp_reason = 'deadline_infeasible_before_dispatch'
+                        opp_dl = nearest_dl
+            if opp_reason is not None:
+                self.runtime.store.complete_host_request(
+                    rid,
+                    response={'status': 'rejected', 'reason': opp_reason, 'opportunity_deadline_ms': opp_dl},
+                    expected_claim_epoch=cl['claim_epoch'],
+                    ts_ms=now,
+                )
+                if pid:
+                    self.runtime.store.record_targeted_c04_refresh_outcome(pid, f'rejected:{opp_reason}')
+                results.append({'request_id': rid, 'plan_id': pid, 'status': 'rejected', 'reason': opp_reason, 'execution_authorized': False})
                 continue
             t_run0 = time.monotonic()
             try:
@@ -4981,8 +5027,11 @@ class C05WorkerLoop:
                             transition=reason_changed,
                             degraded_ticks_total=self._budget_degraded_ticks,
                             normal_remaining_in_window=b_stat.get('normal_remaining_in_window'),
+                            normal_remaining_24h=b_stat.get('normal_remaining_24h'),
                             critical_remaining_in_window=b_stat.get('critical_remaining_in_window'),
+                            critical_remaining_24h=b_stat.get('critical_remaining_24h'),
                             emergency_remaining_in_window=b_stat.get('emergency_remaining_in_window'),
+                            emergency_remaining_24h=b_stat.get('emergency_remaining_24h'),
                             stopped=b_stat.get('stopped'),
                         )
                 elif self._last_budget_degraded_reason is not None:

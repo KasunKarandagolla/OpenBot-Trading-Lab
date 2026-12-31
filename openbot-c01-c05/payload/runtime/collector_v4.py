@@ -69,6 +69,110 @@ QUALITY_BY_CODE: dict[int, str] = {
 }
 
 _DEGRADED_QUALITIES = frozenset({"unknown", "partial", "missing", "stale", "evicted"})
+QUALIFICATION_DETAIL_SCHEMA = "openbot-collector-qualification-detail-v1"
+
+
+def classify_card_qualification(
+    *,
+    agg_quality: str,
+    partial_reasons: list[str],
+    expected_minutes: int,
+    observed_minutes: int,
+    shards_seen: list[int],
+    boots_seen: list[str],
+    cross_boot_overlap: bool,
+    windows_complete: bool,
+    minutes_complete: bool,
+    all_multipart_complete: bool,
+    unresolved_gap_count: int,
+    grid: list[int] | None,
+    truncated: bool,
+    agg_count: int,
+    off_tick_count: int,
+    degraded_rows: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Non-authoritative diagnostic breakdown of a Collector V4 card's qualification flags.
+
+    Never promotes an unqualified (`insufficient`/`partial`/`quarantined`) card to
+    `evaluated` or grants G1/readiness/execution authority.
+    """
+    is_fully_qualified = agg_quality in ("observed_contiguous_not_reconciled", "verified_zero_trade")
+    exp_m = max(0, int(expected_minutes))
+    obs_m = max(0, int(observed_minutes))
+    cov_ratio = round(obs_m / exp_m, 6) if exp_m > 0 else 0.0
+    missing_m = max(0, exp_m - obs_m)
+    reasons_set = set(partial_reasons or ())
+    single_boot_transition_only = (
+        len(boots_seen) > 1
+        and len(shards_seen) == 1
+        and not cross_boot_overlap
+        and unresolved_gap_count == 0
+        and all_multipart_complete
+        and grid is not None
+        and not truncated
+        and windows_complete
+    )
+    full_minutes_despite_boot_rollover = bool(single_boot_transition_only and minutes_complete)
+    if is_fully_qualified:
+        category = "none"
+    elif "quarantined_rows" in reasons_set or agg_quality == "quarantined":
+        category = "quarantined"
+    elif "mixed_grids" in reasons_set or grid is None:
+        category = "mixed_grids"
+    elif "truncated_result" in reasons_set or truncated:
+        category = "truncated"
+    elif "physical_partition_conflict" in reasons_set:
+        category = "physical_partition_conflict"
+    elif unresolved_gap_count > 0 or not windows_complete or not all_multipart_complete:
+        category = "gapped_or_incomplete"
+    elif full_minutes_despite_boot_rollover:
+        category = "boot_rollover_full_minutes"
+    elif single_boot_transition_only:
+        category = "boot_rollover_partial_minutes"
+    else:
+        category = "row_quality_degraded"
+
+    all_degraded_partial = bool(degraded_rows) and all(
+        (r.get("raw_quality") or r.get("quality")) == "partial" for r in degraded_rows
+    )
+    collector_hint = (
+        "collector_boot_rollover_bucket_partial"
+        if category in ("boot_rollover_full_minutes", "boot_rollover_partial_minutes") and all_degraded_partial
+        else None
+    )
+    off_tick_rate = round(off_tick_count / agg_count, 6) if agg_count > 0 else 0.0
+    display_only_eligible = bool(
+        is_fully_qualified
+        or (
+            category == "boot_rollover_full_minutes"
+            and obs_m == exp_m
+            and grid is not None
+            and unresolved_gap_count == 0
+        )
+    )
+    return {
+        "schema": QUALIFICATION_DETAIL_SCHEMA,
+        "is_fully_qualified": is_fully_qualified,
+        "coverage_ratio": cov_ratio,
+        "expected_minutes": exp_m,
+        "observed_minutes": obs_m,
+        "missing_minutes": missing_m,
+        "boot_count": len(boots_seen),
+        "shard_count": len(shards_seen),
+        "cross_boot_overlap": bool(cross_boot_overlap),
+        "windows_complete": bool(windows_complete),
+        "minutes_complete": bool(minutes_complete),
+        "grid_consistent": grid is not None,
+        "off_tick_count": int(off_tick_count),
+        "off_tick_rate": off_tick_rate,
+        "degraded_row_count": len(degraded_rows),
+        "single_boot_transition_only": single_boot_transition_only,
+        "full_minutes_despite_boot_rollover": full_minutes_despite_boot_rollover,
+        "degradation_category": category,
+        "collector_root_cause_hint": collector_hint,
+        "display_only_eligible": display_only_eligible,
+        "authority_note": "diagnostic_only; never upgrades insufficient/partial to evaluated or G1 authority",
+    }
 _TRANSPORT_GAP_REASONS = frozenset({"not_received", "budget_deferred", "server_unavailable", "evicted_mid_pack", "evicted_host"})
 
 
@@ -1288,6 +1392,24 @@ class CollectorV4Reader:
                     agg_quality = "verified_zero_trade"
                 else:
                     agg_quality = "observed_contiguous_not_reconciled"
+            qualification_detail = classify_card_qualification(
+                agg_quality=agg_quality,
+                partial_reasons=partial_reasons,
+                expected_minutes=expected_minutes,
+                observed_minutes=obs_min,
+                shards_seen=shards_seen,
+                boots_seen=boots_seen,
+                cross_boot_overlap=bool(res["cross_boot_overlap"]),
+                windows_complete=bool(windows_complete),
+                minutes_complete=bool(minutes_complete),
+                all_multipart_complete=bool(all_multipart_complete),
+                unresolved_gap_count=len(sh_gaps),
+                grid=grid,
+                truncated=bool(res["truncated"]),
+                agg_count=agg_sum,
+                off_tick_count=off_tick_sum,
+                degraded_rows=degraded_rows,
+            )
             degraded_window_starts = [
                 {
                     "start_ms": r["start_ms"],
@@ -1400,6 +1522,7 @@ class CollectorV4Reader:
                 "degraded_row_count": len(degraded_rows),
                 "partial_reasons": partial_reasons,
                 "degraded_window_starts": degraded_window_starts,
+                "qualification_detail": qualification_detail,
                 "multipart_complete": all_multipart_complete,
                 "cross_boot_overlap": res["cross_boot_overlap"],
                 "overlapping_boot_ids": res["overlapping_boot_ids"],

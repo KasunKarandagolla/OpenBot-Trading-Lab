@@ -9,6 +9,81 @@ from c03_evidence import write_json
 from c03_mcp import advertised_tools, dispatch, sanitize_error_message
 from c03_research import Research
 
+# Only deterministic, immutable handle-backed or frozen context reads are eligible.
+# Live/network tools, collector WAL reads, chart renders, and errors are never cached.
+_C03_CACHEABLE_READ_TOOLS = frozenset(('inspect_result_table', 'context', 'context_text'))
+
+
+def _c03_read_cache_lookup(out_dir, r, cfg, tool, args):
+    import hashlib
+    if tool not in _C03_CACHEABLE_READ_TOOLS:
+        return None, None
+    deps = {}
+    if tool == 'inspect_result_table':
+        h = args.get('handle')
+        if not isinstance(h, str) or not h.strip():
+            return None, None
+        store = getattr(r, 'store', None)
+        sroot = getattr(store, 'root', None)
+        if sroot is None:
+            return None, None
+        hp = Path(sroot) / f'{h}.json'
+        if not hp.is_file():
+            return None, None
+        try:
+            st = hp.stat()
+        except OSError:
+            return None, None
+        deps['handle_file'] = (str(hp.resolve()), st.st_size, st.st_mtime_ns)
+    key_obj = {
+        'cache_contract': 1,
+        'run_id': getattr(r, 'run_id', cfg.get('run_id')),
+        'cutoff_ms': getattr(r, 'cutoff', cfg.get('cutoff_ms')),
+        'manifest_sha256': getattr(getattr(r, 'evidence', None), 'manifest_sha', None),
+        'scope': sorted(getattr(getattr(r, 'evidence', None), 'symbols', []) or []),
+        'tool': tool,
+        'args': args,
+        'deps': deps,
+    }
+    cache_key = hashlib.sha256(json.dumps(key_obj, sort_keys=True, ensure_ascii=False).encode('utf-8')).hexdigest()
+    cpath = Path(out_dir).resolve() / 'c03_read_cache' / f'{cache_key}.json'
+    if not cpath.is_file():
+        return cache_key, None
+    try:
+        rec = json.loads(cpath.read_text(encoding='utf-8'))
+        if rec.get('cache_key') == cache_key and isinstance(rec.get('output_text'), str):
+            return cache_key, rec['output_text']
+    except (OSError, ValueError, TypeError):
+        return cache_key, None
+    return cache_key, None
+
+
+def _c03_read_cache_store(out_dir, cache_key, tool, out_text):
+    import os, uuid
+    if not cache_key or tool not in _C03_CACHEABLE_READ_TOOLS:
+        return
+    if len(out_text.encode('utf-8')) > 2 * 1024 * 1024:
+        return
+    cdir = Path(out_dir).resolve() / 'c03_read_cache'
+    try:
+        cdir.mkdir(parents=True, exist_ok=True)
+        cpath = cdir / f'{cache_key}.json'
+        payload = json.dumps({'cache_key': cache_key, 'tool': tool, 'ts_ms': int(time.time() * 1000), 'output_text': out_text}, ensure_ascii=False)
+        tmp = cdir / f'.{cache_key[:12]}.{uuid.uuid4().hex[:8]}.tmp'
+        with tmp.open('x', encoding='utf-8', newline='\n') as fh:
+            fh.write(payload)
+            fh.flush()
+        os.replace(tmp, cpath)
+        files = sorted(cdir.glob('*.json'), key=lambda p: p.stat().st_mtime_ns)
+        if len(files) > 256:
+            for old in files[:len(files) - 256]:
+                try:
+                    old.unlink()
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
 
 def main():
     p = argparse.ArgumentParser(description='Host-enforced C03 tool runner')
@@ -60,6 +135,7 @@ def main():
     r = Research(cfg)
     t0 = time.monotonic()
     cap_cache_hit = False
+    read_cache_key = None
     try:
         out_dir = Path(cfg['output_dir']).resolve()
         cap_cache_path = out_dir / 'capabilities_cache.json'
@@ -94,7 +170,15 @@ def main():
                     except (OSError, ValueError, TypeError):
                         pass
         else:
-            res = dispatch(r, {'method': 'tools/call', 'params': {'name': a.tool, 'arguments': args}}, from_cli=True)
+            if cfg.get('enable_read_cache', True) is not False and a.tool in _C03_CACHEABLE_READ_TOOLS:
+                read_cache_key, cached_text = _c03_read_cache_lookup(out_dir, r, cfg, a.tool, args)
+                if cached_text is not None:
+                    res = {'isError': False, 'content': [{'type': 'text', 'text': cached_text}]}
+                    cap_cache_hit = True
+            if res is None:
+                res = dispatch(r, {'method': 'tools/call', 'params': {'name': a.tool, 'arguments': args}}, from_cli=True)
+                if read_cache_key is not None and not res.get('isError'):
+                    _c03_read_cache_store(out_dir, read_cache_key, a.tool, res['content'][0]['text'])
         elapsed_ms = round((time.monotonic() - t0) * 1000, 2)
         ended_ms = int(time.time() * 1000)
         started_ms = max(0, ended_ms - int(round(elapsed_ms)))

@@ -1828,3 +1828,356 @@ def v4_flow_persistence(rows, *, split_ratio: float = 0.5, mode=None,
         'limitations': ['Measures historical executed flow consistency and participation change only; not a directional forecast.'],
     }
 
+
+CHART_EVIDENCE_SCHEMA = 'openbot-chart-evidence-v1'
+
+
+def _normalize_chart_grid(grid):
+    """Normalize a V4 integer grid `[price_scale, qty_scale, tick_units]`."""
+    if isinstance(grid, (list, tuple)) and len(grid) == 3 and all(type(v) is int for v in grid):
+        ps, qs, tu = grid
+        if ps >= 0 and qs >= 0 and tu > 0:
+            return {
+                'price_scale': ps,
+                'qty_scale': qs,
+                'tick_units': tu,
+                'consistent': True,
+            }
+    return None
+
+
+def _normalize_chart_levels(raw_levels, grid_info):
+    """Normalize retained aggressive buy/sell price-level aggregates without fabrication."""
+    if not raw_levels or grid_info is None:
+        return []
+    ps = grid_info['price_scale']
+    scale = float(10 ** ps)
+    out = []
+    for entry in raw_levels:
+        if isinstance(entry, dict):
+            pu = entry.get('price_units')
+            bu = entry.get('buy_units')
+            su = entry.get('sell_units')
+            cnt = entry.get('trade_count', entry.get('count'))
+        elif isinstance(entry, (list, tuple)) and len(entry) >= 4:
+            pu, bu, su, cnt = entry[0], entry[1], entry[2], entry[3]
+        else:
+            continue
+        if not all(type(v) is int for v in (pu, bu, su, cnt)) or bu < 0 or su < 0 or cnt < 0:
+            continue
+        out.append({
+            'price_units': pu,
+            'price_display': pu / scale,
+            'buy_units': bu,
+            'sell_units': su,
+            'delta_units': bu - su,
+            'total_units': bu + su,
+            'trade_count': cnt,
+        })
+    out.sort(key=lambda x: x['price_units'])
+    return out
+
+
+def build_chart_evidence_contract(
+    symbol: str,
+    *,
+    flow_card: dict | None = None,
+    profile_card: dict | None = None,
+    vwap_series: dict | list | None = None,
+    cvd_series: list | None = None,
+    oi_rows: list | None = None,
+    mode: str | None = None,
+    observation_cutoff_ms: int | None = None,
+    decision_ms: int | None = None,
+) -> dict:
+    """Build a versioned, read-only Session 2 chart-evidence contract.
+
+    Scope guardrails:
+    - Exposes retained evidence interfaces only; no rendering engine.
+    - Preserves all qualification disqualifications; never upgrades `insufficient` to `evaluated`.
+    - Executed trade aggregates (`aggTrade`) CANNOT reconstruct historical resting L2 liquidity.
+    - Missing inputs remain explicitly `available=False` / `None`; never fabricated.
+    """
+    sym = str(symbol or '').strip().upper()
+    if not sym:
+        raise ValueError('symbol is required')
+
+    missing_inputs: list[str] = []
+
+    flow_disq = None
+    if flow_card is None:
+        missing_inputs.append('flow_card_missing')
+    else:
+        flow_disq = _card_evidence_disqualification(
+            flow_card, mode=mode, observation_cutoff_ms=observation_cutoff_ms, decision_ms=decision_ms
+        )
+
+    prof_disq = None
+    if profile_card is None:
+        missing_inputs.append('profile_card_missing')
+    else:
+        prof_disq = _card_evidence_disqualification(
+            profile_card, mode=mode, observation_cutoff_ms=observation_cutoff_ms, decision_ms=decision_ms
+        )
+
+    flow_grid = _normalize_chart_grid(flow_card.get('grid')) if isinstance(flow_card, dict) else None
+    prof_grid = _normalize_chart_grid(profile_card.get('grid')) if isinstance(profile_card, dict) else None
+    if flow_grid is not None and prof_grid is not None:
+        if (
+            flow_grid['price_scale'], flow_grid['qty_scale'], flow_grid['tick_units']
+        ) != (
+            prof_grid['price_scale'], prof_grid['qty_scale'], prof_grid['tick_units']
+        ):
+            grid_info = None
+            missing_inputs.append('grid_mismatch_between_flow_and_profile')
+        else:
+            grid_info = prof_grid
+    else:
+        grid_info = prof_grid or flow_grid
+        if grid_info is None:
+            if (isinstance(flow_card, dict) and 'mixed_grids' in (flow_card.get('partial_reasons') or ())) or (
+                isinstance(profile_card, dict) and 'mixed_grids' in (profile_card.get('partial_reasons') or ())
+            ):
+                missing_inputs.append('mixed_grids')
+            else:
+                missing_inputs.append('grid_unavailable')
+
+    # Footprint levels (strictly from retained profile levels, never fabricated from flow-only cards)
+    raw_levels = None
+    if isinstance(profile_card, dict):
+        if profile_card.get('profile_available') and isinstance(profile_card.get('profile'), dict):
+            raw_levels = profile_card['profile'].get('levels') or profile_card['profile'].get('levels_raw')
+        elif profile_card.get('levels_raw'):
+            raw_levels = profile_card.get('levels_raw')
+    levels = _normalize_chart_levels(raw_levels, grid_info)
+    footprint_available = bool(levels and grid_info is not None)
+    if not footprint_available:
+        missing_inputs.append('profile_levels_unavailable')
+
+    imbalance_summary = None
+    if footprint_available:
+        imb_input = [(lv['price_units'], lv['buy_units'], lv['sell_units'], lv['trade_count']) for lv in levels]
+        try:
+            imbalance_summary = v4_footprint_imbalance(imb_input)
+        except Exception:
+            imbalance_summary = None
+
+    # Volume profile summary
+    prof_obj = profile_card.get('profile') if isinstance(profile_card, dict) and isinstance(profile_card.get('profile'), dict) else None
+    vp_available = bool(prof_obj is not None and grid_info is not None and prof_obj.get('poc') is not None)
+    if vp_available:
+        scale = float(10 ** grid_info['price_scale'])
+        poc_u = prof_obj.get('poc')
+        vah_u = prof_obj.get('vah')
+        val_u = prof_obj.get('val')
+        volume_profile = {
+            'available': True,
+            'poc_price_units': poc_u,
+            'vah_price_units': vah_u,
+            'val_price_units': val_u,
+            'poc_display': (poc_u / scale) if isinstance(poc_u, (int, float)) else None,
+            'vah_display': (vah_u / scale) if isinstance(vah_u, (int, float)) else None,
+            'val_display': (val_u / scale) if isinstance(val_u, (int, float)) else None,
+            'value_area_pct': prof_obj.get('value_area_pct', 0.70),
+            'level_count': len(levels),
+        }
+    else:
+        volume_profile = {
+            'available': False,
+            'poc_price_units': None,
+            'vah_price_units': None,
+            'val_price_units': None,
+            'poc_display': None,
+            'vah_display': None,
+            'val_display': None,
+            'value_area_pct': None,
+            'level_count': 0,
+        }
+
+    # VWAP anchor & weighting
+    if isinstance(vwap_series, dict) and vwap_series.get('status') == 'ok':
+        vwap_info = {
+            'available': True,
+            'source': 'anchored_session_vwap',
+            'anchor_kind': vwap_series.get('anchor_kind'),
+            'weighting': vwap_series.get('weighting') or 'quote_volume_weighted',
+            'vwap_price': vwap_series.get('vwap'),
+            'series_count': len(vwap_series.get('points') or ()),
+        }
+    elif isinstance(vwap_series, list) and vwap_series:
+        vwap_info = {
+            'available': True,
+            'source': 'vwap_series_list',
+            'anchor_kind': None,
+            'weighting': 'unspecified',
+            'vwap_price': vwap_series[-1].get('vwap') if isinstance(vwap_series[-1], dict) else None,
+            'series_count': len(vwap_series),
+        }
+    elif isinstance(flow_card, dict) and grid_info is not None and isinstance(flow_card.get('vwap_fraction'), list) and len(flow_card['vwap_fraction']) == 2 and flow_card['vwap_fraction'][1]:
+        num, den = flow_card['vwap_fraction']
+        vwap_info = {
+            'available': True,
+            'source': 'collector_v4_exact_integer_fraction',
+            'anchor_kind': 'window_start',
+            'weighting': 'exact_quote_units_over_base_units',
+            'vwap_price': (num / den) / float(10 ** grid_info['price_scale']),
+            'series_count': 1,
+        }
+    else:
+        vwap_info = {
+            'available': False,
+            'source': None,
+            'anchor_kind': None,
+            'weighting': None,
+            'vwap_price': None,
+            'series_count': 0,
+        }
+        missing_inputs.append('vwap_unavailable')
+
+    # CVD / OI freshness
+    cvd_pts = list(cvd_series) if isinstance(cvd_series, list) else []
+    cvd_last_ms = None
+    if cvd_pts:
+        last_c = cvd_pts[-1]
+        if isinstance(last_c, (list, tuple)) and last_c and type(last_c[0]) is int:
+            cvd_last_ms = last_c[0]
+        elif isinstance(last_c, dict) and type(last_c.get('ts_ms')) is int:
+            cvd_last_ms = last_c['ts_ms']
+
+    oi_list = list(oi_rows) if isinstance(oi_rows, list) else []
+    oi_last_ms = None
+    if oi_list:
+        oi_times = [
+            (_series_time(r) if _series_time(r) is not None else r.get('ts_ms'))
+            for r in oi_list if isinstance(r, dict)
+        ]
+        oi_times = [t for t in oi_times if type(t) is int]
+        oi_last_ms = max(oi_times) if oi_times else None
+
+    ref_ms = decision_ms if type(decision_ms) is int else (observation_cutoff_ms if type(observation_cutoff_ms) is int else None)
+    cvd_fresh_ms = (ref_ms - cvd_last_ms) if (ref_ms is not None and cvd_last_ms is not None) else None
+    oi_fresh_ms = (ref_ms - oi_last_ms) if (ref_ms is not None and oi_last_ms is not None) else None
+    aligned_fresh_ms = abs(cvd_last_ms - oi_last_ms) if (cvd_last_ms is not None and oi_last_ms is not None) else None
+
+    return {
+        'schema': CHART_EVIDENCE_SCHEMA,
+        'symbol': sym,
+        'read_only': True,
+        'execution_authorized': False,
+        'historical_resting_l2_reconstructed': False,
+        'source_note': (
+            'Executed aggregate-trade evidence only; historical resting L2 order-book liquidity '
+            'CANNOT be reconstructed from executed trade aggregates.'
+        ),
+        'qualification': {
+            'flow_qualified': bool(flow_card is not None and flow_disq is None),
+            'flow_disqualification': flow_disq,
+            'flow_qualification_detail': (flow_card.get('qualification_detail') if isinstance(flow_card, dict) else None),
+            'profile_qualified': bool(profile_card is not None and prof_disq is None),
+            'profile_disqualification': prof_disq,
+            'profile_qualification_detail': (profile_card.get('qualification_detail') if isinstance(profile_card, dict) else None),
+        },
+        'grid': grid_info,
+        'footprint': {
+            'available': footprint_available,
+            'level_count': len(levels),
+            'levels': levels,
+            'imbalance_summary': imbalance_summary,
+        },
+        'volume_profile': volume_profile,
+        'vwap': vwap_info,
+        'cvd_oi_freshness': {
+            'cvd_points': len(cvd_pts),
+            'cvd_last_ms': cvd_last_ms,
+            'cvd_freshness_ms': cvd_fresh_ms,
+            'oi_points': len(oi_list),
+            'oi_last_ms': oi_last_ms,
+            'oi_freshness_ms': oi_fresh_ms,
+            'cvd_oi_alignment_skew_ms': aligned_fresh_ms,
+        },
+        'missing_inputs': sorted(set(missing_inputs)),
+        'session2_capabilities': {
+            'can_render_footprint': footprint_available,
+            'can_render_volume_profile': vp_available,
+            'can_render_vwap': bool(vwap_info['available']),
+            'can_render_cvd': bool(cvd_pts),
+            'can_render_oi': bool(oi_list),
+            'can_reconstruct_resting_l2': False,
+        },
+    }
+
+
+def sample_chart_evidence_fixture(symbol: str = 'BTCUSDT') -> dict:
+    """Deterministic, non-routable Session 2 chart-evidence fixture for renderer/contract tests."""
+    sym = str(symbol or 'BTCUSDT').strip().upper()
+    start_ms = 1798704000000
+    end_ms = 1798718400000
+    levels_raw = [
+        (950000, 12000, 4000, 32),
+        (950100, 18000, 15000, 45),
+        (950200, 26000, 24000, 68),
+        (950300, 9000, 28000, 51),
+    ]
+    flow_card = {
+        'symbol': sym,
+        'lane': 'flow',
+        'status': 'evaluated',
+        'quality': 'observed_contiguous_not_reconciled',
+        'source_class': 'collector_v4_binance_usdm_aggtrade',
+        'proof_sha256': '0' * 64,
+        'start_ms': start_ms,
+        'end_ms': end_ms,
+        'expected_minutes': 240,
+        'observed_minutes': 240,
+        'grid': [1, 3, 1],
+        'vwap_fraction': [sum(p * (b + s) for p, b, s, _ in levels_raw), sum(b + s for _, b, s, _ in levels_raw)],
+        'partial_reasons': [],
+        'cross_boot_overlap': False,
+        'gaps_in_window': 0,
+        'multipart_complete': True,
+        'availability_known': True,
+        'receipt_ms': end_ms + 5000,
+        'availability_ms': end_ms + 5000,
+        'source_publication_ms': end_ms + 5000,
+    }
+    profile_card = {
+        'symbol': sym,
+        'lane': 'profile',
+        'status': 'evaluated',
+        'quality': 'observed_contiguous_not_reconciled',
+        'source_class': 'collector_v4_binance_usdm_aggtrade',
+        'proof_sha256': '1' * 64,
+        'start_ms': start_ms,
+        'end_ms': end_ms,
+        'expected_minutes': 240,
+        'observed_minutes': 240,
+        'grid': [1, 3, 1],
+        'profile_available': True,
+        'profile': {
+            'poc': 950200,
+            'vah': 950300,
+            'val': 950100,
+            'value_area_pct': 0.70,
+            'levels_raw': levels_raw,
+        },
+        'partial_reasons': [],
+        'cross_boot_overlap': False,
+        'gaps_in_window': 0,
+        'multipart_complete': True,
+        'availability_known': True,
+        'receipt_ms': end_ms + 5000,
+        'availability_ms': end_ms + 5000,
+        'source_publication_ms': end_ms + 5000,
+    }
+    contract = build_chart_evidence_contract(
+        sym,
+        flow_card=flow_card,
+        profile_card=profile_card,
+        cvd_series=[[start_ms, 8000, 8000], [end_ms - 300000, -19000, -11000]],
+        oi_rows=[{'ts_ms': end_ms - 300000, 'open_interest': 123456.0}],
+        mode='archive_reconstruction',
+        observation_cutoff_ms=end_ms,
+    )
+    contract['fixture'] = True
+    contract['production_routable'] = False
+    return contract

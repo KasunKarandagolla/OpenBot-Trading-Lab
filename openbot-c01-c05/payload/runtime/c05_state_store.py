@@ -1004,7 +1004,13 @@ class C05StateStore:
                     r_dl = p_clocks.get('reassessment_deadline_ts')
                     if type(r_dl) is int:
                         deadlines.append((r_dl, 'reassessment_deadline_expired_at_persist', True))
-                for deadline, reason, claim_valid in deadlines:
+                _dl_prio = {
+                    'stale_claim:claim_expired': 0,
+                    'plan_expired_at_persist': 1,
+                    'reassessment_deadline_expired_at_persist': 1,
+                    'refresh_request_deadline_expired': 2,
+                }
+                for deadline, reason, claim_valid in sorted(deadlines, key=lambda item: (item[0], _dl_prio.get(item[1], 9))):
                     if fence_now >= deadline:
                         return {'status': 'fenced_rejected', 'reason': reason, 'claim_valid': claim_valid, 'execution_authorized': False}
                 max_port = pre_commit_fence.get('max_portfolio_risk_usd')
@@ -2727,24 +2733,96 @@ class C05StateStore:
         max_refresh_count: int = 3,
         ttl_ms: int = 3_600_000,
         allow_recursive: bool = False,
+        estimated_latency_ms: int = 0,
     ) -> Dict[str, Any]:
-        """Atomically enforce persistent refresh limits/cooldown and enqueue a durable c04_targeted_refresh."""
+        """Atomically enforce persistent refresh limits, deadline feasibility, terminal suppression, and cooldown."""
         if allow_recursive:
             raise ValueError('recursive C04 refresh is prohibited')
         now = _now_ms() if now_ms is None else int(now_ms)
+        _terminal_tokens = (
+            'reassessment_deadline_expired',
+            'plan_expired',
+            'plan_invalidated',
+            'plan_not_monitor_only',
+            'plan_state_changed',
+            'max_refresh_count_reached',
+            'obsolete_plan_changed',
+            'terminal_refresh_suppressed',
+            'deadline_infeasible',
+            'execution_authorized_violation',
+        )
+
+        def _is_terminal_outcome(outcome: Any) -> bool:
+            if not isinstance(outcome, str) or not outcome.strip():
+                return False
+            low = outcome.strip().lower()
+            return low == 'expired' or any(tok in low for tok in _terminal_tokens)
+
         with self._tx() as conn:
             prow = conn.execute("SELECT * FROM plans WHERE plan_id=?", (plan_id,)).fetchone()
             if prow is None:
                 return {'accepted': False, 'enqueued': False, 'reason': 'unknown_plan', 'execution_authorized': False}
             if prow['state'] != 'MONITOR_ONLY':
                 return {'accepted': False, 'enqueued': False, 'reason': 'plan_not_monitor_only', 'execution_authorized': False}
+            att = conn.execute("SELECT * FROM c04_refresh_attempts WHERE plan_id=?", (plan_id,)).fetchone()
+            last_outcome = att['last_outcome'] if att is not None else None
+            if _is_terminal_outcome(last_outcome):
+                return {
+                    'accepted': False,
+                    'enqueued': False,
+                    'suppressed': True,
+                    'reason': 'terminal_refresh_suppressed',
+                    'prior_outcome': last_outcome,
+                    'execution_authorized': False,
+                }
+            plan_obj = json.loads(prow['plan_json']) if prow['plan_json'] else {}
+            clocks = plan_obj.get('clocks') or {}
+            reassess_ms = clocks.get('reassessment_deadline_ts')
+            entry_exp_ms = clocks.get('entry_expiry_ts')
+            opp_deadlines = [
+                (int(d), label)
+                for d, label in (
+                    (reassess_ms, 'reassessment_deadline_expired_before_enqueue'),
+                    (entry_exp_ms, 'plan_expired_before_enqueue'),
+                )
+                if type(d) is int
+            ]
+            opp_deadline = min((d for d, _ in opp_deadlines), default=None)
+            if opp_deadlines:
+                for d, label in sorted(opp_deadlines, key=lambda item: item[0]):
+                    if now >= d:
+                        prior_cnt = int(att['attempt_count']) if att is not None else 0
+                        conn.execute(
+                            """
+                            INSERT INTO c04_refresh_attempts (plan_id, attempt_count, last_requested_ms, last_request_id, last_outcome)
+                            VALUES (?, ?, ?, NULL, ?)
+                            ON CONFLICT(plan_id) DO UPDATE SET last_outcome=excluded.last_outcome
+                            """,
+                            (plan_id, prior_cnt, now, f'rejected:{label}'),
+                        )
+                        return {
+                            'accepted': False,
+                            'enqueued': False,
+                            'suppressed': True,
+                            'reason': label,
+                            'opportunity_deadline_ms': d,
+                            'execution_authorized': False,
+                        }
+                if estimated_latency_ms and int(estimated_latency_ms) > 0 and (now + int(estimated_latency_ms)) >= opp_deadline:
+                    return {
+                        'accepted': False,
+                        'enqueued': False,
+                        'reason': 'deadline_infeasible_for_latency',
+                        'opportunity_deadline_ms': opp_deadline,
+                        'estimated_latency_ms': int(estimated_latency_ms),
+                        'execution_authorized': False,
+                    }
             dup = conn.execute(
                 "SELECT * FROM host_requests WHERE kind='c04_targeted_refresh' AND plan_id=? AND status IN ('pending','claimed','response_queued') LIMIT 1",
                 (plan_id,),
             ).fetchone()
             if dup is not None:
                 return {'accepted': False, 'enqueued': False, 'duplicate': True, 'reason': 'refresh_already_in_flight', 'request': self._row_to_host_request(dup), 'execution_authorized': False}
-            att = conn.execute("SELECT * FROM c04_refresh_attempts WHERE plan_id=?", (plan_id,)).fetchone()
             prior_count = int(att['attempt_count']) if att is not None else 0
             last_req_ms = int(att['last_requested_ms']) if (att is not None and att['last_requested_ms'] is not None) else None
             if prior_count >= int(max_refresh_count):
@@ -2764,7 +2842,13 @@ class C05StateStore:
                 'allow_recursive': False,
                 'execution_authorized': False,
             })
+            if type(reassess_ms) is int:
+                safe_pkt['reassessment_deadline_ts'] = int(reassess_ms)
+            if type(entry_exp_ms) is int:
+                safe_pkt['entry_expiry_ts'] = int(entry_exp_ms)
             deadline = now + int(ttl_ms)
+            if opp_deadline is not None:
+                deadline = min(deadline, opp_deadline)
             conn.execute(
                 """
                 INSERT INTO host_requests (
@@ -2794,6 +2878,7 @@ class C05StateStore:
                 'request_id': req_id,
                 'refresh_attempt': prior_count + 1,
                 'expires_ms': deadline,
+                'opportunity_deadline_ms': opp_deadline,
                 'allow_recursive': False,
                 'execution_authorized': False,
                 'request': self._row_to_host_request(row),
