@@ -7161,6 +7161,7 @@ class C05Runtime:
         eligible_handles: Optional[Iterable[str]] = None,
         c05_decision_ms: Optional[int] = None,
         ts_ms: Optional[int] = None,
+        pre_commit_fence: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Compile an authoritative C04 handover in batches and commit plans + intake atomically.
 
@@ -7208,6 +7209,7 @@ class C05Runtime:
             state_revision=handover.get('state_revision'),
             plans=all_accepted,
             ts_ms=ts_ms,
+            pre_commit_fence=pre_commit_fence,
         )
         return {**commit, 'surviving_plans_preserved': len(surviving), 'batch_count': len(batches)}
 

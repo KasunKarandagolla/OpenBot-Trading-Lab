@@ -3245,12 +3245,17 @@ class C05WorkerLoop:
             return out_t3
 
         if kind == 'c04_targeted_refresh':
+            eff_now = (
+                max(now, int(response['completed_ms']))
+                if isinstance(response, dict) and type(response.get('completed_ms')) is int
+                else now
+            )
             return self._apply_targeted_c04_refresh_result(
                 req=req,
                 out=response,
                 claim_epoch=int(req.get('claim_epoch') or 0),
                 claimant=claimant_arg or req.get('claimant'),
-                now_ms=now,
+                now_ms=eff_now,
                 trusted_internal_override=trusted_internal_override,
             )
 
@@ -3508,9 +3513,15 @@ class C05WorkerLoop:
             return {'ok': False, 'status': 'rejected', 'reason': f"plan_state_changed:{prec['state']}", 'claim_valid': True}
         if int(prec.get('plan_revision') or 0) != int(pkt.get('plan_revision') or 0):
             return {'ok': False, 'status': 'rejected', 'reason': 'plan_revision_changed_during_refresh', 'claim_valid': True}
-        expiry_ms = (plan_obj.get('clocks') or {}).get('entry_expiry_ts')
+        if req.get('deadline_ms') is not None and now_ms > int(req['deadline_ms']):
+            return {'ok': False, 'status': 'rejected', 'reason': 'refresh_request_deadline_expired', 'claim_valid': True}
+        clocks = plan_obj.get('clocks') or {}
+        expiry_ms = clocks.get('entry_expiry_ts')
         if type(expiry_ms) is int and now_ms >= expiry_ms:
             return {'ok': False, 'status': 'rejected', 'reason': 'plan_expired_during_refresh', 'claim_valid': True}
+        reassess_ms = clocks.get('reassessment_deadline_ts')
+        if type(reassess_ms) is int and now_ms >= reassess_ms:
+            return {'ok': False, 'status': 'rejected', 'reason': 'reassessment_deadline_expired_during_refresh', 'claim_valid': True}
 
         # 3. Structural invalidation re-check against current hub state
         sym = prec.get('symbol') or plan_obj.get('symbol') or ''
@@ -3607,16 +3618,56 @@ class C05WorkerLoop:
                 self.runtime.store.record_targeted_c04_refresh_outcome(pid, 'rejected:missing_compiler_fn')
             return {'request_id': rid, 'plan_id': pid, 'status': 'rejected', 'reason': 'missing_compiler_fn', 'execution_authorized': False}
 
+        pkt = req.get('packet') or {}
+        t_comp0 = time.monotonic()
+        persist_now_fn = getattr(self, 'persist_now_fn', None)
+        fence_now = int(persist_now_fn(now_ms)) if callable(persist_now_fn) else now_ms
+        cap_cfg = self.runtime.portfolio.risk_capacity_summary() if self.runtime.portfolio is not None else {}
+        fence = {
+            'request_id': rid,
+            'expected_claim_epoch': claim_epoch,
+            'expected_claimant': claimant,
+            'trusted_internal_override': trusted_internal_override,
+            'plan_id': pid,
+            'expected_state': 'MONITOR_ONLY',
+            'expected_plan_revision': int(pkt.get('plan_revision') or 0),
+            'fence_now_ms': fence_now,
+            'max_portfolio_risk_usd': cap_cfg.get('max_portfolio_risk_usd'),
+            'max_cluster_risk_usd': cap_cfg.get('max_cluster_risk_usd'),
+        }
+        def _fenced_compiler(batch):
+            out_plans = self.compiler_fn(batch)
+            if callable(persist_now_fn):
+                fence['fence_now_ms'] = int(persist_now_fn(now_ms))
+            else:
+                elapsed_ms = max(0, int((time.monotonic() - t_comp0) * 1000))
+                fence['fence_now_ms'] = max(now_ms, now_ms + elapsed_ms)
+            return out_plans
+
         ing = self.runtime.ingest_handover(
             handover,
-            compiler_fn=self.compiler_fn,
+            compiler_fn=_fenced_compiler,
             c05_decision_ms=max(now_ms, int(handover.get('decision_ms') or now_ms)),
-            ts_ms=now_ms,
+            ts_ms=fence['fence_now_ms'],
+            pre_commit_fence=fence,
         )
+        if ing.get('status') == 'fenced_rejected':
+            reason_f = str(ing.get('reason') or 'fenced_rejected')
+            if ing.get('claim_valid'):
+                try:
+                    self.runtime.store.complete_host_request(
+                        rid, response={'status': 'rejected', 'reason': reason_f}, expected_claim_epoch=claim_epoch, ts_ms=fence['fence_now_ms'],
+                    )
+                except Exception:
+                    pass
+                if pid:
+                    self.runtime.store.record_targeted_c04_refresh_outcome(pid, f'rejected:{reason_f}')
+            return {'request_id': rid, 'plan_id': pid, 'status': 'rejected', 'reason': reason_f, 'ingest': ing, 'execution_authorized': False}
         st_out = 'updated_shadow_plan' if ing.get('status') == 'consumed' else f"compile_rejected:{ing.get('status')}"
-        self.runtime.store.complete_host_request(
-            rid, response={'status': st_out, 'ingest': ing}, expected_claim_epoch=claim_epoch, ts_ms=now_ms,
-        )
+        if not ing.get('host_request_completed'):
+            self.runtime.store.complete_host_request(
+                rid, response={'status': st_out, 'ingest': ing}, expected_claim_epoch=claim_epoch, ts_ms=fence['fence_now_ms'],
+            )
         if pid:
             self.runtime.store.record_targeted_c04_refresh_outcome(pid, st_out)
         return {'request_id': rid, 'plan_id': pid, 'status': st_out, 'ingest': ing, 'execution_authorized': False}
@@ -3665,17 +3716,24 @@ class C05WorkerLoop:
                     self.runtime.store.record_targeted_c04_refresh_outcome(pid, 'obsolete_plan_changed')
                 results.append({'request_id': rid, 'plan_id': pid, 'status': 'obsolete_plan_changed', 'execution_authorized': False})
                 continue
+            t_run0 = time.monotonic()
             try:
                 out = refresh_runner_fn(dict(pkt, request_id=rid, claim_epoch=cl['claim_epoch'], allow_recursive=False, execution_authorized=False))
             except Exception as exc:
+                err_now = store_mod._now_ms() if now_ms is None else now + max(0, int((time.monotonic() - t_run0) * 1000))
                 self.runtime.store.complete_host_request(
-                    rid, response={'status': 'refresh_error', 'error': str(exc)}, expected_claim_epoch=cl['claim_epoch'], ts_ms=now,
+                    rid, response={'status': 'refresh_error', 'error': str(exc)}, expected_claim_epoch=cl['claim_epoch'], ts_ms=err_now,
                 )
                 if pid:
                     self.runtime.store.record_targeted_c04_refresh_outcome(pid, f'refresh_error:{type(exc).__name__}')
                 results.append({'request_id': rid, 'plan_id': pid, 'status': 'refresh_error', 'error': str(exc), 'execution_authorized': False})
                 continue
-            comp_now = int(out.get('completed_ms')) if isinstance(out, dict) and type(out.get('completed_ms')) is int else (now if now_ms is not None else store_mod._now_ms())
+            if isinstance(out, dict) and type(out.get('completed_ms')) is int:
+                comp_now = max(now, int(out['completed_ms']))
+            elif now_ms is None:
+                comp_now = store_mod._now_ms()
+            else:
+                comp_now = now + max(0, int((time.monotonic() - t_run0) * 1000))
             res_item = self._apply_targeted_c04_refresh_result(
                 req=req, out=out, claim_epoch=int(cl['claim_epoch']), claimant=cl_id, now_ms=comp_now,
             )

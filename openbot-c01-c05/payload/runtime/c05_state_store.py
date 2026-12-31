@@ -929,6 +929,7 @@ class C05StateStore:
         state_revision: Optional[int],
         plans: List[Dict[str, Any]],
         ts_ms: Optional[int] = None,
+        pre_commit_fence: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Atomically persist compiled plans AND mark `bundle_id` CONSUMED in one transaction.
 
@@ -937,6 +938,71 @@ class C05StateStore:
         """
         now = _now_ms() if ts_ms is None else int(ts_ms)
         with self._tx() as conn:
+            fence_rid = None
+            fence_now = now
+            if isinstance(pre_commit_fence, dict):
+                fence_now = int(pre_commit_fence.get('fence_now_ms') if pre_commit_fence.get('fence_now_ms') is not None else now)
+                fence_rid = pre_commit_fence.get('request_id')
+                exp_epoch = pre_commit_fence.get('expected_claim_epoch')
+                exp_claimant = pre_commit_fence.get('expected_claimant')
+                trusted_ovr = bool(pre_commit_fence.get('trusted_internal_override'))
+                if fence_rid:
+                    hrow = conn.execute('SELECT * FROM host_requests WHERE request_id=?', (fence_rid,)).fetchone()
+                    if hrow is None:
+                        return {'status': 'fenced_rejected', 'reason': 'stale_claim:unknown_request', 'claim_valid': False, 'execution_authorized': False}
+                    hreq = self._row_to_host_request(hrow)
+                    if hreq['status'] not in ('pending', 'claimed', 'response_queued'):
+                        return {'status': 'fenced_rejected', 'reason': f"stale_claim:already_finalized:{hreq['status']}", 'claim_valid': False, 'execution_authorized': False}
+                    if not trusted_ovr:
+                        if hreq['status'] == 'pending':
+                            return {'status': 'fenced_rejected', 'reason': 'stale_claim:unclaimed_request_rejected', 'claim_valid': False, 'execution_authorized': False}
+                        if exp_epoch is None or int(hreq['claim_epoch']) != int(exp_epoch):
+                            return {'status': 'fenced_rejected', 'reason': 'stale_claim:stale_claim_rejected', 'claim_valid': False, 'execution_authorized': False}
+                        if exp_claimant is not None and hreq.get('claimant') and hreq['claimant'] != str(exp_claimant):
+                            return {'status': 'fenced_rejected', 'reason': 'stale_claim:claimant_mismatch_rejected', 'claim_valid': False, 'execution_authorized': False}
+                        if hreq.get('claim_expires_ms') is not None and fence_now > int(hreq['claim_expires_ms']):
+                            return {'status': 'fenced_rejected', 'reason': 'stale_claim:claim_expired', 'claim_valid': False, 'execution_authorized': False}
+                    if hreq.get('deadline_ms') is not None and fence_now > int(hreq['deadline_ms']):
+                        return {'status': 'fenced_rejected', 'reason': 'refresh_request_deadline_expired', 'claim_valid': True, 'execution_authorized': False}
+                f_pid = pre_commit_fence.get('plan_id')
+                if f_pid:
+                    prow = conn.execute('SELECT * FROM plans WHERE plan_id=?', (f_pid,)).fetchone()
+                    if prow is None:
+                        return {'status': 'fenced_rejected', 'reason': 'plan_missing_at_persist', 'claim_valid': True, 'execution_authorized': False}
+                    exp_state = pre_commit_fence.get('expected_state') or 'MONITOR_ONLY'
+                    if prow['state'] != exp_state:
+                        return {'status': 'fenced_rejected', 'reason': f"plan_state_changed_at_persist:{prow['state']}", 'claim_valid': True, 'execution_authorized': False}
+                    exp_rev = pre_commit_fence.get('expected_plan_revision')
+                    if exp_rev is not None and int(prow['plan_revision'] or 0) != int(exp_rev):
+                        return {'status': 'fenced_rejected', 'reason': 'plan_revision_changed_at_persist', 'claim_valid': True, 'execution_authorized': False}
+                    p_obj = json.loads(prow['plan_json']) if prow['plan_json'] else {}
+                    p_clocks = p_obj.get('clocks') or {}
+                    e_exp = p_clocks.get('entry_expiry_ts')
+                    if type(e_exp) is int and fence_now >= e_exp:
+                        return {'status': 'fenced_rejected', 'reason': 'plan_expired_at_persist', 'claim_valid': True, 'execution_authorized': False}
+                    r_dl = p_clocks.get('reassessment_deadline_ts')
+                    if type(r_dl) is int and fence_now >= r_dl:
+                        return {'status': 'fenced_rejected', 'reason': 'reassessment_deadline_expired_at_persist', 'claim_valid': True, 'execution_authorized': False}
+                max_port = pre_commit_fence.get('max_portfolio_risk_usd')
+                max_cl = pre_commit_fence.get('max_cluster_risk_usd')
+                if max_port is not None or max_cl is not None:
+                    rrows = conn.execute("SELECT cluster_id, reserved_risk_usd FROM portfolio_reservations WHERE status='ACTIVE'").fetchall()
+                    act_port = sum(float(r['reserved_risk_usd'] or 0.0) for r in rrows)
+                    act_cl_map: Dict[str, float] = {}
+                    for r in rrows:
+                        cid = r['cluster_id']
+                        if cid:
+                            act_cl_map[cid] = act_cl_map.get(cid, 0.0) + float(r['reserved_risk_usd'] or 0.0)
+                    for inc_p in plans:
+                        if not isinstance(inc_p, dict) or inc_p.get('disposition') != 'prepare':
+                            continue
+                        inc_risk = float((inc_p.get('sizing_and_costs') or {}).get('max_dollar_risk_usd') or 0.0)
+                        if max_port is not None and (act_port + inc_risk) > float(max_port) + 1e-6:
+                            return {'status': 'fenced_rejected', 'reason': 'portfolio_capacity_exhausted_at_persist', 'claim_valid': True, 'execution_authorized': False}
+                        cids = inc_p.get('cluster_ids')
+                        cid = (cids[0] if isinstance(cids, list) and cids else None) or inc_p.get('cluster_id')
+                        if cid and max_cl is not None and (act_cl_map.get(cid, 0.0) + inc_risk) > float(max_cl) + 1e-6:
+                            return {'status': 'fenced_rejected', 'reason': 'cluster_capacity_exhausted_at_persist', 'claim_valid': True, 'execution_authorized': False}
             existing = conn.execute('SELECT status, plan_ids_json FROM handover_intake WHERE bundle_id=?', (bundle_id,)).fetchone()
             if existing is not None and existing['status'] == 'CONSUMED':
                 return {
@@ -1124,11 +1190,17 @@ class C05StateStore:
                 'attempt_count=attempt_count+1, last_error=NULL, updated_ms=excluded.updated_ms',
                 (bundle_id, c04_run_id, state_revision, 'CONSUMED', now, _dumps(persisted_ids), now),
             )
+            if fence_rid:
+                conn.execute(
+                    "UPDATE host_requests SET status='completed', response_json=?, completed_ms=?, apply_outcome='updated_shadow_plan', error=NULL WHERE request_id=?",
+                    (_dumps({'status': 'updated_shadow_plan', 'bundle_id': bundle_id, 'plan_ids': persisted_ids}), fence_now, fence_rid),
+                )
             return {
                 'status': 'consumed',
                 'bundle_id': bundle_id,
                 'plan_ids': persisted_ids,
                 'reconciliation_decisions': reconciliation_decisions,
+                'host_request_completed': bool(fence_rid),
                 'execution_authorized': False,
             }
 
