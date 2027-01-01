@@ -1,0 +1,1969 @@
+{
+  "btc_profile": {
+    "five_3m": [
+      {
+        "isError": false,
+        "items": [
+          {
+            "evidenceType": "executed_trades",
+            "restingLiquidityAvailable": false,
+            "mechanics": {
+              "buyVolume": "executed taker buys consuming asks",
+              "sellVolume": "executed taker sells consuming bids"
+            },
+            "symbol": "BTCUSDT",
+            "exchange": "binance",
+            "market": "futures",
+            "requestedMinutes": 3,
+            "coveredMinutes": 3,
+            "from": "2026-12-16T18:15:00.057Z",
+            "to": "2026-12-16T18:18:00.000Z",
+            "trades": 6381,
+            "dataAvailable": true,
+            "aggregateRows": 6381,
+            "coverageComplete": true,
+            "capped": false,
+            "coveredSeconds": 179.943,
+            "buyVolume": 420.432,
+            "sellVolume": 556.487,
+            "buyVolumeShare": 43.04,
+            "delta": -136.055,
+            "deltaShare": -13.93,
+            "buyTradeShare": 46.9,
+            "buyAggregateRowShare": 46.9,
+            "units": {
+              "volume": "base asset",
+              "notional": "quote currency",
+              "trades": "aggregate records, not individual fills"
+            },
+            "notionalFlow": {
+              "buyQuote": 17906278.5103,
+              "sellQuote": 23699317.5245,
+              "deltaQuote": -5793039.0142
+            },
+            "priceProgress": {
+              "first": 42619,
+              "last": 42581.7,
+              "changePercent": -0.0875,
+              "vwap": 42588.5831
+            },
+            "flowSegments": [
+              {
+                "from": "2026-12-16T18:15:00.057Z",
+                "to": "2026-12-16T18:16:00.038Z",
+                "aggregateRows": 2568,
+                "buyVolume": 173.93,
+                "sellVolume": 251.598,
+                "delta": -77.668,
+                "priceChangePercent": -0.0504
+              },
+              {
+                "from": "2026-12-16T18:16:00.038Z",
+                "to": "2026-12-16T18:17:00.019Z",
+                "aggregateRows": 1933,
+                "buyVolume": 115.772,
+                "sellVolume": 141.295,
+                "delta": -25.523,
+                "priceChangePercent": -0.0286
+              },
+              {
+                "from": "2026-12-16T18:17:00.019Z",
+                "to": "2026-12-16T18:18:00.000Z",
+                "aggregateRows": 1880,
+                "buyVolume": 130.73,
+                "sellVolume": 163.594,
+                "delta": -32.864,
+                "priceChangePercent": -0.0085
+              }
+            ],
+            "priceRange": {
+              "low": 42560.1,
+              "high": 42631.8
+            },
+            "bucketSize": 10,
+            "pointOfControl": {
+              "price": 42590,
+              "buy": 152.563,
+              "sell": 157.672,
+              "delta": -5.109
+            },
+            "footprint": [
+              {
+                "price": 42630,
+                "buy": 13.418,
+                "sell": 8.393,
+                "delta": 5.025,
+                "trades": 190
+              },
+              {
+                "price": 42620,
+                "buy": 22.569,
+                "sell": 13.708,
+                "delta": 8.861,
+                "trades": 243
+              },
+              {
+                "price": 42610,
+                "buy": 22.875,
+                "sell": 33.818,
+                "delta": -10.943,
+                "trades": 507
+              },
+              {
+                "price": 42600,
+                "buy": 51.613,
+                "sell": 93.057,
+                "delta": -41.444,
+                "trades": 976
+              },
+              {
+                "price": 42590,
+                "buy": 152.563,
+                "sell": 157.672,
+                "delta": -5.109,
+                "trades": 1801
+              },
+              {
+                "price": 42580,
+                "buy": 105.097,
+                "sell": 129.937,
+                "delta": -24.84,
+                "trades": 1867
+              },
+              {
+                "price": 42570,
+                "buy": 50.382,
+                "sell": 118.757,
+                "delta": -68.375,
+                "trades": 725
+              },
+              {
+                "price": 42560,
+                "buy": 1.915,
+                "sell": 1.145,
+                "delta": 0.77,
+                "trades": 72
+              }
+            ],
+            "levelsShown": 8,
+            "levelsTotal": 8,
+            "signals": [
+              {
+                "kind": "absorption",
+                "side": "sell",
+                "price": 42577.9,
+                "strength": 1,
+                "at": "2026-12-16T18:17:11.736Z",
+                "description": "Ask absorption candidate: repeated aggressive buying over 0.9s with 0.89 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+              },
+              {
+                "kind": "absorption",
+                "side": "buy",
+                "price": 42581.6,
+                "strength": 1,
+                "at": "2026-12-16T18:17:09.718Z",
+                "description": "Bid absorption candidate: repeated aggressive selling over 1.7s with 0.23 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+              },
+              {
+                "kind": "absorption",
+                "side": "buy",
+                "price": 42581.6,
+                "strength": 1,
+                "at": "2026-12-16T18:17:07.846Z",
+                "description": "Bid absorption candidate: repeated aggressive selling over 0.6s with 0.00 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+              },
+              {
+                "kind": "absorption",
+                "side": "buy",
+                "price": 42571.9,
+                "strength": 1,
+                "at": "2026-12-16T18:17:05.930Z",
+                "description": "Bid absorption candidate: repeated aggressive selling over 1.9s with 0.00 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+              },
+              {
+                "kind": "absorption",
+                "side": "sell",
+                "price": 42581,
+                "strength": 1,
+                "at": "2026-12-16T18:17:03.746Z",
+                "description": "Ask absorption candidate: repeated aggressive buying over 1.5s with 0.99 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+              },
+              {
+                "kind": "absorption",
+                "side": "buy",
+                "price": 42580.9,
+                "strength": 1,
+                "at": "2026-12-16T18:17:01.838Z",
+                "description": "Bid absorption candidate: repeated aggressive selling over 1.2s with 0.00 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+              },
+              {
+                "kind": "absorption",
+                "side": "sell",
+                "price": 42585.4,
+                "strength": 0.98,
+                "at": "2026-12-16T18:16:59.891Z",
+                "description": "Ask absorption candidate: repeated aggressive buying over 0.8s with 0.00 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+              },
+              {
+                "kind": "absorption",
+                "side": "buy",
+                "price": 42590.7,
+                "strength": 1,
+                "at": "2026-12-16T18:16:57.930Z",
+                "description": "Bid absorption candidate: repeated aggressive selling over 0.9s with 0.09 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+              },
+              {
+                "kind": "absorption",
+                "side": "sell",
+                "price": 42588.1,
+                "strength": 1,
+                "at": "2026-12-16T18:16:57.005Z",
+                "description": "Ask absorption candidate: repeated aggressive buying over 0.7s with 0.63 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+              },
+              {
+                "kind": "absorption",
+                "side": "buy",
+                "price": 42588,
+                "strength": 1,
+                "at": "2026-12-16T18:16:55.927Z",
+                "description": "Bid absorption candidate: repeated aggressive selling over 1.7s with 0.00 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+              },
+              {
+                "kind": "absorption",
+                "side": "buy",
+                "price": 42588,
+                "strength": 1,
+                "at": "2026-12-16T18:16:53.752Z",
+                "description": "Bid absorption candidate: repeated aggressive selling over 0.8s with 0.00 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+              },
+              {
+                "kind": "absorption",
+                "side": "sell",
+                "price": 42588.1,
+                "strength": 1,
+                "at": "2026-12-16T18:16:53.845Z",
+                "description": "Ask absorption candidate: repeated aggressive buying over 1.7s with 0.00 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+              }
+            ]
+          },
+          "Report these alongside the result:\n- These are executed trades, not waiting limit orders. Footprint POC is the most traded price, NOT where liquidity is resting now. Absorption is a trade/price pattern, not proof of resting size. Use orderbook_read for current displayed depth.\n- Both sides here are AGGRESSORS: executed market buys consume resting asks; executed market sells consume resting bids. Neither buyVolume nor sellVolume measures newly added limit orders. buyVolumeShare is a volume percentage; buyTradeShare is a count percentage.\n- Delta is measured from the aggressor tag on each trade, not inferred from whether the bar closed up. It says who crossed the spread, which is not the same as who was right.",
+          "Open this market live in Basis (free, no account): https://www.basischarts.com/terminal?symbol=BTCUSDT&exchange=binance&market=futures&tf=1h&type=volumeFootprint&src=mcp&via=orderflow_read"
+        ]
+      },
+      {
+        "isError": false,
+        "items": [
+          {
+            "evidenceType": "executed_trades",
+            "restingLiquidityAvailable": false,
+            "mechanics": {
+              "buyVolume": "executed taker buys consuming asks",
+              "sellVolume": "executed taker sells consuming bids"
+            },
+            "symbol": "BTCUSDT",
+            "exchange": "binance",
+            "market": "futures",
+            "requestedMinutes": 3,
+            "coveredMinutes": 3,
+            "from": "2026-12-16T18:18:00.022Z",
+            "to": "2026-12-16T18:21:00.000Z",
+            "trades": 12342,
+            "dataAvailable": true,
+            "aggregateRows": 12342,
+            "coverageComplete": true,
+            "capped": false,
+            "coveredSeconds": 179.978,
+            "buyVolume": 902.644,
+            "sellVolume": 1390.138,
+            "buyVolumeShare": 39.37,
+            "delta": -487.494,
+            "deltaShare": -21.26,
+            "buyTradeShare": 52.3,
+            "buyAggregateRowShare": 52.3,
+            "units": {
+              "volume": "base asset",
+              "notional": "quote currency",
+              "trades": "aggregate records, not individual fills"
+            },
+            "notionalFlow": {
+              "buyQuote": 38419837.7619,
+              "sellQuote": 59125065.4444,
+              "deltaQuote": -20705227.6825
+            },
+            "priceProgress": {
+              "first": 42581.7,
+              "last": 42647.1,
+              "changePercent": 0.1536,
+              "vwap": 42544.3427
+            },
+            "flowSegments": [
+              {
+                "from": "2026-12-16T18:18:00.022Z",
+                "to": "2026-12-16T18:19:00.014Z",
+                "aggregateRows": 6031,
+                "buyVolume": 436.059,
+                "sellVolume": 1037.95,
+                "delta": -601.891,
+                "priceChangePercent": -0.0378
+              },
+              {
+                "from": "2026-12-16T18:19:00.014Z",
+                "to": "2026-12-16T18:20:00.007Z",
+                "aggregateRows": 3106,
+                "buyVolume": 258.173,
+                "sellVolume": 215.83,
+                "delta": 42.343,
+                "priceChangePercent": 0.0618
+              },
+              {
+                "from": "2026-12-16T18:20:00.007Z",
+                "to": "2026-12-16T18:21:00.000Z",
+                "aggregateRows": 3205,
+                "buyVolume": 208.412,
+                "sellVolume": 136.358,
+                "delta": 72.054,
+                "priceChangePercent": 0.1294
+              }
+            ],
+            "priceRange": {
+              "low": 42488.8,
+              "high": 42655
+            },
+            "bucketSize": 10,
+            "pointOfControl": {
+              "price": 42490,
+              "buy": 24.15,
+              "sell": 400.805,
+              "delta": -376.655
+            },
+            "footprint": [
+              {
+                "price": 42660,
+                "buy": 0.183,
+                "sell": 0,
+                "delta": 0.183,
+                "trades": 1
+              },
+              {
+                "price": 42650,
+                "buy": 18.718,
+                "sell": 8.721,
+                "delta": 9.997,
+                "trades": 311
+              },
+              {
+                "price": 42640,
+                "buy": 21.624,
+                "sell": 22.72,
+                "delta": -1.096,
+                "trades": 369
+              },
+              {
+                "price": 42630,
+                "buy": 67.231,
+                "sell": 18.328,
+                "delta": 48.903,
+                "trades": 515
+              },
+              {
+                "price": 42620,
+                "buy": 50.008,
+                "sell": 28.938,
+                "delta": 21.07,
+                "trades": 780
+              },
+              {
+                "price": 42610,
+                "buy": 42.431,
+                "sell": 31.768,
+                "delta": 10.663,
+                "trades": 997
+              },
+              {
+                "price": 42600,
+                "buy": 56.114,
+                "sell": 59.515,
+                "delta": -3.401,
+                "trades": 789
+              },
+              {
+                "price": 42590,
+                "buy": 51.809,
+                "sell": 40.23,
+                "delta": 11.579,
+                "trades": 653
+              },
+              {
+                "price": 42580,
+                "buy": 32.423,
+                "sell": 40.657,
+                "delta": -8.234,
+                "trades": 422
+              },
+              {
+                "price": 42570,
+                "buy": 71.451,
+                "sell": 67.474,
+                "delta": 3.977,
+                "trades": 877
+              },
+              {
+                "price": 42560,
+                "buy": 81.567,
+                "sell": 56.712,
+                "delta": 24.855,
+                "trades": 1058
+              },
+              {
+                "price": 42550,
+                "buy": 48.648,
+                "sell": 75.127,
+                "delta": -26.479,
+                "trades": 745
+              },
+              {
+                "price": 42540,
+                "buy": 80.587,
+                "sell": 106.9,
+                "delta": -26.313,
+                "trades": 791
+              },
+              {
+                "price": 42530,
+                "buy": 57.632,
+                "sell": 122.407,
+                "delta": -64.775,
+                "trades": 1070
+              },
+              {
+                "price": 42520,
+                "buy": 95.433,
+                "sell": 72.317,
+                "delta": 23.116,
+                "trades": 1011
+              },
+              {
+                "price": 42510,
+                "buy": 50.787,
+                "sell": 77.185,
+                "delta": -26.398,
+                "trades": 634
+              },
+              {
+                "price": 42500,
+                "buy": 51.848,
+                "sell": 160.334,
+                "delta": -108.486,
+                "trades": 869
+              },
+              {
+                "price": 42490,
+                "buy": 24.15,
+                "sell": 400.805,
+                "delta": -376.655,
+                "trades": 450
+              }
+            ],
+            "levelsShown": 18,
+            "levelsTotal": 18,
+            "signals": [
+              {
+                "kind": "absorption",
+                "side": "buy",
+                "price": 42603.6,
+                "strength": 1,
+                "at": "2026-12-16T18:20:39.071Z",
+                "description": "Bid absorption candidate: repeated aggressive selling over 0.9s with 0.02 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+              },
+              {
+                "kind": "absorption",
+                "side": "buy",
+                "price": 42603.3,
+                "strength": 0.99,
+                "at": "2026-12-16T18:20:37.889Z",
+                "description": "Bid absorption candidate: repeated aggressive selling over 0.8s with 0.77 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+              },
+              {
+                "kind": "absorption",
+                "side": "sell",
+                "price": 42615.1,
+                "strength": 1,
+                "at": "2026-12-16T18:20:35.287Z",
+                "description": "Ask absorption candidate: repeated aggressive buying over 0.5s with 0.77 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+              },
+              {
+                "kind": "absorption",
+                "side": "buy",
+                "price": 42613.5,
+                "strength": 1,
+                "at": "2026-12-16T18:20:35.395Z",
+                "description": "Bid absorption candidate: repeated aggressive selling over 0.9s with 0.92 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+              },
+              {
+                "kind": "absorption",
+                "side": "sell",
+                "price": 42613.6,
+                "strength": 1,
+                "at": "2026-12-16T18:20:33.455Z",
+                "description": "Ask absorption candidate: repeated aggressive buying over 1.4s with 0.00 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+              },
+              {
+                "kind": "absorption",
+                "side": "buy",
+                "price": 42615.7,
+                "strength": 0.99,
+                "at": "2026-12-16T18:20:30.834Z",
+                "description": "Bid absorption candidate: repeated aggressive selling over 0.7s with 0.52 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+              },
+              {
+                "kind": "absorption",
+                "side": "sell",
+                "price": 42614,
+                "strength": 0.97,
+                "at": "2026-12-16T18:20:30.839Z",
+                "description": "Ask absorption candidate: repeated aggressive buying over 0.7s with 0.42 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+              },
+              {
+                "kind": "absorption",
+                "side": "sell",
+                "price": 42613.6,
+                "strength": 1,
+                "at": "2026-12-16T18:20:31.975Z",
+                "description": "Ask absorption candidate: repeated aggressive buying over 1.8s with 0.52 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+              },
+              {
+                "kind": "absorption",
+                "side": "sell",
+                "price": 42629.6,
+                "strength": 0.88,
+                "at": "2026-12-16T18:20:29.141Z",
+                "description": "Ask absorption candidate: repeated aggressive buying over 1.0s with 0.26 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+              },
+              {
+                "kind": "absorption",
+                "side": "sell",
+                "price": 42626.3,
+                "strength": 1,
+                "at": "2026-12-16T18:20:27.506Z",
+                "description": "Ask absorption candidate: repeated aggressive buying over 1.4s with 0.77 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+              },
+              {
+                "kind": "absorption",
+                "side": "sell",
+                "price": 42624.1,
+                "strength": 1,
+                "at": "2026-12-16T18:20:25.164Z",
+                "description": "Ask absorption candidate: repeated aggressive buying over 0.9s with 0.52 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+              },
+              {
+                "kind": "absorption",
+                "side": "sell",
+                "price": 42626.3,
+                "strength": 1,
+                "at": "2026-12-16T18:20:25.542Z",
+                "description": "Ask absorption candidate: repeated aggressive buying over 1.5s with 0.21 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+              }
+            ]
+          },
+          "Report these alongside the result:\n- These are executed trades, not waiting limit orders. Footprint POC is the most traded price, NOT where liquidity is resting now. Absorption is a trade/price pattern, not proof of resting size. Use orderbook_read for current displayed depth.\n- Both sides here are AGGRESSORS: executed market buys consume resting asks; executed market sells consume resting bids. Neither buyVolume nor sellVolume measures newly added limit orders. buyVolumeShare is a volume percentage; buyTradeShare is a count percentage.\n- Delta is measured from the aggressor tag on each trade, not inferred from whether the bar closed up. It says who crossed the spread, which is not the same as who was right.",
+          "Open this market live in Basis (free, no account): https://www.basischarts.com/terminal?symbol=BTCUSDT&exchange=binance&market=futures&tf=1h&type=volumeFootprint&src=mcp&via=orderflow_read"
+        ]
+      },
+      {
+        "isError": false,
+        "items": [
+          {
+            "evidenceType": "executed_trades",
+            "restingLiquidityAvailable": false,
+            "mechanics": {
+              "buyVolume": "executed taker buys consuming asks",
+              "sellVolume": "executed taker sells consuming bids"
+            },
+            "symbol": "BTCUSDT",
+            "exchange": "binance",
+            "market": "futures",
+            "requestedMinutes": 3,
+            "coveredMinutes": 3,
+            "from": "2026-12-16T18:21:00.009Z",
+            "to": "2026-12-16T18:24:00.000Z",
+            "trades": 7178,
+            "dataAvailable": true,
+            "aggregateRows": 7178,
+            "coverageComplete": true,
+            "capped": false,
+            "coveredSeconds": 179.991,
+            "buyVolume": 501.396,
+            "sellVolume": 323.497,
+            "buyVolumeShare": 60.78,
+            "delta": 177.899,
+            "deltaShare": 21.57,
+            "buyTradeShare": 52.8,
+            "buyAggregateRowShare": 52.8,
+            "units": {
+              "volume": "base asset",
+              "notional": "quote currency",
+              "trades": "aggregate records, not individual fills"
+            },
+            "notionalFlow": {
+              "buyQuote": 21403613.0531,
+              "sellQuote": 13807963.3497,
+              "deltaQuote": 7595649.7034
+            },
+            "priceProgress": {
+              "first": 42647,
+              "last": 42666.3,
+              "changePercent": 0.0453,
+              "vwap": 42686.2349
+            },
+            "flowSegments": [
+              {
+                "from": "2026-12-16T18:21:00.009Z",
+                "to": "2026-12-16T18:22:00.006Z",
+                "aggregateRows": 3431,
+                "buyVolume": 280.897,
+                "sellVolume": 159.002,
+                "delta": 121.895,
+                "priceChangePercent": 0.0375
+              },
+              {
+                "from": "2026-12-16T18:22:00.006Z",
+                "to": "2026-12-16T18:23:00.003Z",
+                "aggregateRows": 1528,
+                "buyVolume": 78.851,
+                "sellVolume": 70.161,
+                "delta": 8.69,
+                "priceChangePercent": 0.0026
+              },
+              {
+                "from": "2026-12-16T18:23:00.003Z",
+                "to": "2026-12-16T18:24:00.000Z",
+                "aggregateRows": 2219,
+                "buyVolume": 141.648,
+                "sellVolume": 94.334,
+                "delta": 47.314,
+                "priceChangePercent": 0.0052
+              }
+            ],
+            "priceRange": {
+              "low": 42647,
+              "high": 42729
+            },
+            "bucketSize": 10,
+            "pointOfControl": {
+              "price": 42700,
+              "buy": 110.331,
+              "sell": 48.542,
+              "delta": 61.789
+            },
+            "footprint": [
+              {
+                "price": 42730,
+                "buy": 6.137,
+                "sell": 0,
+                "delta": 6.137,
+                "trades": 40
+              },
+              {
+                "price": 42720,
+                "buy": 23.513,
+                "sell": 7.929,
+                "delta": 15.584,
+                "trades": 238
+              },
+              {
+                "price": 42710,
+                "buy": 83.799,
+                "sell": 59.774,
+                "delta": 24.025,
+                "trades": 1135
+              },
+              {
+                "price": 42700,
+                "buy": 110.331,
+                "sell": 48.542,
+                "delta": 61.789,
+                "trades": 1166
+              },
+              {
+                "price": 42690,
+                "buy": 62.291,
+                "sell": 29.154,
+                "delta": 33.137,
+                "trades": 932
+              },
+              {
+                "price": 42680,
+                "buy": 64.303,
+                "sell": 50.224,
+                "delta": 14.079,
+                "trades": 766
+              },
+              {
+                "price": 42670,
+                "buy": 68.604,
+                "sell": 46.716,
+                "delta": 21.888,
+                "trades": 1321
+              },
+              {
+                "price": 42660,
+                "buy": 64.501,
+                "sell": 57.207,
+                "delta": 7.294,
+                "trades": 1307
+              },
+              {
+                "price": 42650,
+                "buy": 17.917,
+                "sell": 23.951,
+                "delta": -6.034,
+                "trades": 273
+              }
+            ],
+            "levelsShown": 9,
+            "levelsTotal": 9,
+            "signals": [
+              {
+                "kind": "absorption",
+                "side": "buy",
+                "price": 42707.9,
+                "strength": 1,
+                "at": "2026-12-16T18:23:35.209Z",
+                "description": "Bid absorption candidate: repeated aggressive selling over 1.1s with 0.54 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+              },
+              {
+                "kind": "absorption",
+                "side": "sell",
+                "price": 42708,
+                "strength": 1,
+                "at": "2026-12-16T18:23:33.912Z",
+                "description": "Ask absorption candidate: repeated aggressive buying over 1.7s with 0.00 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+              },
+              {
+                "kind": "absorption",
+                "side": "buy",
+                "price": 42707.9,
+                "strength": 1,
+                "at": "2026-12-16T18:23:33.912Z",
+                "description": "Bid absorption candidate: repeated aggressive selling over 1.8s with 0.87 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+              },
+              {
+                "kind": "absorption",
+                "side": "sell",
+                "price": 42707.9,
+                "strength": 0.92,
+                "at": "2026-12-16T18:23:31.953Z",
+                "description": "Ask absorption candidate: repeated aggressive buying over 1.4s with 0.09 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+              },
+              {
+                "kind": "absorption",
+                "side": "sell",
+                "price": 42709.6,
+                "strength": 1,
+                "at": "2026-12-16T18:23:27.112Z",
+                "description": "Ask absorption candidate: repeated aggressive buying over 0.8s with 0.68 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+              },
+              {
+                "kind": "absorption",
+                "side": "buy",
+                "price": 42707.4,
+                "strength": 1,
+                "at": "2026-12-16T18:23:27.945Z",
+                "description": "Bid absorption candidate: repeated aggressive selling over 1.8s with 0.75 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+              },
+              {
+                "kind": "absorption",
+                "side": "buy",
+                "price": 42705.8,
+                "strength": 0.97,
+                "at": "2026-12-16T18:23:23.617Z",
+                "description": "Bid absorption candidate: repeated aggressive selling over 0.8s with 0.54 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+              },
+              {
+                "kind": "absorption",
+                "side": "buy",
+                "price": 42676.3,
+                "strength": 0.98,
+                "at": "2026-12-16T18:23:19.722Z",
+                "description": "Bid absorption candidate: repeated aggressive selling over 1.7s with 0.73 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+              },
+              {
+                "kind": "absorption",
+                "side": "buy",
+                "price": 42663.3,
+                "strength": 1,
+                "at": "2026-12-16T18:23:13.690Z",
+                "description": "Bid absorption candidate: repeated aggressive selling over 1.0s with 0.00 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+              },
+              {
+                "kind": "absorption",
+                "side": "sell",
+                "price": 42663.4,
+                "strength": 1,
+                "at": "2026-12-16T18:23:13.726Z",
+                "description": "Ask absorption candidate: repeated aggressive buying over 1.1s with 0.02 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+              },
+              {
+                "kind": "absorption",
+                "side": "buy",
+                "price": 42658.6,
+                "strength": 1,
+                "at": "2026-12-16T18:23:11.715Z",
+                "description": "Bid absorption candidate: repeated aggressive selling over 0.6s with 0.00 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+              },
+              {
+                "kind": "absorption",
+                "side": "buy",
+                "price": 42655,
+                "strength": 1,
+                "at": "2026-12-16T18:23:09.767Z",
+                "description": "Bid absorption candidate: repeated aggressive selling over 1.5s with 0.98 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+              }
+            ]
+          },
+          "Report these alongside the result:\n- These are executed trades, not waiting limit orders. Footprint POC is the most traded price, NOT where liquidity is resting now. Absorption is a trade/price pattern, not proof of resting size. Use orderbook_read for current displayed depth.\n- Both sides here are AGGRESSORS: executed market buys consume resting asks; executed market sells consume resting bids. Neither buyVolume nor sellVolume measures newly added limit orders. buyVolumeShare is a volume percentage; buyTradeShare is a count percentage.\n- Delta is measured from the aggressor tag on each trade, not inferred from whether the bar closed up. It says who crossed the spread, which is not the same as who was right.",
+          "Open this market live in Basis (free, no account): https://www.basischarts.com/terminal?symbol=BTCUSDT&exchange=binance&market=futures&tf=1h&type=volumeFootprint&src=mcp&via=orderflow_read"
+        ]
+      },
+      {
+        "isError": false,
+        "items": [
+          {
+            "evidenceType": "executed_trades",
+            "restingLiquidityAvailable": false,
+            "mechanics": {
+              "buyVolume": "executed taker buys consuming asks",
+              "sellVolume": "executed taker sells consuming bids"
+            },
+            "symbol": "BTCUSDT",
+            "exchange": "binance",
+            "market": "futures",
+            "requestedMinutes": 3,
+            "coveredMinutes": 3,
+            "from": "2026-12-16T18:24:00.012Z",
+            "to": "2026-12-16T18:27:00.000Z",
+            "trades": 3858,
+            "dataAvailable": true,
+            "aggregateRows": 3858,
+            "coverageComplete": true,
+            "capped": false,
+            "coveredSeconds": 179.988,
+            "buyVolume": 218.276,
+            "sellVolume": 194.878,
+            "buyVolumeShare": 52.83,
+            "delta": 23.398,
+            "deltaShare": 5.66,
+            "buyTradeShare": 49.2,
+            "buyAggregateRowShare": 49.2,
+            "units": {
+              "volume": "base asset",
+              "notional": "quote currency",
+              "trades": "aggregate records, not individual fills"
+            },
+            "notionalFlow": {
+              "buyQuote": 9307635.3404,
+              "sellQuote": 8309784.0543,
+              "deltaQuote": 997851.2861
+            },
+            "priceProgress": {
+              "first": 42666.2,
+              "last": 42640.5,
+              "changePercent": -0.0602,
+              "vwap": 42641.2897
+            },
+            "flowSegments": [
+              {
+                "from": "2026-12-16T18:24:00.012Z",
+                "to": "2026-12-16T18:25:00.008Z",
+                "aggregateRows": 1305,
+                "buyVolume": 63.197,
+                "sellVolume": 90.902,
+                "delta": -27.705,
+                "priceChangePercent": -0.1402
+              },
+              {
+                "from": "2026-12-16T18:25:00.008Z",
+                "to": "2026-12-16T18:26:00.004Z",
+                "aggregateRows": 1305,
+                "buyVolume": 94.879,
+                "sellVolume": 36.105,
+                "delta": 58.774,
+                "priceChangePercent": 0.1324
+              },
+              {
+                "from": "2026-12-16T18:26:00.004Z",
+                "to": "2026-12-16T18:27:00.000Z",
+                "aggregateRows": 1248,
+                "buyVolume": 60.2,
+                "sellVolume": 67.871,
+                "delta": -7.671,
+                "priceChangePercent": -0.052
+              }
+            ],
+            "priceRange": {
+              "low": 42606.3,
+              "high": 42674.1
+            },
+            "bucketSize": 10,
+            "pointOfControl": {
+              "price": 42640,
+              "buy": 71.365,
+              "sell": 56.231,
+              "delta": 15.134
+            },
+            "footprint": [
+              {
+                "price": 42670,
+                "buy": 13.874,
+                "sell": 7.231,
+                "delta": 6.643,
+                "trades": 209
+              },
+              {
+                "price": 42660,
+                "buy": 38.081,
+                "sell": 42.146,
+                "delta": -4.065,
+                "trades": 816
+              },
+              {
+                "price": 42650,
+                "buy": 17.194,
+                "sell": 25.092,
+                "delta": -7.898,
+                "trades": 555
+              },
+              {
+                "price": 42640,
+                "buy": 71.365,
+                "sell": 56.231,
+                "delta": 15.134,
+                "trades": 1137
+              },
+              {
+                "price": 42630,
+                "buy": 52.111,
+                "sell": 26.306,
+                "delta": 25.805,
+                "trades": 646
+              },
+              {
+                "price": 42620,
+                "buy": 6.207,
+                "sell": 25.743,
+                "delta": -19.536,
+                "trades": 211
+              },
+              {
+                "price": 42610,
+                "buy": 19.444,
+                "sell": 12.129,
+                "delta": 7.315,
+                "trades": 284
+              }
+            ],
+            "levelsShown": 7,
+            "levelsTotal": 7,
+            "signals": [
+              {
+                "kind": "absorption",
+                "side": "buy",
+                "price": 42661.4,
+                "strength": 1,
+                "at": "2026-12-16T18:25:57.874Z",
+                "description": "Bid absorption candidate: repeated aggressive selling over 0.9s with 0.19 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+              },
+              {
+                "kind": "absorption",
+                "side": "sell",
+                "price": 42661.5,
+                "strength": 1,
+                "at": "2026-12-16T18:25:57.780Z",
+                "description": "Ask absorption candidate: repeated aggressive buying over 1.0s with 0.30 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+              },
+              {
+                "kind": "absorption",
+                "side": "sell",
+                "price": 42661,
+                "strength": 1,
+                "at": "2026-12-16T18:25:55.696Z",
+                "description": "Ask absorption candidate: repeated aggressive buying over 1.0s with 0.91 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+              },
+              {
+                "kind": "absorption",
+                "side": "sell",
+                "price": 42659.2,
+                "strength": 1,
+                "at": "2026-12-16T18:25:53.991Z",
+                "description": "Ask absorption candidate: repeated aggressive buying over 1.7s with 0.00 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+              },
+              {
+                "kind": "absorption",
+                "side": "sell",
+                "price": 42656.1,
+                "strength": 1,
+                "at": "2026-12-16T18:25:51.569Z",
+                "description": "Ask absorption candidate: repeated aggressive buying over 0.6s with 0.73 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+              },
+              {
+                "kind": "absorption",
+                "side": "sell",
+                "price": 42659.2,
+                "strength": 1,
+                "at": "2026-12-16T18:25:49.866Z",
+                "description": "Ask absorption candidate: repeated aggressive buying over 0.6s with 0.00 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+              },
+              {
+                "kind": "absorption",
+                "side": "sell",
+                "price": 42661.5,
+                "strength": 0.99,
+                "at": "2026-12-16T18:25:48.936Z",
+                "description": "Ask absorption candidate: repeated aggressive buying over 0.8s with 0.00 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+              },
+              {
+                "kind": "absorption",
+                "side": "sell",
+                "price": 42661.5,
+                "strength": 1,
+                "at": "2026-12-16T18:25:47.978Z",
+                "description": "Ask absorption candidate: repeated aggressive buying over 1.0s with 0.87 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+              },
+              {
+                "kind": "absorption",
+                "side": "sell",
+                "price": 42643,
+                "strength": 1,
+                "at": "2026-12-16T18:25:43.897Z",
+                "description": "Ask absorption candidate: repeated aggressive buying over 0.5s with 0.00 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+              },
+              {
+                "kind": "absorption",
+                "side": "buy",
+                "price": 42645.3,
+                "strength": 1,
+                "at": "2026-12-16T18:25:43.274Z",
+                "description": "Bid absorption candidate: repeated aggressive selling over 0.6s with 0.56 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+              },
+              {
+                "kind": "absorption",
+                "side": "sell",
+                "price": 42645.4,
+                "strength": 1,
+                "at": "2026-12-16T18:25:43.241Z",
+                "description": "Ask absorption candidate: repeated aggressive buying over 1.2s with 0.00 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+              },
+              {
+                "kind": "absorption",
+                "side": "buy",
+                "price": 42645.3,
+                "strength": 1,
+                "at": "2026-12-16T18:25:41.533Z",
+                "description": "Bid absorption candidate: repeated aggressive selling over 1.4s with 0.00 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+              }
+            ]
+          },
+          "Report these alongside the result:\n- These are executed trades, not waiting limit orders. Footprint POC is the most traded price, NOT where liquidity is resting now. Absorption is a trade/price pattern, not proof of resting size. Use orderbook_read for current displayed depth.\n- Both sides here are AGGRESSORS: executed market buys consume resting asks; executed market sells consume resting bids. Neither buyVolume nor sellVolume measures newly added limit orders. buyVolumeShare is a volume percentage; buyTradeShare is a count percentage.\n- Delta is measured from the aggressor tag on each trade, not inferred from whether the bar closed up. It says who crossed the spread, which is not the same as who was right.",
+          "Open this market live in Basis (free, no account): https://www.basischarts.com/terminal?symbol=BTCUSDT&exchange=binance&market=futures&tf=1h&type=volumeFootprint&src=mcp&via=orderflow_read"
+        ]
+      },
+      {
+        "isError": false,
+        "items": [
+          {
+            "evidenceType": "executed_trades",
+            "restingLiquidityAvailable": false,
+            "mechanics": {
+              "buyVolume": "executed taker buys consuming asks",
+              "sellVolume": "executed taker sells consuming bids"
+            },
+            "symbol": "BTCUSDT",
+            "exchange": "binance",
+            "market": "futures",
+            "requestedMinutes": 3,
+            "coveredMinutes": 3,
+            "from": "2026-12-16T18:27:00.118Z",
+            "to": "2026-12-16T18:30:00.000Z",
+            "trades": 5536,
+            "dataAvailable": true,
+            "aggregateRows": 5536,
+            "coverageComplete": true,
+            "capped": false,
+            "coveredSeconds": 179.882,
+            "buyVolume": 389.557,
+            "sellVolume": 354.884,
+            "buyVolumeShare": 52.33,
+            "delta": 34.673,
+            "deltaShare": 4.66,
+            "buyTradeShare": 53,
+            "buyAggregateRowShare": 53,
+            "units": {
+              "volume": "base asset",
+              "notional": "quote currency",
+              "trades": "aggregate records, not individual fills"
+            },
+            "notionalFlow": {
+              "buyQuote": 16635247.7339,
+              "sellQuote": 15154661.1729,
+              "deltaQuote": 1480586.561
+            },
+            "priceProgress": {
+              "first": 42640.5,
+              "last": 42678.4,
+              "changePercent": 0.0889,
+              "vwap": 42703.0603
+            },
+            "flowSegments": [
+              {
+                "from": "2026-12-16T18:27:00.118Z",
+                "to": "2026-12-16T18:28:00.078Z",
+                "aggregateRows": 1223,
+                "buyVolume": 92.422,
+                "sellVolume": 35.687,
+                "delta": 56.735,
+                "priceChangePercent": 0.0992
+              },
+              {
+                "from": "2026-12-16T18:28:00.078Z",
+                "to": "2026-12-16T18:29:00.039Z",
+                "aggregateRows": 1616,
+                "buyVolume": 153.296,
+                "sellVolume": 59.482,
+                "delta": 93.814,
+                "priceChangePercent": 0.1675
+              },
+              {
+                "from": "2026-12-16T18:29:00.039Z",
+                "to": "2026-12-16T18:30:00.000Z",
+                "aggregateRows": 2697,
+                "buyVolume": 143.839,
+                "sellVolume": 259.715,
+                "delta": -115.876,
+                "priceChangePercent": -0.1778
+              }
+            ],
+            "priceRange": {
+              "low": 42622.4,
+              "high": 42764.5
+            },
+            "bucketSize": 10,
+            "pointOfControl": {
+              "price": 42740,
+              "buy": 57.835,
+              "sell": 55.761,
+              "delta": 2.074
+            },
+            "footprint": [
+              {
+                "price": 42760,
+                "buy": 4.278,
+                "sell": 4.128,
+                "delta": 0.15,
+                "trades": 129
+              },
+              {
+                "price": 42750,
+                "buy": 40.207,
+                "sell": 18.013,
+                "delta": 22.194,
+                "trades": 353
+              },
+              {
+                "price": 42740,
+                "buy": 57.835,
+                "sell": 55.761,
+                "delta": 2.074,
+                "trades": 664
+              },
+              {
+                "price": 42730,
+                "buy": 61.624,
+                "sell": 48.661,
+                "delta": 12.963,
+                "trades": 814
+              },
+              {
+                "price": 42720,
+                "buy": 14.03,
+                "sell": 19.648,
+                "delta": -5.618,
+                "trades": 322
+              },
+              {
+                "price": 42710,
+                "buy": 29.437,
+                "sell": 44.008,
+                "delta": -14.571,
+                "trades": 486
+              },
+              {
+                "price": 42700,
+                "buy": 16.35,
+                "sell": 14.149,
+                "delta": 2.201,
+                "trades": 274
+              },
+              {
+                "price": 42690,
+                "buy": 39.981,
+                "sell": 60.27,
+                "delta": -20.289,
+                "trades": 599
+              },
+              {
+                "price": 42680,
+                "buy": 36.296,
+                "sell": 18.983,
+                "delta": 17.313,
+                "trades": 400
+              },
+              {
+                "price": 42670,
+                "buy": 21.884,
+                "sell": 18.358,
+                "delta": 3.526,
+                "trades": 403
+              },
+              {
+                "price": 42660,
+                "buy": 10.854,
+                "sell": 23.879,
+                "delta": -13.025,
+                "trades": 212
+              },
+              {
+                "price": 42650,
+                "buy": 11.737,
+                "sell": 0.119,
+                "delta": 11.618,
+                "trades": 106
+              },
+              {
+                "price": 42640,
+                "buy": 23.768,
+                "sell": 15.237,
+                "delta": 8.531,
+                "trades": 424
+              },
+              {
+                "price": 42630,
+                "buy": 18.725,
+                "sell": 10.8,
+                "delta": 7.925,
+                "trades": 301
+              },
+              {
+                "price": 42620,
+                "buy": 2.551,
+                "sell": 2.87,
+                "delta": -0.319,
+                "trades": 49
+              }
+            ],
+            "levelsShown": 15,
+            "levelsTotal": 15,
+            "signals": [
+              {
+                "kind": "absorption",
+                "side": "sell",
+                "price": 42707.8,
+                "strength": 0.87,
+                "at": "2026-12-16T18:29:57.428Z",
+                "description": "Ask absorption candidate: repeated aggressive buying over 1.4s with 0.44 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+              },
+              {
+                "kind": "absorption",
+                "side": "sell",
+                "price": 42714.9,
+                "strength": 1,
+                "at": "2026-12-16T18:29:55.421Z",
+                "description": "Ask absorption candidate: repeated aggressive buying over 1.2s with 0.00 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+              },
+              {
+                "kind": "absorption",
+                "side": "sell",
+                "price": 42702.3,
+                "strength": 1,
+                "at": "2026-12-16T18:29:49.982Z",
+                "description": "Ask absorption candidate: repeated aggressive buying over 1.3s with 0.70 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+              },
+              {
+                "kind": "absorption",
+                "side": "sell",
+                "price": 42732.1,
+                "strength": 1,
+                "at": "2026-12-16T18:29:45.468Z",
+                "description": "Ask absorption candidate: repeated aggressive buying over 1.4s with 0.00 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+              },
+              {
+                "kind": "absorption",
+                "side": "sell",
+                "price": 42744.4,
+                "strength": 1,
+                "at": "2026-12-16T18:29:39.949Z",
+                "description": "Ask absorption candidate: repeated aggressive buying over 1.7s with 0.00 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+              },
+              {
+                "kind": "absorption",
+                "side": "buy",
+                "price": 42740.5,
+                "strength": 1,
+                "at": "2026-12-16T18:29:33.817Z",
+                "description": "Bid absorption candidate: repeated aggressive selling over 1.4s with 0.00 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+              },
+              {
+                "kind": "absorption",
+                "side": "sell",
+                "price": 42740.6,
+                "strength": 1,
+                "at": "2026-12-16T18:29:33.945Z",
+                "description": "Ask absorption candidate: repeated aggressive buying over 1.9s with 0.00 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+              },
+              {
+                "kind": "absorption",
+                "side": "sell",
+                "price": 42740.6,
+                "strength": 1,
+                "at": "2026-12-16T18:29:31.927Z",
+                "description": "Ask absorption candidate: repeated aggressive buying over 0.9s with 0.00 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+              },
+              {
+                "kind": "absorption",
+                "side": "buy",
+                "price": 42737,
+                "strength": 1,
+                "at": "2026-12-16T18:29:27.870Z",
+                "description": "Bid absorption candidate: repeated aggressive selling over 1.7s with 0.00 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+              },
+              {
+                "kind": "absorption",
+                "side": "sell",
+                "price": 42724.8,
+                "strength": 1,
+                "at": "2026-12-16T18:29:22.789Z",
+                "description": "Ask absorption candidate: repeated aggressive buying over 0.7s with 0.00 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+              },
+              {
+                "kind": "absorption",
+                "side": "sell",
+                "price": 42724.8,
+                "strength": 1,
+                "at": "2026-12-16T18:29:21.941Z",
+                "description": "Ask absorption candidate: repeated aggressive buying over 0.7s with 0.19 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+              }
+            ]
+          },
+          "Report these alongside the result:\n- These are executed trades, not waiting limit orders. Footprint POC is the most traded price, NOT where liquidity is resting now. Absorption is a trade/price pattern, not proof of resting size. Use orderbook_read for current displayed depth.\n- Both sides here are AGGRESSORS: executed market buys consume resting asks; executed market sells consume resting bids. Neither buyVolume nor sellVolume measures newly added limit orders. buyVolumeShare is a volume percentage; buyTradeShare is a count percentage.\n- Delta is measured from the aggressor tag on each trade, not inferred from whether the bar closed up. It says who crossed the spread, which is not the same as who was right.",
+          "Open this market live in Basis (free, no account): https://www.basischarts.com/terminal?symbol=BTCUSDT&exchange=binance&market=futures&tf=1h&type=volumeFootprint&src=mcp&via=orderflow_read"
+        ]
+      }
+    ],
+    "binance_kline": {
+      "open_ms": 1797444900000,
+      "open_s": 1797444900,
+      "close_ms": 1797445799999,
+      "o": 42619.0,
+      "h": 42764.5,
+      "l": 42488.8,
+      "c": 42678.4,
+      "v": 5252.189,
+      "qv": 223769403.9454,
+      "trades": 96819,
+      "tb_base": 2432.305,
+      "tb_quote": 103672612.3996,
+      "ts_base": 2819.8840000000005
+    }
+  },
+  "truncated_eth": {
+    "isError": false,
+    "items": [
+      {
+        "evidenceType": "executed_trades",
+        "restingLiquidityAvailable": false,
+        "mechanics": {
+          "buyVolume": "executed taker buys consuming asks",
+          "sellVolume": "executed taker sells consuming bids"
+        },
+        "symbol": "ETHUSDT",
+        "exchange": "binance",
+        "market": "futures",
+        "requestedMinutes": 15,
+        "coveredMinutes": 15,
+        "candle": {
+          "timeframe": "15m",
+          "open": "2026-12-16T18:15:00.000Z",
+          "close": "2026-12-16T18:30:00.000Z",
+          "complete": true
+        },
+        "from": "2026-12-16T18:15:00.315Z",
+        "to": "2026-12-16T18:30:00.000Z",
+        "trades": 13170,
+        "dataAvailable": true,
+        "aggregateRows": 13170,
+        "coverageComplete": true,
+        "capped": false,
+        "coveredSeconds": 899.685,
+        "buyVolume": 25699.868,
+        "sellVolume": 21854.834,
+        "buyVolumeShare": 54.04,
+        "delta": 3845.034,
+        "deltaShare": 8.09,
+        "buyTradeShare": 53.7,
+        "buyAggregateRowShare": 53.7,
+        "units": {
+          "volume": "base asset",
+          "notional": "quote currency",
+          "trades": "aggregate records, not individual fills"
+        },
+        "notionalFlow": {
+          "buyQuote": 33884078.7684,
+          "sellQuote": 28808751.1805,
+          "deltaQuote": 5075327.5879
+        },
+        "priceProgress": {
+          "first": 1315.86,
+          "last": 1320.76,
+          "changePercent": 0.3724,
+          "vwap": 1318.3308
+        },
+        "flowSegments": [
+          {
+            "from": "2026-12-16T18:15:00.315Z",
+            "to": "2026-12-16T18:20:00.210Z",
+            "aggregateRows": 4634,
+            "buyVolume": 7703.25,
+            "sellVolume": 7700.234,
+            "delta": 3.016,
+            "priceChangePercent": 0.0426
+          },
+          {
+            "from": "2026-12-16T18:20:00.210Z",
+            "to": "2026-12-16T18:25:00.105Z",
+            "aggregateRows": 5096,
+            "buyVolume": 9531.388,
+            "sellVolume": 7777.743,
+            "delta": 1753.645,
+            "priceChangePercent": 0.161
+          },
+          {
+            "from": "2026-12-16T18:25:00.105Z",
+            "to": "2026-12-16T18:30:00.000Z",
+            "aggregateRows": 3440,
+            "buyVolume": 8465.23,
+            "sellVolume": 6376.857,
+            "delta": 2088.373,
+            "priceChangePercent": 0.1676
+          }
+        ],
+        "priceRange": {
+          "low": 1313.78,
+          "high": 1323.08
+        },
+        "bucketSize": 0.5,
+        "pointOfControl": {
+          "price": 1319,
+          "buy": 4000.328,
+          "sell": 3125.276,
+          "delta": 875.052
+        },
+        "footprint": [
+          {
+            "price": 1320,
+            "buy": 2030.4,
+            "sell": 1781.061,
+            "delta": 249.339,
+            "trades": 1119
+          },
+          {
+            "price": 1319.5,
+            "buy": 1549.791,
+            "sell": 1648.657,
+            "delta": -98.866,
+            "trades": 976
+          },
+          {
+            "price": 1319,
+            "buy": 4000.328,
+            "sell": 3125.276,
+            "delta": 875.052,
+            "trades": 1827
+          },
+          {
+            "price": 1315.5,
+            "buy": 2206.416,
+            "sell": 1820.421,
+            "delta": 385.995,
+            "trades": 1090
+          },
+          {
+            "price": 1315,
+            "buy": 2550.132,
+            "sell": 2731.851,
+            "delta": -181.719,
+            "trades": 1586
+          }
+        ],
+        "levelsShown": 5,
+        "levelsTotal": 19,
+        "signals": [
+          {
+            "kind": "absorption",
+            "side": "sell",
+            "price": 1322.48,
+            "strength": 1,
+            "at": "2026-12-16T18:28:45.925Z",
+            "description": "Ask absorption candidate: repeated aggressive buying over 0.9s with 0.08 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+          },
+          {
+            "kind": "absorption",
+            "side": "sell",
+            "price": 1321.99,
+            "strength": 1,
+            "at": "2026-12-16T18:28:41.190Z",
+            "description": "Ask absorption candidate: repeated aggressive buying over 1.1s with 0.91 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+          },
+          {
+            "kind": "absorption",
+            "side": "sell",
+            "price": 1322.24,
+            "strength": 0.8,
+            "at": "2026-12-16T18:28:39.498Z",
+            "description": "Ask absorption candidate: repeated aggressive buying over 0.6s with 0.68 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+          },
+          {
+            "kind": "absorption",
+            "side": "sell",
+            "price": 1322.23,
+            "strength": 1,
+            "at": "2026-12-16T18:28:39.498Z",
+            "description": "Ask absorption candidate: repeated aggressive buying over 0.6s with 0.76 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+          },
+          {
+            "kind": "absorption",
+            "side": "sell",
+            "price": 1322.21,
+            "strength": 0.98,
+            "at": "2026-12-16T18:28:39.498Z",
+            "description": "Ask absorption candidate: repeated aggressive buying over 0.6s with 0.91 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+          },
+          {
+            "kind": "absorption",
+            "side": "sell",
+            "price": 1321.31,
+            "strength": 1,
+            "at": "2026-12-16T18:28:32.663Z",
+            "description": "Ask absorption candidate: repeated aggressive buying over 0.5s with 0.98 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+          },
+          {
+            "kind": "absorption",
+            "side": "buy",
+            "price": 1321.36,
+            "strength": 1,
+            "at": "2026-12-16T18:28:29.880Z",
+            "description": "Bid absorption candidate: repeated aggressive selling over 1.5s with 0.45 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+          },
+          {
+            "kind": "absorption",
+            "side": "sell",
+            "price": 1321.3,
+            "strength": 1,
+            "at": "2026-12-16T18:28:19.926Z",
+            "description": "Ask absorption candidate: repeated aggressive buying over 1.7s with 0.68 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+          },
+          {
+            "kind": "absorption",
+            "side": "sell",
+            "price": 1321.51,
+            "strength": 0.98,
+            "at": "2026-12-16T18:28:09.639Z",
+            "description": "Ask absorption candidate: repeated aggressive buying over 1.0s with 0.30 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+          },
+          {
+            "kind": "absorption",
+            "side": "sell",
+            "price": 1321.59,
+            "strength": 1,
+            "at": "2026-12-16T18:28:07.884Z",
+            "description": "Ask absorption candidate: repeated aggressive buying over 1.4s with 0.00 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+          },
+          {
+            "kind": "absorption",
+            "side": "sell",
+            "price": 1321.27,
+            "strength": 1,
+            "at": "2026-12-16T18:28:03.688Z",
+            "description": "Ask absorption candidate: repeated aggressive buying over 1.5s with 0.61 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+          },
+          {
+            "kind": "absorption",
+            "side": "buy",
+            "price": 1321.34,
+            "strength": 1,
+            "at": "2026-12-16T18:28:01.335Z",
+            "description": "Bid absorption candidate: repeated aggressive selling over 0.9s with 0.61 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+          }
+        ]
+      },
+      "Report these alongside the result:\n- These are executed trades, not waiting limit orders. Footprint POC is the most traded price, NOT where liquidity is resting now. Absorption is a trade/price pattern, not proof of resting size. Use orderbook_read for current displayed depth.\n- Both sides here are AGGRESSORS: executed market buys consume resting asks; executed market sells consume resting bids. Neither buyVolume nor sellVolume measures newly added limit orders. buyVolumeShare is a volume percentage; buyTradeShare is a count percentage.\n- Delta is measured from the aggressor tag on each trade, not inferred from whether the bar closed up. It says who crossed the spread, which is not the same as who was right.",
+      "Open this market live in Basis (free, no account): https://www.basischarts.com/terminal?symbol=ETHUSDT&exchange=binance&market=futures&tf=15m&type=volumeFootprint&src=mcp&via=orderflow_read"
+    ]
+  },
+  "capped_btc": {
+    "isError": false,
+    "items": [
+      {
+        "evidenceType": "executed_trades",
+        "restingLiquidityAvailable": false,
+        "mechanics": {
+          "buyVolume": "executed taker buys consuming asks",
+          "sellVolume": "executed taker sells consuming bids"
+        },
+        "symbol": "BTCUSDT",
+        "exchange": "binance",
+        "market": "futures",
+        "requestedMinutes": 15,
+        "coveredMinutes": 6,
+        "candle": {
+          "timeframe": "15m",
+          "open": "2026-12-16T18:15:00.000Z",
+          "close": "2026-12-16T18:30:00.000Z",
+          "complete": true
+        },
+        "from": "2026-12-16T18:15:00.057Z",
+        "to": "2026-12-16T18:21:17.788Z",
+        "trades": 20000,
+        "dataAvailable": true,
+        "aggregateRows": 20000,
+        "coverageComplete": false,
+        "capped": true,
+        "coveredSeconds": 377.731,
+        "suggestedRetry": {
+          "minutes": 5,
+          "endTime": 1797445800000,
+          "reason": "Request a smaller recent window; its figures describe only that new window, never the original full window."
+        },
+        "buyVolume": 1439.675,
+        "sellVolume": 2023.689,
+        "buyVolumeShare": 41.57,
+        "delta": -584.014,
+        "deltaShare": -16.86,
+        "buyTradeShare": 51.3,
+        "buyAggregateRowShare": 51.3,
+        "units": {
+          "volume": "base asset",
+          "notional": "quote currency",
+          "trades": "aggregate records, not individual fills"
+        },
+        "notionalFlow": {
+          "buyQuote": 61302249.3835,
+          "sellQuote": 86113191.2084,
+          "deltaQuote": -24810941.8249
+        },
+        "priceProgress": {
+          "first": 42619,
+          "last": 42687.7,
+          "changePercent": 0.1612,
+          "vwap": 42564.2354
+        },
+        "flowSegments": [
+          {
+            "from": "2026-12-16T18:15:00.057Z",
+            "to": "2026-12-16T18:17:05.967Z",
+            "aggregateRows": 4690,
+            "buyVolume": 293.293,
+            "sellVolume": 422.605,
+            "delta": -129.312,
+            "priceChangePercent": -0.1105
+          },
+          {
+            "from": "2026-12-16T18:17:05.967Z",
+            "to": "2026-12-16T18:19:11.877Z",
+            "aggregateRows": 8388,
+            "buyVolume": 613.146,
+            "sellVolume": 1207.475,
+            "delta": -594.329,
+            "priceChangePercent": -0.042
+          },
+          {
+            "from": "2026-12-16T18:19:11.877Z",
+            "to": "2026-12-16T18:21:17.788Z",
+            "aggregateRows": 6922,
+            "buyVolume": 533.236,
+            "sellVolume": 393.609,
+            "delta": 139.627,
+            "priceChangePercent": 0.3142
+          }
+        ],
+        "priceRange": {
+          "low": 42488.8,
+          "high": 42701.5
+        },
+        "bucketSize": 10,
+        "pointOfControl": {
+          "price": 42490,
+          "buy": 24.15,
+          "sell": 400.805,
+          "delta": -376.655
+        },
+        "footprint": [
+          {
+            "price": 42700,
+            "buy": 10.461,
+            "sell": 4.985,
+            "delta": 5.476,
+            "trades": 128
+          },
+          {
+            "price": 42690,
+            "buy": 33.544,
+            "sell": 12.637,
+            "delta": 20.907,
+            "trades": 327
+          },
+          {
+            "price": 42680,
+            "buy": 33.802,
+            "sell": 34.845,
+            "delta": -1.043,
+            "trades": 369
+          },
+          {
+            "price": 42670,
+            "buy": 12.984,
+            "sell": 6.642,
+            "delta": 6.342,
+            "trades": 217
+          },
+          {
+            "price": 42660,
+            "buy": 8.802,
+            "sell": 0.066,
+            "delta": 8.736,
+            "trades": 75
+          },
+          {
+            "price": 42650,
+            "buy": 35.907,
+            "sell": 26.61,
+            "delta": 9.297,
+            "trades": 473
+          },
+          {
+            "price": 42640,
+            "buy": 21.624,
+            "sell": 22.72,
+            "delta": -1.096,
+            "trades": 369
+          },
+          {
+            "price": 42630,
+            "buy": 80.649,
+            "sell": 26.721,
+            "delta": 53.928,
+            "trades": 705
+          },
+          {
+            "price": 42620,
+            "buy": 72.577,
+            "sell": 42.646,
+            "delta": 29.931,
+            "trades": 1023
+          },
+          {
+            "price": 42610,
+            "buy": 65.306,
+            "sell": 65.586,
+            "delta": -0.28,
+            "trades": 1504
+          },
+          {
+            "price": 42600,
+            "buy": 107.727,
+            "sell": 152.572,
+            "delta": -44.845,
+            "trades": 1765
+          },
+          {
+            "price": 42590,
+            "buy": 204.372,
+            "sell": 197.902,
+            "delta": 6.47,
+            "trades": 2454
+          },
+          {
+            "price": 42580,
+            "buy": 137.52,
+            "sell": 170.594,
+            "delta": -33.074,
+            "trades": 2289
+          },
+          {
+            "price": 42570,
+            "buy": 121.833,
+            "sell": 186.231,
+            "delta": -64.398,
+            "trades": 1602
+          },
+          {
+            "price": 42560,
+            "buy": 83.482,
+            "sell": 57.857,
+            "delta": 25.625,
+            "trades": 1130
+          },
+          {
+            "price": 42550,
+            "buy": 48.648,
+            "sell": 75.127,
+            "delta": -26.479,
+            "trades": 745
+          },
+          {
+            "price": 42540,
+            "buy": 80.587,
+            "sell": 106.9,
+            "delta": -26.313,
+            "trades": 791
+          },
+          {
+            "price": 42530,
+            "buy": 57.632,
+            "sell": 122.407,
+            "delta": -64.775,
+            "trades": 1070
+          },
+          {
+            "price": 42520,
+            "buy": 95.433,
+            "sell": 72.317,
+            "delta": 23.116,
+            "trades": 1011
+          },
+          {
+            "price": 42510,
+            "buy": 50.787,
+            "sell": 77.185,
+            "delta": -26.398,
+            "trades": 634
+          },
+          {
+            "price": 42500,
+            "buy": 51.848,
+            "sell": 160.334,
+            "delta": -108.486,
+            "trades": 869
+          },
+          {
+            "price": 42490,
+            "buy": 24.15,
+            "sell": 400.805,
+            "delta": -376.655,
+            "trades": 450
+          }
+        ],
+        "levelsShown": 22,
+        "levelsTotal": 22,
+        "signals": [
+          {
+            "kind": "absorption",
+            "side": "sell",
+            "price": 42668.7,
+            "strength": 1,
+            "at": "2026-12-16T18:21:07.508Z",
+            "description": "Ask absorption candidate: repeated aggressive buying over 0.6s with 0.21 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+          },
+          {
+            "kind": "absorption",
+            "side": "buy",
+            "price": 42654.9,
+            "strength": 1,
+            "at": "2026-12-16T18:21:05.451Z",
+            "description": "Bid absorption candidate: repeated aggressive selling over 0.9s with 0.52 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+          },
+          {
+            "kind": "absorption",
+            "side": "buy",
+            "price": 42652.9,
+            "strength": 1,
+            "at": "2026-12-16T18:21:03.259Z",
+            "description": "Bid absorption candidate: repeated aggressive selling over 0.8s with 0.35 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+          },
+          {
+            "kind": "absorption",
+            "side": "sell",
+            "price": 42651.5,
+            "strength": 1,
+            "at": "2026-12-16T18:21:03.960Z",
+            "description": "Ask absorption candidate: repeated aggressive buying over 1.8s with 0.66 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+          },
+          {
+            "kind": "absorption",
+            "side": "buy",
+            "price": 42651.4,
+            "strength": 1,
+            "at": "2026-12-16T18:21:03.771Z",
+            "description": "Bid absorption candidate: repeated aggressive selling over 1.7s with 0.07 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+          },
+          {
+            "kind": "absorption",
+            "side": "sell",
+            "price": 42648.6,
+            "strength": 1,
+            "at": "2026-12-16T18:21:00.984Z",
+            "description": "Ask absorption candidate: repeated aggressive buying over 0.8s with 0.45 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+          },
+          {
+            "kind": "absorption",
+            "side": "sell",
+            "price": 42647.4,
+            "strength": 1,
+            "at": "2026-12-16T18:21:00.564Z",
+            "description": "Ask absorption candidate: repeated aggressive buying over 0.5s with 0.73 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+          },
+          {
+            "kind": "absorption",
+            "side": "sell",
+            "price": 42651.5,
+            "strength": 1,
+            "at": "2026-12-16T18:20:57.929Z",
+            "description": "Ask absorption candidate: repeated aggressive buying over 1.2s with 0.00 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+          },
+          {
+            "kind": "absorption",
+            "side": "buy",
+            "price": 42651.4,
+            "strength": 1,
+            "at": "2026-12-16T18:20:57.960Z",
+            "description": "Bid absorption candidate: repeated aggressive selling over 1.2s with 0.68 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+          },
+          {
+            "kind": "absorption",
+            "side": "sell",
+            "price": 42647.2,
+            "strength": 0.92,
+            "at": "2026-12-16T18:20:55.825Z",
+            "description": "Ask absorption candidate: repeated aggressive buying over 0.5s with 0.23 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+          },
+          {
+            "kind": "absorption",
+            "side": "sell",
+            "price": 42648.3,
+            "strength": 1,
+            "at": "2026-12-16T18:20:55.207Z",
+            "description": "Ask absorption candidate: repeated aggressive buying over 1.2s with 0.00 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+          },
+          {
+            "kind": "absorption",
+            "side": "sell",
+            "price": 42622.3,
+            "strength": 1,
+            "at": "2026-12-16T18:20:49.952Z",
+            "description": "Ask absorption candidate: repeated aggressive buying over 1.7s with 0.00 bps maximum forward progress. Tape inference, not proof of a hidden order or reversal."
+          }
+        ]
+      },
+      "Report these alongside the result:\n- These figures cover 6 of the 15 minutes asked for, so every one of them is computed over part of the window. A partial delta is not a smaller answer than a full one \u2014 it is a different number. Say the window you were given, not the one you requested.\n- The read stopped at 20,000 trades, which is the per-call ceiling. The window is busier than one call can cover.\n- These are executed trades, not waiting limit orders. Footprint POC is the most traded price, NOT where liquidity is resting now. Absorption is a trade/price pattern, not proof of resting size. Use orderbook_read for current displayed depth.\n- Both sides here are AGGRESSORS: executed market buys consume resting asks; executed market sells consume resting bids. Neither buyVolume nor sellVolume measures newly added limit orders. buyVolumeShare is a volume percentage; buyTradeShare is a count percentage.\n- Delta is measured from the aggressor tag on each trade, not inferred from whether the bar closed up. It says who crossed the spread, which is not the same as who was right.",
+      "Open this market live in Basis (free, no account): https://www.basischarts.com/terminal?symbol=BTCUSDT&exchange=binance&market=futures&tf=15m&type=volumeFootprint&src=mcp&via=orderflow_read"
+    ]
+  }
+}
