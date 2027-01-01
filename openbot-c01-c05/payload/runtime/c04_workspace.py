@@ -465,7 +465,8 @@ class C04Workspace:
     def capabilities(self):
         return {'mode':('live_and_frozen' if (self.native_client is not None or self.collector_v4_path is not None) else 'offline_draft_only'),
                 'decision_ms':self.decision_ms,'initial_decision_ms':self.initial_decision_ms,'effective_decision_ms':self.effective_decision_ms,'anchor_cutoff_ms':self.anchor_cutoff_ms,'clock_mode':self.clock_mode,'source_run_id':self.context['source_run_id'],'require_two_book':self.require_two_book,'release_version':self.release_version,
-                'methods':['capabilities','context','candidate','report','evidence_status','artifact','artifact_unqualified','geometry','carry','settlements','friction','adjusted','evaluate_scenarios_batch','bps_to_pct','pct_to_bps','count_claim','watermark','frozen_measures','frozen_measures_batch','frozen_microstructure','frozen_bars','frozen_chart','handoff_freshness','build_c1_packet','record_c2_adjudication','validate_draft','live_price_and_bars','live_positioning','live_l2_depth','live_v4_cards','live_v4_primitives'],
+                'methods':['capabilities','context','candidate','report','evidence_status','artifact','artifact_unqualified','geometry','carry','settlements','friction','adjusted','evaluate_scenarios_batch','bps_to_pct','pct_to_bps','count_claim','watermark','frozen_measures','frozen_measures_batch','frozen_microstructure','frozen_bars','frozen_chart','handoff_freshness','build_c1_packet','record_c2_adjudication','validate_draft','live_price_and_bars','live_positioning','live_l2_depth','live_v4_cards','live_v4_primitives'] + (['frozen_structure'] if getattr(self, 'structural_index_enabled', True) else []),
+                'structural_index_enabled':getattr(self, 'structural_index_enabled', True),
                 'exact_artifacts_available':self.reader is not None,'permitted_handle_count':len(self.permitted_handles),
                 'frozen_bars_available':self.snapshot is not None,'local_render_available':self.snapshot is not None and self.chart_dir is not None,
                 'live_native_enabled':self.native_client is not None,'live_v4_enabled':self.collector_v4_path is not None,
@@ -504,7 +505,16 @@ class C04Workspace:
         if method=='candidate':
             require('opportunity_id')
             if sha256(_case_path(self.case_root,'c03_handover.json'))!=self.context['handover_sha256']:raise ValueError('bound handover changed')
-            return candidate(self.case_root,a['opportunity_id'])
+            result = candidate(self.case_root,a['opportunity_id'])
+            if self.snapshot is not None and getattr(self, 'structural_index_enabled', True):
+                import structural_evidence as se
+                symbol = result['item']['symbol']
+                if re.fullmatch(r'[A-Z0-9]{2,30}', symbol):
+                    structure = self.snapshot.structure(symbol, decision_ms=self.decision_ms)
+                    if structure.get('lanes'):
+                        result['structural_context'] = se.compact_symbol_structural_packet(
+                            {'symbols': {symbol: structure['lanes']}, 'cutoff_ms': self.snapshot.cutoff}, symbol)
+            return result
         if method=='report':
             require('name');name=a['name'];meta=self.context['reports'].get(name,{})
             if not meta.get('available') or sha256(_case_path(self.case_root,name))!=meta['sha256']:raise ValueError('bound report unavailable or changed')
@@ -528,6 +538,8 @@ class C04Workspace:
             for sc in (scenarios or []):
                 if isinstance(sc, dict) and sc.get('symbol') and self.snapshot is not None:
                     sc_copy = dict(sc)
+                    if sc_copy.get('expiry_ms') is not None and sc_copy.get('pending_closed_bars') is not None:
+                        sc_copy['decision_ms'] = self.decision_ms
                     if sc_copy.get('tick_size') is None and sc_copy.get('lot_size') is None and sc_copy.get('min_notional_usd') is None:
                         flt = self.snapshot.symbol_filters(sc_copy['symbol'])
                         sc_copy['tick_size'] = flt['tick_size']
@@ -572,9 +584,11 @@ class C04Workspace:
                 require('symbol','lane','bars')
                 return {'run_id':self.snapshot.run_id,'cutoff_ms':self.snapshot.cutoff,'snapshot_sha256':self.snapshot.digest,'rows':self.snapshot.bars(a['symbol'],a['lane'],a['bars'])}
             if method=='frozen_structure':
+                if not getattr(self, 'structural_index_enabled', True):
+                    return {'status':'disabled','reason':'structural_index_enabled is false'}
                 if 'symbol' not in a or not set(a)<={'symbol','lane','on_demand'}:
                     raise ValueError("expected arguments ('symbol',) and optional 'lane', 'on_demand'")
-                return self.snapshot.structure(a['symbol'],a.get('lane'),on_demand=a.get('on_demand'))
+                return self.snapshot.structure(a['symbol'],a.get('lane'),on_demand=a.get('on_demand'), decision_ms=self.decision_ms)
             if not {'symbol','lane','bars'}<=set(a) or not set(a)<={'symbol','lane','bars','include_oi','include_approx_overlays','enhanced','profile_handle','flow_handle'}:
                 raise ValueError("expected arguments ('symbol', 'lane', 'bars') and optional 'include_oi', 'include_approx_overlays', 'enhanced', 'profile_handle', 'flow_handle'")
             if self.chart_dir is None:raise ValueError('chart destination unavailable')
@@ -594,19 +608,29 @@ class C04Workspace:
                 if self.reader is None:
                     raise ValueError('evidence reader unavailable')
                 meta = self.reader.inspect(hid)
-                prov = meta.get('provenance') or {}
+                if meta.get('status') == 'unresolved':
+                    raise ValueError(f'{expected_lane}_handle unresolved')
+                # EvidenceReader returns the checked ResultStore envelope, not raw rows;
+                # lane/end are nested under provenance.arguments in real C03 artifacts.
+                envelope = self.reader.artifact_unqualified(hid).get('data')
+                if not isinstance(envelope, dict):
+                    raise ValueError(f'{expected_lane}_handle payload malformed')
+                prov = envelope.get('provenance') or {}
+                args = prov.get('arguments') or {}
                 if prov.get('tool') != 'collector_cards':
                     raise ValueError(f'{expected_lane}_handle must reference a collector_cards artifact')
-                if prov.get('lane') != expected_lane:
-                    raise ValueError(f'{expected_lane}_handle lane mismatch: got {prov.get("lane")!r}')
+                if args.get('lane') != expected_lane:
+                    raise ValueError(f'{expected_lane}_handle lane mismatch: got {args.get("lane")!r}')
                 cutoff_ms = self.snapshot.cutoff
-                if type(prov.get('end_ms')) is int and prov['end_ms'] > cutoff_ms:
-                    raise ValueError(f'{expected_lane}_handle end_ms ({prov["end_ms"]}) exceeds frozen cutoff ({cutoff_ms})')
-                if type(meta.get('observed_ms')) is int and meta['observed_ms'] > cutoff_ms:
-                    raise ValueError(f'{expected_lane}_handle observed_ms ({meta["observed_ms"]}) exceeds frozen cutoff ({cutoff_ms})')
-                if type(meta.get('available_ms')) is int and meta['available_ms'] > cutoff_ms:
-                    raise ValueError(f'{expected_lane}_handle available_ms ({meta["available_ms"]}) exceeds frozen cutoff ({cutoff_ms})')
-                rows = self.reader.artifact_unqualified(hid).get('data') or []
+                if prov.get('cutoff_ms') != cutoff_ms or type(args.get('end_ms')) is not int or args['end_ms'] > cutoff_ms:
+                    raise ValueError(f'{expected_lane}_handle end_ms or source cutoff exceeds frozen cutoff or is unbound')
+                # Artifact creation/retrieval may follow the market cutoff; the *source card*
+                # still must have been observable at cutoff and artifact available by C04 decision.
+                decision = getattr(self, 'decision_ms', getattr(self.reader, 'decision_ms', cutoff_ms))
+                for field in ('observed_ms', 'available_ms'):
+                    if type(meta.get(field)) is int and meta[field] > decision:
+                        raise ValueError(f'{expected_lane}_handle artifact {field} exceeds decision')
+                rows = envelope.get('rows')
                 if not isinstance(rows, list):
                     raise ValueError(f'{expected_lane}_handle payload malformed')
                 card = next((r for r in rows if isinstance(r, dict) and r.get('symbol') == a['symbol']), None)
@@ -625,13 +649,38 @@ class C04Workspace:
                 if expected_lane == 'profile' and card.get('levels') and card.get('profile_available'):
                     card = {**card, 'profile': {**(card.get('profile') or {}), 'levels': card['levels']}}
                 return card
-            if a.get('profile_handle') is not None:
-                profile_card = _resolve_frozen_v4_card(a['profile_handle'], 'profile')
-            if a.get('flow_handle') is not None:
-                flow_card = _resolve_frozen_v4_card(a['flow_handle'], 'flow')
-                if isinstance(flow_card.get('cvd'), list) and flow_card['cvd']:
-                    cvd_series = flow_card['cvd']
+            chosen = {}
+            for kind in ('profile', 'flow'):
+                handle = a.get(kind + '_handle')
+                if handle is not None:
+                    chosen[kind] = (handle, _resolve_frozen_v4_card(handle, kind))
+                    continue
+                if not a.get('enhanced') or self.reader is None:
+                    continue
+                refs = set()
+                for item in getattr(self, 'context', {}).get('candidates', []):
+                    if item.get('symbol') == a['symbol']:
+                        refs.update(item.get('evidence_handles') or [])
+                        refs.update(item.get('supporting_handles') or [])
+                # Only inherited permitted registry entries of the correct source type.
+                for h in sorted(refs & self.permitted_handles):
+                    if (getattr(self.reader, 'registry', {}).get(h) or {}).get('source_type') != 'collector_cards':
+                        continue
+                    try:
+                        card = _resolve_frozen_v4_card(h, kind)
+                    except (ValueError, KeyError, OSError, TypeError):
+                        continue
+                    if kind == 'profile' and not card.get('levels'):
+                        continue
+                    old = chosen.get(kind)
+                    if old is None or card.get('observation_end_ms', 0) > old[1].get('observation_end_ms', 0):
+                        chosen[kind] = (h, card)
+            profile_card = chosen.get('profile', (None, None))[1]
+            flow_card = chosen.get('flow', (None, None))[1]
+            if flow_card and isinstance(flow_card.get('cvd'), list):
+                cvd_series = flow_card['cvd']
             result=self.snapshot.chart(a['symbol'],a['lane'],output,a['bars'],include_oi=a.get('include_oi',True),include_approx_overlays=a.get('include_approx_overlays',True),enhanced=a.get('enhanced',False),profile_card=profile_card,flow_card=flow_card,cvd_series=cvd_series)
+            result['frozen_v4_handles'] = {kind: pair[0] for kind, pair in chosen.items()}
             store_chart_receipt(self.chart_dir,result)
             if result.get('sidecar_path'):
                 store_microstructure_receipt(self.chart_dir,result)

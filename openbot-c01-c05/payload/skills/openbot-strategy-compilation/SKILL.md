@@ -16,8 +16,9 @@ Compile authoritative C04 opportunities (`c05_wp2_handover.json`, stable `bundle
 - **Capacity & Risk Caps:** Check each proposal against `remaining_portfolio_risk_usd`, `cluster_risk`, conflict groups, and competing exposures without double-counting. If modeled loss exceeds `$1,000` portfolio / `$500` cluster caps, withhold preparation; consider a smaller supported size only with matching depth and recomputed costs (never edit a fixed source book amount downstream). Keep a watch only for a plausible, revisitable change.
 - **Cross-run reconciliation:** Open simulated positions are **always** preserved. Distinct-timeframe compatible theses may coexist (`carryover_plan_id` / `retain_plan_ids` to preserve; `supersedes_plan_id` to replace). Same-thesis replacements, conflicting `conflict_group`s, and `suspend`/`reject` dispositions supersede prior pre-entry plans and cancel obsolete consultations.
 
-## 2. Authorized Live Investigation (Basis Retired)
-- C05 may inspect current **Collector V4** (`collector_v4.sqlite3`, WAL, `0 MB` network) and **native Binance** evidence when authorized and justified, attaching handle pointers in `live_evidence_handles`. In JSON-only Tier 3, use the bound packet and request missing declared metric IDs via `request_evidence` (no independent network calls). **Basis is permanently retired.**
+## 2. Authorized Live Investigation
+Basis is permanently retired; preserve the existing disabled lock.
+- C05 may inspect current **Collector V4** (`collector_v4.sqlite3`, WAL, `0 MB` network) and **native Binance** evidence when authorized and justified, attaching handle pointers in `live_evidence_handles`. In JSON-only Tier 3, use the bound packet and request missing declared metric IDs via `request_evidence` (no independent network calls).
 
 ## 3. Executable Capability & Parameter Reference (No Mandatory Indicators)
 Use **only** thesis-relevant capabilities (no forced indicators or universal thresholds):

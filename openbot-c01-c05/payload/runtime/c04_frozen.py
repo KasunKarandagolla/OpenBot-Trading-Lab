@@ -248,16 +248,17 @@ class FrozenSnapshot:
         }
         self._cache_put(_key,result);return result
 
-    def structure(self, symbol, lane=None, *, on_demand=None):
+    def structure(self, symbol, lane=None, *, on_demand=None, decision_ms=None):
         """Read snapshot-bound causal structural evidence for a symbol (never mutable market cache)."""
         import structural_evidence as _se
         if not isinstance(symbol, str) or not re.fullmatch(r'[A-Z0-9]{2,30}', symbol):
             raise ValueError('invalid symbol')
         if lane is not None and lane not in ('1d', '4h', '1h', '15m'):
             raise ValueError('invalid lane')
-        row = self.db.execute("SELECT payload_json FROM kv_evidence WHERE kind='external' AND key='c01_structural_index'").fetchone()
+        row = self.db.execute("SELECT payload_json FROM kv_evidence WHERE kind='external' AND key=?", ('c01_structural_symbol:' + symbol,)).fetchone()
         source_mode = 'snapshot_structural_index'
-        s_data = None
+        s_data = json.loads(row[0]).get('data') if row else None
+        row = None if s_data is not None else self.db.execute("SELECT payload_json FROM kv_evidence WHERE kind='external' AND key='c01_structural_index'").fetchone()
         if row:
             obj = json.loads(row[0])
             idx = obj.get('data') if isinstance(obj, dict) and 'data' in obj else obj
@@ -272,10 +273,25 @@ class FrozenSnapshot:
                 try:
                     b_rows = self.bars(symbol, ln, 240, max_limit=288)
                     s_data[ln] = _se.compute_symbol_lane_structure(
-                        b_rows, symbol=symbol, lane=ln, cutoff_ms=self.cutoff, input_available_ms=self.cutoff
+                        b_rows, symbol=symbol, lane=ln, cutoff_ms=self.cutoff, input_available_ms=None
                     )
                 except ValueError:
                     s_data[ln] = {'quality': 'unavailable', 'reason': 'snapshot_bars_unavailable', 'lane': ln}
+        if source_mode == 'snapshot_bars_computed':
+            # No historical receipt provenance in this legacy snapshot. Do not backdate availability.
+            def clear_availability(obj):
+                if isinstance(obj, dict):
+                    for k, v in obj.items():
+                        if k in ('available_ms','reference_available_ms'): obj[k] = None
+                        else: clear_availability(v)
+                elif isinstance(obj, list):
+                    for v in obj: clear_availability(v)
+            clear_availability(s_data)
+        if decision_ms is not None:
+            s_data = {ln: (rec if isinstance(rec, dict) and type(rec.get('available_ms')) is int
+                           and rec['available_ms'] <= decision_ms
+                           else {'quality':'unavailable','reason':'availability_not_proven_at_decision','lane':ln})
+                      for ln, rec in s_data.items()}
         sel_lanes = [lane] if lane else [ln for ln in ('4h', '1h', '15m') if ln in s_data]
         out = {
             'run_id': self.run_id,
@@ -289,6 +305,9 @@ class FrozenSnapshot:
             od_lane = on_demand.get('lane') or (sel_lanes[0] if sel_lanes else '1h')
             od_kind = str(on_demand.get('kind') or '').lower()
             srec = s_data.get(od_lane) or {}
+            if srec.get('quality') == 'unavailable' or not srec:
+                out['on_demand'] = {'status':'unavailable','reason':'qualified lane unavailable'}
+                return out
             if od_kind == 'eqh_eql':
                 out['on_demand'] = _se.derive_eqh_eql((srec.get('swings') or {}).get('recent') or [], tolerance_bps=float(on_demand.get('tolerance_bps', 15.0)))
             elif od_kind == 'ifvg':

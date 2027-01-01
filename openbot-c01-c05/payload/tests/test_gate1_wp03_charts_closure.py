@@ -89,7 +89,10 @@ class _FakeReader:
         return self._metas[hid]
 
     def artifact_unqualified(self, hid):
-        return {'data': self._payloads[hid]}
+        prov = self._metas[hid]['provenance']
+        return {'data': {'provenance': {'tool':prov['tool'], 'cutoff_ms':1798801734958,
+                                        'arguments': {'lane':prov['lane'], 'end_ms':prov['end_ms']}},
+                         'rows': self._payloads[hid]}}
 
 
 class _FakeSnapshot:
@@ -153,6 +156,9 @@ def test_wp03_frozen_chart_accepts_same_cutoff_v4_and_rejects_contaminated_handl
     ws.chart_dir.mkdir()
     ws.permitted_handles = set(metas.keys())
     ws.reader = _FakeReader(metas, payloads)
+    ws.decision_ms = cutoff_ms + 120_000
+    metas['h_prof_ok']['observed_ms'] = cutoff_ms + 5000
+    metas['h_prof_ok']['available_ms'] = cutoff_ms + 5000
 
     # Positive: same-cutoff qualified profile + flow handles succeed and populate sidecar
     res = ws.dispatch('frozen_chart', {

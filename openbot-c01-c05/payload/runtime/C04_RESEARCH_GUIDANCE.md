@@ -40,13 +40,13 @@ Start from `candidate_dossiers` and qualified pointers in `c04_handoff.json`; dr
 - **Evidence-Need & 6-State Wakes:** Tag `evidence_need` (`native_sufficient`, `specialist_enhanced`, `specialist_required`). Separate wake, readiness, invalidation, and expiry with `all`/`any` semantics; check invalidation/expiry before readiness (latched invalidation cannot resurrect). Track all 6 wake origins (`already_satisfied_at_cutoff`, `newly_satisfied_prepublication`, `newly_satisfied_postpublication`, etc.).
 - **Delivery:** Use `handoff_freshness` (`elapsed_minutes`, `estimated_bars_elapsed`) as advisory telemetry. Put substantive intelligence in the structured dossier.
 
-## Qualified Collector V4 & Cross-Timeframe References (Basis Retired)
-**Basis is permanently retired** (`basis_detail` archived-only). Qualified V4 intraday profiles (`15m` ladders; `profile`→`15m`, `daily`→`1d`) and cross-TF native levels may serve as **authoritative references** with provenance, coverage, and `available_ms <= decision_ms`. `benchmark` (`1m`, sealed in `15m` segments) must not bind as structural `15m` references; `flow`/`focus` `5m` remain supporting observations. Keep explicit `partial`/`gap`/shard-health tags; never zero-fill or mutate collector DB.
+## Qualified Collector V4 & Cross-Timeframe References
+Qualified V4 intraday profiles (`15m` ladders; `profile`→`15m`, `daily`→`1d`) and cross-TF native levels may serve as **authoritative references** with provenance, coverage, and `available_ms <= decision_ms`. `benchmark` (`1m`, sealed in `15m` segments) must not bind as structural `15m` references; `flow`/`focus` `5m` remain supporting observations. Keep explicit `partial`/`gap`/shard-health tags; never zero-fill or mutate collector DB.
 
 ## C2.2 Trigger-Consistent Economics & Efficiency
 - Inspect `net_r_at_trigger`, `net_r_at_achievable_entry`, and `overshoot_adjusted_net_r` (`closed_bar`) as aids (no hard ban); avoid polishing unexecutable setups. Respect `$500` cluster / `$1,000` portfolio caps.
 - Use `c04_tool.py batch` (read-only + `frozen_chart` + non-persisting `live_v4_primitives`; rejects network/mutation and `persist=true`) and `context` `{"compact": true}`. `validate_draft` strictly rejects stale revisions (`<= prior_published`); `write-bundle` auto-bumps stale revisions. Reuse frozen artifacts unless contradiction/verification justifies rereading; run `c04_tool.py schema-summary` for CLI args.
 
 ## Snapshot-bound structure & deterministic temporal feasibility
-- Inspect `frozen_structure` (with optional on-demand derived views) from the immutable snapshot to challenge the C03 thesis, locate nearest opposing obstacles, and verify remaining net capture after confirmation and execution costs.
-- Authored scenarios with closed-bar sequences and expiry deadlines are deterministically checked for temporal feasibility: mathematically impossible sequences (earliest completion > expiry) are rejected, while viable distant swings remain legitimate watches.
+- Reuse the compact structure in `candidate`; inspect `frozen_structure` only for decision-relevant detail from the immutable snapshot to challenge the C03 thesis, locate nearest opposing obstacles, and verify remaining net capture after confirmation and execution costs.
+- Authored scenarios with closed-bar sequences and expiry deadlines are deterministically checked for temporal feasibility: mathematically impossible sequences (earliest forward completion at or after expiry) are rejected, while viable distant swings remain legitimate watches.

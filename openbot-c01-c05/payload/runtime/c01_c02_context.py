@@ -492,10 +492,14 @@ def build_c01_v131_context_bundle(evidence_dir,manifest,*,cutoff_ms,receipt=None
     structural_index = None
     if structural_index_enabled:
         import structural_evidence as _se
-        bars_by_sym = {}
+        bars_by_sym = {s: {} for s in ev.symbols}
+        availability = {}
         for l in LANES:
-            for s, rs in all_bars[l].items():
-                bars_by_sym.setdefault(s, {})[l] = rs
+            for s in ev.symbols:
+                rec = ev.get(s, l)
+                if rec['status'] == 'evaluated':
+                    bars_by_sym[s][l] = rec['rows']
+                    availability[(s, l)] = rec.get('available_ms')
         top_set = set(sorted(turnover, key=lambda s: (-turnover[s], s))[:50])
         structural_index = _se.build_structural_index(
             bars_by_sym,
@@ -503,7 +507,7 @@ def build_c01_v131_context_bundle(evidence_dir,manifest,*,cutoff_ms,receipt=None
             lanes=tuple(LANES),
             market='futures',
             source_sha256=ev.manifest_sha,
-            input_available_ms=cutoff_ms,
+            availability_by_symbol_lane=availability,
             top_symbols=top_set,
         )
         result['structural_breadth'] = structural_index['breadth']

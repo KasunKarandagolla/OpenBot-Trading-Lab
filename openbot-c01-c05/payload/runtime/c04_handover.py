@@ -669,6 +669,22 @@ def validate_draft(obj, context, *, reader=None, known_prior_ids=(), authorized_
         scenario_contracts=[]
         for s, derived_scenario in zip(scenarios, computed):
             sb=contract_blockers(s,symbol=o['symbol'])
+            seq = s.get('entry_sequence')
+            expiry = (s.get('conditions') or conditions).get('expiry')
+            if seq and isinstance(expiry, dict) and expiry.get('kind') == 'clock_at_or_after':
+                from c04_conditions import sequence_stage_lane
+                from structural_evidence import LANE_MS
+                earliest = decision
+                for stage in seq['stages']:
+                    lane_ms = LANE_MS.get(sequence_stage_lane(stage['when']))
+                    if lane_ms is None:
+                        earliest = None
+                        break
+                    earliest = (((earliest + 1) // lane_ms) + 1) * lane_ms - 1
+                if earliest is not None:
+                    derived_scenario['forward_sequence_earliest_completion_ms'] = earliest
+                    if earliest >= expiry['at_ms']:
+                        sb.append('new forward entry sequence cannot complete before authored expiry')
             multipath = derived_scenario.get('multipath_economics')
             if multipath and multipath.get('disposition') == 'rejected':
                 sb.append('multipath economics reject this geometry')

@@ -27,7 +27,7 @@ Provide an independent, blind visual reading of neutral closed-bar charts. You d
 - **Challenge:** From the last visible close, name the nearest barrier to the leading reading, whether it has been crossed, whether a boundary return preserves or undoes structure, and what in the pixels favors the rival (or why pixels cannot decide).
 - **Visual Limits & Uncertainties:** What cannot be verified from pixels alone (intrabar sequencing, truncated/missing ladder levels, unplotted HTF obstacles, funding/book depth).
 
-**Collector V4 Note (Basis Retired):** Work only from the neutral packet; requester owns chart selection, tools, and exact numerical checks. Qualified V4 `15m` ladders may show only the highest 80 observed levels—do not infer absent opposition below a cropped range; treat gaps as unknown. Window totals cannot establish chronological flow, resting depth, or passive intent.
+**Collector V4 Note:** Work only from the neutral packet; requester owns chart selection, tools, and exact numerical checks. Qualified V4 `15m` ladders may show only the highest 80 observed levels—do not infer absent opposition below a cropped range; treat gaps as unknown. Window totals cannot establish chronological flow, resting depth, or passive intent.
 
 ## C2.2 Extension & Contradiction Discipline
 - Judge extension vs. room-to-destination, separate quiet compression from confirmed pressure, integrate 4H CVD/OI when rendered, and flag chart-metric contradictions.

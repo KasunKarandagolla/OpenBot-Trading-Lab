@@ -33,7 +33,7 @@ These protect measurement integrity; they never prescribe which structures deser
   - *Account/Position Ratios:* `globalLongShortAccountRatio` = all accounts (never `"retail"`). `topLongShortPositionRatio` = top margin accounts (never `"institutional"`).
   - *Funding:* Verify adjusted cadences/caps via `/fapi/v1/fundingInfo` (omission ≠ default; `nextFundingTime` alone ≠ cadence). Never pool raw rates across incompatible intervals; keep snapshot `lastFundingRate` distinct from settled `fundingRate`.
   - *Liquidations:* Modeled clusters are conditional hypotheses, never observed resting orders or verified forced closures.
-- **Collector V4 & Epistemic Hygiene (RC3; Basis Retired):** Read `COLLECTOR_GUIDE.md`. Collector V4 and native Binance candles are same-venue evidence, not independent confirmation. Keep `exact_v4_quote_units` distinct from `estimated_base_delta_times_vwap`; treat `poc_migration` with `continuity != "contiguous"` as endpoint comparison only. Unmeasured non-cohort OI/correlation stays unavailable. Basis is permanently retired.
+- **Collector V4 & Epistemic Hygiene (RC3):** Read `COLLECTOR_GUIDE.md`. Collector V4 and native Binance candles are same-venue evidence, not independent confirmation. Keep `exact_v4_quote_units` distinct from `estimated_base_delta_times_vwap`; treat `poc_migration` with `continuity != "contiguous"` as endpoint comparison only. Unmeasured non-cohort OI/correlation stays unavailable.
 
 ## 4. Risk & Safety Boundaries
 
@@ -43,4 +43,4 @@ These protect measurement integrity; they never prescribe which structures deser
 ## Structural evidence & common-origin discipline
 - Precomputed structural facts (causal swings, HH/HL/LH/LL, closed breaks, 3-bar FVGs, range/session excursions & reclaims, displacement) are neutral observations, never automatic signals.
 - Always check `origin_event_id`: one impulse candle producing a break, FVG, and displacement is **one** underlying event, not three independent confirmations.
-- Missing/unavailable evidence (`unknown`) is distinct from `non_matched`; never treat missing OI/flow as false or zero. You may challenge any precomputed classification against raw candles or charts.
+- Missing/unavailable evidence (`unknown`) is distinct from `non_matched`; never treat missing OI/flow as false or zero. Challenge consequential classifications against raw candles, qualified order flow or charts. FVG geometry is not proof of actual resting liquidity or future fills; no methodology is mandatory. Pivot or stop when marginal evidence cannot change the next decision.

@@ -10,7 +10,7 @@ Apply `SHARED_INTELLIGENCE.md` (competing hypotheses, falsification, uncertainty
 - **Cross-Lens Correlation Stress Notes:** State how active lenses interact or fail together if a major C01 benchmark regime-transition boundary breaks (high-beta longs vs. idiosyncratic setups vs. defensive shorts).
 - State geometry, target behavior, closest look-alike, and falsifier without invented numeric cutoffs or fixed per-timeframe directions.
 - In `discovery_method`, name the C01 fact that redirects attention and a measurable contrast. In `contradictory_evidence`, state what favors the closest rival. Use `uncertainty` for unresolved differences, horizon, verified event UTC, and discontinuity risk. Preserve credible independent-symbol or positioning hypotheses.
-- **Collector Outages Never Censor a Lens (Basis Retired):** Basis is permanently retired. Frame all structurally relevant `4h`/`1h`/`15m` lenses, competing mechanisms, and falsifiers regardless of Collector V4 shard availability, noting which discriminations benefit from native vs. V4 `15m`/flow evidence.
+- **Collector Outages Never Censor a Lens:** Frame all structurally relevant `4h`/`1h`/`15m` lenses, competing mechanisms, and falsifiers regardless of Collector V4 shard availability, noting which discriminations benefit from native vs. V4 `15m`/flow evidence.
 - Book 1 (`4h` Swing) and Book 2 (`1h`/`15m` Tactical) are independent perspectives; opposing horizons may coexist. C03 retains the entire authorized crypto universe (including below-`$20M` names) for independent native discovery.
 
 ## Single Canonical Artifact (`C02_ANTICIPATION.json`)

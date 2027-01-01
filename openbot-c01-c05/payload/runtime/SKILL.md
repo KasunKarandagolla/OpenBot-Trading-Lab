@@ -26,7 +26,7 @@ Apply `SHARED_INTELLIGENCE.md` for competing hypotheses, falsification, uncertai
   # core.lag_trained_residual_split, core.pearson_corr_beta, core.anchored_vwap,
   # core.oi_changes, core.funding_summary -> result = {sym: {'status': 'evaluated', ...}}
   ```
-- **Collector V4 & optional visuals (Basis Retired):** Follow `COLLECTOR_GUIDE.md`. `collector_market` (`5m`), `collector_cards` (`benchmark` `1m`, `flow` `5m`, `profile` `15m`, `daily` `14d`), `collector_detail`, and `v4_primitives` (`flow_breadth`, `delta_displacement`, `poc_migration`, `lvn_zones`, `developing_structure`, `flow_oi_co_movement`) read local WAL `collector_v4.sqlite3` (`0 MB` network). `basis_detail` is archived-only. Optional visuals: `render_chart`, `render_executed_flow`, `prepare_visual_review`, `record_visual_adjudication`.
+- **Collector V4 & optional visuals:** Follow `COLLECTOR_GUIDE.md`. `collector_market` (`5m`), `collector_cards` (`benchmark` `1m`, `flow` `5m`, `profile` `15m`, `daily` `14d`), `collector_detail`, and `v4_primitives` (`flow_breadth`, `delta_displacement`, `poc_migration`, `lvn_zones`, `developing_structure`, `flow_oi_co_movement`) read local WAL `collector_v4.sqlite3` (`0 MB` network). Optional visuals: `render_chart`, `render_executed_flow`, `prepare_visual_review`, `record_visual_adjudication`.
 - **Candidate dossiers (`candidate_dossier`):** Builds compact packets with anchored daily/weekly VWAP, bar-approximated VP (`tick_reconciled=False`), taker-delta proxy, normalized positioning, `native_l2_depth` slippage, and a 10-group `microstructure_card`.
 
 ## Handover (`render_report` + `c03_handover.json` v1.1)

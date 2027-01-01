@@ -1,4 +1,4 @@
-"""Adversarial end-to-end verification suite for Jackal Final Integrated Intelligence (1.4.0-rc7-dev14-c2.2-g2).
+"""Adversarial end-to-end verification suite for Jackal Final Integrated Intelligence (1.4.0-rc7-dev14-c2.2-g2-r1).
 
 Covers WP1 (causal structural primitives & on-demand views), WP2 (3-valued query_market_structure,
 ordered sequences, 32-hex ResultStore handles, MCP dispatch), and WP3 (C01->C02 pre-SQLite index,

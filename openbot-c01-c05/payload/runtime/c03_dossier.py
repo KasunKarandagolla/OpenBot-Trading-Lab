@@ -1036,6 +1036,7 @@ def build_comparative_triage(
             'low_liquidity_exception': low_liq,
             'blocked_by_liquidity_cutoff': False,
             'preliminary_economics_summary': econ_sum,
+            'structural_maturity': c.get('structural_maturity'),
             'disposition': disp,
             'witness': '; '.join(witness_parts),
         })

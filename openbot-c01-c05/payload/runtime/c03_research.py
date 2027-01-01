@@ -16,7 +16,7 @@ from c03_sandbox import IsolatedRunner
 import c03_retained as retained
 import collector_evidence as collector
 
-VERSION='1.4.0-rc7-dev14-c2.2-g2'
+VERSION='1.4.0-rc7-dev14-c2.2-g2-r1'
 OPERATIONS={n:getattr(core,n) for n in ('returns_at','efficiency_at','block_table','episode_metrics','range_at','rolling_range_percentile','atr_pct','vwap','vol_split')}
 OPERATIONS.update({n:getattr(cm,n) for n in ('wilder_atr','signed_efficiency','strict_swings_causal','frozen_range_chronology','lag_trained_residual_split','reference_distance')})
 OPERATIONS.update(range_at=cm.range_with_time,episode_metrics=cm.episode_with_time,pearson_corr_beta=cm.pearson_aligned,anchored_vwap=cm.anchored_vwap)
@@ -67,7 +67,6 @@ class Research:
         self.structural_index_enabled=bool(config.get('structural_index_enabled', True))
         self._structural_index_cache=None
         self._structural_query_cache={}
-        self._triage_called=False
         # Propagate read-only Collector V4 DB path to direct v4_primitives ops using the same gate as _collector_result.
         self.collector_db=None
         if config.get('collector_enabled') is True and self.evidence.mode=='live_closed' and self.evidence.receipt_verified:
@@ -289,10 +288,10 @@ class Research:
         out={'version':VERSION,'cutoff_ms':self.cutoff,'mode':self.evidence.mode,'symbols':len(self.evidence.symbols),'lanes':LANES,
                 'native_enabled':bool(self.native),'basis_enabled':False,'basis_retired':True,'basis_qualified_tools':[],'novel_python_enabled':self.runner.available,
                 'collector_v4_enabled':self.config.get('collector_enabled') is True,
-                'batch_candidate_bundle_enabled':True,'capabilities_cached':False,
+                'batch_candidate_bundle_enabled':True,'capabilities_cached':False,'structural_index_enabled':self.structural_index_enabled,
                 'mathematics':[descriptor(n,f) for n,f in OPERATIONS.items()],
                 'positioning_inventory':self.positioning_inventory(),'spot_series_indexed':len(self.evidence.spot_entries),'snapshot_kinds':sorted(set(e['kind'] for e in self.snapshot_entries.values())),'retained_documents':list(self.document_entries),
-                'worker_namespace':'core (safe canonical facade: core.rolling_range_percentile, core.wilder_atr, core.atr_pct, core.vwap, core.signed_efficiency, core.frozen_range_chronology, core.returns_at, core.range_at, core.episode_metrics, core.strict_swings_causal, core.lag_trained_residual_split, core.pearson_corr_beta, core.anchored_vwap, core.reference_distance, core.nearest_pivot_references, core.oi_changes, core.funding_summary; cutoff_ms auto-bound), data (futures), spot_data, metadata, positioning_data, snapshots[kind][symbol] (parity with snapshot_table: values/normalized floats, raw provider strings, market, units, timestamps, after_anchor, asset, cohort_member, plus non-colliding top-level normalized fields; absent stays absent, never 0), inputs, cutoff_ms; selected inputs only; no I/O; inputs[symbol][basis:handle] holds selected specialist rows',
+                'worker_namespace':'core (safe canonical facade: core.rolling_range_percentile, core.wilder_atr, core.atr_pct, core.vwap, core.signed_efficiency, core.frozen_range_chronology, core.returns_at, core.range_at, core.episode_metrics, core.strict_swings_causal, core.lag_trained_residual_split, core.pearson_corr_beta, core.anchored_vwap, core.reference_distance, core.nearest_pivot_references, core.oi_changes, core.funding_summary; cutoff_ms auto-bound), data (futures), spot_data, metadata, positioning_data, snapshots[kind][symbol] (parity with snapshot_table: values/normalized floats, raw provider strings, market, units, timestamps, after_anchor, asset, cohort_member, plus non-colliding top-level normalized fields; absent stays absent, never 0), inputs, cutoff_ms; selected inputs only; no I/O; inputs contain selected authorized evidence only',
                 'worker_examples':[
                     'rrp = core.rolling_range_percentile(data[s]["4h"], 32, past_only=True, tie_mode="midrank")["percentile"]',
                     'atr = core.wilder_atr(data[s]["1h"], 14)["atr"]',
@@ -2645,8 +2644,8 @@ class Research:
                 _si = self._get_structural_index()
                 if _si is not None:
                     struct_ctx = _se.compact_symbol_structural_packet(_si, sym, lanes=('4h', '1h', '15m'))
-            except Exception:
-                struct_ctx = None
+            except (OSError, ValueError, TypeError, KeyError) as exc:
+                struct_ctx = {'quality':'unavailable','reason':str(exc)[:200]}
         dossier=build_candidate_dossier(
             symbol=sym,lane=lane,rows=got['rows'],cutoff_ms=self.cutoff,
             supporting_handles=sh,slippage_summary=slippage_sum,funding_summary=funding_sum,
@@ -2656,7 +2655,18 @@ class Research:
             dossier['limitations'].append('Collector observations are separate source artifacts. They do not contribute to the dossier calculations.')
         if struct_ctx is not None:
             dossier['structural_context'] = struct_ctx
-        dossier['pre_dossier_triage_recorded'] = bool(getattr(self, '_triage_called', False))
+        triage_path = self.root / 'structural_triage_receipt.json'
+        try:
+            triage_receipt = json.loads(triage_path.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            triage_receipt = {}
+        dossier['pre_dossier_triage_recorded'] = bool(
+            triage_receipt.get('manifest_sha256') == self.evidence.manifest_sha
+            and sym in triage_receipt.get('symbols', [])
+            and (len(self.evidence.symbols)==1 or len(triage_receipt.get('symbols', []))>1))
+        dossier['pre_dossier_comparison_scope'] = triage_receipt.get('symbols', []) if dossier['pre_dossier_triage_recorded'] else []
+        if not dossier['pre_dossier_triage_recorded']:
+            dossier['comparison_note'] = 'No prior comparison receipt for this symbol; compare qualified alternatives before promoting.'
         # Attach real, populated 10-group microstructure_card
         dossier['microstructure_card']=build_microstructure_card(
             candidate_id=f"{sym}_{lane}",
@@ -2683,25 +2693,32 @@ class Research:
         import structural_evidence as _se
         si_path = self.config.get('structural_index_path')
         si_sha = self.config.get('structural_index_sha256')
-        if si_path and Path(si_path).is_file():
-            if not si_sha or digest(Path(si_path)) == si_sha:
-                loaded = json.loads(Path(si_path).read_text(encoding='utf-8'))
-                if loaded.get('cutoff_ms') == self.cutoff and loaded.get('schema') == _se.INDEX_SCHEMA_VERSION:
-                    self._structural_index_cache = loaded
-                    return loaded
-        bars_by_sym = {}
+        if si_path:
+            if not si_sha or not Path(si_path).is_file() or digest(Path(si_path)) != si_sha:
+                raise ValueError('structural index binding hash mismatch')
+            loaded = json.loads(Path(si_path).read_text(encoding='utf-8'))
+            if (loaded.get('cutoff_ms') != self.cutoff or loaded.get('schema') != _se.INDEX_SCHEMA_VERSION
+                    or loaded.get('definition_version') != _se.DEFINITION_VERSION
+                    or loaded.get('source_sha256') != self.evidence.manifest_sha
+                    or set(loaded.get('symbols', {})) != set(self.evidence.symbols)):
+                raise ValueError('structural index source/scope mismatch')
+            self._structural_index_cache = loaded
+            return loaded
+        bars_by_sym = {sym: {} for sym in self.evidence.symbols}
+        availability = {}
         for lane in ('4h', '1h', '15m'):
             for sym in self.evidence.symbols:
                 rec = self.evidence.get(sym, lane)
                 if isinstance(rec, dict) and rec.get('status') == 'evaluated' and rec.get('rows'):
-                    bars_by_sym.setdefault(sym, {})[lane] = rec['rows']
+                    bars_by_sym[sym][lane] = rec['rows']
+                    availability[(sym, lane)] = rec.get('available_ms')
         idx = _se.build_structural_index(
             bars_by_sym,
             cutoff_ms=self.cutoff,
             lanes=('4h', '1h', '15m'),
             market='futures',
             source_sha256=self.evidence.manifest_sha,
-            input_available_ms=self.cutoff,
+            availability_by_symbol_lane=availability,
         )
         self._structural_index_cache = idx
         return idx
@@ -2722,6 +2739,18 @@ class Research:
             cached = dict(self._structural_query_cache[q_key])
             cached['cache_hit'] = True
             return cached
+        cache_path = self.root / 'structural_query_cache' / (_se._stable_hash([idx['cache_identity'], q_key]) + '.json')
+        if cache_path.is_file():
+            try:
+                cached = json.loads(cache_path.read_text(encoding='utf-8'))
+                registered = self.store.load(cached['handle'])
+                if (registered['provenance'].get('structural_cache_identity') == idx['cache_identity']
+                        and registered['rows'] == [{'status':'evaluated', **r} for r in cached['rows']]):
+                    cached['cache_hit'] = True
+                    self._structural_query_cache[q_key] = cached
+                    return cached
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
         res = _se.query_market_structure(
             idx, lanes=lanes, symbols=symbols, filters=filters, sequence=sequence,
             return_fields=return_fields, sort=sort, offset=offset, limit=limit,
@@ -2769,11 +2798,15 @@ class Research:
         )
         out = {**res, 'handle': stored['handle'], 'provenance': stored['provenance'], 'cache_hit': False}
         self._structural_query_cache[q_key] = out
+        try:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            write_json(cache_path, out)
+        except OSError:
+            pass  # caching is an optimization, never a query prerequisite
         return out
 
     def comparative_triage(self, candidates, *, selected_symbols=None, close_alternative_symbols=None):
         """Read-only WP11 comparative triage & witness view anchored to this Research cutoff."""
-        self._triage_called = True
         enriched = []
         idx = self._get_structural_index() if self.structural_index_enabled else None
         for cand in (candidates or []):
@@ -2782,7 +2815,7 @@ class Research:
                 ln = str(c_copy.get('lane') or '1h')
                 srec = (idx['symbols'][c_copy['symbol']].get(ln) or {})
                 fl = srec.get('flat') or {}
-                if 'structural_maturity' not in c_copy:
+                if srec:
                     c_copy['structural_maturity'] = {
                         'lane': ln,
                         'swing_progression': fl.get('swing_progression'),
@@ -2793,18 +2826,26 @@ class Research:
                         'nearest_above_dist_atr': fl.get('nearest_above_dist_atr'),
                         'nearest_below_dist_atr': fl.get('nearest_below_dist_atr'),
                         'active_fvg_count': fl.get('active_fvg_count'),
+                        'closed_24h_quote_turnover': fl.get('closed_24h_quote_turnover'),
+                        'turnover_note': 'closed-bar quote turnover; not executable depth',
                         'shared_origin_group_count': fl.get('shared_origin_group_count'),
                     }
                 enriched.append(c_copy)
             else:
                 enriched.append(cand)
         from c03_dossier import build_comparative_triage as _bct
-        return _bct(
+        out = _bct(
             enriched,
             cutoff_ms=self.cutoff,
             selected_symbols=selected_symbols,
             close_alternative_symbols=close_alternative_symbols,
         )
+        symbols = sorted({c['symbol'].upper() for c in enriched
+                          if isinstance(c, dict) and isinstance(c.get('symbol'), str)})
+        self.evidence.scope(symbols)
+        write_json(self.root / 'structural_triage_receipt.json',
+                   {'manifest_sha256': self.evidence.manifest_sha, 'symbols': symbols})
+        return out
 
     def preliminary_economics(
         self, *, symbol, proposed_notional_usd, direction=None, entry_low=None,

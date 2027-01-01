@@ -30,7 +30,7 @@ import c03_math as m
 SCHEMA_VERSION = "jackal-structural-evidence-v1"
 INDEX_SCHEMA_VERSION = "jackal-structural-index-v1"
 QUERY_SCHEMA_VERSION = "jackal-structural-query-v1"
-DEFINITION_VERSION = "struct-v1.0"
+DEFINITION_VERSION = "struct-v1.1"
 
 LANE_MS = {
     "1m": 60_000,
@@ -397,7 +397,7 @@ def _compute_fvgs(
             bj_c = float(bj["c"])
             bj_ct = int(bj["ct"])
             if direction == "up":
-                if bj_l <= p_high:
+                if bj_l <= p_high and bj_h >= p_low:
                     if not touched:
                         touched = True
                         first_touch_ms = bj_ct
@@ -410,7 +410,7 @@ def _compute_fvgs(
                 elif closed_through and bj_c < p_low:
                     post_close_through_retained += 1
             else:
-                if bj_h >= p_low:
+                if bj_h >= p_low and bj_l <= p_high:
                     if not touched:
                         touched = True
                         first_touch_ms = bj_ct
@@ -448,7 +448,7 @@ def _compute_fvgs(
             "price_low": p_low,
             "price_high": p_high,
             "midpoint": mid_price,
-            "width": _round_opt(width, 8),
+            "width": width,
             "width_pct": _round_opt(100.0 * width / mid_price, 4) if mid_price > 0 else None,
             "width_atr": _round_opt(width / atr_val, 4) if _finite(atr_val) and atr_val > 0 else None,
             "impulse_bar_close_ms": origin_ms,
@@ -493,7 +493,7 @@ def _compute_prior_utc_session_reclaim(
 
     # Check if prior day start is reasonably covered
     lane_ms = LANE_MS.get(lane)
-    if lane_ms and len(prev_bars) < max(1, int((day_ms // lane_ms) * 0.75)):
+    if lane_ms and (len(prev_bars) != day_ms // lane_ms or int(prev_bars[0]["t"]) != prev_day_start or int(prev_bars[-1]["ct"]) != curr_day_start - 1 or int(curr_bars[0]["t"]) != curr_day_start):
         return {"status": "unavailable", "reason": "prior_utc_session_incomplete"}
 
     prev_high = max(float(b["h"]) for b in prev_bars)
@@ -641,7 +641,7 @@ def compute_symbol_lane_structure(
             "definition_version": DEFINITION_VERSION,
         }
 
-    win_err = core._window_error(seg)
+    win_err = core._window_error(seg, LANE_MS.get(lane))
     if win_err:
         return {
             "schema": SCHEMA_VERSION,
@@ -761,7 +761,7 @@ def compute_symbol_lane_structure(
                     "origin_event_id": make_origin_event_id(market, symbol, lane, int(b_ms)),
                     "kind": "range_excursion",
                     "direction": direction,
-                    "reference_id": f"range_{range_ref_bars}_{side}",
+                    "reference_id": f"range_{range_ref_bars}_{frc['ref_available_close_ms']}_{side}",
                     "reference_price": frc["ref_low"] if side == "low" else frc["ref_high"],
                     "formed_ms": int(b_ms),
                     "confirmed_ms": int(b_ms),
@@ -770,8 +770,13 @@ def compute_symbol_lane_structure(
                     "age_ms": max(0, last_close_ms - int(b_ms)),
                     "definition_version": f"{DEFINITION_VERSION}:range-{range_ref_bars}-{range_obs_bars}",
                 })
-            r_ms = ev_same.get("response_close_ms")
-            if r_ms is not None:
+            responses = [(ev_same, ev_same.get("response_close_ms"))]
+            later_ms = ev_later.get("response_close_ms")
+            if later_ms is not None and later_ms != responses[0][1]:
+                responses.append((ev_later, later_ms))
+            for response, r_ms in responses:
+                if r_ms is None:
+                    continue
                 r_idx = close_ms_to_idx.get(int(r_ms), last_obs_idx)
                 reclaim_dir = "up" if side == "low" else "down"
                 range_events.append({
@@ -779,11 +784,11 @@ def compute_symbol_lane_structure(
                     "origin_event_id": make_origin_event_id(market, symbol, lane, int(r_ms)),
                     "kind": "reference_reclaim",
                     "direction": reclaim_dir,
-                    "reference_id": f"range_{range_ref_bars}_{side}",
+                    "reference_id": f"range_{range_ref_bars}_{frc['ref_available_close_ms']}_{side}",
                     "reference_price": frc["ref_low"] if side == "low" else frc["ref_high"],
                     "same_bar_reclaim": (r_ms == b_ms),
-                    "strictly_later_reclaim": ev_later.get("response_close_ms") is not None,
-                    "post_response_retained_count": ev_same.get("post_response_retained_count"),
+                    "strictly_later_reclaim": b_ms is not None and r_ms > b_ms,
+                    "post_response_retained_count": response.get("post_response_retained_count"),
                     "formed_ms": int(r_ms),
                     "confirmed_ms": int(r_ms),
                     "available_ms": _effective_available_ms(int(r_ms), input_available_ms),
@@ -807,7 +812,7 @@ def compute_symbol_lane_structure(
         + wick_excursions[-DEFAULT_MAX_EVENTS_PER_KIND:]
         + fvgs[-DEFAULT_MAX_EVENTS_PER_KIND:]
         + range_events,
-        key=lambda e: (int(e["confirmed_ms"]), e["event_id"]),
+        key=lambda e: (int(e["confirmed_ms"]), 0 if e["kind"] == "range_excursion" else 1, e["event_id"]),
     )
 
     # Group common-origin events so consumers can detect shared-impulse non-independence
@@ -819,8 +824,9 @@ def compute_symbol_lane_structure(
     shared_origins = {k: v for k, v in origin_groups.items() if len(v) > 1}
 
     # Compact flat fields for fast structured querying & pre-dossier triage
-    latest_reclaim = next((e for e in reversed(range_events) if e["kind"] == "reference_reclaim"), None)
-    latest_excursion = next((e for e in reversed(range_events) if e["kind"] == "range_excursion"), None)
+    latest_reclaim = max((e for e in range_events if e["kind"] == "reference_reclaim"),
+                         key=lambda e: e["confirmed_ms"], default=None)
+    latest_excursion = max((e for e in range_events if e["kind"] == "range_excursion"), key=lambda e: e["confirmed_ms"], default=None)
     ref_above = _ref_dist(nearest_above)
     ref_below = _ref_dist(nearest_below)
 
@@ -830,6 +836,8 @@ def compute_symbol_lane_structure(
         "market": market,
         "close": last_close,
         "close_ms": last_close_ms,
+        "closed_24h_quote_turnover": (sum(float(b["qv"]) for b in seg[-(86_400_000 // lane_ms):])
+                                     if lane_ms and len(seg) >= 86_400_000 // lane_ms else None),
         "atr": _round_opt(atr_val, 8),
         "atr_pct": _round_opt(atr_pct, 4),
         "swing_progression": swing_summary["progression"],
@@ -889,9 +897,9 @@ def compute_symbol_lane_structure(
         },
         "fvgs": {
             "active_count": len(active_fvgs),
-            "active_above": active_fvg_above[-DEFAULT_MAX_ACTIVE_FVGS:],
-            "active_below": active_fvg_below[-DEFAULT_MAX_ACTIVE_FVGS:],
-            "active_containing": active_fvg_containing[-DEFAULT_MAX_ACTIVE_FVGS:],
+            "active_above": sorted(active_fvg_above, key=lambda g: min(abs(g["price_low"]-last_close), abs(g["price_high"]-last_close)))[:DEFAULT_MAX_ACTIVE_FVGS],
+            "active_below": sorted(active_fvg_below, key=lambda g: min(abs(g["price_low"]-last_close), abs(g["price_high"]-last_close)))[:DEFAULT_MAX_ACTIVE_FVGS],
+            "active_containing": sorted(active_fvg_containing, key=lambda g: min(abs(g["price_low"]-last_close), abs(g["price_high"]-last_close)))[:DEFAULT_MAX_ACTIVE_FVGS],
             "recent_closed_through": closed_through_fvgs[-DEFAULT_MAX_ACTIVE_FVGS:],
         },
         "range_reclaim": {
@@ -902,6 +910,12 @@ def compute_symbol_lane_structure(
         "displacement": displacement,
         "shared_origin_groups": shared_origins,
         "timeline": timeline,
+        "timeline_truncated": any(len(events) > DEFAULT_MAX_EVENTS_PER_KIND
+                                  for events in (closed_breaks, wick_excursions, fvgs)),
+        "timeline_truncated_kinds": [kind for kind, events in
+                                     (("swing_break", closed_breaks), ("swing_wick_excursion", wick_excursions), ("fvg", fvgs))
+                                     if len(events) > DEFAULT_MAX_EVENTS_PER_KIND],
+        "sequence_scope": "retained structural events, fixed reference/observation windows; not complete historical event search",
     }
 
 
@@ -1055,6 +1069,7 @@ def build_structural_index(
     market: str = "futures",
     source_sha256: str | None = None,
     input_available_ms: int | None = None,
+    availability_by_symbol_lane: dict[tuple[str, str], int | None] | None = None,
     swing_k: int = DEFAULT_SWING_K,
     top_symbols: set[str] | None = None,
 ) -> dict[str, Any]:
@@ -1068,17 +1083,37 @@ def build_structural_index(
         sym_out: dict[str, dict[str, Any]] = {}
         for lane in lanes:
             rows = lane_map.get(lane) or []
+            lane_available = (availability_by_symbol_lane.get((sym, lane))
+                              if availability_by_symbol_lane is not None else input_available_ms)
             sym_out[lane] = compute_symbol_lane_structure(
                 rows,
                 symbol=sym,
                 lane=lane,
                 cutoff_ms=cutoff_ms,
                 market=market,
-                input_available_ms=input_available_ms,
+                input_available_ms=lane_available,
                 swing_k=swing_k,
             )
+            if availability_by_symbol_lane is not None and lane_available is None:
+                # Archived data can describe historical geometry but cannot establish availability.
+                def clear_availability(obj):
+                    if isinstance(obj, dict):
+                        for k, v in obj.items():
+                            if k == 'available_ms' or k == 'reference_available_ms':
+                                obj[k] = None
+                            else:
+                                clear_availability(v)
+                    elif isinstance(obj, list):
+                        for v in obj: clear_availability(v)
+                clear_availability(sym_out[lane])
+                sym_out[lane]['availability_status'] = 'unknown'
+            else:
+                sym_out[lane]['availability_status'] = 'recorded' if lane_available is not None else 'synthetic_or_unspecified'
         entries[sym] = sym_out
 
+    if availability_by_symbol_lane is not None:
+        known = [v for v in availability_by_symbol_lane.values() if type(v) is int]
+        input_available_ms = max(known, default=None)
     breadth = summarize_structural_breadth(entries, lanes=lanes, top_symbols=top_symbols)
     elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
     cache_identity = _stable_hash({
@@ -1086,9 +1121,12 @@ def build_structural_index(
         "cutoff_ms": cutoff_ms,
         "input_available_ms": input_available_ms,
         "lanes": list(lanes),
+        "symbols": symbols,
+        "market": market,
         "swing_k": swing_k,
         "definition_version": DEFINITION_VERSION,
         "symbol_count": len(symbols),
+        "availability_by_lane": sorted((sym, ln, stamp) for (sym, ln), stamp in availability_by_symbol_lane.items()) if availability_by_symbol_lane is not None else None,
     })
 
     return {
@@ -1096,7 +1134,11 @@ def build_structural_index(
         "definition_version": DEFINITION_VERSION,
         "market": market,
         "cutoff_ms": cutoff_ms,
-        "available_ms": _effective_available_ms(cutoff_ms, input_available_ms),
+        "available_ms": (_effective_available_ms(cutoff_ms, input_available_ms)
+                         if input_available_ms is not None else None),
+        "availability_complete": (availability_by_symbol_lane is not None and
+                                  all(type(availability_by_symbol_lane.get((sym, ln))) is int
+                                      for sym in symbols for ln in lanes if bars_by_symbol_lane[sym].get(ln))),
         "computed_at_ms": _now_ms(),
         "compute_elapsed_ms": elapsed_ms,
         "source_sha256": source_sha256,
@@ -1204,8 +1246,16 @@ def compact_symbol_structural_packet(
             "close": fl["close"],
             "close_ms": fl["close_ms"],
             "atr_pct": fl["atr_pct"],
+            "closed_24h_quote_turnover": fl.get("closed_24h_quote_turnover"),
             "swing_progression": fl["swing_progression"],
             "latest_break": (rec.get("breaks") or {}).get("latest_closed_break"),
+            "available_ms": rec.get("available_ms"),
+            "availability_status": rec.get("availability_status", "unknown"),
+            "nearby_fvg_geometry": {
+                key: sorted((rec.get("fvgs") or {}).get(key, []),
+                            key=lambda g: min(abs(g["price_low"]-fl["close"]), abs(g["price_high"]-fl["close"])))[:2]
+                for key in ("active_above", "active_below", "active_containing")
+            },
             "active_fvg_counts": {
                 "above": fl["active_fvg_above_count"],
                 "below": fl["active_fvg_below_count"],
@@ -1319,7 +1369,11 @@ def _match_event_sequence(
             found = None
             for nxt_idx in range(cur_idx + 1, len(timeline)):
                 ev_n = timeline[nxt_idx]
-                if int(ev_n["confirmed_ms"]) < int(chain[-1]["confirmed_ms"]):
+                if (int(ev_n["confirmed_ms"]) <= int(chain[-1]["confirmed_ms"])
+                        and not (int(ev_n["confirmed_ms"]) == int(chain[-1]["confirmed_ms"])
+                                 and ev_n.get("same_bar_reclaim") is True
+                                 and step_spec.get("same_bar_reclaim") is True
+                                 and chain[-1].get("kind") == "range_excursion")):
                     continue
                 if not _matches_step(ev_n, step_spec):
                     continue
@@ -1408,8 +1462,14 @@ def query_market_structure(
         seq_events = list(sequence["events"])
         if not seq_events or len(seq_events) > 5:
             raise ValueError("sequence events must have 1 to 5 steps")
+        if any(not isinstance(step, dict) or step.get("kind") not in
+               ("range_excursion", "reference_reclaim", "swing_break", "swing_wick_excursion", "fvg")
+               for step in seq_events):
+            raise ValueError("sequence step requires a supported event kind")
         seq_same_ref = bool(sequence.get("same_reference", False))
         seq_max_span = sequence.get("max_span_bars")
+        if seq_max_span is not None and (type(seq_max_span) is not int or seq_max_span < 0):
+            raise ValueError("max_span_bars must be a nonnegative integer")
 
     matched_rows: list[dict[str, Any]] = []
     non_matched_count = 0
@@ -1445,10 +1505,11 @@ def query_market_structure(
             fld = str(flt["field"])
             if fld in row_ns:
                 val = row_ns[fld]
-            elif f"{default_lane}.{fld}" in row_ns:
+            elif len(req_lanes) == 1 and f"{default_lane}.{fld}" in row_ns:
                 val = row_ns[f"{default_lane}.{fld}"]
             else:
-                val = None
+                pred_vals.append(None)
+                continue
             pred_vals.append(_eval_predicate_3val(val, flt["op"], flt.get("value")))
 
         # Evaluate ordered event sequence if requested
@@ -1465,7 +1526,17 @@ def query_market_structure(
                     max_span_bars=seq_max_span,
                     lane_ms=LANE_MS.get(seq_lane),
                 )
-                pred_vals.append(ok)
+                kinds = {step.get("kind") for step in seq_events}
+                truncated = set(srec.get("timeline_truncated_kinds", ()))
+                range_kinds = {"range_excursion", "reference_reclaim"}
+                if kinds <= range_kinds:
+                    complete = (srec.get("range_reclaim", {}).get("summary", {}).get("status") == "ok")
+                else:
+                    complete = (srec.get("quality") in ("complete", "qualified", "evaluated")
+                                and None not in kinds and not kinds.intersection(truncated)
+                                and (not kinds.intersection(range_kinds)
+                                     or srec.get("range_reclaim", {}).get("summary", {}).get("status") == "ok"))
+                pred_vals.append(ok if ok or complete else None)
                 if ok and seq_chain:
                     row_ns["sequence_last_event_age_bars"] = seq_chain[-1].get("age_bars")
                     row_ns["sequence_last_event_ms"] = seq_chain[-1].get("confirmed_ms")
@@ -1492,15 +1563,11 @@ def query_market_structure(
             fld = str(spec["field"])
             desc = str(spec.get("direction", "asc")).lower() == "desc"
 
-            def _sort_key(r: dict[str, Any], _f: str = fld, _d: bool = desc):
-                v = r.get(_f)
-                if v is None:
-                    return (1, 0)
-                if _finite(v):
-                    return (0, -float(v) if _d else float(v))
-                return (0, str(v))
-
-            matched_rows.sort(key=_sort_key)
+            present = [r for r in matched_rows if r.get(fld) is not None]
+            missing = [r for r in matched_rows if r.get(fld) is None]
+            present.sort(key=lambda r: (0, float(r[fld])) if _finite(r[fld])
+                         else (1, str(r[fld])), reverse=desc)
+            matched_rows = present + missing
     else:
         matched_rows.sort(key=lambda r: r["symbol"])
 
@@ -1612,10 +1679,10 @@ def evaluate_temporal_feasibility(
         earliest_ms = int(decision_ms)
     else:
         # Next strict UTC closed-bar boundary after decision_ms
-        next_close_ms = ((int(decision_ms) // lane_ms) + 1) * lane_ms - 1
+        next_close_ms = (((int(decision_ms) + 1) // lane_ms) + 1) * lane_ms - 1
         earliest_ms = next_close_ms + (rem_bars - 1) * lane_ms
 
-    feasible = earliest_ms <= int(expiry_ms)
+    feasible = earliest_ms < int(expiry_ms)
     margin_ms = int(expiry_ms) - earliest_ms
     return {
         "status": "ok",

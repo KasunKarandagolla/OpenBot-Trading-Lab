@@ -31,8 +31,8 @@ Use 1–8 objects; put `symbols`, `distributions`, `filters`, `sort`, `offset`, 
 ```
 For a V4 ladder use `render_executed_flow` with a current-run detailed `collector_cards` handle for one pinned profile window (cannot serve as `vp_handle`; preserve partial/truncated labels). Visual verdict enum: `confirmed`, `refuted_by_exact_math`, or `preserved_as_unresolved_tension`.
 
-## 3. Question-Driven Collector V4 Microstructure (Basis Retired)
-**Basis is permanently retired** (do not probe `basis_specialist`/`basis_schema`/`basis_batch`/`basis_profile`; `basis_detail` is archived-only). Check `collector_binding` in `capabilities` and reuse C01 handles; use `collector_market` (`5m`), `collector_cards` (`benchmark` `1m`, `flow` `5m`, `profile` `15m`, `daily` `14d`), and `collector_detail` per `COLLECTOR_GUIDE.md`. Tool name is `v4_primitives` (pass reducer in `op`: `daily_continuity` requires `symbol`; `delta_displacement` requires `handle`, `first_open`, `last_close`; `flow_breadth` requires `handle`; `flow_oi_co_movement` requires `symbol`, `oi_handle`, `handles`). Use `snapshot_table`, not `snapshot`.
+## 3. Question-Driven Collector V4 Microstructure
+Check `collector_binding` in `capabilities` and reuse C01 handles; use `collector_market` (`5m`), `collector_cards` (`benchmark` `1m`, `flow` `5m`, `profile` `15m`, `daily` `14d`), and `collector_detail` per `COLLECTOR_GUIDE.md`. Tool name is `v4_primitives` (pass reducer in `op`: `daily_continuity` requires `symbol`; `delta_displacement` requires `handle`, `first_open`, `last_close`; `flow_breadth` requires `handle`; `flow_oi_co_movement` requires `symbol`, `oi_handle`, `handles`). Use `snapshot_table`, not `snapshot`.
 
 Five workflows:
 1. *Benchmark balance & flow-progress:* Query V4 benchmark/profile cards on BTC/ETH for range-edge aggression vs progress and POC/VAH/VAL migration (`14d` daily rollups).
@@ -62,5 +62,5 @@ Five workflows:
 
 ## Structural search, pre-dossier triage & opportunity maturity
 - Use `query_market_structure` (with 3-valued `Match / Non-match / Unknown` denominators and ordered event sequences) alongside discovery families to compare candidates before committing deep `candidate_dossier` calls.
-- Run `comparative_triage` before deep dossiers to compare maturity (`develop_now` vs `developing_watch`), event age, opposing reference distance, liquidity, and alternatives; `candidate_dossier` automatically attaches compact multi-lane `structural_context`.
+- Compare plausible liquid peers and quiet/contrary candidates using `comparative_triage` before deep dossiers; a receipt is not proof of sound judgment. Compare maturity (`develop_now` vs `developing_watch`), event age, opposing reference distance, liquidity, and alternatives; `candidate_dossier` automatically attaches compact multi-lane `structural_context`.
 - Derive EQH/EQL, iFVG, OB origin slices, breaker context, or dealing-range position on demand only when decision-relevant. Stop exploring once additional calls will not change the decision.

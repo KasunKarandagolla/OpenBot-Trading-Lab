@@ -14,7 +14,7 @@ import sys
 import time
 import uuid
 
-ORCHESTRATOR_VERSION = '1.4.0-rc7-dev14-c2.2-g2'
+ORCHESTRATOR_VERSION = '1.4.0-rc7-dev14-c2.2-g2-r1'
 DEFAULT_RELEASE_DIR = Path(__file__).resolve().parents[1]
 DEFAULT_C04_SKILL_NAME = 'openbot-opportunity-research'
 DEFAULT_C04_SKILL_ID = 'resolve-enabled-skill-by-name-on-current-agent'
@@ -122,6 +122,7 @@ def prepare_c04_session(
     acquisition_ledger=None,
     market_researcher_identity='market_researcher',
     shadow_capacity_db=None,
+    structural_index_enabled=True,
 ):
     """Prepare isolated owner-bound c04_config.json and compact C03->C04 handoff.
 
@@ -263,6 +264,7 @@ def prepare_c04_session(
         'chart_dir': str(chart_dir),
         'output_dir': str(output_dir),
         'live_output_dir': str(live_out_dir),
+        'structural_index_enabled': bool(structural_index_enabled),
         'live_native_enabled': bool(live_native_enabled),
         'collector_v4_path': (str(Path(collector_v4_path).resolve()) if collector_v4_path else None),
         'acquisition_ledger': eff_acq_ledger,
@@ -1376,6 +1378,7 @@ def main(argv=None):
             live_native_enabled=live_native,
             collector_v4_path=v4_path,
             acquisition_ledger=acq_ledger,
+            structural_index_enabled=s.get('structural_index_enabled', True) if s else True,
             shadow_capacity_db=(Path(runs_dir).resolve().parent / 'c05' / 'c05.sqlite3'
                                 if s and s.get('c05_shadow_enabled') is True and not a.offline else None),
         )

@@ -222,6 +222,7 @@ def _build_workspace(cfg, *, config_path=None):
         config_path=config_path or cfg.get('_config_path'),
         prior_revisions_by_id=prior_revs,
     )
+    ws.structural_index_enabled = cfg.get('structural_index_enabled', True) is True
     if type(cfg.get('initial_decision_ms')) is int and cfg['initial_decision_ms'] <= ws.effective_decision_ms:
         ws.initial_decision_ms = cfg['initial_decision_ms']
     ws.funding_info_cache_path = (
@@ -371,6 +372,8 @@ def _read_cache_lookup(cfg, tool, args):
             # These responses can assert current authoritative eligibility.
             # Resolve and verify the artifact and its dependency closure live.
             return None, None
+    if tool == 'candidate' and cfg.get('snapshot_dir') and cfg.get('structural_index_enabled', True):
+        return None, None  # now contains clock-qualified structural evidence
     if tool in ('candidate', 'context') and not cfg.get('handover_sha256'):
         return None, None
     dep_digests = {}

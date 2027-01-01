@@ -26,12 +26,12 @@ import intelligence_state as ist
 import market_cache as mc
 from active_research_lock import acquire_lease, verify_lease, renew_lease, release_lease, inspect_lease
 
-VERSION='1.4.0-rc7-dev14-c2.2-g2'  # Runtime version
-RELEASE_ID='1.4.0-rc7-dev14-c2.2-g2'  # Upgraded C01-C05 Architecture D release identity
+VERSION='1.4.0-rc7-dev14-c2.2-g2-r1'  # Runtime version
+RELEASE_ID='1.4.0-rc7-dev14-c2.2-g2-r1'  # Upgraded C01-C05 Architecture D release identity
 _ROOT_DIR=Path(__file__).resolve().parents[1]
 # Immutable install nests runtime under <root>/releases/<version>; legacy layouts differ.
 _SETTINGS_ROOT=_ROOT_DIR.parent.parent if _ROOT_DIR.parent.name=='releases' else _ROOT_DIR
-DEFAULT_SETTINGS=_SETTINGS_ROOT/'settings.1.4.0-rc7-dev14-c2.2-g2.json'
+DEFAULT_SETTINGS=_SETTINGS_ROOT/'settings.1.4.0-rc7-dev14-c2.2-g2-r1.json'
 RUN_RE=re.compile(r'^research-[0-9]{8}T[0-9]{6}Z-[a-f0-9]{8}$')
 
 def now_ms():return int(time.time()*1000)
@@ -61,6 +61,7 @@ def settings(path):
         if type(s.get(k)) is not bool:raise ValueError('explicit boolean settings: '+k)
     for k in ('run_max_attempts','routine_max_attempts','weight_cap','top_n','workers'):
         core._integer(s[k],k)
+    if 'structural_index_enabled' in s and type(s['structural_index_enabled']) is not bool:raise ValueError('explicit boolean structural_index_enabled')
     if 'c01_c02_v131_enabled' in s and type(s['c01_c02_v131_enabled']) is not bool:raise ValueError('explicit boolean c01_c02_v131_enabled')
     if 'comparative_discovery_required' in s and type(s['comparative_discovery_required']) is not bool:raise ValueError('explicit boolean comparative_discovery_required')
     if 'comparative_discovery_bypass_reason' in s:
@@ -333,7 +334,7 @@ def _start_locked(s,*,run_id,scope=None,target_symbols=None,request_text='Perfor
             extra_cfg['structural_index_enabled'] = struct_enabled
             if struct_enabled and isinstance(v131.get('structural_index'), dict):
                 si_p = owner / 'c01_structural_index.json'
-                write_json(si_p, v131['structural_index'])
+                write_json(si_p, v131['structural_index'], compact=True)
                 extra_cfg['structural_index_path'] = str(si_p)
                 extra_cfg['structural_index_sha256'] = digest(si_p)
             if extra_cfg.get('collector_v4_path'):
@@ -575,6 +576,7 @@ def _maybe_auto_prepare_c04(s,run_id,*,c04_invoker=None):
             collector_v4_path=s.get('collector_v4_path'),
             acquisition_ledger=c04_ledger,
             market_researcher_identity=s.get('market_researcher_identity','market_researcher'),
+            structural_index_enabled=s.get('structural_index_enabled', True),
         )
         out={'status':'prepared','c04_dir':res.get('c04_dir'),'c04_handoff_path':res.get('c04_handoff_path'),
              'c04_invocation_path':res.get('c04_invocation_path'),
@@ -828,8 +830,16 @@ def finish(s,run_id,partial=False,degraded=False,*,release_lease_on_finish=None,
                 for fp in sorted(ev_pos.glob('*.json')):
                     pos_kv[fp.stem]={'observed_ms':acq_rep.get('acquisition_end_ms'),'data':read(fp)}
             si_owner_p = owner / 'c01_structural_index.json'
-            if si_owner_p.is_file():
-                ext_kv['c01_structural_index'] = {'observed_ms': st['cutoff_ms'], 'sha256': digest(si_owner_p), 'data': read(si_owner_p)}
+            if cfg.get('structural_index_enabled', True) and cfg.get('structural_index_path'):
+                if not si_owner_p.is_file() or digest(si_owner_p) != cfg.get('structural_index_sha256'):
+                    raise ValueError('structural index changed before snapshot publication')
+                si_obj = read(si_owner_p)
+                if si_obj.get('cutoff_ms') != st['cutoff_ms']:
+                    raise ValueError('structural index cutoff mismatch')
+                meta = {k: v for k, v in si_obj.items() if k != 'symbols'}
+                ext_kv['c01_structural_index_meta'] = {'observed_ms': meta.get('available_ms'), 'data': meta}
+                for sym, lanes in si_obj['symbols'].items():
+                    ext_kv['c01_structural_symbol:' + sym] = {'observed_ms': meta.get('available_ms'), 'data': lanes}
             for name,doc in cfg.get('external_documents',{}).items():
                 ep=Path(doc['file'])
                 if ep.is_file():ext_kv[name]={'observed_ms':doc.get('available_ms'),'sha256':doc.get('sha256'),'data':read(ep)}
