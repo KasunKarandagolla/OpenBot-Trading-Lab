@@ -5,7 +5,9 @@ OI/flow temporal decomposition.
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -221,9 +223,10 @@ class TestWP4CacheAndTelemetry(unittest.TestCase):
             registry = live / 'live_evidence_registry.json'
             registry.write_text('{}', encoding='utf-8')
             snapshot = root / 'evidence_snapshot.sqlite'
-            snapshot.write_bytes(b'sealed fixture bytes')
+            sealed_bytes = b'sealed fixture bytes'
+            snapshot.write_bytes(sealed_bytes)
             (root / 'run_manifest.json').write_text('{}', encoding='utf-8')
-            cfg = {'output_dir': d, 'snapshot_dir': d, 'snapshot_sha256': 'a' * 64,
+            cfg = {'output_dir': d, 'snapshot_dir': d, 'snapshot_sha256': hashlib.sha256(sealed_bytes).hexdigest(),
                    'live_output_dir': str(live), 'run_id': 'cache_scope', 'decision_ms': 100}
             args = {'symbol': 'BTCUSDT', 'lane': '1h', 'bars': 4}
             key, _ = c04_tool._read_cache_lookup(cfg, 'frozen_bars', args)
@@ -231,7 +234,9 @@ class TestWP4CacheAndTelemetry(unittest.TestCase):
             cfg['decision_ms'] = 200
             registry.write_text('{"new":1}', encoding='utf-8')
             self.assertEqual(c04_tool._read_cache_lookup(cfg, 'frozen_bars', args), (key, 'frozen result'))
-            snapshot.write_bytes(b'replaced bytes')
+            before = snapshot.stat()
+            snapshot.write_bytes(b'X' + sealed_bytes[1:])
+            os.utime(snapshot, ns=(before.st_atime_ns, before.st_mtime_ns))
             new_key, result = c04_tool._read_cache_lookup(cfg, 'frozen_bars', args)
             self.assertNotEqual(new_key, key)
             self.assertIsNone(result)

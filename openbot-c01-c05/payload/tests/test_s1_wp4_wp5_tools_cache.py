@@ -367,12 +367,13 @@ def test_wp5_frozen_snapshot_stamp_cache_hit_invalidation_and_isolation(tmp_path
     assert not list(snap_dir.glob('snapshot_stamp_*.json'))
     assert len(list(cache_dir.glob('snapshot_stamp_*.json'))) == 1
 
-    # Warm load: stamp hit skips full-file SHA-256 and full kline count scan
-    with patch.object(c04_frozen, 'sha256', side_effect=AssertionError('should not re-hash on warm stamp hit')):
+    # Warm hits reuse the row verification only, and still hash the entire file.
+    with patch.object(c04_frozen, 'sha256', wraps=c04_frozen.sha256) as verify_digest:
         with c04_frozen.FrozenSnapshot(snap_dir, expected_run_id='run-stamp-1', expected_cutoff_ms=cutoff_ms, expected_sha256=digest, cache_dir=cache_dir) as s2:
             assert s2.verification_cache_hit is True
             assert s2.digest == digest
             assert len(s2.bars('BTCUSDT', '1h', 10)) == 10
+        verify_digest.assert_called_once_with(db_path)
 
     # Disabled stamp cache forces full verification
     with c04_frozen.FrozenSnapshot(snap_dir, expected_run_id='run-stamp-1', expected_cutoff_ms=cutoff_ms, expected_sha256=digest, cache_dir=cache_dir, enable_stamp_cache=False) as s3:

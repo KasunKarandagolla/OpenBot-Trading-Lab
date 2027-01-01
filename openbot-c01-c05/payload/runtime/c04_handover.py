@@ -666,8 +666,11 @@ def validate_draft(obj, context, *, reader=None, known_prior_ids=(), authorized_
         if not isinstance(scenarios,list):raise ValueError('scenarios list required')
         computed=[_scenario(s,o,hs,reader,blockers) for s in scenarios]
         scenario_contracts=[]
-        for s in scenarios:
+        for s, derived_scenario in zip(scenarios, computed):
             sb=contract_blockers(s,symbol=o['symbol'])
+            multipath = derived_scenario.get('multipath_economics')
+            if multipath and multipath.get('disposition') == 'rejected':
+                sb.append('multipath economics reject this geometry')
             validate_obligation_bindings(s.get('c05_obligation_bindings'), o.get('c05_obligations'),
                                          s.get('conditions') or conditions, s.get('entry_sequence'))
             if s.get('conditions') is not None:

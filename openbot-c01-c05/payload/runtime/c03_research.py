@@ -16,7 +16,7 @@ from c03_sandbox import IsolatedRunner
 import c03_retained as retained
 import collector_evidence as collector
 
-VERSION='1.4.0-rc7-dev14-c2.1-v41i1'
+VERSION='1.4.0-rc7-dev14-c2.2-s2'
 OPERATIONS={n:getattr(core,n) for n in ('returns_at','efficiency_at','block_table','episode_metrics','range_at','rolling_range_percentile','atr_pct','vwap','vol_split')}
 OPERATIONS.update({n:getattr(cm,n) for n in ('wilder_atr','signed_efficiency','strict_swings_causal','frozen_range_chronology','lag_trained_residual_split','reference_distance')})
 OPERATIONS.update(range_at=cm.range_with_time,episode_metrics=cm.episode_with_time,pearson_corr_beta=cm.pearson_aligned,anchored_vwap=cm.anchored_vwap)
@@ -2160,7 +2160,7 @@ class Research:
             rows=[dict(symbol=symbol,**r) for r in rows]
         out=self.store.put(rows,self.provenance('composed_profile',symbol=symbol,arguments=dict(symbol=symbol,market=market,start_ms=start_ms,end_ms=end_ms,target_bin_width=target_bin_width),specialist_status=status,reference_lane=ref_lane,reference_sha256=ref_hash,summary=comp))
         return {'handle':out['handle'],'status':status,'summary':comp}
-    def render_chart(self,symbol,timeframe,bars=96,vp_handle=None,include_oi=True,include_oi_notional=False,mask_ticker=None):
+    def render_chart(self,symbol,timeframe,bars=96,vp_handle=None,include_oi=True,include_oi_notional=False,mask_ticker=None,enhanced=False,profile_card_handle=None):
         """Host-owned neutral closed-bar Pillow renderer writing strictly into output_dir/charts/."""
         import chart_renderer as cr
         self.evidence.scope([symbol])
@@ -2197,14 +2197,44 @@ class Research:
                 vsum['rows']=[r for r in vobj.get('rows',[]) if r.get('status')=='evaluated']
             vp_profile=vsum
         charts_dir=self.root/'charts';charts_dir.mkdir(parents=True,exist_ok=True)
-        tag=(mask_ticker or symbol).replace(' ','_')
-        out_path=charts_dir/f'{tag}_{tf}_{uuid.uuid4().hex[:8]}.png'
-        meta=cr.render_market_chart(
-            rows,out_path,symbol=symbol,timeframe=tf,cutoff_ms=self.cutoff,
-            mask_ticker=mask_ticker,oi_series=oi_series,oi_unit=oi_unit,
-            oi_notional_series=oi_notional,vp_profile=vp_profile,
-        )
-        res=self.store.put([{'symbol':symbol,'status':'evaluated',**meta}],self.provenance('render_chart',symbol=symbol,timeframe=tf,chart_path=str(out_path.relative_to(self.root).as_posix()),chart_sha256=meta['sha256'],vp_handle=vp_handle))
+        out_path=charts_dir/f'{uuid.uuid4().hex}_{tf}.png'
+        if profile_card_handle and not enhanced:
+            raise ValueError('profile_card_handle requires enhanced rendering')
+        if enhanced:
+            if vp_handle or include_oi_notional:
+                raise ValueError('enhanced rendering uses a retained profile card and base-quantity OI')
+            from analytical_microstructure import build_chart_evidence_contract, anchored_session_vwap
+            card = None
+            if profile_card_handle:
+                entry = self.store.load(profile_card_handle)
+                pv = entry['provenance']
+                records = entry.get('rows') or []
+                if (pv.get('tool') != 'collector_cards' or pv.get('run_id') != self.run_id
+                        or pv.get('manifest_sha256') != self.evidence.manifest_sha
+                        or pv.get('cutoff_ms') != self.cutoff or len(records) != 1
+                        or records[0].get('symbol') != symbol or records[0].get('lane') != 'profile'):
+                    raise ValueError('expected one retained same-symbol profile card from this run')
+                card = records[0]
+                if card.get('levels') and card.get('profile_available'):
+                    card = {**card, 'profile': {**(card.get('profile') or {}), 'levels': card['levels']}}
+            daily = anchored_session_vwap(rows, anchor_kind='daily_utc', cutoff_ms=self.cutoff)
+            evidence = build_chart_evidence_contract(
+                symbol, profile_card=card, vwap_series=daily, mode=self.evidence.mode,
+                observation_cutoff_ms=self.cutoff,
+            )
+            meta = cr.render_microstructure_chart(
+                evidence, out_path, ohlcv_bars=rows, timeframe=tf, oi_series=oi_series,
+                oi_unit=oi_unit, observation_cutoff_ms=self.cutoff, mask_ticker=mask_ticker,
+            )
+            meta['sidecar_sha256'] = digest(Path(meta['sidecar_path']))
+        else:
+            meta=cr.render_market_chart(
+                rows,out_path,symbol=symbol,timeframe=tf,cutoff_ms=self.cutoff,
+                mask_ticker=mask_ticker,oi_series=oi_series,oi_unit=oi_unit,
+                oi_notional_series=oi_notional,vp_profile=vp_profile,
+            )
+        refs = [profile_card_handle] if profile_card_handle else []
+        res=self.store.put([{'symbol':symbol,'status':'evaluated',**meta}],self.provenance('render_chart',symbol=symbol,timeframe=tf,chart_path=str(out_path.relative_to(self.root).as_posix()),chart_sha256=meta['sha256'],vp_handle=vp_handle,handles=refs))
         return {'handle':res['handle'],**meta}
     def render_executed_flow(self,handle,mask_ticker=None,multi_candle=False):
         """Render a bounded single-window executed-flow ladder PNG from a run-local orderflow_read handle.
@@ -2252,7 +2282,17 @@ class Research:
             obj=self.store.load(h);pv=obj['provenance']
             if pv.get('tool') not in ('render_chart','render_executed_flow') or pv.get('run_id')!=self.run_id:
                 raise ValueError(f'handle {h} is not a render_chart or render_executed_flow handle from this run')
-            records.append(obj['rows'][0])
+            rec = obj['rows'][0]
+            if rec.get('sidecar_sha256'):
+                png = Path(rec['path'])
+                sidecar = Path(rec['sidecar_path'])
+                if (png.is_symlink() or sidecar.is_symlink()
+                        or png.resolve().parent != (self.root/'charts').resolve()
+                        or sidecar.resolve() != png.resolve().with_suffix('.json')
+                        or digest(png) != rec['sha256'] or digest(sidecar) != rec['sidecar_sha256']
+                        or rec.get('thesis_free') is not True):
+                    raise ValueError('enhanced chart pair failed neutral identity verification')
+            records.append(rec)
         pkt=vw.build_neutral_c1_packet(records,mask_tickers=mask_tickers)
         vdir=self.root/'visual';vdir.mkdir(parents=True,exist_ok=True)
         pkt_path=vdir/f'c1_packet_{uuid.uuid4().hex[:8]}.json'
@@ -2629,10 +2669,23 @@ class Research:
             close_alternative_symbols=close_alternative_symbols,
         )
 
-    def preliminary_economics(self, **kwargs):
-        """Read-only WP12 preliminary economic range assessment for research-effort allocation."""
-        from c03_dossier import assess_preliminary_economics as _ape
-        return _ape(**kwargs)
+    def preliminary_economics(
+        self, *, symbol, proposed_notional_usd, direction=None, entry_low=None,
+        entry_high=None, invalidation=None, target_price=None, slippage_summary=None,
+        fee_rt_bps=None, funding_carry_bps=None, spread_bps=None,
+        slippage_includes_spread=None, lifecycle_stage='unknown',
+    ):
+        """Read-only economic range assessment for an authorized symbol."""
+        self.evidence.scope([symbol])
+        return assess_preliminary_economics(
+            symbol=symbol, proposed_notional_usd=proposed_notional_usd,
+            direction=direction, entry_low=entry_low, entry_high=entry_high,
+            invalidation=invalidation, target_price=target_price,
+            slippage_summary=slippage_summary, fee_rt_bps=fee_rt_bps,
+            funding_carry_bps=funding_carry_bps, spread_bps=spread_bps,
+            slippage_includes_spread=slippage_includes_spread,
+            lifecycle_stage=lifecycle_stage,
+        )
 
 
 from c03_dossier import assess_preliminary_economics, build_comparative_triage  # noqa: E402,F401

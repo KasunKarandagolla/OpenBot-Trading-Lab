@@ -13,7 +13,7 @@ from c04_economics import (
     _round_to_tick,
     evaluate_multipath_scenario,
 )
-from c04_frozen import FrozenSnapshot, _bounded_content_fingerprint
+from c04_frozen import FrozenSnapshot
 import c04_tool as ct
 from c04_handover import render_report, validate_draft
 from market_cache import MANIFEST_SCHEMA_VERSION, SNAPSHOT_SCHEMA_VERSION
@@ -392,7 +392,7 @@ def test_f5_frozen_snapshot_stamp_cache_catches_same_size_preserved_mtime_edit(t
         'CREATE TABLE klines (symbol TEXT, lane TEXT, open_time_ms INT, close_time_ms INT, '
         'o REAL, h REAL, l REAL, c REAL, v REAL, qv REAL, tb REAL, tq REAL, trade_count INT)'
     )
-    # Pad with a table so file > 192 KiB to exercise head/middle/tail windows
+    # Pad beyond the legacy head/middle/tail fingerprint coverage.
     conn.execute('CREATE TABLE pad (id INT PRIMARY KEY, body TEXT)')
     conn.executemany('INSERT INTO pad VALUES (?, ?)', [(i, 'X' * 500) for i in range(600)])
     conn.commit()
@@ -421,18 +421,15 @@ def test_f5_frozen_snapshot_stamp_cache_catches_same_size_preserved_mtime_edit(t
     with FrozenSnapshot(snap_dir, expected_run_id='r_f5', expected_cutoff_ms=100000, cache_dir=cache_dir) as fs2:
         assert fs2.verification_cache_hit is True
 
-    # Tamper 1 byte in the middle window, keeping exact file size AND preserved mtime/atime
+    # Tamper outside all three old sample windows and preserve size and timestamps.
     st_before = db_path.stat()
-    fp_before = _bounded_content_fingerprint(db_path, st_before.st_size)
     mutated = bytearray(orig_bytes)
-    mid = len(mutated) // 2
-    mutated[mid] ^= 0x01
+    mutated[70_000] ^= 0x01
     assert len(mutated) == len(orig_bytes)
     db_path.write_bytes(bytes(mutated))
     os.utime(db_path, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
 
-    fp_after = _bounded_content_fingerprint(db_path, db_path.stat().st_size)
-    assert fp_after != fp_before
+    assert db_path.stat().st_mtime_ns == st_before.st_mtime_ns
 
     with pytest.raises(ValueError, match='snapshot digest mismatch'):
         FrozenSnapshot(snap_dir, expected_run_id='r_f5', expected_cutoff_ms=100000, cache_dir=cache_dir)

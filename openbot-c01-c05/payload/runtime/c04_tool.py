@@ -39,7 +39,7 @@ TOOL_SPECS = [
     ('frozen_measures_batch', 'Batch selected frozen measurements (1–32 windows); same numerical semantics.'),
     ('frozen_measures', 'Compute Wilder ATR, signed efficiency, and causal swings from frozen snapshot.'),
     ('frozen_bars', 'Read contiguous closed bars from frozen snapshot up to source cutoff.'),
-    ('frozen_chart', 'Render neutral closed-bar PNG chart (with optional include_oi) outside frozen run.'),
+    ('frozen_chart', 'Render neutral closed-bar PNG outside the frozen run. Optional enhanced=true returns a verified exact JSON sidecar.'),
     ('frozen_microstructure', 'Compute native-Python anchored daily/weekly VWAP, bar-approximated VP, and candle taker-delta proxy from evidence_snapshot.sqlite.'),
     ('handoff_freshness', 'Compute advisory elapsed-time and bars-elapsed freshness telemetry between source_cutoff_ms and decision_ms.'),
     ('build_c1_packet', 'Build thesis-free C1 visual packet from charts in bound chart_dir.'),
@@ -379,20 +379,22 @@ def _read_cache_lookup(cfg, tool, args):
         # Only the sealed snapshot, not the live decision clock or registry,
         # determines these rows. A changed/replaced snapshot forces full validation.
         scope = {key: cfg.get(key) for key in ('release_version', 'run_id', 'c04_run_id', 'cutoff_ms', 'snapshot_sha256')}
-        scope['cache_contract'] = 2
-        if cfg.get('snapshot_dir'):
-            snapshot = Path(cfg['snapshot_dir']).resolve() / 'evidence_snapshot.sqlite'
-            try:
-                if any(Path(str(snapshot) + suffix).exists() for suffix in ('-wal', '-shm', '-journal')):
-                    return None, None
-                stat = snapshot.stat()
-                manifest_status, manifest_sha = _file_sha256_safe(snapshot.parent / 'run_manifest.json')
-                if manifest_status != 'ok':
-                    return None, None
-            except OSError:
+        scope['cache_contract'] = 3
+        if not cfg.get('snapshot_dir'):
+            return None, None
+        from c04_context import sha256 as snapshot_digest
+        snapshot = Path(cfg['snapshot_dir']).resolve() / 'evidence_snapshot.sqlite'
+        try:
+            if snapshot.is_symlink() or any(Path(str(snapshot) + suffix).exists() for suffix in ('-wal', '-shm', '-journal')):
                 return None, None
-            dep_digests['snapshot_file'] = (str(snapshot), stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
-            dep_digests['snapshot_manifest'] = manifest_sha
+            digest = snapshot_digest(snapshot)
+            manifest_status, manifest_sha = _file_sha256_safe(snapshot.parent / 'run_manifest.json')
+        except OSError:
+            return None, None
+        if digest != cfg['snapshot_sha256'] or manifest_status != 'ok':
+            return None, None
+        dep_digests['snapshot_file'] = (str(snapshot), digest)
+        dep_digests['snapshot_manifest'] = manifest_sha
     elif tool in _INHERITED_READ_TOOLS:
         scope = {key: cfg.get(key) for key in ('release_version', 'run_id', 'c04_run_id', 'cutoff_ms', 'handover_sha256', 'pinned_registry_sha256')}
         scope['cache_contract'] = 2

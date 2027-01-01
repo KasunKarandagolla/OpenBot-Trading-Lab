@@ -302,6 +302,13 @@ def validate_c02_anticipation(payload,*,source_run_id=None,cutoff_ms=None,contex
             if not _text(l.get(f)):errors.append(f'lens {i}: invalid {f}')
         for field in ('discovery_method','contradictory_evidence','uncertainty'):
             if field in l and not _text(l[field]):errors.append(f'lens {i}: invalid {field}')
+        hypotheses = l.get('anticipatory_hypotheses', [])
+        if not isinstance(hypotheses, list):
+            errors.append(f'lens {i}: anticipatory_hypotheses must be a list')
+        else:
+            for hypothesis in hypotheses:
+                result = validate_anticipatory_hypothesis(hypothesis, cutoff_ms=payload.get('cutoff_ms'))
+                errors.extend(f'lens {i}: {error}' for error in result['errors'])
         refs=l.get('c01_evidence_refs')
         if not isinstance(refs,list) or not refs or not all(_text(r) for r in refs):errors.append(f'lens {i}: evidence references required')
         elif context is not None:
@@ -659,7 +666,10 @@ def compact_c02_context(anticipation, source_sha256):
         'regime_summary': anticipation.get('status_rationale'),
         'regime_condition': anticipation.get('cross_lens_correlation_stress'),
         'lenses': {
-            lens['lens_id']: {key: lens.get(key) for key in ('falsifier', 'uncertainty', 'c01_evidence_refs')}
+            lens['lens_id']: {
+                key: lens.get(key) for key in ('falsifier', 'uncertainty', 'c01_evidence_refs', 'anticipatory_hypotheses')
+                if key != 'anticipatory_hypotheses' or key in lens
+            }
             for lens in anticipation.get('lenses', [])
         },
     }

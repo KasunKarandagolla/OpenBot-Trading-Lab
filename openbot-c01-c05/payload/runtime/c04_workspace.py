@@ -15,7 +15,7 @@ from c04_diagnostics import count_claim, watermark_relation
 from c04_handover import validate_draft, compact_receipt
 from c04_projection import project
 from c04_tool_schema import normalize, SCHEMAS
-from c04_visual_receipts import store_chart_receipt, verify_record
+from c04_visual_receipts import store_chart_receipt, store_microstructure_receipt, verify_record, verified_neutral_sidecar
 from c03_dossier import assess_handoff_freshness
 from c03_evidence import ResultStore, digest as _digest, write_json as _write_json
 from shared_evidence import timing as _ev_timing
@@ -522,11 +522,11 @@ class C04Workspace:
             chart_records=a.get('chart_records')
             if not isinstance(chart_records,list) or not chart_records:raise ValueError('chart_records required')
             if self.chart_dir is None:raise ValueError('bound chart directory unavailable')
-            if self.chart_dir is not None:
-                for rec in chart_records:
-                    rp=Path(str(rec.get('path',''))).resolve()
-                    if self.chart_dir not in rp.parents and rp.parent!=self.chart_dir:raise ValueError('chart path outside bound chart_dir')
-            return build_neutral_c1_packet(**a)
+            neutral_records = [
+                verified_neutral_sidecar(self.chart_dir, rec)
+                for rec in chart_records
+            ]
+            return build_neutral_c1_packet(**{**a, 'chart_records': neutral_records})
         if method=='frozen_measures_batch':
             requests=a['requests']
             if not isinstance(requests,list) or not 1<=len(requests)<=32:raise ValueError('batch must contain 1–32 requests')
@@ -549,14 +549,17 @@ class C04Workspace:
             if method=='frozen_bars':
                 require('symbol','lane','bars')
                 return {'run_id':self.snapshot.run_id,'cutoff_ms':self.snapshot.cutoff,'snapshot_sha256':self.snapshot.digest,'rows':self.snapshot.bars(a['symbol'],a['lane'],a['bars'])}
-            if not {'symbol','lane','bars'}<=set(a) or not set(a)<={'symbol','lane','bars','include_oi','include_approx_overlays'}:
-                raise ValueError("expected arguments ('symbol', 'lane', 'bars') and optional 'include_oi'/'include_approx_overlays'")
+            if not {'symbol','lane','bars'}<=set(a) or not set(a)<={'symbol','lane','bars','include_oi','include_approx_overlays','enhanced'}:
+                raise ValueError("expected arguments ('symbol', 'lane', 'bars') and optional 'include_oi', 'include_approx_overlays', 'enhanced'")
             if self.chart_dir is None:raise ValueError('chart destination unavailable')
             output=self.chart_dir/(uuid.uuid4().hex+'.png')
             if type(a.get('include_oi',True)) is not bool:raise ValueError('include_oi must be boolean')
             if type(a.get('include_approx_overlays',True)) is not bool:raise ValueError('include_approx_overlays must be boolean')
-            result=self.snapshot.chart(a['symbol'],a['lane'],output,a['bars'],include_oi=a.get('include_oi',True),include_approx_overlays=a.get('include_approx_overlays',True))
+            if type(a.get('enhanced',False)) is not bool:raise ValueError('enhanced must be boolean')
+            result=self.snapshot.chart(a['symbol'],a['lane'],output,a['bars'],include_oi=a.get('include_oi',True),include_approx_overlays=a.get('include_approx_overlays',True),enhanced=a.get('enhanced',False))
             store_chart_receipt(self.chart_dir,result)
+            if result.get('sidecar_path'):
+                store_microstructure_receipt(self.chart_dir,result)
             return result
         if method=='live_price_and_bars':
             if self.native_client is None:raise ValueError('live_native_enabled is false in this C04 workspace')
