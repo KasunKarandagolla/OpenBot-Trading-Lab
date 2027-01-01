@@ -1637,6 +1637,7 @@ class SharedEvidenceHub:
         sum_open_interest: float,
         sum_open_interest_value: Optional[float] = None,
         available_ms: Optional[int] = None,
+        source_lineage: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         obs = int(timestamp_ms)
         avail = store_mod._now_ms() if available_ms is None else int(available_ms)
@@ -1651,6 +1652,7 @@ class SharedEvidenceHub:
             'oi_usd': float(sum_open_interest_value) if sum_open_interest_value is not None else None,
             'delivery_latency_ms': tmeta['delivery_latency_ms'],
             'clock_inconsistent': tmeta['clock_inconsistent'],
+            'source_lineage': copy.deepcopy(source_lineage),
         }
         key = (str(symbol), str(lane))
         with self._lock:
@@ -1729,6 +1731,7 @@ class SharedEvidenceHub:
                             sum_open_interest=float(row['sumOpenInterest']),
                             sum_open_interest_value=(float(row['sumOpenInterestValue']) if row.get('sumOpenInterestValue') is not None else None),
                             available_ms=int(row['available_ms']),
+                            source_lineage={'source': 'binance_open_interest_history_cache', 'symbol': symbol},
                         )
                         cnt_c += 1
                     return {'ok': True, 'symbol': symbol, 'lane': lane, 'count': cnt_c, 'from_cache': True}
@@ -1760,6 +1763,7 @@ class SharedEvidenceHub:
                         sum_open_interest=float(row['sumOpenInterest']),
                         sum_open_interest_value=(float(row['sumOpenInterestValue']) if row.get('sumOpenInterestValue') is not None else None),
                         available_ms=avail,
+                        source_lineage={'source': 'binance_open_interest_history', 'symbol': symbol},
                     )
                     cnt += 1
             self._sync_native_bandwidth(ts_ms=avail, note=f'c05_rest_oih_{lane}')
@@ -2991,7 +2995,11 @@ class V2MetricView:
                                 'value': str(val),
                                 'event_ms': obs,
                                 'available_ms': max(row['available_ms'] for row in seg),
-                                'source_lineage': cur_oi.get('source_lineage'),
+                                'source_lineage': cur_oi.get('source_lineage') if all(
+                                    (row.get('source_lineage') or {}).get('source') in (
+                                        'binance_open_interest_history', 'binance_open_interest_history_cache',
+                                    ) and row['source_lineage'].get('symbol') == sym for row in seg
+                                ) else None,
                                 'base_event_ms': int(base_oi['observation_end_ms']),
                                 'window_ms_actual': obs - int(base_oi['observation_end_ms']),
                             }
@@ -6414,6 +6422,7 @@ class Tier1Worker:
                 wake_candidates.append({
                     'plan_id': mpid, 'reason': wake_reason,
                     'episode_key': wake_episode, 'from_state': 'MONITOR_ONLY',
+                    'plan_revision': mrec['plan_revision'],
                 })
                 actions.append({
                     'plan_id': mpid, 'symbol': mrec['symbol'], 'action': 'MONITOR_ONLY_WAKE', 'reason': trigger_reason,
@@ -6624,7 +6633,8 @@ class Tier1Worker:
                 if will_activate and not bool(wakes.get('wake_on_activation', False)):
                     actions.append({'plan_id': pid, 'action': 'WAKE_SUPPRESSED_ON_ACTIVATION', 'episode_duplicate': True})
                 else:
-                    wake_candidates.append({'plan_id': pid, 'reason': 'authored_wake_expr', 'episode_key': 'wake_expr'})
+                    wake_candidates.append({'plan_id': pid, 'reason': 'authored_wake_expr', 'episode_key': 'wake_expr',
+                                            'plan_revision': prec['plan_revision']})
             # RC5-F02: Material contradictory confirmation on a resting order blocks unauthorized
             # new fills on the SAME tick AND subsequent ticks until validly reassessed or recovered!
             allow_conf_recovery = bool(ep.get('allow_confirmation_recovery', True))
@@ -7421,15 +7431,15 @@ def _is_event_qualified(
     temporal_mode: str = 'forward_transition',
 ) -> Tuple[bool, Optional[str]]:
     """Validate event temporal eligibility, closure, and freshness for adaptive wakes."""
-    if ev.get('qualified') is False or ev.get('is_closed') is False:
+    if ev.get('qualified') is not True or ev.get('is_closed') is False:
         return False, 'unqualified_or_incomplete'
     ev_ms = ev.get('event_ms')
-    avail_ms = ev.get('available_ms', ev_ms)
+    avail_ms = ev.get('available_ms')
     if type(ev_ms) is not int or type(avail_ms) is not int:
         return False, 'missing_timestamp'
     if avail_ms < ev_ms:
         return False, 'availability_before_event'
-    if avail_ms > now_ms + 5_000:
+    if avail_ms > now_ms:
         return False, 'clock_skew_future'
     if temporal_mode == 'forward_transition' and type(activation_ms) is int and ev_ms <= activation_ms:
         return False, 'pre_activation'
@@ -7520,6 +7530,66 @@ def build_adaptive_wake_package(
     }
 
 
+def authored_adaptive_wake(plan_rec, hub, *, now_ms, last_event_ms=None):
+    """Evaluate a single authored market comparison using its original units."""
+    plan = plan_rec['plan']
+    expr = (plan.get('wake_triggers') or {}).get('trigger_expr') or {}
+    if expr.get('kind') != 'cmp':
+        return None
+    metric = next((item for item in plan.get('metrics', ()) if item['id'] == expr['metric']), None)
+    if not metric or metric['symbol'] != plan_rec['symbol']:
+        return None
+    capability = metric['capability']
+    category = {
+        'v4.flow_delta_fraction': 'flow',
+        'v4.delta_displacement': 'flow',
+        'v4.profile_poc': 'profile',
+        'v4.profile_vah': 'profile',
+        'v4.profile_val': 'profile',
+        'snapshot.oi_change_pct': 'positioning',
+    }.get(capability)
+    if category is None:
+        return None
+    view = V2MetricView(hub)
+    record = view.metric(metric, now_ms)
+    if record is None or sem._num(record.get('value')) is None:
+        return {'wake': False, 'reason': 'authored_evidence_unavailable'}
+    if not compiler.OPS[expr['op']](Decimal(record['value']), Decimal(expr['value'])):
+        return {'wake': False, 'reason': 'authored_evidence_unavailable'}
+    lineage = record.get('source_lineage') or {}
+    if category in ('flow', 'profile'):
+        if (lineage.get('source') != 'collector_v4' or lineage.get('symbol') != metric['symbol']
+                or not lineage.get('proof_sha256') or lineage.get('gaps_in_window')
+                or record.get('quality') not in ('complete', 'observed_contiguous',
+                                                 'observed_contiguous_not_reconciled', 'verified_zero_trade',
+                                                 'correction')):
+            return {'wake': False, 'reason': 'collector_evidence_unqualified'}
+    elif (lineage.get('source') not in ('binance_open_interest_history', 'binance_open_interest_history_cache')
+          or lineage.get('symbol') != metric['symbol'] or record.get('base_event_ms') is None):
+        return {'wake': False, 'reason': 'positioning_evidence_unqualified'}
+    observed = record['event_ms']
+    episode = f"authored:{plan_rec['plan_revision']}:{metric['id']}:{observed}"
+    event = {
+        'event_id': episode, 'symbol': metric['symbol'], 'category': category,
+        'event_ms': observed, 'available_ms': record['available_ms'], 'qualified': True,
+        'metric': capability, 'value': record['value'],
+    }
+    decision = evaluate_adaptive_wake_triggers(
+        plan_rec, [event], now_ms=now_ms, activation_ms=plan_rec.get('created_ms'),
+        last_event_ms=last_event_ms, seen_event_ids=set(), max_age_ms=metric['max_age_ms'],
+        authored_event_id=episode,
+    )
+    if decision['wake']:
+        decision.update(episode_key=episode, event_ms=observed)
+        decision['wake_package']['valid_until_ms'] = observed + metric['max_age_ms']
+        decision['wake_package']['evidence_by_category'][category][0].update(
+            condition=expr, unit=compiler.readiness_metric_unit(metric), source_lineage=lineage,
+            **{field: record[field] for field in ('base_event_ms', 'window_ms_actual', 'window_ms', 'quality')
+               if field in record},
+        )
+    return decision
+
+
 def evaluate_adaptive_wake_triggers(
     plan_rec: Dict[str, Any],
     events: Iterable[Dict[str, Any]],
@@ -7528,6 +7598,7 @@ def evaluate_adaptive_wake_triggers(
     activation_ms: Optional[int] = None,
     last_event_ms: Optional[int] = None,
     seen_event_ids: Optional[set] = None,
+    authored_event_id: Optional[str] = None,
     material_price_bps: float = 40.0,
     material_btc_shock_bps: float = 150.0,
     material_flow_abs: float = 1.0,
@@ -7544,6 +7615,9 @@ def evaluate_adaptive_wake_triggers(
     Returns a deterministic decision dict including `wake`, `priority`, `reasons`,
     `coalesce_key`, `coalesced_count`, `wake_package`, `full_c04_redo_requested=False`,
     and `execution_authorized=False`.
+
+    Supply the plan revision's admitted event IDs from durable caller state.
+    Persist returned IDs only after the corresponding wake is durably admitted.
     """
     state = str(plan_rec.get('state') or '')
     plan = plan_rec.get('plan') if isinstance(plan_rec.get('plan'), dict) else plan_rec
@@ -7561,9 +7635,19 @@ def evaluate_adaptive_wake_triggers(
             'execution_authorized': False,
         }
 
+    if seen_event_ids is None:
+        return {
+            'wake': False,
+            'deferred': True,
+            'reason': 'deduplication_state_missing',
+            'plan_id': pid,
+            'full_c04_redo_requested': False,
+            'execution_authorized': False,
+        }
+
     wakes_cfg = plan.get('wake_triggers') or {}
     eff_price_bps = float(wakes_cfg.get('material_change_bps') or material_price_bps)
-    seen = set(seen_event_ids) if seen_event_ids else set()
+    seen = set(seen_event_ids)
     material_events: List[Dict[str, Any]] = []
     reasons: List[str] = []
     dropped: List[Dict[str, Any]] = []
@@ -7573,7 +7657,18 @@ def evaluate_adaptive_wake_triggers(
         if not isinstance(ev, dict):
             continue
         eid = ev.get('event_id')
-        if eid is not None and eid in seen:
+        cat = str(ev.get('category') or '').strip().lower()
+        if not isinstance(eid, str) or not eid.strip():
+            dropped.append({'event_id': None, 'category': cat, 'reason': 'missing_event_identity'})
+            continue
+        if cat not in ADAPTIVE_WAKE_CATEGORIES:
+            dropped.append({'event_id': eid, 'category': cat, 'reason': 'unsupported_category'})
+            continue
+        expected_symbol = 'BTCUSDT' if cat == 'btc_macro_shock' else sym
+        if not expected_symbol or ev.get('symbol') != expected_symbol:
+            dropped.append({'event_id': eid, 'category': cat, 'reason': 'symbol_mismatch'})
+            continue
+        if eid in seen:
             deduped += 1
             continue
         ok, bad_reason = _is_event_qualified(
@@ -7590,9 +7685,10 @@ def evaluate_adaptive_wake_triggers(
             dropped.append({'event_id': eid, 'category': ev.get('category'), 'reason': 'out_of_order_delayed'})
             continue
 
-        cat = str(ev.get('category') or 'price').strip().lower()
         triggered_tag = None
-        if cat == 'btc_macro_shock':
+        if eid == authored_event_id and cat in ('flow', 'profile', 'positioning'):
+            triggered_tag = f'authored_{cat}_condition'
+        elif cat == 'btc_macro_shock':
             bps = abs(float(ev.get('delta_bps') or ev.get('value') or 0.0))
             if bps >= material_btc_shock_bps:
                 triggered_tag = 'btc_macro_shock'
@@ -7616,8 +7712,7 @@ def evaluate_adaptive_wake_triggers(
             triggered_tag = 'reassessment_deadline'
 
         if triggered_tag:
-            if eid is not None:
-                seen.add(eid)
+            seen.add(eid)
             material_events.append(ev)
             if triggered_tag not in reasons:
                 reasons.append(triggered_tag)
@@ -7698,6 +7793,7 @@ def evaluate_adaptive_wake_triggers(
         'plan_revision': rev,
         'reasons': reasons,
         'coalesce_key': coalesce_key,
+        'material_event_ids': [event['event_id'] for event in material_events],
         'coalesced_count': len(material_events),
         'deduped_count': deduped,
         'dropped_count': len(dropped),

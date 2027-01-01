@@ -73,6 +73,18 @@ def test_f2_single_source_terminal_refresh_tokens():
 # WP15: Adaptive Execution Intelligence
 # ---------------------------------------------------------------------------
 
+def _qualified_events(events):
+    return [
+        {
+            'symbol': 'BTCUSDT' if event['category'] == 'btc_macro_shock' else 'SOLUSDT',
+            'qualified': True,
+            'available_ms': event['event_ms'],
+            **event,
+        }
+        for event in events
+    ]
+
+
 def test_wp15_trigger_storm_coalescing_and_dedup():
     now_ms = 1_800_000_000_000
     act_ms = now_ms - 120_000
@@ -84,7 +96,7 @@ def test_wp15_trigger_storm_coalescing_and_dedup():
         {'event_id': 'e3', 'category': 'profile', 'event_ms': now_ms - 3_000, 'value': 1.8, 'summary': 'poc shift'},
         {'event_id': 'e4', 'category': 'positioning', 'event_ms': now_ms - 2_000, 'value': 3.2, 'summary': 'oi expansion'},
     ]
-    res = rt_mod.evaluate_adaptive_wake_triggers(prec, events, now_ms=now_ms, activation_ms=act_ms)
+    res = rt_mod.evaluate_adaptive_wake_triggers(prec, _qualified_events(events), now_ms=now_ms, activation_ms=act_ms, seen_event_ids=set())
     assert res['wake'] is True
     assert res['coalesced_count'] == 4
     assert res['deduped_count'] == 1
@@ -119,7 +131,8 @@ def test_wp15_stale_delayed_out_of_order_and_pre_activation_dropped():
         {'event_id': 'fut', 'category': 'price', 'event_ms': now_ms + 20_000, 'delta_bps': 120.0},
     ]
     res = rt_mod.evaluate_adaptive_wake_triggers(
-        prec, events, now_ms=now_ms, activation_ms=act_ms, last_event_ms=now_ms - 20_000,
+        prec, _qualified_events(events), now_ms=now_ms, activation_ms=act_ms,
+        last_event_ms=now_ms - 20_000, seen_event_ids=set(),
     )
     assert res['wake'] is False
     assert res['reason'] == 'no_qualified_material_trigger'
@@ -136,26 +149,80 @@ def test_wp15_btc_macro_shock_priority_and_budget_reserve():
     # Routine P2 trigger deferred to protect P0 reserve
     r_routine = rt_mod.evaluate_adaptive_wake_triggers(
         prec,
-        [{'event_id': 'p1', 'category': 'price', 'event_ms': now_ms - 5_000, 'delta_bps': 60.0}],
-        now_ms=now_ms, activation_ms=act_ms, budget_summary=budget, p0_reserve_fraction=0.20,
+        _qualified_events([{'event_id': 'p1', 'category': 'price', 'event_ms': now_ms - 5_000, 'delta_bps': 60.0}]),
+        now_ms=now_ms, activation_ms=act_ms, seen_event_ids=set(), budget_summary=budget, p0_reserve_fraction=0.20,
     )
     assert r_routine['wake'] is False and r_routine['deferred'] is True and r_routine['reason'] == 'reserved_for_p0'
 
     # BTC macro shock elevates to P1 and is NOT suppressed by P0-only routine guard
     r_shock = rt_mod.evaluate_adaptive_wake_triggers(
         prec,
-        [{'event_id': 's1', 'category': 'btc_macro_shock', 'event_ms': now_ms - 3_000, 'delta_bps': -250.0, 'summary': 'BTC dump'}],
-        now_ms=now_ms, activation_ms=act_ms, budget_summary=budget, p0_reserve_fraction=0.20,
+        _qualified_events([{'event_id': 's1', 'category': 'btc_macro_shock', 'event_ms': now_ms - 3_000, 'delta_bps': -250.0, 'summary': 'BTC dump'}]),
+        now_ms=now_ms, activation_ms=act_ms, seen_event_ids=set(), budget_summary=budget, p0_reserve_fraction=0.20,
     )
     assert r_shock['wake'] is True and r_shock['priority'] == 'P1' and 'btc_macro_shock' in r_shock['reasons']
 
     # Budget completely exhausted defers cleanly
     r_ex = rt_mod.evaluate_adaptive_wake_triggers(
         prec,
-        [{'event_id': 's2', 'category': 'btc_macro_shock', 'event_ms': now_ms - 2_000, 'delta_bps': -300.0}],
-        now_ms=now_ms, activation_ms=act_ms, budget_summary={'used_usd': 10.0, 'max_usd_24h': 10.0},
+        _qualified_events([{'event_id': 's2', 'category': 'btc_macro_shock', 'event_ms': now_ms - 2_000, 'delta_bps': -300.0}]),
+        now_ms=now_ms, activation_ms=act_ms, seen_event_ids=set(), budget_summary={'used_usd': 10.0, 'max_usd_24h': 10.0},
     )
     assert r_ex['wake'] is False and r_ex['deferred'] is True and r_ex['reason'] == 'budget_exhausted'
+
+
+def test_wp15_admission_requires_causal_symbol_specific_events_and_dedup_state():
+    now = 1_800_000_000_000
+    rec = {'plan_id': 'p', 'state': 'ARMED', 'plan': _make_plan('p')}
+    event, = _qualified_events([
+        {'event_id': 'flow', 'category': 'flow', 'event_ms': now - 1_000, 'value': 2.5},
+    ])
+    invalid = [
+        (dict(event, symbol='ETHUSDT'), 'symbol_mismatch'),
+        (dict(event, category='btc_macro_shock', delta_bps=500), 'symbol_mismatch'),
+        (dict(event, event_ms=now + 1, available_ms=now + 1), 'clock_skew_future'),
+        (dict(event, available_ms=now + 1), 'clock_skew_future'),
+        (dict(event, available_ms=None), 'missing_timestamp'),
+        (dict(event, qualified=None), 'unqualified_or_incomplete'),
+        (dict(event, event_id=None), 'missing_event_identity'),
+    ]
+    decision = rt_mod.evaluate_adaptive_wake_triggers
+    for row, reason in invalid:
+        rejected = decision(rec, [row], now_ms=now, seen_event_ids=set())
+        assert not rejected['wake']
+        assert rejected['dropped'][0]['reason'] == reason
+
+    assert decision(rec, [event], now_ms=now)['reason'] == 'deduplication_state_missing'
+    fresh = decision(rec, [event], now_ms=now, seen_event_ids=set())
+    assert fresh['wake'] and fresh['material_event_ids'] == ['flow']
+    replay = decision(rec, [event], now_ms=now + 60_000, seen_event_ids=set(fresh['material_event_ids']))
+    assert not replay['wake'] and replay['deduped_count'] == 1
+
+
+def test_authored_positioning_requires_contiguous_provenanced_quantity_history():
+    now = 1_800_000_000_000
+    sym = 'SOLUSDT'
+    hub = rt_mod.SharedEvidenceHub()
+    plan = _make_plan('p')
+    plan['metrics'] = [{
+        'id': 'oi', 'capability': 'snapshot.oi_change_pct', 'symbol': sym, 'lane': '5m',
+        'params': {'lookback_bars': 1}, 'max_age_ms': 60_000,
+    }]
+    plan['wake_triggers']['trigger_expr'] = {'kind': 'cmp', 'metric': 'oi', 'op': 'lt', 'value': '-4'}
+    rec = {'plan_id': 'p', 'plan_revision': 1, 'state': 'ARMED', 'symbol': sym,
+           'created_ms': now - 30_000, 'plan': plan}
+    lineage = {'source': 'binance_open_interest_history', 'symbol': sym}
+    hub.ingest_oi_period(sym, '5m', timestamp_ms=now - 301_000, sum_open_interest=100, available_ms=now - 300_000)
+    hub.ingest_oi_period(sym, '5m', timestamp_ms=now - 1000, sum_open_interest=95, available_ms=now, source_lineage=lineage)
+    decision = rt_mod.authored_adaptive_wake(rec, hub, now_ms=now)
+    assert decision['reason'] == 'positioning_evidence_unqualified'
+    hub.ingest_oi_period(sym, '5m', timestamp_ms=now - 301_000, sum_open_interest=100,
+                         available_ms=now - 300_000, source_lineage=lineage)
+    decision = rt_mod.authored_adaptive_wake(rec, hub, now_ms=now)
+    assert decision['wake']
+    witness, = decision['wake_package']['evidence_by_category']['positioning']
+    assert witness['value'] == '-5.0' and witness['unit'] == 'pct'
+    assert witness['base_event_ms'] == now - 301_000
 
 
 def test_wp15_post_refresh_revalidation_and_terminal_suppression():

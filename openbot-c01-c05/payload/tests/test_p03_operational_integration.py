@@ -228,6 +228,107 @@ class TestFIX01TargetedC04RefreshOperationalWiring(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
+    def test_authored_flow_wake_uses_fraction_and_deduplicates_after_restart(self):
+        now = self.now
+        runtime = rt.C05Runtime(self.db)
+        plan = _make_watch_only_hype_plan('b_flow', 'opp_flow', now)
+        plan['metrics'] = [_m('flow', 'v4.flow_delta_fraction', 'HYPEUSDT', lane='5m',
+                             params={'window_ms': 300_000}, max_age_ms=300_000)]
+        plan['wake_triggers']['trigger_expr'] = {'kind': 'cmp', 'metric': 'flow', 'op': 'gt', 'value': '0.25'}
+        handover = _make_handover('b_flow', 'HYPEUSDT', 'opp_flow', now, cluster_id='cl_hype')
+        self.assertEqual(runtime.ingest_handover(
+            handover, compiler_fn=lambda batch: [plan], c05_decision_ms=now, ts_ms=now,
+        )['status'], 'consumed')
+        plan_id = runtime.store.list_plans(states=('MONITOR_ONLY',))[0]['plan_id']
+
+        def ingest_witness(target):
+            target.hub.ingest_tick(
+                'HYPEUSDT', last=25.4, bid=25.39, ask=25.41, mark=25.4,
+                observation_ms=now + 1000, available_ms=now + 1000,
+            )
+            target.hub.ingest_v4_metrics(
+                'HYPEUSDT', 'flow', {'flow_delta_fraction': 0.3}, available_ms=now + 1000,
+                observation_end_ms=now + 500, window_ms=300_000,
+                source_lineage={'source':'collector_v4', 'symbol':'HYPEUSDT',
+                                'proof_sha256':'a' * 64, 'gaps_in_window':[]},
+            )
+
+        ingest_witness(runtime)
+        worker = worker_mod.C05WorkerLoop(runtime)
+        marker = f'authored_wake_market_time:{plan_id}'
+        original_set_meta = runtime.store.set_meta
+
+        def fail_watermark_write(key, *args, **kwargs):
+            if key == marker:
+                raise RuntimeError('simulated interruption before wake transaction commits')
+            return original_set_meta(key, *args, **kwargs)
+
+        try:
+            runtime.store.set_meta = fail_watermark_write
+            with self.assertRaisesRegex(RuntimeError, 'simulated interruption'):
+                worker.run_once(now_ms=now + 1500)
+            self.assertEqual(runtime.store.list_host_requests(kind='c04_targeted_refresh'), [])
+            self.assertIsNone(runtime.store.get_meta(marker))
+            runtime.store.set_meta = original_set_meta
+        finally:
+            worker.close()
+
+        worker = worker_mod.C05WorkerLoop(runtime)
+        try:
+            worker.run_once(now_ms=now + 2000)
+            request, = runtime.store.list_host_requests(kind='c04_targeted_refresh')
+            package = request['packet']['context']['adaptive_wake_evidence']
+            witness, = package['evidence_by_category']['flow']
+            self.assertEqual(witness['value'], '0.3')
+            self.assertEqual(witness['unit'], 'fraction')
+            self.assertFalse(package['execution_authorized'])
+            self.assertEqual(runtime.store.get_meta(marker), now + 500)
+        finally:
+            worker.close()
+
+        restarted = rt.C05Runtime(self.db)
+        ingest_witness(restarted)
+        worker = worker_mod.C05WorkerLoop(restarted)
+        try:
+            outcome = worker._enqueue_authored_adaptive_wake({
+                'reason': 'monitor_only_promotion_review', 'plan_id': plan_id, 'plan_revision': 1,
+            }, now_ms=now + 3000)
+            self.assertEqual(outcome['status'], 'no_qualified_material_trigger')
+            self.assertEqual(len(restarted.store.list_host_requests(kind='c04_targeted_refresh')), 1)
+        finally:
+            worker.close()
+
+    def test_authored_profile_wake_reaches_scoped_tier3_without_entry(self):
+        now = self.now
+        runtime = rt.C05Runtime(self.db)
+        symbol = 'HYPEUSDT'
+        plan = _make_prepare_plan('b_profile', 'opp_profile', symbol, now, cluster_id='cl_hype', metrics=[
+            _m('px', 'live.last', symbol),
+            _m('profile', 'v4.profile_poc', symbol, lane='15m', params={'window_ms': 900_000}),
+        ])
+        plan['wake_triggers']['trigger_expr'] = {'kind': 'cmp', 'metric': 'profile', 'op': 'lt', 'value': '9.8'}
+        handover = _make_handover('b_profile', symbol, 'opp_profile', now, cluster_id='cl_hype')
+        self.assertEqual(runtime.ingest_handover(
+            handover, compiler_fn=lambda batch: [plan], c05_decision_ms=now, ts_ms=now,
+        )['status'], 'consumed')
+        runtime.hub.ingest_tick(symbol, last=9.75, bid=9.74, ask=9.76, mark=9.75,
+                                observation_ms=now+1000, available_ms=now+1000)
+        runtime.hub.ingest_v4_metrics(
+            symbol, 'profile', {'profile_poc': 9.71}, available_ms=now+1000, observation_end_ms=now+500,
+            window_ms=900_000, source_lineage={'source': 'collector_v4', 'symbol': symbol,
+                                              'proof_sha256': 'b' * 64, 'gaps_in_window': []},
+        )
+        worker = worker_mod.C05WorkerLoop(runtime)
+        try:
+            worker.run_once(now_ms=now + 1500)
+            request, = runtime.store.list_host_requests(kind='tier3_consult')
+            witness, = request['packet']['adaptive_wake_evidence']['evidence_by_category']['profile']
+            self.assertEqual(witness['unit'], 'price')
+            self.assertEqual(witness['value'], '9.71')
+            self.assertEqual(runtime.store.list_positions(), [])
+        finally:
+            worker.close()
+
     def test_automatic_refresh_success_and_cooldown_via_worker_run_once(self):
         runtime = rt.C05Runtime(self.db)
         watch_pid = _seed_hype_watch_plan(runtime, self.now)

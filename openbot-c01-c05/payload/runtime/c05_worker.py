@@ -2521,6 +2521,51 @@ class C05WorkerLoop:
             'execution_authorized': False,
         }
 
+    def _enqueue_authored_adaptive_wake(self, wake, *, now_ms):
+        """Use the existing host queue and record the admitted market window atomically."""
+        reason = wake['reason']
+        if reason not in ('authored_wake_expr', 'monitor_only_promotion_review'):
+            return None
+        if callable(self.runtime.tier3.tier3_llm_fn) and reason == 'authored_wake_expr':
+            return None
+
+        plan_id = wake['plan_id']
+        store = self.runtime.store
+        key = f'authored_wake_market_time:{plan_id}'
+        with store.atomic():
+            now = store_mod._now_ms() if now_ms is None else now_ms
+            plan_rec = store.get_plan(plan_id)
+            expected_state = {'MONITOR_ONLY'} if reason == 'monitor_only_promotion_review' else ACTIVE_PRE_ENTRY_STATES
+            if (not plan_rec or plan_rec['plan_revision'] != wake['plan_revision']
+                    or plan_rec['state'] not in expected_state):
+                return {'status': 'obsolete_authored_wake'}
+            decision = rt_mod.authored_adaptive_wake(
+                plan_rec, self.runtime.hub, now_ms=now, last_event_ms=store.get_meta(key),
+            )
+            if decision is None:
+                return None
+            if not decision['wake']:
+                return {'status': decision['reason']}
+
+            package = decision['wake_package']
+            episode = decision['episode_key']
+            if reason == 'monitor_only_promotion_review':
+                result = self.runtime.tier3.request_targeted_c04_refresh_for_plan(
+                    plan_id, reason=reason, now_ms=now,
+                    extra_context={'episode_key': episode, 'trigger': reason, 'adaptive_wake_evidence': package},
+                )
+                if result.get('reason') == 'executable_scenario_already_present':
+                    return None
+                admitted = result['enqueued']
+            else:
+                result = self.enqueue_tier3_for_host(
+                    plan_id, reason=reason, episode_key=episode, now_ms=now_ms, adaptive_wake_evidence=package,
+                )
+                admitted = result['status'] == 'enqueued'
+            if admitted:
+                store.set_meta(key, decision['event_ms'], ts_ms=now)
+            return result
+
     def enqueue_tier3_for_host(
         self,
         plan_id: str,
@@ -2530,6 +2575,7 @@ class C05WorkerLoop:
         est_tokens: int = 2000,
         est_usd: float = 0.02,
         now_ms: Optional[int] = None,
+        adaptive_wake_evidence: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Check in-flight dedup BEFORE reserving budget, snapshot 6 staleness fields, and durably enqueue a Tier 3 host request.
 
@@ -2546,6 +2592,7 @@ class C05WorkerLoop:
                 return {'status': 'duplicate_in_flight', 'request_id': active_req['request_id'], 'execution_authorized': False}
             prep = self.runtime.tier3.prepare_async_consultation(
                 plan_id, reason=reason, episode_key=episode_key, est_tokens=est_tokens, est_usd=est_usd, now_ms=now_ms,
+                allow_refresh=adaptive_wake_evidence is None,
             )
             if not prep.get('ready'):
                 st_p = prep.get('status')
@@ -2608,6 +2655,12 @@ class C05WorkerLoop:
                     self._lifecycle_counters['consults_obsolete'] += 1
                 return prep
             pkt_enq = dict(prep['packet'] or {})
+            if adaptive_wake_evidence is not None:
+                dispatch_now = store_mod._now_ms() if now_ms is None else now_ms
+                if dispatch_now > adaptive_wake_evidence['valid_until_ms'] or dispatch_now >= prep['snapshot']['deadline_ms']:
+                    self.runtime.store.reconcile_consultation_budget(prep['budget_id'], billed=False)
+                    return {'status': 'obsolete_authored_evidence', 'execution_authorized': False}
+                pkt_enq['adaptive_wake_evidence'] = adaptive_wake_evidence
             ckey = f"{pkt_enq.get('plan_revision')}|{reason}"
             pkt_enq['_coalesce_key'] = ckey
             enq = self.runtime.store.enqueue_host_request(
@@ -5203,6 +5256,10 @@ class C05WorkerLoop:
         dispatched_wakes = []
         for wk in t1.get('wake_candidates') or ():
             pid = wk['plan_id']
+            adaptive = self._enqueue_authored_adaptive_wake(wk, now_ms=fixed_now)
+            if adaptive is not None:
+                dispatched_wakes.append({'plan_id': pid, 'mode': 'authored_adaptive', **adaptive})
+                continue
             if wk.get('from_state') == 'MONITOR_ONLY' and wk.get('reason') in ('monitor_only_entry_sequence_completed', 'monitor_only_promotion_review'):
                 enq_ref = self.runtime.tier3.request_targeted_c04_refresh_for_plan(
                     pid,
