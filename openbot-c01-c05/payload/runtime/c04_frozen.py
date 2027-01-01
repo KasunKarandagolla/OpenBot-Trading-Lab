@@ -16,32 +16,6 @@ import c03_math as cm
 from analytical_microstructure import anchored_session_vwap, approximate_volume_profile, candle_taker_delta_proxy
 
 
-def _bounded_content_fingerprint(path, file_size, chunk_bytes=65536):
-    """Fast bounded SHA-256 fingerprint over head, middle, and tail windows.
-
-    Catches same-size preserved-mtime edits (including Windows NTFS where
-    st_ctime_ns is creation time) without hashing the full SQLite file.
-    """
-    h = hashlib.sha256()
-    h.update(str(file_size).encode('ascii') + b':')
-    with open(path, 'rb') as fh:
-        if file_size <= chunk_bytes * 3:
-            h.update(fh.read())
-        else:
-            fh.seek(0)
-            h.update(b'H:')
-            h.update(fh.read(chunk_bytes))
-            mid_off = max(0, (file_size - chunk_bytes) // 2)
-            fh.seek(mid_off)
-            h.update(b'M:')
-            h.update(fh.read(chunk_bytes))
-            tail_off = max(0, file_size - chunk_bytes)
-            fh.seek(tail_off)
-            h.update(b'T:')
-            h.update(fh.read(chunk_bytes))
-    return h.hexdigest()
-
-
 class FrozenSnapshot:
     def __init__(self, run_dir, *, expected_run_id, expected_cutoff_ms, expected_sha256=None, cache_dir=None, enable_stamp_cache=True):
         self.root=Path(run_dir).resolve()
@@ -66,18 +40,18 @@ class FrozenSnapshot:
         if any(Path(str(self.path)+s).exists() for s in ('-wal','-shm','-journal')):raise ValueError('snapshot not sealed')
         stamp_key=None
         stamp_hit=False
-        content_fp=None
+        self.digest=sha256(self.path)
+        if self.digest!=info['sha256']:raise ValueError('snapshot digest mismatch')
         if enable_stamp_cache and self.cache_dir is not None:
-            content_fp=_bounded_content_fingerprint(self.path, stat.st_size)
             stamp_obj={
-                'stamp_contract':2,
+                'stamp_contract':3,
                 'path':str(self.path),
                 'st_dev':stat.st_dev,
                 'st_ino':stat.st_ino,
                 'st_size':stat.st_size,
                 'st_mtime_ns':stat.st_mtime_ns,
                 'st_ctime_ns':stat.st_ctime_ns,
-                'content_fp':content_fp,
+                'content_fp':self.digest,
                 'manifest_sha256':manifest_sha,
                 'run_id':expected_run_id,
                 'cutoff_ms':expected_cutoff_ms,
@@ -92,18 +66,13 @@ class FrozenSnapshot:
                 try:
                     rec=json.loads(sp.read_text(encoding='utf-8'))
                     if (rec.get('stamp_key')==stamp_key
-                            and rec.get('content_fp')==content_fp
+                            and rec.get('content_fp')==self.digest
                             and rec.get('digest')==info['sha256']
                             and rec.get('kline_rows')==info['kline_rows']):
                         stamp_hit=True
                 except (OSError,ValueError,TypeError):
                     stamp_hit=False
-        if stamp_hit:
-            self.digest=info['sha256']
-            self.verification_cache_hit=True
-        else:
-            self.digest=sha256(self.path)
-            if self.digest!=info['sha256'] or (expected_sha256 is not None and self.digest!=expected_sha256):raise ValueError('snapshot digest mismatch')
+        self.verification_cache_hit=stamp_hit
         self.db=sqlite3.connect(self.path.as_uri()+'?mode=ro&immutable=1',uri=True)
         self.run_id=expected_run_id;self.cutoff=expected_cutoff_ms
         try:
@@ -114,14 +83,19 @@ class FrozenSnapshot:
                 count,future=self.db.execute('SELECT count(*),coalesce(sum(close_time_ms>?),0) FROM klines',(self.cutoff,)).fetchone()
                 if future or count!=info['kline_rows']:raise ValueError('snapshot row count/future bar mismatch')
                 if stamp_key is not None and self.cache_dir is not None:
+                    tmp = self.cache_dir/f'.stamp.{uuid.uuid4().hex[:12]}.tmp'
                     try:
                         self.cache_dir.mkdir(parents=True,exist_ok=True)
-                        tmp=self.cache_dir/f'.stamp.{uuid.uuid4().hex[:12]}.tmp'
                         with tmp.open('x',encoding='utf-8',newline='\n') as f:
-                            f.write(json.dumps({'stamp_key':stamp_key,'content_fp':content_fp,'digest':self.digest,'kline_rows':count,'run_id':self.run_id,'cutoff_ms':self.cutoff},ensure_ascii=False)+'\n');f.flush();os.fsync(f.fileno())
+                            f.write(json.dumps({'stamp_key':stamp_key,'content_fp':self.digest,'digest':self.digest,'kline_rows':count,'run_id':self.run_id,'cutoff_ms':self.cutoff},ensure_ascii=False)+'\n');f.flush();os.fsync(f.fileno())
                         tmp.replace(self.cache_dir/f'snapshot_stamp_{stamp_key}.json')
                     except (OSError,ValueError,TypeError):
                         pass
+                    finally:
+                        try:
+                            tmp.unlink(missing_ok=True)
+                        except OSError:
+                            pass
         except BaseException:self.db.close();raise
     def _cache_key(self,op,**kw):
         raw=json.dumps({'snapshot':self.digest,'op':op,**kw},sort_keys=True,ensure_ascii=False).encode()
@@ -138,14 +112,19 @@ class FrozenSnapshot:
         return obj['result']
     def _cache_put(self,key,result):
         if self.cache_dir is None:return
+        tmp = self.cache_dir/f'.{uuid.uuid4().hex[:12]}.tmp'
         try:
             self.cache_dir.mkdir(parents=True,exist_ok=True)
-            tmp=self.cache_dir/f'.{uuid.uuid4().hex[:12]}.tmp'
             with tmp.open('x',encoding='utf-8',newline='\n') as f:
                 f.write(json.dumps({'snapshot_sha256':self.digest,'result':result},ensure_ascii=False,allow_nan=False)+'\n');f.flush();os.fsync(f.fileno())
             tmp.replace(self.cache_dir/(key+'.json'))
         except (OSError,ValueError,TypeError):
             pass
+        finally:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
     def close(self):self.db.close()
     def __enter__(self):return self
     def __exit__(self,*args):self.close()
@@ -200,14 +179,31 @@ class FrozenSnapshot:
         }
         self._cache_put(_key,result);return result
 
-    def chart(self,symbol,lane,output,limit=96,*,include_oi=True,include_approx_overlays=True):
-        from chart_renderer import render_market_chart
+    def chart(self,symbol,lane,output,limit=96,*,include_oi=True,include_approx_overlays=True,enhanced=False):
+        from chart_renderer import render_market_chart, render_microstructure_chart
         rows=self.bars(symbol,lane,limit)
         if len(rows)<10:raise ValueError('at least ten closed bars required for chart')
         p=Path(output).absolute()
         if p.suffix.lower()!='.png' or p.exists() or p.is_symlink() or self.root==p.resolve() or self.root in p.resolve().parents:raise ValueError('chart output must be new PNG outside frozen run')
         p.parent.mkdir(parents=True,exist_ok=True)
         oi_series,oi_unit=self._oi_series(symbol,lane) if include_oi else (None,None)
+        if enhanced:
+            from analytical_microstructure import build_chart_evidence_contract
+            daily = None
+            if include_approx_overlays:
+                anchor_limits = {'15m': 672, '1h': 168, '4h': 42, '1d': 30}
+                try:
+                    anchor_rows = self.bars(symbol, lane, max(limit, anchor_limits[lane]), max_limit=672)
+                except ValueError:
+                    anchor_rows = rows
+                daily = anchored_session_vwap(anchor_rows, anchor_kind='daily_utc', cutoff_ms=self.cutoff)
+            evidence = build_chart_evidence_contract(symbol, vwap_series=daily, observation_cutoff_ms=self.cutoff)
+            result = render_microstructure_chart(
+                evidence, p, ohlcv_bars=rows, timeframe=lane, oi_series=oi_series,
+                oi_unit=oi_unit, observation_cutoff_ms=self.cutoff,
+            )
+            result.update(snapshot_sha256=self.digest, source_run_id=self.run_id, source_last_close_ms=rows[-1]['ct'])
+            return result
         approx_overlays=None
         if include_approx_overlays:
             anchor_limits={'15m':672,'1h':168,'4h':42,'1d':30}

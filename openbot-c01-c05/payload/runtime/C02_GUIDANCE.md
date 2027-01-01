@@ -1,5 +1,7 @@
 # C02 — Independent Structural Anticipation (P03 / Collector V4)
 
+When a concrete symbol-level candidate materially clarifies a lens, preserve its observations, inference, competing explanations, invalidating evidence, uncertainty and lifecycle in that lens's optional `anticipatory_hypotheses` list. Use only the bound cutoff and keep the 4H flow qualification independent of lower timeframes.
+
 Apply `SHARED_INTELLIGENCE.md` (competing hypotheses, falsification, uncertainty calibration, epistemic separation). Reason from verified C01 benchmark, auction, population, session, and catalyst context (reusing C01's operational regime-transition conditions). C02 directs attention—never eligibility or trading. New lenses are ticker-agnostic; isolate carryover checks. C03 may challenge, refine, or bypass every lens.
 
 - Prefer a few distinct run-specific lenses (3–4 soft planning target; 0, 1, or >4 are valid). Do not force opposing lenses or populated books.

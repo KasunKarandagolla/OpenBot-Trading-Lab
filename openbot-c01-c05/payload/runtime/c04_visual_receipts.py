@@ -97,7 +97,7 @@ def store_microstructure_receipt(chart_dir, sidecar):
         raise ValueError('symlink receipt refused')
     if target.exists():
         old = read_json(target)
-        if any(old.get(k) != v for k, v in receipt.items() if k not in ('filename', 'sidecar_filename')):
+        if any(old.get(k) != v for k, v in receipt.items() if k not in ('filename', 'sidecar_filename', 'sidecar_sha256')):
             raise ValueError('microstructure receipt conflict')
         return old
     tmp = root / f".{sidecar['sha256']}.{os.getpid()}.tmp"
@@ -113,3 +113,43 @@ def store_microstructure_receipt(chart_dir, sidecar):
         raise
     return receipt
 
+
+
+def verified_neutral_sidecar(chart_dir, record):
+    """Resolve a host-rendered chart and, when present, its verified neutral JSON."""
+    root = Path(chart_dir).resolve()
+    p = Path(record['path'])
+    key = record.get('sha256')
+    if p.is_symlink() or p.resolve().parent != root or not p.is_file():
+        raise ValueError('chart path outside bound chart directory or missing')
+    if not isinstance(key, str) or not re.fullmatch(r'[0-9a-f]{64}', key) or sha256(p) != key:
+        raise ValueError('chart digest mismatch')
+    receipt = root / f'{key}.microstructure.receipt.json'
+    legacy_receipt = root / f'{key}.receipt.json'
+    if legacy_receipt.is_symlink() or not legacy_receipt.is_file():
+        raise ValueError('host chart receipt missing')
+    if not receipt.exists():
+        if p.with_suffix('.json').exists() or record.get('sidecar_path'):
+            raise ValueError('unverified chart sidecar')
+        return record
+    if receipt.is_symlink():
+        raise ValueError('symlink chart receipt')
+    meta = read_json(receipt)
+    filename = meta.get('filename')
+    sidecar_name = meta.get('sidecar_filename')
+    if (not isinstance(filename, str) or not re.fullmatch(r'[A-Za-z0-9_-]+\.png', filename)
+            or sidecar_name != Path(filename).with_suffix('.json').name):
+        raise ValueError('invalid chart sidecar receipt')
+    p = root / filename
+    sidecar = root / sidecar_name
+    if p.is_symlink() or not p.is_file() or sidecar.is_symlink() or not sidecar.is_file():
+        raise ValueError('receipted chart pair missing')
+    if meta.get('sha256') != key or sha256(p) != key or sha256(sidecar) != meta.get('sidecar_sha256'):
+        raise ValueError('chart sidecar digest mismatch')
+    sc = read_json(sidecar)
+    if (sc.get('thesis_free') is not True
+            or (sc.get('capabilities_rendered') or {}).get('scenario_geometry')
+            or (sc.get('exact_values') or {}).get('scenario_geometry') is not None):
+        raise ValueError('scenario-bearing chart cannot enter blind review')
+    return {**sc, 'path': str(p), 'sidecar_path': str(sidecar),
+            'sidecar_sha256': meta['sidecar_sha256']}

@@ -53,3 +53,8 @@ Five workflows:
 
 ## C2.2 Lifecycle-Neutral Discovery & Contextual Liquidity
 - Compare `early_breakout`, `pre_expansion_pressure` (pure compression ≠ confirmed pressure), and `lifecycle_stage` (`pre_expansion`/`early`/`developing`/`mature`) alongside mature continuations/reversals on remaining room and contextual liquidity (depth/spread/slippage at intended size, no fixed 24h turnover cutoff). Single-pass default; reuse frozen evidence unless stale or contradicted.
+
+
+## Final-Acceptance Comparative Tools
+- Use read-only `comparative_triage` (candidates, selected_symbols, close_alternative_symbols) to compare selected vs rejected witnesses, timeframe conflicts and remaining room without scores, quotas or shortlist caps; use read-only `preliminary_economics` (symbol, proposed_notional_usd, optional entry/invalidation/target and slippage_summary) to allocate research effort. Unknown depth or cost stays unknown, never zero; neither tool authorizes execution.
+- When visual comparison is material, `render_chart(enhanced=true)` returns a neutral image and exact JSON. Supply a same-run detailed `profile_card_handle` only for a relevant sealed window. Independent review receives the verified chart pair through `prepare_visual_review`; keep thesis and outcomes outside that review.

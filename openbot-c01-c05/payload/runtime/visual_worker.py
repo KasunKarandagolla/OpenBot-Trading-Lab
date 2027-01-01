@@ -106,6 +106,9 @@ def build_neutral_c1_packet(chart_records, *, mask_tickers=None, extra_neutral_l
             'execution_authorized': False,
             'indicator_legend': legend,
         }
+        if rec.get('sidecar_sha256') and rec.get('thesis_free') is True and not mask_tickers and not rec.get('masked'):
+            item['sidecar_path'] = rec['sidecar_path']
+            item['sidecar_sha256'] = rec['sidecar_sha256']
         sanitized_charts.append(item)
 
     skill_text = load_visual_analyst_skill()

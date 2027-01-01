@@ -5094,8 +5094,24 @@ class Tier3ConsultationManager:
                     'stale': (not bool(bfresh.get('ok'))),
                     'source': btk.get('last_source') or (btk.get('source_lineage') or {}).get('source'),
                 }
+        wake_events = []
+        if isinstance(tk, dict):
+            observed = tk.get('observation_end_ms')
+            available = tk.get('available_ms')
+            if type(observed) is int and type(available) is int and 0 < observed <= available <= now:
+                wake_events.append({
+                    'event_id': f'{sym}:price:{observed}', 'symbol': sym, 'category': 'price',
+                    'event_ms': observed, 'available_ms': available, 'qualified': True,
+                    'metric': 'last', 'value': tk.get('last'),
+                })
+        activation = prec.get('created_ms')
+        wake_package = build_adaptive_wake_package(
+            prec, wake_events, now_ms=now, activation_ms=activation,
+            max_age_ms=bench_max_age,
+        )
         packet = {
             'plan_id': plan_id, 'plan_revision': prec['plan_revision'], 'state': prec['state'],
+            'adaptive_wake_evidence': wake_package,
             'original_thesis': (plan_obj.get('strategy_source') or {}).get('thesis') or plan_obj.get('hypothesis') or plan_obj.get('thesis'),
             'plan': plan_obj, 'position': self.store.get_open_position(plan_id),
             'exposure_lineage_risk': self.store.get_lineage_risk_summary(prec['exposure_lineage_id']),

@@ -1,8 +1,8 @@
 """Install immutable release files and generate a path-bound OpenBot skill. No network or OpenBot registry changes."""
-import argparse, hashlib, json, os, shutil, sys, tempfile
+import argparse, hashlib, json, os, re, shutil, sys, tempfile
 from pathlib import Path
 
-VERSION='1.4.0-rc7-dev14-c2.2-p03-hf2'
+VERSION='1.4.0-rc7-dev14-c2.2-s2'
 HERE=Path(__file__).resolve().parent
 WIN_PATH_BUDGET=240
 
@@ -73,7 +73,11 @@ def verify_bundle():
     if listed!=actual:raise ValueError('Unlisted or missing package files: '+str(sorted(actual^listed)[:10]))
 
 def main():
-    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--root',required=True);p.add_argument('--authorize-public-network',action='store_true',help='For NEW settings only: authorize user-invoked bounded public read-only market research; no calls during install');p.add_argument('--previous-settings',help='Exact currently active settings path; required for upgrade of an existing owner root');p.add_argument('--collector-v4-path',help='Optional local read-only Collector V4 SQLite path (collector_v4.sqlite3)');a=p.parse_args()
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--root',required=True);p.add_argument('--authorize-public-network',action='store_true',help='For NEW settings only: authorize user-invoked bounded public read-only market research; no calls during install');p.add_argument('--previous-settings',help='Exact currently active settings path; required for upgrade of an existing owner root');p.add_argument('--collector-v4-path',help='Optional local read-only Collector V4 SQLite path (collector_v4.sqlite3)')
+    p.add_argument('--source-commit', help='Verified full Git commit of the installation package')
+    a=p.parse_args()
+    if a.source_commit and not re.fullmatch(r'[0-9a-f]{40}', a.source_commit):
+        p.error('--source-commit must be a full lowercase Git commit')
     if sys.version_info<(3,10):raise SystemExit('Python 3.10+ required')
     verify_bundle()
     root=Path(a.root).expanduser().resolve();release=root/'releases'/VERSION;settings=root/f'settings.{VERSION}.json'
@@ -121,10 +125,11 @@ def main():
         rel_files=[f.relative_to(st).as_posix() for f in sorted(st.rglob('*')) if f.is_file()]
         _check_path_budget(release,rel_files+['INSTALLED_MANIFEST.json'])
         paths={rel:sha(st/rel) for rel in rel_files}
-        (st/'INSTALLED_MANIFEST.json').write_text(json.dumps({'version':VERSION,'files':paths},indent=2)+'\n',encoding='utf-8')
+        installed = {'version': VERSION, 'source_commit': a.source_commit, 'files': paths}
+        (st/'INSTALLED_MANIFEST.json').write_text(json.dumps(installed,indent=2)+'\n',encoding='utf-8')
         if release.exists():
             current=json.loads((release/'INSTALLED_MANIFEST.json').read_text(encoding='utf-8'))
-            if current.get('version')!=VERSION or current.get('files')!=paths or any(not (release/k).is_file() or sha(release/k)!=v for k,v in paths.items()):raise ValueError('Existing release differs; preserve it and choose a new root. No overwrite.')
+            if current!=installed or any(not (release/k).is_file() or sha(release/k)!=v for k,v in paths.items()):raise ValueError('Existing release differs; preserve it and choose a new root. No overwrite.')
         else:st.rename(release)
     if not settings.exists():
         s=json.loads((HERE/'settings.example.json').read_text(encoding='utf-8'))
@@ -143,6 +148,7 @@ def main():
         s['c05_shadow_enabled']=True
         s['c05_live_enabled']=True
         s['execution_authorized']=False
+        s['production_routable']=False
         # Basis is permanently retired; never carry over active Basis flags.
         s['basis_enabled']=False;s['basis_routine_breadth']=False
         s['c01_c02_v131_enabled']=True
@@ -152,5 +158,5 @@ def main():
         if s.get('schema')!='openbot-research-settings-v1':raise ValueError('Existing settings schema mismatch; left unchanged')
     if s.get('execution_authorized') is not False:raise ValueError('Real-money execution must remain strictly disabled (execution_authorized=false)')
     if s.get('c01_c02_v131_enabled') is not True:raise ValueError('v1.4.0 settings require explicit c01_c02_v131_enabled=true; existing settings left unchanged')
-    print(json.dumps({'status':'files_installed_not_registered','version':VERSION,'release':str(release),'settings':str(settings),'skill':str(release/'skills'/'openbot-integrated-market-research'/'SKILL.md'),'c04_skill':str(release/'skills'/'openbot-opportunity-research'/'SKILL.md') if (release/'skills'/'openbot-opportunity-research'/'SKILL.md').is_file() else None,'c05_skill':str(release/'skills'/'openbot-strategy-compilation'/'SKILL.md'),'orchestration_skill':str(release/'skills'/'openbot-c01-c04-orchestration'/'SKILL.md'),'c05_launcher':str(release/'runtime'/'c05_monitor.cmd'),'c05_windows_task_script':str(release/'runtime'/'register_c05_windows_task.ps1'),'python':str(py_exe),'public_network_authorized':s.get('public_network_authorized'),'use_market_cache_v2':s.get('use_market_cache_v2'),'collector_v4_path':s.get('collector_v4_path'),'c05_shadow_enabled':s.get('c05_shadow_enabled'),'execution_authorized':s.get('execution_authorized'),'runs_dir':s.get('runs_dir'),'next':'Register the generated skills in OpenBot for Jackal, install requirements.txt, configure the webhook signing secret for Jackal C05 Shared Host Wakeup, and register/start the Architecture D worker via register_c05_windows_task.ps1 -Apply (or c05_monitor.cmd run). No OpenBot registry changes or network calls made.'},indent=2))
+    print(json.dumps({'status':'files_installed_not_registered','version':VERSION,'source_commit':a.source_commit,'release':str(release),'settings':str(settings),'skill':str(release/'skills'/'openbot-integrated-market-research'/'SKILL.md'),'c04_skill':str(release/'skills'/'openbot-opportunity-research'/'SKILL.md') if (release/'skills'/'openbot-opportunity-research'/'SKILL.md').is_file() else None,'c05_skill':str(release/'skills'/'openbot-strategy-compilation'/'SKILL.md'),'orchestration_skill':str(release/'skills'/'openbot-c01-c04-orchestration'/'SKILL.md'),'c05_launcher':str(release/'runtime'/'c05_monitor.cmd'),'c05_windows_task_script':str(release/'runtime'/'register_c05_windows_task.ps1'),'python':str(py_exe),'public_network_authorized':s.get('public_network_authorized'),'use_market_cache_v2':s.get('use_market_cache_v2'),'collector_v4_path':s.get('collector_v4_path'),'c05_shadow_enabled':s.get('c05_shadow_enabled'),'execution_authorized':s.get('execution_authorized'),'runs_dir':s.get('runs_dir'),'next':'Register the generated skills in OpenBot for Jackal, install requirements.txt, configure the webhook signing secret for Jackal C05 Shared Host Wakeup, and register/start the Architecture D worker via register_c05_windows_task.ps1 -Apply (or c05_monitor.cmd run). No OpenBot registry changes or network calls made.'},indent=2))
 if __name__=='__main__':main()

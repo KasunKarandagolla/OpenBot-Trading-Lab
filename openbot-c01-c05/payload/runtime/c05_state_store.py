@@ -605,7 +605,13 @@ class C05StateStore:
         conn.row_factory = sqlite3.Row
         try:
             conn.execute('PRAGMA busy_timeout=5000;')
-            conn.execute('BEGIN IMMEDIATE;')
+            try:
+                conn.execute('BEGIN IMMEDIATE;')
+            except sqlite3.OperationalError as exc:
+                error_code = getattr(exc, 'sqlite_errorcode', None)
+                if error_code is not None and error_code & 0xff in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                    raise C05StateError('c05_store_busy') from exc
+                raise
             self._tx_local.conn = conn
             self._tx_local.depth = 1
             yield conn

@@ -18,7 +18,7 @@ Quote absolute paths in shell commands. Use native MCP when bound or `c03_tool.p
 
 ## Research Workflow
 
-Read `runtime/COMMON_RESEARCH_MISSION.md` once at the start of this context. Use `runtime/SHARED_INTELLIGENCE.md` for interpretation as needed. Network commands below require explicit authorization. In offline replay stay within the supplied evidence and tools.
+Load `COMMON_RESEARCH_MISSION.md`, `SHARED_INTELLIGENCE.md` and `C03_RESEARCH_GUIDANCE.md` once via `read_resource` at the start of this context. Network commands below require explicit authorization. In offline replay stay within the supplied evidence and tools.
 
 1. **Start Run:** Run `"@PYTHON@" "@RELEASE@/runtime/research_session.py" --settings "@SETTINGS@" start --authorize-public-network` (add `--scope complete|partial|targeted [--symbols SYM ...]` when scoped). Inspect `prior_intelligence(section="preflight")` for scope (`complete`, `partial`, or `targeted` with `"targeted_patch": true`) and `capabilities.collector_binding` for Collector V4 status. Cache writes use bounded Windows retry (`atomic_replace_with_retry`); incomplete series are not marked complete. On failure preserve evidence and finish honestly with `--partial` or `--degraded`.
 
