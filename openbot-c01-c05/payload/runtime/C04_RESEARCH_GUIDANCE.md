@@ -46,3 +46,7 @@ Start from `candidate_dossiers` and qualified pointers in `c04_handoff.json`; dr
 ## C2.2 Trigger-Consistent Economics & Efficiency
 - Inspect `net_r_at_trigger`, `net_r_at_achievable_entry`, and `overshoot_adjusted_net_r` (`closed_bar`) as aids (no hard ban); avoid polishing unexecutable setups. Respect `$500` cluster / `$1,000` portfolio caps.
 - Use `c04_tool.py batch` (read-only + `frozen_chart` + non-persisting `live_v4_primitives`; rejects network/mutation and `persist=true`) and `context` `{"compact": true}`. `validate_draft` strictly rejects stale revisions (`<= prior_published`); `write-bundle` auto-bumps stale revisions. Reuse frozen artifacts unless contradiction/verification justifies rereading; run `c04_tool.py schema-summary` for CLI args.
+
+## Snapshot-bound structure & deterministic temporal feasibility
+- Inspect `frozen_structure` (with optional on-demand derived views) from the immutable snapshot to challenge the C03 thesis, locate nearest opposing obstacles, and verify remaining net capture after confirmation and execution costs.
+- Authored scenarios with closed-bar sequences and expiry deadlines are deterministically checked for temporal feasibility: mathematically impossible sequences (earliest completion > expiry) are rejected, while viable distant swings remain legitimate watches.

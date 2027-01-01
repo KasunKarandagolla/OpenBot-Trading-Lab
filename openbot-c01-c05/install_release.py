@@ -2,7 +2,7 @@
 import argparse, hashlib, json, os, re, shutil, sys, tempfile
 from pathlib import Path
 
-VERSION='1.4.0-rc7-dev14-c2.2-g1'
+VERSION='1.4.0-rc7-dev14-c2.2-g2'
 HERE=Path(__file__).resolve().parent
 WIN_PATH_BUDGET=240
 

@@ -26,12 +26,12 @@ import intelligence_state as ist
 import market_cache as mc
 from active_research_lock import acquire_lease, verify_lease, renew_lease, release_lease, inspect_lease
 
-VERSION='1.4.0-rc7-dev14-c2.2-g1'  # Runtime version
-RELEASE_ID='1.4.0-rc7-dev14-c2.2-g1'  # Upgraded C01-C05 Architecture D release identity
+VERSION='1.4.0-rc7-dev14-c2.2-g2'  # Runtime version
+RELEASE_ID='1.4.0-rc7-dev14-c2.2-g2'  # Upgraded C01-C05 Architecture D release identity
 _ROOT_DIR=Path(__file__).resolve().parents[1]
 # Immutable install nests runtime under <root>/releases/<version>; legacy layouts differ.
 _SETTINGS_ROOT=_ROOT_DIR.parent.parent if _ROOT_DIR.parent.name=='releases' else _ROOT_DIR
-DEFAULT_SETTINGS=_SETTINGS_ROOT/'settings.1.4.0-rc7-dev14-c2.2-g1.json'
+DEFAULT_SETTINGS=_SETTINGS_ROOT/'settings.1.4.0-rc7-dev14-c2.2-g2.json'
 RUN_RE=re.compile(r'^research-[0-9]{8}T[0-9]{6}Z-[a-f0-9]{8}$')
 
 def now_ms():return int(time.time()*1000)
@@ -327,8 +327,15 @@ def _start_locked(s,*,run_id,scope=None,target_symbols=None,request_text='Perfor
             # Canonical Evidence rejects incorrect receipts, stale bars and digest mismatches.
             # Data insufficiency is returned as coverage/status, never swallowed as success.
             old_cohort=prior_reference_membership(s,before_cutoff_ms=rep['cutoff_ms'])
+            struct_enabled=bool(s.get('structural_index_enabled', True))
             v131=build_c01_v131_context_bundle(ev,man,cutoff_ms=rep['cutoff_ms'],receipt=receipt,
-                expected_run_id=run_id,prior_cohort_symbols=old_cohort,min_turnover_usdt=s.get('c01_reference_turnover_usdt',20_000_000),sync_scope=rep.get('sync_scope') or scope or 'legacy_acquisition')
+                expected_run_id=run_id,prior_cohort_symbols=old_cohort,min_turnover_usdt=s.get('c01_reference_turnover_usdt',20_000_000),sync_scope=rep.get('sync_scope') or scope or 'legacy_acquisition',structural_index_enabled=struct_enabled)
+            extra_cfg['structural_index_enabled'] = struct_enabled
+            if struct_enabled and isinstance(v131.get('structural_index'), dict):
+                si_p = owner / 'c01_structural_index.json'
+                write_json(si_p, v131['structural_index'])
+                extra_cfg['structural_index_path'] = str(si_p)
+                extra_cfg['structural_index_sha256'] = digest(si_p)
             if extra_cfg.get('collector_v4_path'):
                 from collector_evidence import query as query_collector
                 from opportunity_discovery import collector_window_facts
@@ -820,6 +827,9 @@ def finish(s,run_id,partial=False,degraded=False,*,release_lease_on_finish=None,
             if ev_pos.is_dir():
                 for fp in sorted(ev_pos.glob('*.json')):
                     pos_kv[fp.stem]={'observed_ms':acq_rep.get('acquisition_end_ms'),'data':read(fp)}
+            si_owner_p = owner / 'c01_structural_index.json'
+            if si_owner_p.is_file():
+                ext_kv['c01_structural_index'] = {'observed_ms': st['cutoff_ms'], 'sha256': digest(si_owner_p), 'data': read(si_owner_p)}
             for name,doc in cfg.get('external_documents',{}).items():
                 ep=Path(doc['file'])
                 if ep.is_file():ext_kv[name]={'observed_ms':doc.get('available_ms'),'sha256':doc.get('sha256'),'data':read(ep)}
@@ -897,7 +907,7 @@ def finish(s,run_id,partial=False,degraded=False,*,release_lease_on_finish=None,
                     'c01_evidence/raw/kline_row_sources.json', 'c01_evidence/raw/frozen_contract_meta.json',
                     'c01_evidence/raw/exchange_info.json', 'c01_evidence/spot/spot_summary.json',
                     'owner/preflight_attention.json', 'owner/prior_intelligence_snapshot.json',
-                    'owner/MARKET_CONTEXT.md','owner/c01_v131_context.json','owner/c01_reference_membership.json','owner/c02_digest_sanitized.json','owner/c01_catalyst_freshness.json','owner/C02_ANTICIPATION.json','owner/C02_OUTPUT.md', 'research/c03_out/C03_RESEARCH.md',
+                    'owner/MARKET_CONTEXT.md','owner/c01_v131_context.json','owner/c01_structural_index.json','owner/c01_reference_membership.json','owner/c02_digest_sanitized.json','owner/c01_catalyst_freshness.json','owner/C02_ANTICIPATION.json','owner/C02_OUTPUT.md', 'research/c03_out/C03_RESEARCH.md',
                     'research/c03_out/report_evidence.json', 'research/c03_out/c03_handover.json',
                     'research/c03_out/c03_tool_trace.jsonl', 'research/c03_out/evidence_staging_registry.json',
                     'research/intelligence_state_candidate.json',

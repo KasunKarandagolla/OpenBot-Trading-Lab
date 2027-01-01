@@ -559,7 +559,7 @@ class C04Workspace:
             return {'results':results}
         if method=='handoff_freshness':
             return assess_handoff_freshness(self.context['source_cutoff_ms'],self.decision_ms,lane=a.get('lane','4h'),advisory_budget_ms=a.get('advisory_budget_ms'))
-        if method in ('frozen_measures','frozen_microstructure','frozen_bars','frozen_chart'):
+        if method in ('frozen_measures','frozen_microstructure','frozen_bars','frozen_structure','frozen_chart'):
             if self.snapshot is None:raise ValueError('frozen snapshot unavailable')
             if method=='frozen_measures':
                 require('symbol','lane','bars')
@@ -571,6 +571,10 @@ class C04Workspace:
             if method=='frozen_bars':
                 require('symbol','lane','bars')
                 return {'run_id':self.snapshot.run_id,'cutoff_ms':self.snapshot.cutoff,'snapshot_sha256':self.snapshot.digest,'rows':self.snapshot.bars(a['symbol'],a['lane'],a['bars'])}
+            if method=='frozen_structure':
+                if 'symbol' not in a or not set(a)<={'symbol','lane','on_demand'}:
+                    raise ValueError("expected arguments ('symbol',) and optional 'lane', 'on_demand'")
+                return self.snapshot.structure(a['symbol'],a.get('lane'),on_demand=a.get('on_demand'))
             if not {'symbol','lane','bars'}<=set(a) or not set(a)<={'symbol','lane','bars','include_oi','include_approx_overlays','enhanced','profile_handle','flow_handle'}:
                 raise ValueError("expected arguments ('symbol', 'lane', 'bars') and optional 'include_oi', 'include_approx_overlays', 'enhanced', 'profile_handle', 'flow_handle'")
             if self.chart_dir is None:raise ValueError('chart destination unavailable')

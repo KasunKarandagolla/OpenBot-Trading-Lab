@@ -433,7 +433,7 @@ def validate_c03_independent_discovery(record, *, evidence=None, store=None, com
             audit.update(valid=False, coverage_verified=False)
     return audit
 
-def build_c01_v131_context_bundle(evidence_dir,manifest,*,cutoff_ms,receipt=None,expected_run_id=None,prior_cohort_symbols=None,min_turnover_usdt=20_000_000.0,benchmarks=BENCHMARKS,sync_scope=None):
+def build_c01_v131_context_bundle(evidence_dir,manifest,*,cutoff_ms,receipt=None,expected_run_id=None,prior_cohort_symbols=None,min_turnover_usdt=20_000_000.0,benchmarks=BENCHMARKS,sync_scope=None,structural_index_enabled=True):
     # Manifest must be the real receipt-bound path; use Evidence's canonical root, hashes, timestamp and scope checks.
     ev=manifest if isinstance(manifest,Evidence) else Evidence(manifest,receipt=receipt,expected_run_id=expected_run_id)
     if ev.cutoff!=cutoff_ms:raise ValueError('context cutoff mismatch')
@@ -489,7 +489,32 @@ def build_c01_v131_context_bundle(evidence_dir,manifest,*,cutoff_ms,receipt=None
             'turnover_endpoint_ms_by_lane':{l:((cutoff_ms+1)//core.IV_MS[l])*core.IV_MS[l]-1 for l in LANES},'turnover_lane_counts':basis_counts,'turnover_unknown_count':len(pure)-len(turnover),
             'scope_breakdown':scope_breakdown,'catalyst_freshness_note':'Separate owner seal-time stamp; not part of frozen price/auction context.',
             'has_sanitized_c02_digest':san is not None}
-    return {'context_bundle':result,'sanitized_digest':san,'reference_cohort_symbols':sorted(s for s,v in turnover.items() if v>=min_turnover_usdt)}
+    structural_index = None
+    if structural_index_enabled:
+        import structural_evidence as _se
+        bars_by_sym = {}
+        for l in LANES:
+            for s, rs in all_bars[l].items():
+                bars_by_sym.setdefault(s, {})[l] = rs
+        top_set = set(sorted(turnover, key=lambda s: (-turnover[s], s))[:50])
+        structural_index = _se.build_structural_index(
+            bars_by_sym,
+            cutoff_ms=cutoff_ms,
+            lanes=tuple(LANES),
+            market='futures',
+            source_sha256=ev.manifest_sha,
+            input_available_ms=cutoff_ms,
+            top_symbols=top_set,
+        )
+        result['structural_breadth'] = structural_index['breadth']
+        result['structural_index_meta'] = {
+            'schema': structural_index['schema'],
+            'definition_version': structural_index['definition_version'],
+            'cache_identity': structural_index['cache_identity'],
+            'symbol_count': structural_index['symbol_count'],
+            'compute_elapsed_ms': structural_index['compute_elapsed_ms'],
+        }
+    return {'context_bundle':result,'sanitized_digest':san,'reference_cohort_symbols':sorted(s for s,v in turnover.items() if v>=min_turnover_usdt),'structural_index':structural_index}
 
 def render_c01_context_md(bundle):
     # Keep the Markdown concise; exact per-lane measurements are in the pinned JSON.

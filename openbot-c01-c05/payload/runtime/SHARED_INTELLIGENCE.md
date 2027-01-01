@@ -39,3 +39,8 @@ These protect measurement integrity; they never prescribe which structures deser
 
 - Research and shadow planning only (`execution_authorized=false`, `basis_enabled=false`, `public_network_authorized=false` unless explicitly authorized).
 - Check `net_r_at_trigger`, `net_r_at_achievable_entry`, and `overshoot_adjusted_net_r` (`closed_bar`) as aids (no quotas/bans). Respect `$500` cluster and `$1,000` portfolio risk caps without overshoot.
+
+## Structural evidence & common-origin discipline
+- Precomputed structural facts (causal swings, HH/HL/LH/LL, closed breaks, 3-bar FVGs, range/session excursions & reclaims, displacement) are neutral observations, never automatic signals.
+- Always check `origin_event_id`: one impulse candle producing a break, FVG, and displacement is **one** underlying event, not three independent confirmations.
+- Missing/unavailable evidence (`unknown`) is distinct from `non_matched`; never treat missing OI/flow as false or zero. You may challenge any precomputed classification against raw candles or charts.

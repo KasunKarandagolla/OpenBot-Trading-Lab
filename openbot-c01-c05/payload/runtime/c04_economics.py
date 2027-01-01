@@ -847,7 +847,24 @@ def evaluate_scenarios_batch(scenarios):
     for idx, sc in enumerate(scenarios):
         sid = sc.get('id') or sc.get('symbol') or f'scenario_{idx}' if isinstance(sc, dict) else f'scenario_{idx}'
         try:
-            results.append(_evaluate_single_scenario(sc))
+            res_item = _evaluate_single_scenario(sc)
+            if isinstance(sc, dict) and sc.get('expiry_ms') is not None and sc.get('pending_closed_bars') is not None and sc.get('lane'):
+                import structural_evidence as _se
+                tf = _se.evaluate_temporal_feasibility(
+                    decision_ms=int(sc.get('decision_ms') or 0),
+                    expiry_ms=int(sc['expiry_ms']),
+                    pending_closed_bars=int(sc['pending_closed_bars']),
+                    lane=str(sc['lane']),
+                    already_completed_stages=int(sc.get('already_completed_stages') or 0),
+                    total_required_stages=sc.get('total_required_stages'),
+                )
+                res_item['temporal_feasibility'] = tf
+                if tf.get('feasible') is False:
+                    res_item['temporal_feasible'] = False
+                    res_item['rejected_mathematically_impossible'] = True
+                elif tf.get('feasible') is True:
+                    res_item['temporal_feasible'] = True
+            results.append(res_item)
         except (ValueError, TypeError, KeyError) as exc:
             errors += 1
             results.append({

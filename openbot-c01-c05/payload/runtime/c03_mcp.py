@@ -58,6 +58,7 @@ TOOL_EXAMPLES={
     'v4_primitives':'{"op":"flow_breadth","handle":"<collector flow result handle>"}',
     'opportunity_discovery':'{"preview_per_group":3,"profile_handle":"<frozen-profile-handle>","flow_handles":["<closed-1h-flow-handle>"]}',
     'candidate_correlation_matrix':'{"symbols":["BTCUSDT","ETHUSDT"],"lane":"1h","lookback":48,"min_overlap":16}',
+    'query_market_structure':'{"lanes":["1h","4h"],"sequence":{"lane":"1h","events":[{"kind":"range_excursion","direction":"down"},{"kind":"reference_reclaim","direction":"up"}],"same_reference":true,"max_span_bars":6},"limit":20}',
 }
 
 def schema(required,properties):return {'type':'object','properties':properties,'required':required,'additionalProperties':False}
@@ -111,6 +112,7 @@ TOOLS={
 'targeted_positioning':('Combine normalized native premium/funding_info snapshot with targeted openInterestHist and settled fundingRate retrieval for investigated symbols.',schema(['symbols'],{'symbols':STRINGS,'period':S,'limit':I,'fetch':B})),
 'candidate_correlation_matrix':('Aligned same-horizon pairwise return correlation matrix among investigated symbols; informative diagnostic only.',schema(['symbols'],{'symbols':STRINGS,'lane':S,'lookback':I,'min_overlap':I})),
 'batch_measure_multi_lane':('Bounded parallel_safe host batching across multiple lanes returning deterministic lane-keyed handles.',schema(['lanes','measurements'],{'lanes':STRINGS,'measurements':{'type':'array','items':{'type':'object','required':['op'],'properties':{'op':S,'as':S,'args':O},'additionalProperties':False}},'symbols':STRINGS,'workers':I})),
+'query_market_structure':('Read-only typed query across snapshot-bound causal structural evidence (swings, HH/HL/LH/LL, closed breaks, 3-bar FVGs, range/session excursions & reclaims, displacement) with strict 3-valued Match/Non-match/Unknown denominators, ordered event sequences, cross-lane joins, and optional on-demand derived views (eqh_eql, ifvg, ob_origin, breaker, dealing_range). Returns real 32-hex ResultStore handle.',schema([],{'lanes':STRINGS,'symbols':STRINGS,'filters':A,'sequence':O,'return_fields':STRINGS,'sort':A,'offset':I,'limit':I,'on_demand':O})),
 'comparative_triage':('Read-only comparative triage and witness view over investigated candidates at this run cutoff: lifecycle stage, timeframe alignment/conflicts, tie groups, contradictory evidence, remaining room, and selected-vs-rejected witnesses. No universal score, direction quota, shortlist cap or liquidity cutoff is applied; it informs research allocation only.',schema(['candidates'],{'candidates':{'type':'array','items':O},'selected_symbols':STRINGS,'close_alternative_symbols':STRINGS})),
 'preliminary_economics':('Read-only preliminary economic range for research-effort allocation: risk-sized proposed_notional_usd is kept separate from $10k/$50k/$100k reference tiers, unknown stays unknown (never 0), no slippage extrapolation beyond observed depth. Never authorizes execution.',schema(['symbol','proposed_notional_usd'],{'symbol':S,'proposed_notional_usd':{'type':'number'},'direction':S,'entry_low':{'type':'number'},'entry_high':{'type':'number'},'invalidation':{'type':'number'},'target_price':{'type':'number'},'slippage_summary':O,'fee_rt_bps':{'type':'number'},'funding_carry_bps':{'type':'number'},'spread_bps':{'type':'number'},'slippage_includes_spread':B,'lifecycle_stage':S})),
 'candidate_dossier':('Build compact native-Python candidate dossier (anchored daily/weekly VWAP, bar-approximated VP, candle taker-delta proxy) for one authorized symbol.',{'type':'object','additionalProperties':False,'required':['symbol'],'properties':{'symbol':{'type':'string'},'lane':{'type':'string','enum':['15m','1h','4h','1d']},'vp_bins':{'type':'integer','minimum':4,'maximum':200},'delta_window':{'type':'integer','minimum':1,'maximum':240},'supporting_handles':{'type':'array','items':{'type':'string'}},'outstanding_questions':{'type':'array','items':{'type':'string'}}}}),
@@ -249,7 +251,7 @@ def dispatch(research,msg,*,from_cli=False):
     method=msg.get('method');params=msg.get('params') or {}
     if method=='initialize':
         requested=params.get('protocolVersion');version=requested if requested in ('2024-11-05','2025-03-26','2025-06-18') else '2025-03-26'
-        return {'protocolVersion':version,'capabilities':{'tools':{}},'serverInfo':{'name':'openbot-c03','version':'1.4.0-rc7-dev14-c2.2-g1'}}
+        return {'protocolVersion':version,'capabilities':{'tools':{}},'serverInfo':{'name':'openbot-c03','version':'1.4.0-rc7-dev14-c2.2-g2'}}
     if method=='ping':return {}
     if method=='tools/list':return {'tools':advertised_tools(novel_python_enabled=getattr(getattr(research, 'runner', None), 'available', False))}
     if method=='tools/call':

@@ -19,7 +19,7 @@ SCHEMAS={
  'evaluate_scenarios_batch':spec({'scenarios':{'type':'array','items':O,'minItems':1,'maxItems':64}}),
  'bps_to_pct':spec({'bps':N}),'pct_to_bps':spec({'pct':N}), 'count_claim':spec({'claim':O,'measurement':O}),
  'watermark':spec({'symbol':S,'boundary_symbol':S,'boundary_level':N,'boundary_lane':S,'boundary_observed_ms':I,'local_price':N,'local_lane':S,'local_close_ms':I,'decision_ms':I}),
- 'frozen_measures':spec(WINDOW),'frozen_microstructure':spec({'symbol':S,'lane':WINDOW['lane']},{'bars':I}),'frozen_bars':spec(WINDOW),'frozen_chart':spec(WINDOW,{'include_oi':B,'include_approx_overlays':B,'enhanced':B,'profile_handle':S,'flow_handle':S}),
+ 'frozen_measures':spec(WINDOW),'frozen_microstructure':spec({'symbol':S,'lane':WINDOW['lane']},{'bars':I}),'frozen_bars':spec(WINDOW),'frozen_structure':spec({'symbol':S},{'lane':WINDOW['lane'],'on_demand':O}),'frozen_chart':spec(WINDOW,{'include_oi':B,'include_approx_overlays':B,'enhanced':B,'profile_handle':S,'flow_handle':S}),
  'handoff_freshness':spec({},{'lane':S,'advisory_budget_ms':I}),
  'frozen_measures_batch':spec({'requests':{'type':'array','items':spec(WINDOW),'minItems':1,'maxItems':32}}),
  'build_c1_packet':spec({'chart_records':A},{'mask_tickers':{'type':['object','null'],'additionalProperties':S},'extra_neutral_legend':{'type':['array','null'],'items':S}}),

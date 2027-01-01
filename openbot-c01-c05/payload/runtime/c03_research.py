@@ -16,7 +16,7 @@ from c03_sandbox import IsolatedRunner
 import c03_retained as retained
 import collector_evidence as collector
 
-VERSION='1.4.0-rc7-dev14-c2.2-g1'
+VERSION='1.4.0-rc7-dev14-c2.2-g2'
 OPERATIONS={n:getattr(core,n) for n in ('returns_at','efficiency_at','block_table','episode_metrics','range_at','rolling_range_percentile','atr_pct','vwap','vol_split')}
 OPERATIONS.update({n:getattr(cm,n) for n in ('wilder_atr','signed_efficiency','strict_swings_causal','frozen_range_chronology','lag_trained_residual_split','reference_distance')})
 OPERATIONS.update(range_at=cm.range_with_time,episode_metrics=cm.episode_with_time,pearson_corr_beta=cm.pearson_aligned,anchored_vwap=cm.anchored_vwap)
@@ -64,6 +64,10 @@ class Research:
             self.ledger=self.native.ledger
         # Basis is permanently retired; ignore any legacy basis_enabled/basis_policy config.
         self.basis_retired=True
+        self.structural_index_enabled=bool(config.get('structural_index_enabled', True))
+        self._structural_index_cache=None
+        self._structural_query_cache={}
+        self._triage_called=False
         # Propagate read-only Collector V4 DB path to direct v4_primitives ops using the same gate as _collector_result.
         self.collector_db=None
         if config.get('collector_enabled') is True and self.evidence.mode=='live_closed' and self.evidence.receipt_verified:
@@ -2634,6 +2638,15 @@ class Research:
                 oqs.append('Orderbook slippage not yet measured for reference notional.')
             if funding_sum.get('status')=='unavailable_in_c03_dossier':
                 oqs.append('Funding/positioning carry not yet checked for this candidate.')
+        struct_ctx = None
+        if getattr(self, 'structural_index_enabled', True):
+            try:
+                import structural_evidence as _se
+                _si = self._get_structural_index()
+                if _si is not None:
+                    struct_ctx = _se.compact_symbol_structural_packet(_si, sym, lanes=('4h', '1h', '15m'))
+            except Exception:
+                struct_ctx = None
         dossier=build_candidate_dossier(
             symbol=sym,lane=lane,rows=got['rows'],cutoff_ms=self.cutoff,
             supporting_handles=sh,slippage_summary=slippage_sum,funding_summary=funding_sum,
@@ -2641,11 +2654,14 @@ class Research:
         )
         if collector_supplements:
             dossier['limitations'].append('Collector observations are separate source artifacts. They do not contribute to the dossier calculations.')
+        if struct_ctx is not None:
+            dossier['structural_context'] = struct_ctx
+        dossier['pre_dossier_triage_recorded'] = bool(getattr(self, '_triage_called', False))
         # Attach real, populated 10-group microstructure_card
         dossier['microstructure_card']=build_microstructure_card(
             candidate_id=f"{sym}_{lane}",
             symbol=sym,lane=lane,cutoff_ms=self.cutoff,
-            structure={'status':'evaluated','multi_timeframe':mtf,'last_close':dossier.get('last_close'),'atr':(dossier.get('volatility') or {}).get('wilder_atr_14'),'signed_efficiency':(dossier.get('efficiency') or {}).get('signed_efficiency_16')},
+            structure={'status':'evaluated','multi_timeframe':mtf,'last_close':dossier.get('last_close'),'atr':(dossier.get('volatility') or {}).get('wilder_atr_14'),'signed_efficiency':(dossier.get('efficiency') or {}).get('signed_efficiency_16'),'structural_context':struct_ctx},
             auction_value={'status':'evaluated','daily_vwap':(dossier.get('anchored_vwap') or {}).get('daily_utc'),'weekly_vwap':(dossier.get('anchored_vwap') or {}).get('weekly_utc'),'approximate_volume_profile':dossier.get('approx_volume_profile'),'direct_profiles':direct_profiles},
             executed_participation={'status':'proxy_plus_direct_supporting' if direct_flow else 'proxy_only','candle_taker_delta_proxy':dossier.get('taker_delta_proxy'),'tick_reconciled':False,'direct_flow_diagnostics':direct_flow},
             positioning=pos_card,
@@ -2659,11 +2675,132 @@ class Research:
         obj=self.store.put([{'symbol':sym,'status':'evaluated',**dossier}],self.provenance('candidate_dossier',symbol=sym,lane=lane,supporting_handles=sh,**supplement_provenance))
         return {'handle':obj['handle'],'symbol':sym,'lane':lane,'dossier':dossier,'provenance':obj['provenance'],**supplement_provenance}
 
+    def _get_structural_index(self):
+        if not getattr(self, 'structural_index_enabled', True):
+            return None
+        if getattr(self, '_structural_index_cache', None) is not None:
+            return self._structural_index_cache
+        import structural_evidence as _se
+        si_path = self.config.get('structural_index_path')
+        si_sha = self.config.get('structural_index_sha256')
+        if si_path and Path(si_path).is_file():
+            if not si_sha or digest(Path(si_path)) == si_sha:
+                loaded = json.loads(Path(si_path).read_text(encoding='utf-8'))
+                if loaded.get('cutoff_ms') == self.cutoff and loaded.get('schema') == _se.INDEX_SCHEMA_VERSION:
+                    self._structural_index_cache = loaded
+                    return loaded
+        bars_by_sym = {}
+        for lane in ('4h', '1h', '15m'):
+            for sym in self.evidence.symbols:
+                rec = self.evidence.get(sym, lane)
+                if isinstance(rec, dict) and rec.get('status') == 'evaluated' and rec.get('rows'):
+                    bars_by_sym.setdefault(sym, {})[lane] = rec['rows']
+        idx = _se.build_structural_index(
+            bars_by_sym,
+            cutoff_ms=self.cutoff,
+            lanes=('4h', '1h', '15m'),
+            market='futures',
+            source_sha256=self.evidence.manifest_sha,
+            input_available_ms=self.cutoff,
+        )
+        self._structural_index_cache = idx
+        return idx
+
+    def query_market_structure(self, lanes=None, symbols=None, filters=None, sequence=None, return_fields=None, sort=None, offset=0, limit=25, on_demand=None):
+        """Read-only structured query across snapshot-bound causal structural evidence with 32-hex ResultStore handle."""
+        if not getattr(self, 'structural_index_enabled', True):
+            return {'status': 'disabled', 'reason': 'structural_index_enabled is false', 'rows': []}
+        import structural_evidence as _se
+        idx = self._get_structural_index()
+        if symbols is not None:
+            symbols = self.evidence.scope(symbols)
+        q_key = _se._stable_hash({
+            'lanes': lanes, 'symbols': symbols, 'filters': filters, 'sequence': sequence,
+            'return_fields': return_fields, 'sort': sort, 'offset': offset, 'limit': limit, 'on_demand': on_demand,
+        })
+        if q_key in getattr(self, '_structural_query_cache', {}):
+            cached = dict(self._structural_query_cache[q_key])
+            cached['cache_hit'] = True
+            return cached
+        res = _se.query_market_structure(
+            idx, lanes=lanes, symbols=symbols, filters=filters, sequence=sequence,
+            return_fields=return_fields, sort=sort, offset=offset, limit=limit,
+        )
+        on_demand_out = None
+        if isinstance(on_demand, dict) and on_demand:
+            od_sym = on_demand.get('symbol') or (symbols[0] if symbols and len(symbols) == 1 else None)
+            od_lane = on_demand.get('lane') or (lanes[0] if lanes else '1h')
+            od_kind = str(on_demand.get('kind') or '').lower()
+            if od_sym:
+                od_sym = self.evidence.scope([od_sym])[0]
+                srec = ((idx.get('symbols') or {}).get(od_sym) or {}).get(od_lane) or {}
+                if od_kind == 'eqh_eql':
+                    on_demand_out = _se.derive_eqh_eql((srec.get('swings') or {}).get('recent') or [], tolerance_bps=float(on_demand.get('tolerance_bps', 15.0)))
+                elif od_kind == 'ifvg':
+                    on_demand_out = _se.derive_ifvg_context(srec.get('fvgs') or {})
+                elif od_kind == 'breaker':
+                    on_demand_out = _se.derive_breaker_context(srec.get('breaks') or {})
+                elif od_kind == 'ob_origin' and on_demand.get('origin_bar_close_ms') is not None:
+                    got_od = self.evidence.get(od_sym, od_lane)
+                    on_demand_out = _se.derive_ob_origin_geometry(
+                        got_od.get('rows') or [],
+                        origin_bar_close_ms=int(on_demand['origin_bar_close_ms']),
+                        cutoff_ms=self.cutoff,
+                        lookback_bars=int(on_demand.get('lookback_bars', 3)),
+                    )
+                elif od_kind == 'dealing_range' and on_demand.get('anchor_low') is not None and on_demand.get('anchor_high') is not None:
+                    px = (srec.get('flat') or {}).get('close')
+                    on_demand_out = _se.derive_dealing_range_position(px, float(on_demand['anchor_low']), float(on_demand['anchor_high']))
+                else:
+                    on_demand_out = {'status': 'invalid_on_demand_request', 'kind': od_kind}
+        if on_demand_out is not None:
+            res['on_demand'] = on_demand_out
+        stored_rows = [{'status': 'evaluated', **r} for r in res['rows']]
+        stored = self.store.put(
+            stored_rows,
+            self.provenance(
+                'query_market_structure',
+                lanes=res['lanes'],
+                denominators=res['denominators'],
+                pagination=res['pagination'],
+                definition_version=res['definition_version'],
+                structural_cache_identity=idx.get('cache_identity'),
+            ),
+        )
+        out = {**res, 'handle': stored['handle'], 'provenance': stored['provenance'], 'cache_hit': False}
+        self._structural_query_cache[q_key] = out
+        return out
+
     def comparative_triage(self, candidates, *, selected_symbols=None, close_alternative_symbols=None):
         """Read-only WP11 comparative triage & witness view anchored to this Research cutoff."""
+        self._triage_called = True
+        enriched = []
+        idx = self._get_structural_index() if self.structural_index_enabled else None
+        for cand in (candidates or []):
+            if isinstance(cand, dict) and idx is not None and cand.get('symbol') in (idx.get('symbols') or {}):
+                c_copy = dict(cand)
+                ln = str(c_copy.get('lane') or '1h')
+                srec = (idx['symbols'][c_copy['symbol']].get(ln) or {})
+                fl = srec.get('flat') or {}
+                if 'structural_maturity' not in c_copy:
+                    c_copy['structural_maturity'] = {
+                        'lane': ln,
+                        'swing_progression': fl.get('swing_progression'),
+                        'latest_break_dir': fl.get('latest_break_dir'),
+                        'latest_break_age_bars': fl.get('latest_break_age_bars'),
+                        'range_reclaim_dir': fl.get('range_reclaim_dir'),
+                        'range_reclaim_age_bars': fl.get('range_reclaim_age_bars'),
+                        'nearest_above_dist_atr': fl.get('nearest_above_dist_atr'),
+                        'nearest_below_dist_atr': fl.get('nearest_below_dist_atr'),
+                        'active_fvg_count': fl.get('active_fvg_count'),
+                        'shared_origin_group_count': fl.get('shared_origin_group_count'),
+                    }
+                enriched.append(c_copy)
+            else:
+                enriched.append(cand)
         from c03_dossier import build_comparative_triage as _bct
         return _bct(
-            candidates,
+            enriched,
             cutoff_ms=self.cutoff,
             selected_symbols=selected_symbols,
             close_alternative_symbols=close_alternative_symbols,

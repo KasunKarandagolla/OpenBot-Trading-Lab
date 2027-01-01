@@ -19,3 +19,7 @@ Before `attach`, write `research/C02_ANTICIPATION.json` (`schema: openbot-c02-an
 
 ## C2.2 Queryable Hypothesis & Temporal Discipline
 - State regime, testable trigger/falsifier, time horizon, opportunity-decay risk, and explicit uncertainty so C03 can query and dispose each lens directly.
+
+## Structural breadth & pre-C03 queries
+- Use C01 `structural_breadth` and `query_market_structure` to test forward-looking hypotheses across liquid cohorts (e.g., failed breakdowns, fresh structural breaks, developing compression) before expansion is spent.
+- Keep C02 anticipatory and falsifiable: pair every hypothesis with contradictory witnesses; never veto independent C03 discovery.

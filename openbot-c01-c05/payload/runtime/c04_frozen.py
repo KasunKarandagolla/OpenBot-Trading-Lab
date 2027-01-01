@@ -248,6 +248,68 @@ class FrozenSnapshot:
         }
         self._cache_put(_key,result);return result
 
+    def structure(self, symbol, lane=None, *, on_demand=None):
+        """Read snapshot-bound causal structural evidence for a symbol (never mutable market cache)."""
+        import structural_evidence as _se
+        if not isinstance(symbol, str) or not re.fullmatch(r'[A-Z0-9]{2,30}', symbol):
+            raise ValueError('invalid symbol')
+        if lane is not None and lane not in ('1d', '4h', '1h', '15m'):
+            raise ValueError('invalid lane')
+        row = self.db.execute("SELECT payload_json FROM kv_evidence WHERE kind='external' AND key='c01_structural_index'").fetchone()
+        source_mode = 'snapshot_structural_index'
+        s_data = None
+        if row:
+            obj = json.loads(row[0])
+            idx = obj.get('data') if isinstance(obj, dict) and 'data' in obj else obj
+            if isinstance(idx, dict) and idx.get('schema') == _se.INDEX_SCHEMA_VERSION and idx.get('cutoff_ms') == self.cutoff:
+                s_data = (idx.get('symbols') or {}).get(symbol)
+        if s_data is None:
+            # Backward-compatible fallback for pre-G2 immutable snapshots: compute strictly from snapshot-bound closed bars
+            source_mode = 'snapshot_bars_computed'
+            target_lanes = [lane] if lane else ['4h', '1h', '15m']
+            s_data = {}
+            for ln in target_lanes:
+                try:
+                    b_rows = self.bars(symbol, ln, 240, max_limit=288)
+                    s_data[ln] = _se.compute_symbol_lane_structure(
+                        b_rows, symbol=symbol, lane=ln, cutoff_ms=self.cutoff, input_available_ms=self.cutoff
+                    )
+                except ValueError:
+                    s_data[ln] = {'quality': 'unavailable', 'reason': 'snapshot_bars_unavailable', 'lane': ln}
+        sel_lanes = [lane] if lane else [ln for ln in ('4h', '1h', '15m') if ln in s_data]
+        out = {
+            'run_id': self.run_id,
+            'cutoff_ms': self.cutoff,
+            'snapshot_sha256': self.digest,
+            'symbol': symbol,
+            'source_mode': source_mode,
+            'lanes': {ln: s_data.get(ln) for ln in sel_lanes},
+        }
+        if isinstance(on_demand, dict) and on_demand:
+            od_lane = on_demand.get('lane') or (sel_lanes[0] if sel_lanes else '1h')
+            od_kind = str(on_demand.get('kind') or '').lower()
+            srec = s_data.get(od_lane) or {}
+            if od_kind == 'eqh_eql':
+                out['on_demand'] = _se.derive_eqh_eql((srec.get('swings') or {}).get('recent') or [], tolerance_bps=float(on_demand.get('tolerance_bps', 15.0)))
+            elif od_kind == 'ifvg':
+                out['on_demand'] = _se.derive_ifvg_context(srec.get('fvgs') or {})
+            elif od_kind == 'breaker':
+                out['on_demand'] = _se.derive_breaker_context(srec.get('breaks') or {})
+            elif od_kind == 'ob_origin' and on_demand.get('origin_bar_close_ms') is not None:
+                b_rows = self.bars(symbol, od_lane, 240, max_limit=288)
+                out['on_demand'] = _se.derive_ob_origin_geometry(
+                    b_rows,
+                    origin_bar_close_ms=int(on_demand['origin_bar_close_ms']),
+                    cutoff_ms=self.cutoff,
+                    lookback_bars=int(on_demand.get('lookback_bars', 3)),
+                )
+            elif od_kind == 'dealing_range' and on_demand.get('anchor_low') is not None and on_demand.get('anchor_high') is not None:
+                px = (srec.get('flat') or {}).get('close')
+                out['on_demand'] = _se.derive_dealing_range_position(px, float(on_demand['anchor_low']), float(on_demand['anchor_high']))
+            else:
+                out['on_demand'] = {'status': 'invalid_on_demand_request', 'kind': od_kind}
+        return out
+
     def chart(self,symbol,lane,output,limit=96,*,include_oi=True,include_approx_overlays=True,enhanced=False,profile_card=None,flow_card=None,cvd_series=None):
         from chart_renderer import render_market_chart, render_microstructure_chart
         rows=self.bars(symbol,lane,limit)

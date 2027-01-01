@@ -64,5 +64,6 @@
     "workers": 2,
     "profile_workers": 1,
     "operation_timeout_s": 120
-  }
+  },
+  "structural_index_enabled": true
 }

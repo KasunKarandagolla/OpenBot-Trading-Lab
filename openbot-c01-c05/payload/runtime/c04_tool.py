@@ -39,6 +39,7 @@ TOOL_SPECS = [
     ('frozen_measures_batch', 'Batch selected frozen measurements (1–32 windows); same numerical semantics.'),
     ('frozen_measures', 'Compute Wilder ATR, signed efficiency, and causal swings from frozen snapshot.'),
     ('frozen_bars', 'Read contiguous closed bars from frozen snapshot up to source cutoff.'),
+ ('frozen_structure','Read snapshot-bound causal structural evidence and optional on-demand derived views (eqh_eql, ifvg, ob_origin, breaker, dealing_range).'),
     ('frozen_chart', 'Render neutral closed-bar PNG outside the frozen run. Optional enhanced=true returns a verified exact JSON sidecar.'),
     ('frozen_microstructure', 'Compute native-Python anchored daily/weekly VWAP, bar-approximated VP, and candle taker-delta proxy from evidence_snapshot.sqlite.'),
     ('handoff_freshness', 'Compute advisory elapsed-time and bars-elapsed freshness telemetry between source_cutoff_ms and decision_ms.'),
