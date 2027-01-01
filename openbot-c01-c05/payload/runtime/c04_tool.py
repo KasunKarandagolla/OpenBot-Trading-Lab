@@ -530,21 +530,21 @@ def _append_trace(cfg, tool, is_err, err_msg, elapsed_ms, out_bytes, args, *, ca
     trace_path = out_dir / 'c04_tool_trace.jsonl'
     safe = _safe_args(tool, args)
     dup_of_ts = _find_duplicate_ts(trace_path, tool, safe['argument_sha256'])
-    with open(trace_path, 'a', encoding='utf-8') as tf:
-        tf.write(json.dumps({
-            'ts_ms': int(time.time() * 1000),
-            'tool': tool,
-            'stage': classify_tool_stage(tool),
-            'is_error': is_err,
-            'error_msg': err_msg,
-            'workspace_setup_ms': workspace_setup_ms,
-            'elapsed_ms': elapsed_ms,
-            'output_bytes': out_bytes,
-            'cache_hit': bool(cache_hit),
-            'is_duplicate_query': dup_of_ts is not None,
-            'duplicate_of_ts_ms': dup_of_ts,
-            'arguments': safe,
-        }, ensure_ascii=False) + '\n')
+    from diagnostic_spans import append_jsonl_locked
+    append_jsonl_locked(trace_path, {
+        'ts_ms': int(time.time() * 1000),
+        'tool': tool,
+        'stage': classify_tool_stage(tool),
+        'is_error': is_err,
+        'error_msg': err_msg,
+        'workspace_setup_ms': workspace_setup_ms,
+        'elapsed_ms': elapsed_ms,
+        'output_bytes': out_bytes,
+        'cache_hit': bool(cache_hit),
+        'is_duplicate_query': dup_of_ts is not None,
+        'duplicate_of_ts_ms': dup_of_ts,
+        'arguments': safe,
+    })
 
 
 def summarize_tool_trace(trace_path):
@@ -556,15 +556,20 @@ def summarize_tool_trace(trace_path):
     if not p.is_file():
         return {'status': 'missing', 'total_calls': 0}
     rows = []
+    malformed_line_numbers = []
     with open(p, 'r', encoding='utf-8') as fh:
-        for line in fh:
+        for lineno, line in enumerate(fh, 1):
             line = line.strip()
             if not line:
                 continue
             try:
-                rows.append(json.loads(line))
+                obj = json.loads(line)
+                if isinstance(obj, dict):
+                    rows.append(obj)
+                else:
+                    malformed_line_numbers.append(lineno)
             except ValueError:
-                continue
+                malformed_line_numbers.append(lineno)
     by_stage = {}
     by_tool = {}
     bytes_by_tool = {}
@@ -599,21 +604,52 @@ def summarize_tool_trace(trace_path):
                 dupes += 1
             else:
                 seen_sigs.add(sig)
+    from diagnostic_spans import merge_intervals
+    intervals = []
+    for r in rows:
+        ts = r.get('ts_ms')
+        el = r.get('elapsed_ms')
+        if isinstance(ts, int) and isinstance(el, (int, float)) and el >= 0:
+            intervals.append((int(ts - el), int(ts)))
+    merged = merge_intervals(intervals)
+    merged_elapsed_ms = round(sum(e - s for s, e in merged), 2) if merged else 0.0
     span_ms = (rows[-1]['ts_ms'] - rows[0]['ts_ms']) if len(rows) >= 2 and isinstance(rows[0].get('ts_ms'), int) and isinstance(rows[-1].get('ts_ms'), int) else None
     return {
         'schema': 'openbot-tool-trace-summary-v1',
         'status': 'measured',
+        'trace_integrity': 'ok' if not malformed_line_numbers else 'degraded_malformed_lines',
+        'malformed_line_count': len(malformed_line_numbers),
+        'malformed_line_numbers': malformed_line_numbers,
         'total_calls': len(rows),
         'error_count': errors,
         'duplicate_calls': dupes,
         'cache_hits': cache_hits,
         'total_elapsed_ms': round(total_ms, 2),
+        'merged_elapsed_ms': merged_elapsed_ms,
         'wall_span_ms': span_ms,
         'total_output_bytes': total_bytes,
         'by_stage': by_stage,
         'by_tool': by_tool,
         'bytes_by_tool': bytes_by_tool,
+        'phase_boundaries': {
+            'c03_shortlist_ms': None,
+            'c04_first_validated_ms': next((r.get('ts_ms') for r in rows if r.get('tool') == 'validate_draft' and not r.get('is_error')), None),
+            'cutoff_to_publish_ms': None,
+            'first_actionable_plan_ms': None,
+            'c05_lifecycle_ms': None,
+            'bandwidth_reserved_bytes': None,
+            'bandwidth_actual_bytes': None,
+        },
         'llm_usage': {
+            'provider': None,
+            'model': None,
+            'effort': None,
+            'ttft_ms': None,
+            'duration_ms': None,
+            'retry_count': None,
+            'quota_status': None,
+            'network_bytes_rx': None,
+            'network_bytes_tx': None,
             'prompt_tokens': None,
             'completion_tokens': None,
             'estimated_usd': None,
@@ -703,6 +739,11 @@ def main(argv=None):
                 t_call = time.monotonic()
                 tname = item.get('tool') if isinstance(item, dict) else None
                 targs = (item.get('args') if isinstance(item, dict) and isinstance(item.get('args'), dict) else ({} if not isinstance(item, dict) or item.get('args') is None else None))
+                if not isinstance(item, dict) or tname is None:
+                    err_msg = 'batch item missing required "tool" key; expected {"calls":[{"tool":"<tool_name>","args":{...}}]}'
+                    _append_trace(cfg, 'unknown', True, err_msg, round((time.monotonic() - t_call) * 1000, 2), 0, targs if isinstance(targs, dict) else {})
+                    results.append({'tool': None, 'ok': False, 'error': err_msg})
+                    continue
                 if not isinstance(tname, str) or tname not in _BATCH_ALLOWED_READ_TOOLS:
                     err_msg = f'batch only permits read-only C04 tools (plus frozen_chart and non-persisting live_v4_primitives); rejected {tname!r}'
                     _append_trace(cfg, str(tname or 'unknown'), True, err_msg, round((time.monotonic() - t_call) * 1000, 2), 0, targs if isinstance(targs, dict) else {})

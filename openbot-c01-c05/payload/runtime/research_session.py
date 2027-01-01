@@ -26,12 +26,12 @@ import intelligence_state as ist
 import market_cache as mc
 from active_research_lock import acquire_lease, verify_lease, renew_lease, release_lease, inspect_lease
 
-VERSION='1.4.0-rc7-dev14-c2.2-s2'  # Runtime version
-RELEASE_ID='1.4.0-rc7-dev14-c2.2-s2'  # Upgraded C01-C05 Architecture D release identity
+VERSION='1.4.0-rc7-dev14-c2.2-g1'  # Runtime version
+RELEASE_ID='1.4.0-rc7-dev14-c2.2-g1'  # Upgraded C01-C05 Architecture D release identity
 _ROOT_DIR=Path(__file__).resolve().parents[1]
 # Immutable install nests runtime under <root>/releases/<version>; legacy layouts differ.
 _SETTINGS_ROOT=_ROOT_DIR.parent.parent if _ROOT_DIR.parent.name=='releases' else _ROOT_DIR
-DEFAULT_SETTINGS=_SETTINGS_ROOT/'settings.1.4.0-rc7-dev14-c2.2-s2.json'
+DEFAULT_SETTINGS=_SETTINGS_ROOT/'settings.1.4.0-rc7-dev14-c2.2-g1.json'
 RUN_RE=re.compile(r'^research-[0-9]{8}T[0-9]{6}Z-[a-f0-9]{8}$')
 
 def now_ms():return int(time.time()*1000)
@@ -564,7 +564,7 @@ def _maybe_auto_prepare_c04(s,run_id,*,c04_invoker=None):
             state_dir=_state_dir(s),
             run_id=run_id,
             release_dir=s.get('c04_release_dir'),
-            live_native_enabled=bool(s.get('c04_live_native_enabled', s.get('native_enabled', False))),
+            live_native_enabled=bool(s.get('c04_live_native_enabled', s.get('native_enabled', s.get('public_network_authorized', False)))),
             collector_v4_path=s.get('collector_v4_path'),
             acquisition_ledger=c04_ledger,
             market_researcher_identity=s.get('market_researcher_identity','market_researcher'),

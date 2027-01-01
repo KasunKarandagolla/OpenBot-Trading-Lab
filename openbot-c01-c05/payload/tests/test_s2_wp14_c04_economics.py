@@ -46,6 +46,7 @@ def test_wp14_hype_like_weak_first_obstacle_with_distant_objective():
         first_obstacle=24.60,      # +0.60 (+0.5R gross, weak obstacle)
         distant_objective=28.80,   # +4.80 (+4.0R gross, conditional continuation)
         partial_exit_fraction=0.5,
+        after_partial_stop=24.00,  # explicit breakeven stop policy
         fee_rt_bps=7.0,
         slippage_bps=3.0,
         funding_rate_pct=0.01,
@@ -279,7 +280,7 @@ def test_wp14_adverse_fill_sensitivity_and_expiry_funding_decay():
 @pytest.mark.parametrize('direction,entry,inv,fo,do,expected_disp', [
     # 1-4: Clean long/short conditionally actionable
     ('long', 100.0, 95.0, 105.0, 115.0, 'conditionally_actionable'),
-    ('long', 24.0, 22.8, 24.6, 28.8, 'conditionally_actionable'),
+    ('long', 24.0, 22.8, 24.6, 28.8, 'monitor_only'),  # WP02: structural default (-0.27R < -0.25R floor) without explicit BE stop
     ('short', 100.0, 105.0, 95.0, 85.0, 'conditionally_actionable'),
     ('short', 5.0, 5.25, 4.75, 4.2, 'conditionally_actionable'),
     # 5-8: Weak continuation => monitor_only

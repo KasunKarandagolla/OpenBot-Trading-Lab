@@ -789,7 +789,7 @@ class ScenarioGCrossWorkstreamIntegrationTests(unittest.TestCase):
         # S1-04 & S2-03: basis_health hidden from tools/list, serverInfo.version == 1.4.0-rc7-dev14-c2.1
         self.assertIn('basis_health', mcp.HIDDEN_COMPAT_TOOLS)
         mcp_src = (RUNTIME / 'c03_mcp.py').read_text(encoding='utf-8')
-        self.assertIn("'version':'1.4.0-rc7-dev14-c2.2-s2'", mcp_src)
+        self.assertIn("'version':'1.4.0-rc7-dev14-c2.2-g1'", mcp_src)
 
         # S2-02: developing_structure explicit insufficient when short, evaluated when >= 8 bars
         short_bars = [{'t': i * 60_000, 'o': 100.0, 'h': 101.0, 'l': 99.0, 'c': 100.5, 'v': 10.0} for i in range(4)]

@@ -125,6 +125,75 @@ class FrozenSnapshot:
                 tmp.unlink(missing_ok=True)
             except OSError:
                 pass
+    def symbol_filters(self, symbol):
+        """Return exact exchange filters from sealed snapshot exchange_info if present; never guess."""
+        sym = str(symbol or '').upper()
+        if not sym:
+            return {'tick_size': None, 'lot_size': None, 'min_notional_usd': None, 'filter_source': 'missing'}
+        payload = None
+        # 1. Check kv_evidence table for exchange_info / exchangeInfo
+        try:
+            con = self._conn()
+            for key in ('exchange_info', 'exchangeInfo'):
+                row = con.execute('SELECT value_json FROM kv_evidence WHERE key=?', (key,)).fetchone()
+                if row and row[0]:
+                    payload = json.loads(row[0])
+                    break
+        except Exception:
+            payload = None
+        # 2. Fallback to sealed exchange_info.json in run_dir if present
+        if payload is None:
+            ei_path = self.root / 'exchange_info.json'
+            if ei_path.is_file():
+                try:
+                    payload = json.loads(ei_path.read_text(encoding='utf-8'))
+                except Exception:
+                    payload = None
+        if not isinstance(payload, dict):
+            return {'tick_size': None, 'lot_size': None, 'min_notional_usd': None, 'filter_source': 'missing'}
+        symbols_list = payload.get('symbols') if isinstance(payload.get('symbols'), list) else []
+        match = next((s for s in symbols_list if isinstance(s, dict) and str(s.get('symbol') or '').upper() == sym), None)
+        if not isinstance(match, dict):
+            return {'tick_size': None, 'lot_size': None, 'min_notional_usd': None, 'filter_source': 'missing'}
+        tick_size = None
+        lot_size = None
+        min_notional = None
+        for f in (match.get('filters') or []):
+            if not isinstance(f, dict):
+                continue
+            ft = str(f.get('filterType') or '').upper()
+            if ft == 'PRICE_FILTER' and f.get('tickSize') is not None:
+                try:
+                    v = float(f['tickSize'])
+                    if v > 0:
+                        tick_size = v
+                except (TypeError, ValueError):
+                    pass
+            elif ft == 'LOT_SIZE' and f.get('stepSize') is not None:
+                try:
+                    v = float(f['stepSize'])
+                    if v > 0:
+                        lot_size = v
+                except (TypeError, ValueError):
+                    pass
+            elif ft in ('MIN_NOTIONAL', 'NOTIONAL'):
+                raw_mn = f.get('notional') if f.get('notional') is not None else f.get('minNotional')
+                if raw_mn is not None:
+                    try:
+                        v = float(raw_mn)
+                        if v > 0:
+                            min_notional = v
+                    except (TypeError, ValueError):
+                        pass
+        if tick_size is None and lot_size is None and min_notional is None:
+            return {'tick_size': None, 'lot_size': None, 'min_notional_usd': None, 'filter_source': 'missing'}
+        return {
+            'tick_size': tick_size,
+            'lot_size': lot_size,
+            'min_notional_usd': min_notional,
+            'filter_source': 'snapshot_exchange_info',
+        }
+
     def close(self):self.db.close()
     def __enter__(self):return self
     def __exit__(self,*args):self.close()
@@ -179,7 +248,7 @@ class FrozenSnapshot:
         }
         self._cache_put(_key,result);return result
 
-    def chart(self,symbol,lane,output,limit=96,*,include_oi=True,include_approx_overlays=True,enhanced=False):
+    def chart(self,symbol,lane,output,limit=96,*,include_oi=True,include_approx_overlays=True,enhanced=False,profile_card=None,flow_card=None,cvd_series=None):
         from chart_renderer import render_market_chart, render_microstructure_chart
         rows=self.bars(symbol,lane,limit)
         if len(rows)<10:raise ValueError('at least ten closed bars required for chart')
@@ -197,7 +266,11 @@ class FrozenSnapshot:
                 except ValueError:
                     anchor_rows = rows
                 daily = anchored_session_vwap(anchor_rows, anchor_kind='daily_utc', cutoff_ms=self.cutoff)
-            evidence = build_chart_evidence_contract(symbol, vwap_series=daily, observation_cutoff_ms=self.cutoff)
+            evidence = build_chart_evidence_contract(
+                symbol, flow_card=flow_card, profile_card=profile_card,
+                cvd_series=cvd_series, oi_rows=oi_series, vwap_series=daily,
+                observation_cutoff_ms=self.cutoff,
+            )
             result = render_microstructure_chart(
                 evidence, p, ohlcv_bars=rows, timeframe=lane, oi_series=oi_series,
                 oi_unit=oi_unit, observation_cutoff_ms=self.cutoff,

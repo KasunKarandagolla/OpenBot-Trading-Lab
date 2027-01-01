@@ -127,10 +127,24 @@ def anchored_session_vwap(
 
     res = cm.anchored_vwap(seg, anchor_start, end_ms=seg[-1]['ct'] + 1, cutoff_ms=cutoff_ms)
     out = dict(res)
+    vwap_points = []
+    if out.get('status') == 'ok':
+        cum_qv = 0.0
+        cum_v = 0.0
+        for row in seg:
+            if row['t'] < anchor_start or row['ct'] > cutoff_ms:
+                continue
+            qv_r = float(row.get('qv') or 0.0)
+            v_r = float(row.get('v') or 0.0)
+            if qv_r >= 0.0 and v_r > 0.0:
+                cum_qv += qv_r
+                cum_v += v_r
+                vwap_points.append({'t': int(row['t']), 'ct': int(row['ct']), 'vwap': round(cum_qv / cum_v, 10)})
     out.update({
         'construct_type': 'anchored_session_vwap',
         'anchor_kind': anchor_kind,
         'anchor_start_ms': anchor_start,
+        'points': vwap_points,
         'formula_bound': True,
         'dynamic_reference': True,
         'limitations': [
@@ -616,7 +630,7 @@ def profile_position(price, profile):
 
 
 def _series_time(r):
-    for k in ('t', 'timestamp', 'start_ms', 'time'):
+    for k in ('t', 'ts', 'ts_ms', 'timestamp', 'start_ms', 'time'):
         v = r.get(k)
         if type(v) is int:
             return v

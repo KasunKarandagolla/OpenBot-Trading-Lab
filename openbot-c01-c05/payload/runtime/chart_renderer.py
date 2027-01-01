@@ -1500,8 +1500,16 @@ def render_microstructure_chart(
             ax_price.text(vx[0], p_hi - (p_hi - p_lo) * 0.03, f' Anchor: {anchor_lbl}',
                           color=_HEX_VWAP, fontsize=6.8, va='top', ha='left')
         elif vwap_price is not None:
-            ax_price.axhline(float(vwap_price), color=_HEX_VWAP, linewidth=1.5, linestyle='--', zorder=5,
-                             label=f'VWAP ({anchor_lbl}, {weight_lbl}): {_pfmt(vwap_price)}')
+            a_ms = vwap_ev.get('anchor_start_ms')
+            if type(a_ms) is int:
+                xlim_l, xlim_r = ax_price.get_xlim()
+                ax_start = max(xlim_l, mdates.date2num(datetime.fromtimestamp(a_ms / 1000.0, tz=timezone.utc)))
+                ax_price.plot([ax_start, xlim_r], [float(vwap_price), float(vwap_price)], color=_HEX_VWAP, linewidth=1.5, linestyle='--', zorder=5,
+                              label=f'VWAP ({anchor_lbl}, {weight_lbl}): {_pfmt(vwap_price)}')
+                ax_price.axvline(ax_start, color=_HEX_VWAP, linewidth=0.9, linestyle=':', alpha=0.8, zorder=2)
+            else:
+                ax_price.axhline(float(vwap_price), color=_HEX_VWAP, linewidth=1.5, linestyle='--', zorder=5,
+                                 label=f'VWAP ({anchor_lbl}, {weight_lbl}): {_pfmt(vwap_price)}')
     else:
         ax_price.text(0.015, 0.04, 'VWAP: UNAVAILABLE', transform=ax_price.transAxes,
                       color=_HEX_WARN_FG, fontsize=7.0, fontweight='bold')

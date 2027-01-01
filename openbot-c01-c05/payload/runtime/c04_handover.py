@@ -495,6 +495,7 @@ def _scenario(s, o, hs, reader, blockers):
                     tick_size=mp_cfg.get('tick_size'),
                     lot_size=mp_cfg.get('lot_size'),
                     min_notional_usd=mp_cfg.get('min_notional_usd'),
+                    filter_source=mp_cfg.get('filter_source'),
                     first_obstacle_is_mandatory_target=bool(mp_cfg.get('first_obstacle_is_mandatory_target', False)),
                 )
                 out['multipath_economics'] = mp_res

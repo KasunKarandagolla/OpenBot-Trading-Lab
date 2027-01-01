@@ -327,7 +327,7 @@ class TestWP05WP06AndC22Skills(unittest.TestCase):
     def test_schema_summary_batch_skill_footprint_and_mirrors(self):
         s04 = c04_tool.build_c04_schema_summary()
         self.assertTrue(s04.startswith("C04 CLI:"))
-        self.assertIn("context(compact?)", s04)
+        self.assertIn("context(compact?,full?,fields?)", s04)
         self.assertIn("capabilities", c04_tool._BATCH_ALLOWED_READ_TOOLS)
 
         out = subprocess.check_output(

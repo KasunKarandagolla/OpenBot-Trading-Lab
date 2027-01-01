@@ -788,6 +788,47 @@ def _evaluate_single_scenario(sc):
             'beyond_chase_at_reference': direction_sign(direction) * (price - chase) > 0,
             'scope': 'supplied_reference_only_recheck_eligible_evidence_at_activation',
         }
+    if sc.get('tick_size') is not None or sc.get('lot_size') is not None or sc.get('min_notional_usd') is not None or sc.get('filter_source') is not None:
+        result['exchange_filters'] = {
+            'tick_size': sc.get('tick_size'),
+            'lot_size': sc.get('lot_size'),
+            'min_notional_usd': sc.get('min_notional_usd'),
+            'filter_source': sc.get('filter_source') or (
+                'explicit_caller' if any(sc.get(k) is not None for k in ('tick_size', 'lot_size', 'min_notional_usd')) else 'missing'
+            ),
+        }
+    if sc.get('first_obstacle') is not None:
+        result['multipath'] = evaluate_multipath_scenario(
+            direction,
+            intended_entry,
+            invalidation,
+            sc['first_obstacle'],
+            distant_objective=sc.get('distant_objective'),
+            executable_stop=stop_level if (stop_level != invalidation) else sc.get('executable_stop'),
+            invalidation_mechanism=str(sc.get('invalidation_mechanism') or 'stop_order'),
+            partial_exit_fraction=sc.get('partial_exit_fraction', 0.5),
+            after_partial_stop=after_partial_stop,
+            expiry_exit_price=sc.get('expiry_exit_price'),
+            expiry_horizon_hours=sc.get('expiry_horizon_hours'),
+            fee_rt_bps=sc.get('fee_rt_bps'),
+            entry_role=entry_role,
+            exit_role=exit_role,
+            maker_bps=maker_bps,
+            taker_bps=taker_bps,
+            slippage_bps=slip_one_way_bps,
+            funding_rate_pct=sc.get('funding_rate_pct'),
+            funding_cadence_hours=sc.get('funding_cadence_hours'),
+            funding_settlements=sc.get('funding_settlements'),
+            symbol=sc.get('symbol'),
+            notional_usd=notional_usd,
+            max_risk_usd=max_risk_usd,
+            tick_size=sc.get('tick_size'),
+            lot_size=sc.get('lot_size'),
+            min_notional_usd=sc.get('min_notional_usd'),
+            filter_source=sc.get('filter_source'),
+            first_obstacle_is_mandatory_target=bool(sc.get('first_obstacle_is_mandatory_target', False)),
+            require_complete_costs=bool(sc.get('require_complete_costs', False)),
+        )
     return result
 
 
@@ -900,6 +941,7 @@ def evaluate_multipath_scenario(
     tick_size=None,
     lot_size=None,
     min_notional_usd=None,
+    filter_source=None,
     adverse_entry_slip_bps=None,
     adverse_stop_slip_bps=None,
     adverse_fill_bps_grid=(0.0, 5.0, 10.0, 20.0),
@@ -914,7 +956,7 @@ def evaluate_multipath_scenario(
     Models four explicit outcome paths without inventing calibrated probabilities:
       1. ``full_stop``: 100% stopped at executable stop.
       2. ``partial_exit_then_reversal``: partial take-profit at ``first_obstacle``,
-         remainder stopped at ``after_partial_stop`` (default: entry/breakeven).
+         remainder stopped at ``after_partial_stop`` (default: structural executable stop, never silent breakeven).
       3. ``continuation_to_distant_objective``: partial take-profit at ``first_obstacle``,
          remainder exits at ``distant_objective`` (or 100% at first obstacle when omitted).
       4. ``expiry_or_time_decay``: 100% exits at ``expiry_exit_price`` (default: flat
@@ -964,7 +1006,18 @@ def evaluate_multipath_scenario(
     eff_inv = _round_to_tick(raw_inv, tick_size, mode=exit_adv_mode)
     eff_fo = _round_to_tick(raw_fo, tick_size, mode=exit_adv_mode)
     eff_do = None if raw_do is None else _round_to_tick(raw_do, tick_size, mode=exit_adv_mode)
-    raw_ap_stop = raw_entry if after_partial_stop is None else number(after_partial_stop, 'after_partial_stop', positive=True)
+    if after_partial_stop is None:
+        raw_ap_stop = raw_stop
+        after_partial_stop_policy = 'structural_stop_default_unspecified'
+        management_policy_unspecified = True
+    else:
+        raw_ap_stop = number(after_partial_stop, 'after_partial_stop', positive=True)
+        after_partial_stop_policy = (
+            'explicit_breakeven'
+            if math.isclose(raw_ap_stop, raw_entry, rel_tol=1e-9, abs_tol=1e-12)
+            else 'explicit_level'
+        )
+        management_policy_unspecified = False
     eff_ap_stop = _round_to_tick(raw_ap_stop, tick_size, mode=exit_adv_mode)
     raw_exp_px = raw_entry if expiry_exit_price is None else number(expiry_exit_price, 'expiry_exit_price', positive=True)
     eff_exp_px = _round_to_tick(raw_exp_px, tick_size, mode=exit_adv_mode)
@@ -1217,7 +1270,15 @@ def evaluate_multipath_scenario(
         p_partial_rev = _pack(
             'partial_exit_then_reversal',
             pr_legs,
-            notes=('after_partial_stop=entry_breakeven' if after_partial_stop is None else 'after_partial_stop=explicit_level'),
+            notes=f'after_partial_stop={after_partial_stop_policy}',
+        )
+        pr_struct_legs = [_leg_eval(p_frac, eff_fo, eff_exit_sl)]
+        if rem_frac > 1e-12:
+            pr_struct_legs.append(_leg_eval(rem_frac, eff_stop, eff_stop_sl))
+        p_partial_rev_struct = _pack(
+            'partial_exit_then_reversal_structural',
+            pr_struct_legs,
+            notes='structural_stop_sensitivity',
         )
 
         if eff_do is not None:
@@ -1264,6 +1325,7 @@ def evaluate_multipath_scenario(
                 'expiry_or_time_decay': p_expiry,
             },
             'first_obstacle_net_r_full_exit': fo_net_r,
+            'structural_partial_reversal_sensitivity': p_partial_rev_struct,
             'risk_per_unit_net': round(risk_u_net, 8) if risk_positive else None,
             'breakeven_win_rate': {
                 'vs_full_stop_continuation': be_cont,
@@ -1363,6 +1425,14 @@ def evaluate_multipath_scenario(
             'cluster_risk_cap_usd': c_cap,
             'requested_max_risk_usd': risk_budget_usd,
         },
+        'after_partial_stop_policy': after_partial_stop_policy,
+        'management_policy_unspecified': management_policy_unspecified,
+        'filter_source': (
+            str(filter_source)
+            if filter_source is not None
+            else ('explicit_caller' if any(x is not None for x in (tick_size, lot_size, min_notional_usd)) else 'missing')
+        ),
+        'structural_partial_reversal_sensitivity': base['structural_partial_reversal_sensitivity'],
         'levels': {
             'raw': {'entry': raw_entry, 'analytical_invalidation': raw_inv, 'executable_stop': raw_stop, 'first_obstacle': raw_fo, 'distant_objective': raw_do, 'after_partial_stop': raw_ap_stop, 'expiry_exit_price': raw_exp_px},
             'effective': {'entry': eff_entry, 'analytical_invalidation': eff_inv, 'executable_stop': eff_stop, 'first_obstacle': eff_fo, 'distant_objective': eff_do, 'after_partial_stop': eff_ap_stop, 'expiry_exit_price': eff_exp_px},

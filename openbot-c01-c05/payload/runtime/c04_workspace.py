@@ -482,18 +482,25 @@ class C04Workspace:
             if set(a)!=set(names):raise ValueError(f'expected arguments {names}')
         if method=='capabilities':require();return self.capabilities()
         if method=='context':
-            if a.get('compact'):
+            want_full = (a.get('full') is True) or (a.get('compact') is False)
+            req_fields = a.get('fields')
+            if not want_full and not req_fields:
                 ctx = self.context
                 return {
                     'run_id': ctx.get('run_id'),
                     'cutoff_ms': ctx.get('cutoff_ms'),
+                    'source_cutoff_ms': ctx.get('source_cutoff_ms'),
                     'handover_sha256': ctx.get('handover_sha256'),
                     'candidate_ids': [c.get('opportunity_id') for c in (ctx.get('candidates') or []) if isinstance(c, dict)],
                     'available_reports': sorted(k for k, v in (ctx.get('reports') or {}).items() if isinstance(v, dict) and v.get('available')),
                     'evidence_handle_count': len(ctx.get('evidence_status') or {}),
                     'compact': True,
+                    'full_hint': 'Pass full=true (or compact=false, or fields=[...]) for full context payload.',
                 }
-            return copy.deepcopy(self.context)
+            full_ctx = copy.deepcopy(self.context)
+            if req_fields:
+                return {k: full_ctx[k] for k in req_fields if k in full_ctx}
+            return full_ctx
         if method=='candidate':
             require('opportunity_id')
             if sha256(_case_path(self.case_root,'c03_handover.json'))!=self.context['handover_sha256']:raise ValueError('bound handover changed')
@@ -516,7 +523,22 @@ class C04Workspace:
                 result['data']=project(result['data'],handle=h,meta=self.reader.inspect(h),**opts)
                 return result
             return project(self.reader.artifact(h),handle=h,meta=self.reader.inspect(h),**opts)
-        funcs={'geometry':geometry,'carry':carry_sensitivity,'settlements':settlements_for_horizon,'friction':reference_friction,'adjusted':adjusted_geometry,'evaluate_scenarios_batch':evaluate_scenarios_batch,'bps_to_pct':bps_to_pct,'pct_to_bps':pct_to_bps,'count_claim':count_claim,'watermark':watermark_relation,'record_c2_adjudication':record_c2_adjudication}
+        def _ws_evaluate_scenarios_batch(scenarios):
+            enriched = []
+            for sc in (scenarios or []):
+                if isinstance(sc, dict) and sc.get('symbol') and self.snapshot is not None:
+                    sc_copy = dict(sc)
+                    if sc_copy.get('tick_size') is None and sc_copy.get('lot_size') is None and sc_copy.get('min_notional_usd') is None:
+                        flt = self.snapshot.symbol_filters(sc_copy['symbol'])
+                        sc_copy['tick_size'] = flt['tick_size']
+                        sc_copy['lot_size'] = flt['lot_size']
+                        sc_copy['min_notional_usd'] = flt['min_notional_usd']
+                        sc_copy['filter_source'] = flt['filter_source']
+                    enriched.append(sc_copy)
+                else:
+                    enriched.append(sc)
+            return evaluate_scenarios_batch(enriched)
+        funcs={'geometry':geometry,'carry':carry_sensitivity,'settlements':settlements_for_horizon,'friction':reference_friction,'adjusted':adjusted_geometry,'evaluate_scenarios_batch':_ws_evaluate_scenarios_batch,'bps_to_pct':bps_to_pct,'pct_to_bps':pct_to_bps,'count_claim':count_claim,'watermark':watermark_relation,'record_c2_adjudication':record_c2_adjudication}
         if method in funcs:return funcs[method](**a)
         if method=='build_c1_packet':
             chart_records=a.get('chart_records')
@@ -549,14 +571,63 @@ class C04Workspace:
             if method=='frozen_bars':
                 require('symbol','lane','bars')
                 return {'run_id':self.snapshot.run_id,'cutoff_ms':self.snapshot.cutoff,'snapshot_sha256':self.snapshot.digest,'rows':self.snapshot.bars(a['symbol'],a['lane'],a['bars'])}
-            if not {'symbol','lane','bars'}<=set(a) or not set(a)<={'symbol','lane','bars','include_oi','include_approx_overlays','enhanced'}:
-                raise ValueError("expected arguments ('symbol', 'lane', 'bars') and optional 'include_oi', 'include_approx_overlays', 'enhanced'")
+            if not {'symbol','lane','bars'}<=set(a) or not set(a)<={'symbol','lane','bars','include_oi','include_approx_overlays','enhanced','profile_handle','flow_handle'}:
+                raise ValueError("expected arguments ('symbol', 'lane', 'bars') and optional 'include_oi', 'include_approx_overlays', 'enhanced', 'profile_handle', 'flow_handle'")
             if self.chart_dir is None:raise ValueError('chart destination unavailable')
             output=self.chart_dir/(uuid.uuid4().hex+'.png')
             if type(a.get('include_oi',True)) is not bool:raise ValueError('include_oi must be boolean')
             if type(a.get('include_approx_overlays',True)) is not bool:raise ValueError('include_approx_overlays must be boolean')
             if type(a.get('enhanced',False)) is not bool:raise ValueError('enhanced must be boolean')
-            result=self.snapshot.chart(a['symbol'],a['lane'],output,a['bars'],include_oi=a.get('include_oi',True),include_approx_overlays=a.get('include_approx_overlays',True),enhanced=a.get('enhanced',False))
+            profile_card = None
+            flow_card = None
+            cvd_series = None
+            _auth_q = ('observed_contiguous','observed_contiguous_not_reconciled','complete','correction','verified_zero_trade')
+            def _resolve_frozen_v4_card(hid, expected_lane):
+                if not isinstance(hid, str) or not hid:
+                    raise ValueError(f'{expected_lane}_handle must be a non-empty string')
+                if hid not in self.permitted_handles:
+                    raise ValueError(f'{expected_lane}_handle outside bound evidence scope')
+                if self.reader is None:
+                    raise ValueError('evidence reader unavailable')
+                meta = self.reader.inspect(hid)
+                prov = meta.get('provenance') or {}
+                if prov.get('tool') != 'collector_cards':
+                    raise ValueError(f'{expected_lane}_handle must reference a collector_cards artifact')
+                if prov.get('lane') != expected_lane:
+                    raise ValueError(f'{expected_lane}_handle lane mismatch: got {prov.get("lane")!r}')
+                cutoff_ms = self.snapshot.cutoff
+                if type(prov.get('end_ms')) is int and prov['end_ms'] > cutoff_ms:
+                    raise ValueError(f'{expected_lane}_handle end_ms ({prov["end_ms"]}) exceeds frozen cutoff ({cutoff_ms})')
+                if type(meta.get('observed_ms')) is int and meta['observed_ms'] > cutoff_ms:
+                    raise ValueError(f'{expected_lane}_handle observed_ms ({meta["observed_ms"]}) exceeds frozen cutoff ({cutoff_ms})')
+                if type(meta.get('available_ms')) is int and meta['available_ms'] > cutoff_ms:
+                    raise ValueError(f'{expected_lane}_handle available_ms ({meta["available_ms"]}) exceeds frozen cutoff ({cutoff_ms})')
+                rows = self.reader.artifact_unqualified(hid).get('data') or []
+                if not isinstance(rows, list):
+                    raise ValueError(f'{expected_lane}_handle payload malformed')
+                card = next((r for r in rows if isinstance(r, dict) and r.get('symbol') == a['symbol']), None)
+                if card is None:
+                    raise ValueError(f'{expected_lane}_handle does not contain symbol {a["symbol"]}')
+                if card.get('lane') and card.get('lane') != expected_lane:
+                    raise ValueError(f'{expected_lane}_handle card lane mismatch')
+                if card.get('availability_known') is not True or type(card.get('availability_ms')) is not int or card['availability_ms'] > cutoff_ms:
+                    raise ValueError(f'{expected_lane}_handle card availability exceeds or is unknown at frozen cutoff')
+                if type(card.get('observation_end_ms')) is int and card['observation_end_ms'] > cutoff_ms:
+                    raise ValueError(f'{expected_lane}_handle card observation_end_ms exceeds frozen cutoff')
+                if card.get('per_symbol_eligibility') == 'post_decision_unavailable':
+                    raise ValueError(f'{expected_lane}_handle card is post_decision_unavailable')
+                if card.get('status') != 'evaluated' or card.get('quality') not in _auth_q:
+                    raise ValueError(f'{expected_lane}_handle card is unqualified (status={card.get("status")!r}, quality={card.get("quality")!r})')
+                if expected_lane == 'profile' and card.get('levels') and card.get('profile_available'):
+                    card = {**card, 'profile': {**(card.get('profile') or {}), 'levels': card['levels']}}
+                return card
+            if a.get('profile_handle') is not None:
+                profile_card = _resolve_frozen_v4_card(a['profile_handle'], 'profile')
+            if a.get('flow_handle') is not None:
+                flow_card = _resolve_frozen_v4_card(a['flow_handle'], 'flow')
+                if isinstance(flow_card.get('cvd'), list) and flow_card['cvd']:
+                    cvd_series = flow_card['cvd']
+            result=self.snapshot.chart(a['symbol'],a['lane'],output,a['bars'],include_oi=a.get('include_oi',True),include_approx_overlays=a.get('include_approx_overlays',True),enhanced=a.get('enhanced',False),profile_card=profile_card,flow_card=flow_card,cvd_series=cvd_series)
             store_chart_receipt(self.chart_dir,result)
             if result.get('sidecar_path'):
                 store_microstructure_receipt(self.chart_dir,result)

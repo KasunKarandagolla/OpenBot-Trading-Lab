@@ -2766,6 +2766,23 @@ class C05StateStore:
                 (plan_id, str(outcome)),
             )
 
+    def is_targeted_refresh_episode_consumed(self, plan_id: str, plan_revision: int, episode_key: Optional[str]) -> bool:
+        if not isinstance(episode_key, str) or not episode_key.strip():
+            return False
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT packet_json FROM host_requests WHERE kind='c04_targeted_refresh' AND plan_id=? AND status IN ('pending','claimed','response_queued','completed')",
+                (plan_id,),
+            ).fetchall()
+            for row in rows:
+                try:
+                    pkt = json.loads(row['packet_json']) if row['packet_json'] else {}
+                except Exception:
+                    pkt = {}
+                if pkt.get('plan_revision') == int(plan_revision) and (pkt.get('context') or {}).get('episode_key') == episode_key:
+                    return True
+        return False
+
     def enqueue_targeted_c04_refresh(
         self,
         plan_id: str,
@@ -2851,6 +2868,30 @@ class C05StateStore:
             ).fetchone()
             if dup is not None:
                 return {'accepted': False, 'enqueued': False, 'duplicate': True, 'reason': 'refresh_already_in_flight', 'request': self._row_to_host_request(dup), 'execution_authorized': False}
+            ep_key = ((packet or {}).get('context') or {}).get('episode_key')
+            if isinstance(ep_key, str) and ep_key.strip():
+                completed_rows = conn.execute(
+                    "SELECT * FROM host_requests WHERE kind='c04_targeted_refresh' AND plan_id=? AND status='completed'",
+                    (plan_id,),
+                ).fetchall()
+                for crow in completed_rows:
+                    try:
+                        cpkt = json.loads(crow['packet_json']) if crow['packet_json'] else {}
+                    except Exception:
+                        cpkt = {}
+                    c_rev = cpkt.get('plan_revision')
+                    c_ep = (cpkt.get('context') or {}).get('episode_key')
+                    if c_rev == int(plan_revision) and c_ep == ep_key:
+                        return {
+                            'accepted': False,
+                            'enqueued': False,
+                            'duplicate': True,
+                            'reason': 'episode_already_consumed',
+                            'episode_key': ep_key,
+                            'plan_revision': int(plan_revision),
+                            'request': self._row_to_host_request(crow),
+                            'execution_authorized': False,
+                        }
             prior_count = int(att['attempt_count']) if att is not None else 0
             last_req_ms = int(att['last_requested_ms']) if (att is not None and att['last_requested_ms'] is not None) else None
             if prior_count >= int(max_refresh_count):

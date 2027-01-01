@@ -10,7 +10,7 @@ H={'handle_id':S}; P={'symbol':S,'fields':{'type':'array','items':S},'full':B}
 WINDOW={'symbol':S,'lane':{'type':'string','enum':['15m','1h','4h','1d']},'bars':I}
 G={'direction':{'enum':['long','short']},'entry_low':N,'entry_high':N,'invalidation':N}
 SCHEMAS={
- 'capabilities':spec(),'context':spec({},{'compact':B}),'candidate':spec({'opportunity_id':S}), 'report':spec({'name':S}),
+ 'capabilities':spec(),'context':spec({},{'compact':B,'full':B,'fields':{'type':'array','items':S}}),'candidate':spec({'opportunity_id':S}), 'report':spec({'name':S}),
  'evidence_status':spec(H),'artifact':spec(H,P),'artifact_unqualified':spec(H,P),
  'geometry':spec({**G,'references':{'type':'array','items':{'type':'object','required':['id','level'],'properties':{'id':S,'level':N},'additionalProperties':True}}}), 'carry':spec({'direction':G['direction'],'rate_pct':N,'cadence_hours':N,'settlements':I}),
  'settlements':spec({'horizon_ms':I,'cadence_hours':N}),
@@ -19,7 +19,7 @@ SCHEMAS={
  'evaluate_scenarios_batch':spec({'scenarios':{'type':'array','items':O,'minItems':1,'maxItems':64}}),
  'bps_to_pct':spec({'bps':N}),'pct_to_bps':spec({'pct':N}), 'count_claim':spec({'claim':O,'measurement':O}),
  'watermark':spec({'symbol':S,'boundary_symbol':S,'boundary_level':N,'boundary_lane':S,'boundary_observed_ms':I,'local_price':N,'local_lane':S,'local_close_ms':I,'decision_ms':I}),
- 'frozen_measures':spec(WINDOW),'frozen_microstructure':spec({'symbol':S,'lane':WINDOW['lane']},{'bars':I}),'frozen_bars':spec(WINDOW),'frozen_chart':spec(WINDOW,{'include_oi':B,'include_approx_overlays':B,'enhanced':B}),
+ 'frozen_measures':spec(WINDOW),'frozen_microstructure':spec({'symbol':S,'lane':WINDOW['lane']},{'bars':I}),'frozen_bars':spec(WINDOW),'frozen_chart':spec(WINDOW,{'include_oi':B,'include_approx_overlays':B,'enhanced':B,'profile_handle':S,'flow_handle':S}),
  'handoff_freshness':spec({},{'lane':S,'advisory_budget_ms':I}),
  'frozen_measures_batch':spec({'requests':{'type':'array','items':spec(WINDOW),'minItems':1,'maxItems':32}}),
  'build_c1_packet':spec({'chart_records':A},{'mask_tickers':{'type':['object','null'],'additionalProperties':S},'extra_neutral_legend':{'type':['array','null'],'items':S}}),

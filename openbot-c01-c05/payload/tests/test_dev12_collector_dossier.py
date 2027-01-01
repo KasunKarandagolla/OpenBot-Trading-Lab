@@ -194,7 +194,7 @@ def test_adaptive_profile_and_dossier_survive_real_c03_publication_and_c04_hando
     with pytest.raises(ValueError, match='outside bound evidence scope'):
         ws.dispatch('artifact', {'handle_id': native['handle'], 'full': True})
     assert ws.dispatch('artifact_unqualified', {'handle_id': prof['handle'], 'full': True})['authoritative'] is False
-    context = ws.dispatch('context', {})
+    context = ws.dispatch('context', {'full': True})
     assert context['candidates'][0]['candidate_dossiers'][0]['collector_supplements'] == qualified['collector_supplements']
     assert context['candidates'][1]['candidate_dossiers'][1]['packet_kind'] == fallback['packet_kind']
     c04_live = ws.dispatch('live_v4_cards', {'symbols': ['BTCUSDT'], 'lane': 'profile', 'start_ms': base, 'end_ms': end})

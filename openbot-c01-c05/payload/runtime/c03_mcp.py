@@ -223,21 +223,20 @@ def _mirror_mcp_trace_and_span(research, name, args, *, started_ms, elapsed_ms, 
         import diagnostic_spans as _ds
         stage = _c3t.classify_c03_stage(name)
         trace_path = out_p / 'c03_tool_trace.jsonl'
-        with trace_path.open('a', encoding='utf-8', newline='\n') as tf:
-            tf.write(json.dumps({
-                'ts_ms': ended_ms,
-                'tool': name,
-                'stage': stage,
-                'via': 'mcp',
-                'args': args,
-                'is_error': bool(is_err),
-                'error_category': err_cat,
-                'error_msg': err_msg,
-                'elapsed_ms': round(float(elapsed_ms), 2),
-                'output_bytes': int(output_bytes),
-                'cache_hit': False,
-                'is_duplicate_query': False,
-            }, ensure_ascii=False) + '\n')
+        _ds.append_jsonl_locked(trace_path, {
+            'ts_ms': ended_ms,
+            'tool': name,
+            'stage': stage,
+            'via': 'mcp',
+            'args': args,
+            'is_error': bool(is_err),
+            'error_category': err_cat,
+            'error_msg': err_msg,
+            'elapsed_ms': round(float(elapsed_ms), 2),
+            'output_bytes': int(output_bytes),
+            'cache_hit': False,
+            'is_duplicate_query': False,
+        })
         _ds.SpanRecorder(out_p / 'c03_task_spans.jsonl', run_id=getattr(research, 'run_id', None), component='c03_mcp').record(
             name, started_ms=started_ms, ended_ms=ended_ms, elapsed_ms=elapsed_ms, stage=stage,
             outcome=('error' if is_err else 'ok'), error=err_msg, meta={'via': 'mcp', 'output_bytes': int(output_bytes)},
@@ -250,7 +249,7 @@ def dispatch(research,msg,*,from_cli=False):
     method=msg.get('method');params=msg.get('params') or {}
     if method=='initialize':
         requested=params.get('protocolVersion');version=requested if requested in ('2024-11-05','2025-03-26','2025-06-18') else '2025-03-26'
-        return {'protocolVersion':version,'capabilities':{'tools':{}},'serverInfo':{'name':'openbot-c03','version':'1.4.0-rc7-dev14-c2.2-s2'}}
+        return {'protocolVersion':version,'capabilities':{'tools':{}},'serverInfo':{'name':'openbot-c03','version':'1.4.0-rc7-dev14-c2.2-g1'}}
     if method=='ping':return {}
     if method=='tools/list':return {'tools':advertised_tools(novel_python_enabled=getattr(getattr(research, 'runner', None), 'available', False))}
     if method=='tools/call':

@@ -88,6 +88,32 @@ def sample_resource_snapshot() -> Dict[str, Optional[float]]:
         return {'rss_bytes': None, 'cpu_user_s': None, 'cpu_sys_s': None}
 
 
+
+_JSONL_THREAD_LOCK = threading.Lock()
+
+
+def append_jsonl_locked(path, record, *, sort_keys=False):
+    """Concurrency-safe (thread + cross-process) single-buffer JSONL append."""
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    line_bytes = (
+        json.dumps(record, sort_keys=sort_keys, ensure_ascii=False, separators=(',', ':') if sort_keys else None)
+        + '\n'
+    ).encode('utf-8')
+    lock_path = p.with_suffix(p.suffix + '.lock')
+    with _JSONL_THREAD_LOCK:
+        try:
+            from c03_acquisition import _file_lock
+            with _file_lock(lock_path):
+                with open(p, 'ab') as fh:
+                    fh.write(line_bytes)
+                    fh.flush()
+        except ImportError:
+            with open(p, 'ab') as fh:
+                fh.write(line_bytes)
+                fh.flush()
+
+
 class SpanRecorder:
     """Append-only thread-safe JSONL span recorder with bounded retention."""
 
@@ -201,8 +227,7 @@ class SpanRecorder:
                     if self.max_file_bytes is not None and self.path.exists() and self.path.stat().st_size >= self.max_file_bytes:
                         self.file_bytes_cap_hits += 1
                     else:
-                        with self.path.open('a', encoding='utf-8', newline='\n') as fh:
-                            fh.write(json.dumps(rec, sort_keys=True, ensure_ascii=False, separators=(',', ':')) + '\n')
+                        append_jsonl_locked(self.path, rec, sort_keys=True)
                 except OSError:
                     pass
         return rec

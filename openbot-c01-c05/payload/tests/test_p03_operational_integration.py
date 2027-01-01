@@ -336,7 +336,7 @@ class TestFIX01TargetedC04RefreshOperationalWiring(unittest.TestCase):
         # Inject material market development: closed 15m breakout bar above 25.00 + live tick
         runtime.hub.ingest_bar(
             'HYPEUSDT', '15m',
-            open_time_ms=self.now - 900_000, close_time_ms=self.now, available_ms=self.now,
+            open_time_ms=self.now - 899_500, close_time_ms=self.now + 500, available_ms=self.now + 500,
             o=24.7, h=25.6, l=24.6, c=25.4, v=500_000.0, closed=True,
         )
         runtime.hub.ingest_tick(
@@ -397,7 +397,7 @@ class TestFIX01TargetedC04RefreshOperationalWiring(unittest.TestCase):
         _seed_hype_watch_plan(runtime, self.now)
         runtime.hub.ingest_bar(
             'HYPEUSDT', '15m',
-            open_time_ms=self.now - 900_000, close_time_ms=self.now, available_ms=self.now,
+            open_time_ms=self.now - 899_500, close_time_ms=self.now + 500, available_ms=self.now + 500,
             o=24.7, h=25.6, l=24.6, c=25.4, v=500_000.0, closed=True,
         )
         runtime.hub.ingest_tick(
@@ -562,7 +562,7 @@ class TestFIX03PostRefreshValidation(unittest.TestCase):
         pid = _seed_hype_watch_plan(runtime, self.now, expiry_offset_ms=60_000)
         runtime.hub.ingest_bar(
             'HYPEUSDT', '15m',
-            open_time_ms=self.now - 900_000, close_time_ms=self.now, available_ms=self.now,
+            open_time_ms=self.now - 899_500, close_time_ms=self.now + 500, available_ms=self.now + 500,
             o=24.7, h=25.6, l=24.6, c=25.4, v=500_000.0, closed=True,
         )
         runtime.hub.ingest_tick(

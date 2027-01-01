@@ -696,13 +696,15 @@ class SharedEvidenceHub:
             rows = [r for r in rows if r.get('closed') is True]
         return copy.deepcopy(rows)
 
-    def entry_sequence_status(self, plan: Dict[str, Any], now_ms: int) -> Optional[Dict[str, Any]]:
+    def entry_sequence_status(self, plan: Dict[str, Any], now_ms: int, *, activation_ms: Optional[int] = None) -> Optional[Dict[str, Any]]:
         source = plan.get('strategy_source') or {}
         sequence = source.get('entry_sequence')
         if sequence is None:
             return None
         symbol = plan['symbol']
-        start = source['sequence_start_ms']
+        start = int(source['sequence_start_ms'])
+        if type(activation_ms) is int and activation_ms > start:
+            start = activation_ms
         lower = max(start, now_ms - entry_sequence_lookback(sequence))
         lanes = {sequence_stage_lane(stage['when']) for stage in sequence['stages']}
         with self._lock:
@@ -4972,7 +4974,7 @@ class Tier3ConsultationManager:
             seq_status = self.hub.entry_sequence_status(prec['plan'], now)
             if (
                 prec['state'] != 'MONITOR_ONLY' or not seq_status or not seq_status['satisfied']
-                or episode_key != f"monitor_sequence:{seq_status['witnesses'][0]['close_ms']}"
+                or episode_key not in (f"monitor_sequence:{seq_status['witnesses'][0]['close_ms']}", f"monitor_sequence:{seq_status['witnesses'][0]['close_ms']}:{seq_status['witnesses'][-1]['close_ms']}")
             ):
                 return {'ready': False, 'status': 'obsolete_entry_sequence', 'stage': 'preparation', 'execution_authorized': False}
         # Existing equivalent in-flight request check BEFORE budget reservation
@@ -6388,7 +6390,16 @@ class Tier1Worker:
             mconf_mode = str((mplan.get('entry_policy') or {}).get('confirmation_mode') or 'mandatory').lower()
             if mconf_mode == 'advisory' and not mwakes.get('require_confirmation_true'):
                 mconf_gate_ok = True
-            sequence_status = self.hub.entry_sequence_status(mplan, now)
+            forward_anchors = [
+                v for v in (
+                    mrec.get('created_ms'),
+                    source.get('sequence_start_ms'),
+                    source.get('published_ms'),
+                )
+                if type(v) is int and v > 0
+            ]
+            forward_anchor_ms = max(forward_anchors) if forward_anchors else None
+            sequence_status = self.hub.entry_sequence_status(mplan, now, activation_ms=forward_anchor_ms)
             if sequence_status:
                 source_stages = mplan['strategy_source']['entry_sequence']['stages']
                 stage_id = sequence_status.get('awaiting_stage') or source_stages[-1]['id']
@@ -6405,17 +6416,45 @@ class Tier1Worker:
                                     'close_ms': bar['ct'], 'available_ms': bar['available_ms'],
                                     'sequence_satisfied': sequence_status['satisfied'], 'confirmation_state': mconf_val,
                                     'wake_disposition': 'candidate' if sequence_status['satisfied'] and mconf_gate_ok else 'gate_pending'})
-            if sequence_status and sequence_status['satisfied'] and mconf_gate_ok:
-                trig_fired = True
-                trigger_reason = 'entry_sequence_completed'
-                wake_reason = 'monitor_only_entry_sequence_completed'
-                wake_episode = f"monitor_sequence:{sequence_status['witnesses'][0]['close_ms']}"
+            if sequence_status is not None:
+                # WP01: Sequence-required plans MUST NOT fall back to numeric trigger_expr before the full ordered sequence completes.
+                if sequence_status['satisfied'] and mconf_gate_ok:
+                    trig_fired = True
+                    trigger_reason = 'entry_sequence_completed'
+                    wake_reason = 'monitor_only_entry_sequence_completed'
+                    witnesses = sequence_status.get('witnesses') or []
+                    first_ct = witnesses[0]['close_ms'] if witnesses else 0
+                    last_ct = witnesses[-1]['close_ms'] if witnesses else 0
+                    wake_episode = f"monitor_sequence:{first_ct}:{last_ct}"
+                else:
+                    trig_fired = False
+                    trigger_reason = 'entry_sequence_pending'
+                    wake_reason = 'monitor_only_entry_sequence_completed'
+                    wake_episode = 'monitor_sequence_pending'
             else:
+                # WP01: Unsequenced watch-only trigger_expr must satisfy forward_transition eligibility watermark.
                 trig_expr = mwakes.get('trigger_expr')
-                trig_fired = trig_expr is not None and engine.eval_expr(trig_expr, mmetrics, mview, now) is True and mconf_gate_ok
+                trig_checks = []
+                trig_fired = (
+                    trig_expr is not None
+                    and engine.eval_expr(
+                        trig_expr, mmetrics, mview, now,
+                        trace=trig_checks,
+                        temporal_mode='forward_transition',
+                        activation_ms=forward_anchor_ms,
+                    ) is True
+                    and mconf_gate_ok
+                )
                 trigger_reason = 'trigger_expr_true'
                 wake_reason = 'monitor_only_promotion_review'
-                wake_episode = 'monitor_only_trigger'
+                elig_cts = [int(c['close_ms']) for c in trig_checks if c.get('eligible') and c.get('close_ms') is not None]
+                wake_episode = f"monitor_only_trigger:{max(elig_cts)}" if elig_cts else 'monitor_only_trigger'
+            episode_consumed = (
+                trig_fired
+                and self.store.is_targeted_refresh_episode_consumed(mpid, int(mrec.get('plan_revision') or 1), wake_episode)
+            )
+            if episode_consumed:
+                trig_fired = False
             was_trig_active = bool(self._monitor_trigger_active.get(mpid))
             self._monitor_trigger_active[mpid] = trig_fired
             if trig_fired:
